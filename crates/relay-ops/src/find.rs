@@ -726,7 +726,7 @@ mod tests {
     #[test]
     fn remote_reads_use_the_exact_saved_target_session_and_cached_profiles() {
         let herdr = RealFindHerdr::with_runner(ProfileRunner {
-            profiles: serde_json::json!([{"label":"host-c","enabled":true,"target":"cave","session":"default' ; printf bad"}]),
+            profiles: serde_json::json!([{"label":"host-c","enabled":true,"target":"fixture-target","session":"default' ; printf bad"}]),
             calls: Mutex::new(vec![]),
         });
         herdr
@@ -743,7 +743,7 @@ mod tests {
         assert_eq!(calls[0].0, "herdr");
         for (program, args) in &calls[1..] {
             assert_eq!(program, "ssh");
-            assert_eq!(args[args.len() - 2], "cave");
+            assert_eq!(args[args.len() - 2], "fixture-target");
             assert!(
                 args.last()
                     .unwrap()
@@ -757,9 +757,9 @@ mod tests {
     fn missing_disabled_ambiguous_or_option_like_profiles_never_start_ssh() {
         for profiles in [
             serde_json::json!([{ "label":"host-c","enabled":true }]),
-            serde_json::json!([{ "label":"host-c","enabled":false,"target":"cave","session":"default" }]),
+            serde_json::json!([{ "label":"host-c","enabled":false,"target":"fixture-target","session":"default" }]),
             serde_json::json!([{ "label":"host-c","enabled":true,"target":"-oProxyCommand=bad","session":"default" }]),
-            serde_json::json!([{ "label":"host-c","enabled":true,"target":"cave","session":"default" },{ "label":"HOST-C","enabled":true,"target":"other","session":"default" }]),
+            serde_json::json!([{ "label":"host-c","enabled":true,"target":"fixture-target","session":"default" },{ "label":"HOST-C","enabled":true,"target":"other","session":"default" }]),
         ] {
             let herdr = RealFindHerdr::with_runner(ProfileRunner {
                 profiles,

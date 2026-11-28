@@ -41,6 +41,19 @@ and inside one 5 s deadline for the whole command, before failing.
 | FR-039-AC-3 | Given a Redis that answers the send transaction after the read timeout, `send` reports the timeout after dialling exactly one connection and the message is queued exactly once. | Test |
 | FR-039-AC-4 | Given a Redis that accepts connections and never answers, `who`, `whoami` and `log` fail or finish within 6 s and `inbox --json` within 4 s, however many reads the command makes. | Test |
 
+## Send failure diagnosis
+
+A send failure identifies its stage. Configuration, body, connect, recipient resolution
+and sender enrollment failures report that nothing was queued. A transport failure
+while enqueueing reports that the outcome is unknown, may already be queued, and
+must be checked in the log/receipts before retry. It never automatically resends.
+A successful enqueue reports queued; delivery and acknowledgement remain separate
+lifecycle observations in `log --json --receipts`.
+
+| ID | Criteria | Verification |
+|----|----------|--------------|
+| FR-039-AC-5 | Controlled pre-enqueue transport and resolution failures identify the stage and report nothing queued; an enqueue reply lost after commit reports an unknown outcome and retry guidance, with exactly one queued copy and one connection. | Test |
+
 ## Dependencies
 
 - **Upstream**: [US-006](../usecase/US-006-see-when-the-relay-is-failing.md)

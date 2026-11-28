@@ -25,6 +25,8 @@ mod json;
 mod render;
 mod report;
 mod retry;
+mod send_body;
+mod send_result;
 mod send_state;
 mod since;
 mod spool;
@@ -35,6 +37,7 @@ mod work;
 use std::{
     io::{self, IsTerminal, Write},
     num::NonZeroUsize,
+    path::PathBuf,
     process::ExitCode,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -130,9 +133,13 @@ enum Cmd {
         /// Full server:workspace:tab, :workspace:tab, :tab, or all.
         /// The relay discovers and enrolls the live Herdr lead automatically.
         to: String,
-        /// The message.
-        #[arg(required = true, num_args = 1..)]
+        /// Message words, or - to read stdin. Prefer --file for literal Markdown.
+        #[arg(required_unless_present = "file", num_args = 1.., conflicts_with = "file")]
         text: Vec<String>,
+        /// Read a UTF-8 body literally (recommended); - reads stdin.
+        /// For stdin use a quoted heredoc delimiter to prevent shell expansion.
+        #[arg(long, value_name = "PATH", conflicts_with = "text")]
+        file: Option<PathBuf>,
         /// Send as an order: it has an ack deadline, and the relay records `AckExpired` and
         /// raises one escalation when the recipient shows no activity before it passes.
         #[arg(long)]
@@ -426,6 +433,7 @@ enum HookKind {
     Codex,
 }
 
+#[implements("FR-039-AC-5")]
 fn main() -> ExitCode {
     // A hook must never fail an agent's turn with a nonzero exit, not even on a
     // bad `--as`/`AGENT_MSG_NAME` or an argv clap can't parse at all: Claude Code
@@ -521,6 +529,13 @@ fn main() -> ExitCode {
     let settings = match relay_core::config::load_core(core_flags(&cli)) {
         Ok(settings) => settings,
         Err(e) => {
+            if matches!(cli.cmd, Cmd::Send { .. }) {
+                eprintln!(
+                    "agent-msg: {}",
+                    send_result::failure(send_result::Stage::Configuration, e.into())
+                );
+                return ExitCode::FAILURE;
+            }
             eprintln!("agent-msg: {e}");
             return ExitCode::FAILURE;
         }
@@ -554,7 +569,18 @@ pub(crate) type BoxError = Box<dyn std::error::Error>;
 #[implements("FR-071-AC-12")]
 #[implements("FR-012-AC-6")]
 #[implements("FR-012-AC-7")]
+#[implements("FR-010-AC-8")]
+#[implements("FR-010-AC-9")]
+#[implements("FR-039-AC-5")]
 fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxError> {
+    let body = if let Cmd::Send { text, file, .. } = &cli.cmd {
+        Some(
+            send_body::read(text, file.as_deref(), io::stdin().lock())
+                .map_err(|error| send_result::failure(send_result::Stage::Body, error.into()))?,
+        )
+    } else {
+        None
+    };
     let redial = retry::Redial::new(&settings.url.value, &settings.prefix.value);
     let mut out = io::stdout().lock();
     let mut relay = match redial.dial(CLI_TIMEOUT) {
@@ -584,7 +610,11 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 json::write_line(&mut out, &report)?;
                 return Ok(());
             }
-            return Err(error.into());
+            return Err(if body.is_some() {
+                send_result::failure(send_result::Stage::Connect, error.into())
+            } else {
+                error.into()
+            });
         }
     };
     match cli.cmd {
@@ -726,40 +756,51 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
         }
         Cmd::Send {
             to,
-            text,
+            text: _,
+            file: _,
             order,
             ack_deadline,
             expect_ticket,
         } => {
             let order = order
                 .then(|| order_spec(ack_deadline, expect_ticket))
-                .transpose()?;
-            let mut resolved = resolve_send_target(&mut relay, &settings.machine.value, &to)?;
+                .transpose()
+                .map_err(|error| send_result::failure(send_result::Stage::Body, error))?;
+            let mut resolved = resolve_send_target(&mut relay, &settings.machine.value, &to)
+                .map_err(|error| send_result::failure(send_result::Stage::Resolve, error))?;
             let broadcast = matches!(resolved.target, relay_core::Target::All);
             let unreadable = resolved.unreadable;
             let mut msg = Message {
-                from: {
+                from: (|| -> Result<AgentName, BoxError> {
                     let id = me(None, &mut relay, &settings.machine.value)?;
                     let address = relay
                         .agent(&id)?
                         .and_then(|r| r.full_address())
                         .ok_or("sender has no verified tab address")?;
-                    address.to_string().parse()?
-                },
+                    Ok(address.to_string().parse()?)
+                })()
+                .map_err(|error| send_result::failure(send_result::Stage::Sender, error))?,
                 to: resolved.target.clone(),
-                text: text.join(" "),
+                text: body.ok_or("send body was not prepared; nothing queued")?,
                 sent_at_ms: now_ms(),
                 forwarded: false,
             };
             if order.is_some() && broadcast {
-                return Err("an order goes to one lane, not to all".into());
+                return Err(send_result::failure(
+                    send_result::Stage::Body,
+                    "an order goes to one lane, not to all".into(),
+                ));
             }
             // The order's deadline, unacted count and Acted are kept per lane address: a
             // recipient that is not a verified server:workspace:tab lane cannot take one.
             if order.is_some() && resolved.directory.is_none() {
-                return Err("an order goes to a lane address server:workspace:tab".into());
+                return Err(send_result::failure(
+                    send_result::Stage::Body,
+                    "an order goes to a lane address server:workspace:tab".into(),
+                ));
             }
-            let recipients = enqueue_resolved(&mut relay, &mut resolved, &mut msg, order.as_ref())?;
+            let recipients = enqueue_resolved(&mut relay, &mut resolved, &mut msg, order.as_ref())
+                .map_err(|error| send_result::failure(send_result::Stage::Enqueue, error.into()))?;
             let recipient = recipient_registration(
                 resolved.recipient,
                 resolved.registry.as_deref(),
@@ -772,7 +813,10 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 None => AddressBook::default(),
             };
             match recipients.as_slice() {
-                [] => writeln!(out, "no other leads registered; logged only")?,
+                [] => writeln!(
+                    out,
+                    "queued for 0 leads; no other leads registered; logged only"
+                )?,
                 [one] if unreadable => writeln!(
                     out,
                     "queued for {} (its registration is unreadable: nothing delivers until it re-registers)",

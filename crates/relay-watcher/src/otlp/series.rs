@@ -170,87 +170,121 @@ macro_rules! fleet_gauge {
 
 fleet_gauge!(
     /// `ix.fleet.lane.state`: one series per registry lane.
-    FLEET_LANE_STATE, "ix.fleet.lane.state", "1",
+    FLEET_LANE_STATE,
+    "ix.fleet.lane.state",
+    "1",
     "One series per lane of the lane registry, value 1, by state (working, idle, blocked, stuck, ended)."
 );
 fleet_gauge!(
     /// `ix.fleet.lane.last_activity`: seconds since the lane's newest activity.
-    FLEET_LANE_LAST_ACTIVITY, "ix.fleet.lane.last_activity", "s",
+    FLEET_LANE_LAST_ACTIVITY,
+    "ix.fleet.lane.last_activity",
+    "s",
     "Seconds since the lane's newest activity event, or since the watcher first saw the lane."
 );
 fleet_gauge!(
     /// `ix.fleet.lane.no_events`: a non-idle lane whose hooks went silent.
-    FLEET_LANE_NO_EVENTS, "ix.fleet.lane.no_events", "1",
+    FLEET_LANE_NO_EVENTS,
+    "ix.fleet.lane.no_events",
+    "1",
     "Value 1 for a lane that was non-idle and then emitted no activity event for no_events_after."
 );
 fleet_gauge!(
     /// `ix.fleet.lane.focus_info`: the ticket and branch a lane reports.
-    FLEET_LANE_FOCUS_INFO, "ix.fleet.lane.focus_info", "1",
+    FLEET_LANE_FOCUS_INFO,
+    "ix.fleet.lane.focus_info",
+    "1",
     "Value 1 per lane; ticket parsed from the lane's hook-reported branch or cwd, empty when none."
 );
 fleet_gauge!(
     /// `ix.fleet.config`: the windows the lane state rules use.
-    FLEET_CONFIG, "ix.fleet.config", "s",
+    FLEET_CONFIG,
+    "ix.fleet.config",
+    "s",
     "The configured working_window, no_events_after and max_tool_runtime in seconds."
 );
 fleet_gauge!(
     /// `ix.fleet.lane.blocked`: a blocked lane and why.
-    FLEET_LANE_BLOCKED, "ix.fleet.lane.blocked", "1",
+    FLEET_LANE_BLOCKED,
+    "ix.fleet.lane.blocked",
+    "1",
     "Value 1 for a blocked lane, by reason."
 );
 fleet_gauge!(
     /// `ix.fleet.lane.dropped`: registry lanes left out past the cap.
-    FLEET_LANE_DROPPED, "ix.fleet.lane.dropped", "{lane}",
+    FLEET_LANE_DROPPED,
+    "ix.fleet.lane.dropped",
+    "{lane}",
     "Registry lanes left out of the per-lane series because more than 50 exist."
 );
 fleet_gauge!(
     /// `ix.fleet.host.busy_ratio`: measured CPU busy ratio.
-    FLEET_BUSY_RATIO, "ix.fleet.host.busy_ratio", "1",
+    FLEET_BUSY_RATIO,
+    "ix.fleet.host.busy_ratio",
+    "1",
     "Measured CPU busy ratio, 0 to 1; absent when its source fails."
 );
 fleet_gauge!(
     /// `ix.fleet.host.memory_used_bytes`.
-    FLEET_MEMORY_USED, "ix.fleet.host.memory_used_bytes", "By",
+    FLEET_MEMORY_USED,
+    "ix.fleet.host.memory_used_bytes",
+    "By",
     "Memory in use on this host (total minus available); absent when its source fails."
 );
 fleet_gauge!(
     /// `ix.fleet.host.memory_total_bytes`.
-    FLEET_MEMORY_TOTAL, "ix.fleet.host.memory_total_bytes", "By",
+    FLEET_MEMORY_TOTAL,
+    "ix.fleet.host.memory_total_bytes",
+    "By",
     "Total memory of this host; absent when its source fails."
 );
 fleet_gauge!(
     /// `ix.fleet.host.temperature`.
-    FLEET_TEMPERATURE, "ix.fleet.host.temperature", "Cel",
+    FLEET_TEMPERATURE,
+    "ix.fleet.host.temperature",
+    "Cel",
     "Highest CPU package or Tctl temperature; absent unless the host profile expects it and it reads."
 );
 fleet_gauge!(
     /// `ix.fleet.host.pressure`: Linux PSI stall percentage.
-    FLEET_PRESSURE, "ix.fleet.host.pressure", "%",
+    FLEET_PRESSURE,
+    "ix.fleet.host.pressure",
+    "%",
     "Share of the last 10 or 60 seconds tasks stalled on cpu, io or memory (Linux PSI), by resource and kind; absent unless the pressure source reads."
 );
 fleet_gauge!(
     /// `ix.fleet.host.capacity_slots`.
-    FLEET_CAPACITY_SLOTS, "ix.fleet.host.capacity_slots", "{slot}",
+    FLEET_CAPACITY_SLOTS,
+    "ix.fleet.host.capacity_slots",
+    "{slot}",
     "Operator-entered capacity slots; absent when none is entered."
 );
 fleet_gauge!(
     /// `ix.fleet.host.capacity_configured`.
-    FLEET_CAPACITY_CONFIGURED, "ix.fleet.host.capacity_configured", "1",
+    FLEET_CAPACITY_CONFIGURED,
+    "ix.fleet.host.capacity_configured",
+    "1",
     "1 when capacity is entered, 0 otherwise; always exported."
 );
 fleet_gauge!(
     /// `ix.fleet.host.native_windows_agents`.
-    FLEET_NATIVE_WINDOWS, "ix.fleet.host.native_windows_agents", "{process}",
+    FLEET_NATIVE_WINDOWS,
+    "ix.fleet.host.native_windows_agents",
+    "{process}",
     "On a WSL host, native Windows agent, herdr or build processes seen; nonzero is a defect."
 );
 fleet_gauge!(
     /// `ix.fleet.probe_ok`.
-    FLEET_PROBE_OK, "ix.fleet.probe_ok", "1",
+    FLEET_PROBE_OK,
+    "ix.fleet.probe_ok",
+    "1",
     "Source health, 1 or 0, for each source the host profile expects."
 );
 fleet_gauge!(
     /// `ix.fleet.probe_unavailable`.
-    FLEET_PROBE_UNAVAILABLE, "ix.fleet.probe_unavailable", "1",
+    FLEET_PROBE_UNAVAILABLE,
+    "ix.fleet.probe_unavailable",
+    "1",
     "Value 1 for a source the host profile declares absent on this host; not a failure."
 );
 
