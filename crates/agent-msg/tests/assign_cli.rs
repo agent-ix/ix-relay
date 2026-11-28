@@ -14,7 +14,7 @@ use relay_core::Relay;
 use serde_json::Value;
 use support::{Run, Scratch, base_cmd, run};
 
-const LANE: &str = "draco:SWM:code";
+const LANE: &str = "host-a:SWM:code";
 
 struct Case {
     url: String,
@@ -30,7 +30,7 @@ impl Case {
             .unwrap()
             .with_prefix(prefix.clone());
         relay
-            .publish_lane_list(&"draco".parse().unwrap(), &[LANE.to_owned()])
+            .publish_lane_list(&"host-a".parse().unwrap(), &[LANE.to_owned()])
             .unwrap();
         Some(Self {
             url,
@@ -49,7 +49,7 @@ impl Case {
         let mut cmd = base_cmd(&all, None);
         cmd.env("IX_RELAY_URL", &self.url)
             .env("IX_RELAY_PREFIX", &self.prefix)
-            .env("IX_RELAY_MACHINE", "draco")
+            .env("IX_RELAY_MACHINE", "host-a")
             .env("IX_RELAY_CONFIG", self.dir.join("config.toml"));
         run(cmd, "")
     }
@@ -101,7 +101,7 @@ fn writes_need_the_orchestrator_role_and_reads_need_none() {
         list["tickets"][1],
         serde_json::json!({"id": "B-2", "ref": "ref-2"})
     );
-    assert_eq!(case.json(&["show", "DRACO:swm:CODE"])["lane"], LANE);
+    assert_eq!(case.json(&["show", "HOST-A:swm:CODE"])["lane"], LANE);
     let list = case.json(&["append", LANE, "--ticket", "C-3=ref-3"]);
     assert_eq!(list["tickets"].as_array().unwrap().len(), 3);
     let list = case.json(&["reorder", LANE, "C-3", "A-1", "B-2"]);

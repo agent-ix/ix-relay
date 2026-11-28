@@ -25,7 +25,7 @@ fn work_show_prints_the_existing_compact_report_and_one_newline() {
         let mut cmd = support::base_cmd(args, None);
         cmd.env("IX_RELAY_URL", &url)
             .env("IX_RELAY_PREFIX", &prefix)
-            .env("IX_RELAY_MACHINE", "draco")
+            .env("IX_RELAY_MACHINE", "host-a")
             .env("HERDR_PANE_ID", "w1:p1")
             .env(
                 "PATH",
@@ -47,7 +47,7 @@ fn work_show_prints_the_existing_compact_report_and_one_newline() {
     assert_eq!(
         filled.stdout,
         format!(
-            "{{\"binding\":{{\"machine\":\"draco\",\"pane\":\"w1:p1\",\"session\":\"session-1\",\"process_id\":123,\"kind\":\"codex\",\"address\":\"draco:misc:code\"}},\"scope\":{{\"initiatives\":[],\"projects\":[],\"tickets\":[],\"reported_at_ms\":{reported_at_ms}}},\"focus\":null,\"agents\":[]}}\n"
+            "{{\"binding\":{{\"machine\":\"host-a\",\"pane\":\"w1:p1\",\"session\":\"session-1\",\"process_id\":123,\"kind\":\"codex\",\"address\":\"host-a:misc:code\"}},\"scope\":{{\"initiatives\":[],\"projects\":[],\"tickets\":[],\"reported_at_ms\":{reported_at_ms}}},\"focus\":null,\"agents\":[]}}\n"
         )
     );
 }

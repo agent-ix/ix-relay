@@ -1019,12 +1019,12 @@ pub(crate) mod tests {
     pub(crate) fn app() -> App {
         let now = Instant::now();
         let binding = WorkBinding {
-            machine: "luna".parse().unwrap(),
+            machine: "host-b".parse().unwrap(),
             pane: "w1:p1".parse().unwrap(),
             session: "session-a".parse().unwrap(),
             process_id: 42,
             kind: "codex".into(),
-            address: "luna:SWM:code".into(),
+            address: "host-b:SWM:code".into(),
         };
         let project = Project {
             id: ProjectId("project".into()),
@@ -1078,7 +1078,7 @@ pub(crate) mod tests {
         };
         let mut app = App {
             binding: Some(binding.clone()),
-            lead_name: "luna:SWM:code".into(),
+            lead_name: "host-b:SWM:code".into(),
             ..Default::default()
         };
         app.tracker.success(
@@ -1201,7 +1201,7 @@ pub(crate) mod tests {
                 (
                     0,
                     vec![
-                        ("luna:SWM:code", PRIMARY),
+                        ("host-b:SWM:code", PRIMARY),
                         (" · ", MUTED),
                         ("codex", FOREGROUND),
                         (" · ", MUTED),
@@ -2134,11 +2134,11 @@ pub(crate) mod tests {
             .success(crate::monitor_department::tests::fixture(), Instant::now());
         // Each case with the exact text its identity row must carry in every view.
         for (name, mut app, expected) in [
-            ("verified", verified, "luna:SWM:code · codex"),
+            ("verified", verified, "host-b:SWM:code · codex"),
             (
                 "replaced",
                 replaced,
-                "luna:SWM:code · codex · session ended/replaced · restart to rebind",
+                "host-b:SWM:code · codex · session ended/replaced · restart to rebind",
             ),
             (
                 "ambiguous",

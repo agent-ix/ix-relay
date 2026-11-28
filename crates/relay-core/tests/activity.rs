@@ -8,7 +8,7 @@ use relay_core::{
 use relay_test_support::Bus;
 
 fn lead(bus: &mut Bus, place: bool) -> Registration {
-    let machine = "terra".parse().unwrap();
+    let machine = "host-c".parse().unwrap();
     let session = "s-1".parse().unwrap();
     let name = AgentName::for_session(&machine, &session);
     let reg = Registration {
@@ -56,7 +56,7 @@ fn an_event_is_stored_with_the_lane_address_and_server_time() {
     let stored = bus.relay.activity_events(10).unwrap();
     assert_eq!(stored.len(), 1);
     let v: serde_json::Value = serde_json::from_str(&stored[0]).unwrap();
-    assert_eq!(v["addr"], "terra:SWM:code");
+    assert_eq!(v["addr"], "host-c:SWM:code");
     assert_eq!(v["kind"], "post_tool");
     assert_eq!(v["tool"], "Edit");
     assert_eq!(v["session"], "s-1");
@@ -73,7 +73,7 @@ fn an_unverified_lead_has_no_address_and_an_overlong_address_writes_nothing() {
     };
     let unplaced = lead(&mut bus, false);
     assert!(unplaced.verified_place().is_none());
-    let long = Address::new("terra", &"w".repeat(100), Some("code"));
+    let long = Address::new("host-c", &"w".repeat(100), Some("code"));
     assert!(
         !bus.relay
             .record_activity(&long, &event(ActivityKind::Prompt))
@@ -138,7 +138,7 @@ fn the_stream_holds_at_most_20000_events_and_the_last_record_survives() {
     }
     assert!(last["any"].contains("pre_tool"));
     let ttl: i64 = redis::cmd("TTL")
-        .arg(format!("{}activity-last:terra:SWM:code", bus.prefix))
+        .arg(format!("{}activity-last:host-c:SWM:code", bus.prefix))
         .query(&mut bus.raw)
         .unwrap();
     assert!((1..=7 * 24 * 3600).contains(&ttl), "ttl {ttl}");
@@ -189,7 +189,7 @@ fn the_records_of_many_lanes_are_read_in_order_in_batches_and_a_spent_budget_is_
     };
     // 130 lanes cross the 128-lane batch; every third one has an event.
     let lanes: Vec<Address> = (0..130)
-        .map(|n| Address::new("terra", "SWM", Some(&format!("t{n}"))))
+        .map(|n| Address::new("host-c", "SWM", Some(&format!("t{n}"))))
         .collect();
     for lane in lanes.iter().step_by(3) {
         assert!(

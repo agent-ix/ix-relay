@@ -226,8 +226,8 @@ mod tests {
         ["first", "second"]
             .into_iter()
             .map(|text| Message {
-                from: "draco:qsl:code".parse().unwrap(),
-                to: "terra:tl:code".parse().unwrap(),
+                from: "host-a:qsl:code".parse().unwrap(),
+                to: "host-c:tl:code".parse().unwrap(),
                 text: text.into(),
                 sent_at_ms: 0,
                 forwarded: false,
@@ -251,7 +251,7 @@ mod tests {
                 json!({"hookSpecificOutput": {
                     "hookEventName": name,
                     "additionalContext":
-                        "[ix-relay] from draco:qsl:code: first\n[ix-relay] from draco:qsl:code: second"
+                        "[ix-relay] from host-a:qsl:code: first\n[ix-relay] from host-a:qsl:code: second"
                 }})
             );
         }
@@ -275,14 +275,14 @@ mod tests {
         let out = serde_json::to_value(out).unwrap();
         assert_eq!(
             out["hookSpecificOutput"]["additionalContext"],
-            "[ix-relay] from draco:qsl:code (redelivered): first\n[ix-relay] from draco:qsl:code: second"
+            "[ix-relay] from host-a:qsl:code (redelivered): first\n[ix-relay] from host-a:qsl:code: second"
         );
     }
 
     #[test]
     fn the_sender_is_shown_by_address_when_the_book_knows_one() {
         let book = AddressBook::from_registrations(&[relay_core::Registration {
-            name: "draco:qsl:code".parse().unwrap(),
+            name: "host-a:qsl:code".parse().unwrap(),
             machine: "hub".parse().unwrap(),
             kind: "claude".into(),
             session_id: Some("session-1".parse().unwrap()),
@@ -319,7 +319,7 @@ mod tests {
         assert_eq!(
             out,
             json!({"decision": "block",
-                   "reason": "[ix-relay] from draco:qsl:code: first\n[ix-relay] from draco:qsl:code: second"})
+                   "reason": "[ix-relay] from host-a:qsl:code: first\n[ix-relay] from host-a:qsl:code: second"})
         );
     }
 
@@ -340,7 +340,7 @@ mod tests {
             json!({"hookSpecificOutput": {
                 "hookEventName": "PostToolUse",
                 "additionalContext":
-                    "[ix-relay] from draco:qsl:code: first\n[ix-relay] from draco:qsl:code: second\n\
+                    "[ix-relay] from host-a:qsl:code: first\n[ix-relay] from host-a:qsl:code: second\n\
                      (3 more ix-relay messages pending)"
             }})
         );
@@ -352,7 +352,7 @@ mod tests {
         assert_eq!(
             blocked,
             json!({"decision": "block",
-                   "reason": "[ix-relay] from draco:qsl:code: first\n[ix-relay] from draco:qsl:code: second\n\
+                   "reason": "[ix-relay] from host-a:qsl:code: first\n[ix-relay] from host-a:qsl:code: second\n\
                               (1 more ix-relay messages pending)"})
         );
     }

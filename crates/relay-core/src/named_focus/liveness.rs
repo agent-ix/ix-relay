@@ -194,15 +194,15 @@ mod tests {
         evidence.state_of(
             &machine.parse().unwrap(),
             &session.parse().unwrap(),
-            Some("terra:QSL:a"),
+            Some("host-c:QSL:a"),
         )
     }
 
     #[trace("FR-061-AC-6", "FR-061-AC-7")]
     #[test]
     fn exactly_one_verified_registration_is_live() {
-        let evidence = LivenessEvidence::complete(vec![registration("terra", "a", "a", true)]);
-        assert_eq!(state(&evidence, "terra", "a"), SessionState::Live);
+        let evidence = LivenessEvidence::complete(vec![registration("host-c", "a", "a", true)]);
+        assert_eq!(state(&evidence, "host-c", "a"), SessionState::Live);
         assert!(!SessionState::Live.is_gone());
     }
 
@@ -210,52 +210,53 @@ mod tests {
     #[test]
     fn a_complete_read_without_the_session_is_absent_or_replaced() {
         let none = LivenessEvidence::complete(Vec::new());
-        assert_eq!(state(&none, "terra", "a"), SessionState::Absent);
-        let elsewhere = LivenessEvidence::complete(vec![registration("terra", "z", "z", true)]);
-        assert_eq!(state(&elsewhere, "terra", "a"), SessionState::Absent);
+        assert_eq!(state(&none, "host-c", "a"), SessionState::Absent);
+        let elsewhere = LivenessEvidence::complete(vec![registration("host-c", "z", "z", true)]);
+        assert_eq!(state(&elsewhere, "host-c", "a"), SessionState::Absent);
         // Another native session now holds the recorded address.
-        let taken = LivenessEvidence::complete(vec![registration("terra", "b", "a", true)]);
-        assert_eq!(state(&taken, "terra", "a"), SessionState::Replaced);
+        let taken = LivenessEvidence::complete(vec![registration("host-c", "b", "a", true)]);
+        assert_eq!(state(&taken, "host-c", "a"), SessionState::Replaced);
         assert!(SessionState::Absent.is_gone() && SessionState::Replaced.is_gone());
         // A session on another machine is absent here too: the machine is part of the identity.
-        let other_machine = LivenessEvidence::complete(vec![registration("luna", "a", "a", true)]);
-        assert_eq!(state(&other_machine, "terra", "a"), SessionState::Absent);
-        assert_eq!(state(&other_machine, "luna", "a"), SessionState::Live);
+        let other_machine =
+            LivenessEvidence::complete(vec![registration("host-b", "a", "a", true)]);
+        assert_eq!(state(&other_machine, "host-c", "a"), SessionState::Absent);
+        assert_eq!(state(&other_machine, "host-b", "a"), SessionState::Live);
     }
 
     #[trace("FR-061-AC-16")]
     #[test]
     fn every_other_case_is_unknown_and_never_gone() {
         let unreadable = LivenessEvidence::unreadable();
-        assert_eq!(state(&unreadable, "terra", "a"), SessionState::Unknown);
-        let unverified = LivenessEvidence::complete(vec![registration("terra", "a", "a", false)]);
-        assert_eq!(state(&unverified, "terra", "a"), SessionState::Unknown);
+        assert_eq!(state(&unreadable, "host-c", "a"), SessionState::Unknown);
+        let unverified = LivenessEvidence::complete(vec![registration("host-c", "a", "a", false)]);
+        assert_eq!(state(&unverified, "host-c", "a"), SessionState::Unknown);
         let twice = LivenessEvidence::complete(vec![
-            registration("terra", "a", "a", true),
-            registration("terra", "a", "b", true),
+            registration("host-c", "a", "a", true),
+            registration("host-c", "a", "b", true),
         ]);
-        assert_eq!(state(&twice, "terra", "a"), SessionState::Unknown);
+        assert_eq!(state(&twice, "host-c", "a"), SessionState::Unknown);
         assert!(!SessionState::Unknown.is_gone());
         let incomplete = LivenessEvidence {
-            registrations: vec![registration("terra", "z", "z", true)],
+            registrations: vec![registration("host-c", "z", "z", true)],
             complete: false,
         };
-        assert_eq!(state(&incomplete, "terra", "a"), SessionState::Unknown);
+        assert_eq!(state(&incomplete, "host-c", "a"), SessionState::Unknown);
     }
 
     #[trace("FR-061-AC-16")]
     #[test]
     fn one_verified_registration_in_an_incomplete_read_is_unknown_not_live() {
         let incomplete = LivenessEvidence {
-            registrations: vec![registration("terra", "a", "a", true)],
+            registrations: vec![registration("host-c", "a", "a", true)],
             complete: false,
         };
-        assert_eq!(state(&incomplete, "terra", "a"), SessionState::Unknown);
+        assert_eq!(state(&incomplete, "host-c", "a"), SessionState::Unknown);
         assert_eq!(
-            incomplete.owner_state("terra/a", "terra:QSL:a"),
+            incomplete.owner_state("host-c/a", "host-c:QSL:a"),
             SessionState::Unknown
         );
-        assert!(!state(&incomplete, "terra", "a").is_gone());
+        assert!(!state(&incomplete, "host-c", "a").is_gone());
     }
 
     #[trace("FR-061-AC-6")]
@@ -263,12 +264,12 @@ mod tests {
     fn an_owner_id_that_does_not_parse_is_unknown() {
         let none = LivenessEvidence::complete(Vec::new());
         assert_eq!(
-            none.owner_state("terra/a", "terra:QSL:a"),
+            none.owner_state("host-c/a", "host-c:QSL:a"),
             SessionState::Absent
         );
-        for bad in ["", "terra", "/a", "terra/"] {
+        for bad in ["", "host-c", "/a", "host-c/"] {
             assert_eq!(
-                none.owner_state(bad, "terra:QSL:a"),
+                none.owner_state(bad, "host-c:QSL:a"),
                 SessionState::Unknown,
                 "{bad:?}"
             );

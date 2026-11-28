@@ -863,7 +863,7 @@ fresh Codex session and a resumed one registered through installed SessionStart
 hooks before a `whoami` or manual registration call. Captured session IDs matched
 Herdr and Redis. A preserved stale `AGENT_MSG_NAME` did not affect identity. The
 resumed model reported markers sent with full, workspace-relative, and tab-relative
-addresses. Real remote reads enrolled genuine Luna and Terra recipients in the
+addresses. Real remote reads enrolled genuine Host-b and Host-c recipients in the
 throwaway namespace; no test messages entered production Redis.
 
 The session-cache probe now renews TTLs and reads suppression/queue state with

@@ -385,7 +385,7 @@ impl Read for BrokenStdin {
 
 fn message(text: &str) -> Message {
     Message {
-        from: name("draco:sender:code"),
+        from: name("host-a:sender:code"),
         to: Target::Agent(name("receiver")),
         text: text.to_owned(),
         sent_at_ms: 1,
@@ -807,7 +807,7 @@ fn a_user_prompt_submit_over_a_42ms_link_pops_after_three_round_trips() {
         .with_latency(Op::Pop, 42)
         .with_inbox(&["a"]);
     let out = h.run_event("UserPromptSubmit");
-    assert!(out.contains("from draco:sender:code: a"), "{out}");
+    assert!(out.contains("from host-a:sender:code: a"), "{out}");
     assert!(h.records().is_empty());
 }
 
@@ -1335,7 +1335,7 @@ fn a_rejected_inbox_entry_and_a_refused_demotion_are_recorded_and_the_hook_deliv
     }
     let out = h.run(true, &mut input("UserPromptSubmit").as_bytes(), false);
     assert!(
-        out.stdout.contains("from draco:sender:code: hi"),
+        out.stdout.contains("from host-a:sender:code: hi"),
         "{}",
         out.stdout
     );

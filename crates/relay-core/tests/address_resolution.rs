@@ -5,7 +5,7 @@ use relay_core::{
     resolve_target_scoped,
 };
 fn lead(session: &str, tab: &str) -> Registration {
-    let machine = "draco".parse().unwrap();
+    let machine = "host-a".parse().unwrap();
     let sid = session.parse().unwrap();
     Registration {
         name: AgentName::for_session(&machine, &sid),
@@ -31,8 +31,8 @@ fn lead(session: &str, tab: &str) -> Registration {
 #[test]
 fn full_and_shortcut_addresses_resolve_the_same_live_session() {
     let lead = lead("genuine-session", "agent-skills");
-    let sender: Address = "draco:ix-relay:code".parse().unwrap();
-    for input in ["DRACO:MISC:AGENT-SKILLS", ":misc:agent-skills"] {
+    let sender: Address = "host-a:ix-relay:code".parse().unwrap();
+    for input in ["HOST-A:MISC:AGENT-SKILLS", ":misc:agent-skills"] {
         assert_eq!(
             resolve_target_scoped(
                 input,
@@ -44,7 +44,7 @@ fn full_and_shortcut_addresses_resolve_the_same_live_session() {
             Target::Agent(lead.name.clone())
         );
     }
-    let sender: Address = "draco:misc:code".parse().unwrap();
+    let sender: Address = "host-a:misc:code".parse().unwrap();
     assert_eq!(
         resolve_target_scoped(
             ":agent-skills",
@@ -63,8 +63,8 @@ fn names_and_panes_never_route_even_when_registered() {
         lead.name.as_str(),
         "filament-code-old-15",
         "w1:p1",
-        "draco:misc",
-        "draco:misc:code:w1:p1",
+        "host-a:misc",
+        "host-a:misc:code:w1:p1",
     ] {
         assert!(
             resolve_target(input, &lead.machine, std::slice::from_ref(&lead)).is_err(),
@@ -77,12 +77,12 @@ fn duplicate_tab_sessions_are_ambiguous_and_unverified_records_do_not_route() {
     let a = lead("session-a", "code");
     let b = lead("session-b", "code");
     assert!(matches!(
-        resolve_target("draco:misc:code", &a.machine, &[a.clone(), b]),
+        resolve_target("host-a:misc:code", &a.machine, &[a.clone(), b]),
         Err(Error::AmbiguousTarget { .. })
     ));
     let mut unverified = a.clone();
     unverified.place.as_mut().unwrap().herdr_ids = None;
-    assert!(resolve_target("draco:misc:code", &a.machine, &[unverified]).is_err());
+    assert!(resolve_target("host-a:misc:code", &a.machine, &[unverified]).is_err());
 }
 #[test]
 fn moving_labels_changes_address_but_not_queue_identity() {
@@ -91,6 +91,6 @@ fn moving_labels_changes_address_but_not_queue_identity() {
     assert_eq!(before.name, after.name);
     assert_eq!(
         after.full_address().unwrap().to_string(),
-        "draco:misc:review"
+        "host-a:misc:review"
     );
 }

@@ -40,7 +40,7 @@ reconstructed or placeholder values), `derived-from-program-text` (never seen li
 version works is told by what the watcher observes of it (Drift signals, below), not by
 comparing its version to the captured one.
 
-**Busy consumption captured on Claude Code 2.1.302, titan, 2026-10-22 (SWM-124).**
+**Busy consumption captured on Claude Code 2.1.302, host-d, 2026-10-22 (SWM-124).**
 A consumed peer message is recorded as `type: attachment`, with
 `attachment.type: queued_command` and `attachment.origin.kind: peer`; its
 `attachment.origin.msg_id` is the socket message id. This typed shape is a strong

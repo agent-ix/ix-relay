@@ -497,7 +497,7 @@ mod tests {
         p.set_panes(now, &view, &[]);
         let health =
             relay::Health::for_test(&[("qsl-lead", 2, 30, 1, 4)], &[(("connect", "timeout"), 2)])
-                .with_orders(&[("terra:SWM:code", 1)]);
+                .with_orders(&[("host-c:SWM:code", 1)]);
         let mut registry = p.build(now, 2, &health);
         let (collector, fleet_now) = crate::fleet::fixtures::full();
         collector.fill(&mut registry, fleet_now);

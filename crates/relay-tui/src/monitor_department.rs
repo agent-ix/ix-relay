@@ -1230,7 +1230,7 @@ pub(crate) mod tests {
         );
         assert!(screen(&mut app, 80, 24).contains(&progress));
         assert_eq!(app.department_team().as_deref(), Some("SWM"));
-        app.binding.as_mut().unwrap().address = "luna:OTHER:code".into();
+        app.binding.as_mut().unwrap().address = "host-b:OTHER:code".into();
         app.projects = vec!["project".into()];
         assert!(app.department_team().is_none());
         assert!(screen(&mut app, 80, 24).contains(&progress));

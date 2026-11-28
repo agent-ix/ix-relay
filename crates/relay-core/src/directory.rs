@@ -130,7 +130,7 @@ mod tests {
             expires_at: 10,
             bindings: owner
                 .into_iter()
-                .map(|owner| ("terra:QSL:plan".into(), owner))
+                .map(|owner| ("host-c:QSL:plan".into(), owner))
                 .collect(),
         }
     }
@@ -147,14 +147,14 @@ mod tests {
             epoch: 1,
             revision: 1,
         };
-        assert!(directory.permits_enqueue("terra:QSL:plan", old, 9));
-        assert!(!directory.permits_enqueue("terra:QSL:plan", old, 10));
+        assert!(directory.permits_enqueue("host-c:QSL:plan", old, 9));
+        assert!(!directory.permits_enqueue("host-c:QSL:plan", old, 10));
         directory.begin_observation(Fence {
             epoch: 1,
             revision: 2,
         });
         assert!(directory.publish(snapshot(1, 2, Some(Binding::Unique(2))), 1));
-        assert!(!directory.permits_enqueue("terra:QSL:plan", old, 1));
+        assert!(!directory.permits_enqueue("host-c:QSL:plan", old, 1));
         assert!(!directory.publish(snapshot(1, 1, Some(Binding::Unique(1))), 1));
     }
 
@@ -167,7 +167,7 @@ mod tests {
         });
         assert!(directory.publish(snapshot(1, 1, Some(Binding::Ambiguous)), 0));
         assert_eq!(
-            directory.resolve("terra:QSL:plan", 0),
+            directory.resolve("host-c:QSL:plan", 0),
             Resolution::Ambiguous
         );
         directory.begin_observation(Fence {
@@ -175,7 +175,7 @@ mod tests {
             revision: 2,
         });
         assert!(directory.publish(snapshot(1, 2, None), 0));
-        assert_eq!(directory.resolve("terra:QSL:plan", 0), Resolution::Absent);
+        assert_eq!(directory.resolve("host-c:QSL:plan", 0), Resolution::Absent);
     }
 
     #[test]
@@ -218,12 +218,12 @@ mod tests {
                 for epoch in 1..=2 {
                     for revision in 1..=3 {
                         let fence = Fence { epoch, revision };
-                        if next.permits_enqueue("terra:QSL:plan", fence, next_now) {
+                        if next.permits_enqueue("host-c:QSL:plan", fence, next_now) {
                             let current = next.current.as_ref().unwrap();
                             assert!(next_now < current.expires_at);
                             assert_eq!(current.fence, fence);
                             assert!(matches!(
-                                current.bindings.get("terra:QSL:plan"),
+                                current.bindings.get("host-c:QSL:plan"),
                                 Some(Binding::Unique(_))
                             ));
                         }

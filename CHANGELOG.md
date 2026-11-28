@@ -62,7 +62,7 @@
 - Forward directory publication authority through the production delivery adapters, and keep idle watcher budgets while scheduling directory observations.
 - Add the relay doctor skill, with guarded recovery of a Codex daemon-context failure through a temporary Herdr helper tab.
 - Remove obsolete OpenCode alias guidance and document each adapter's boundaries.
-- Record the live fleet acceptance: cross-server round trips with luna, the native smoke run, and receipt in a Codex lead.
+- Record the live fleet acceptance: cross-server round trips with host-b, the native smoke run, and receipt in a Codex lead.
 
 ## 0.3.1
 

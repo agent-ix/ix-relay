@@ -811,7 +811,7 @@ esac
             .env("HERDR_ENV", "1")
             .env("XDG_RUNTIME_DIR", &runtime)
             .env("IX_RELAY_CONFIG", &config)
-            .env("IX_RELAY_MACHINE", "luna")
+            .env("IX_RELAY_MACHINE", "host-b")
             .args(["--once", "--url", &bus.url, "--prefix", &bus.prefix])
             .output()
             .expect("real routed watcher");
@@ -822,7 +822,7 @@ esac
         );
         let resolved = bus
             .relay
-            .directory_recipient(&"luna:IR:plan".parse().expect("address"))
+            .directory_recipient(&"host-b:IR:plan".parse().expect("address"))
             .expect("directory read");
         assert!(
             matches!(resolved, relay_core::DirectoryRead::Unique(_)),
@@ -830,7 +830,7 @@ esac
         );
         // Force the next mode to prove publication itself, not reuse the first.
         let _: i64 = redis::cmd("DEL")
-            .arg(bus.key("directory:luna"))
+            .arg(bus.key("directory:host-b"))
             .query(&mut bus.raw)
             .expect("remove owned snapshot");
     }

@@ -5873,7 +5873,7 @@ fn tc_046_17_an_offending_line_leaves_only_a_bounded_neutralised_type_and_action
             "type": format!("t\u{1b}[31m\u{7}{long}"),
             "action": format!("a\nb\u{202e}{long}"),
             "body": "secret message body",
-            "path": "/home/peter/secret/path",
+            "path": "/home/example/secret/path",
         })
         .to_string()
         .into_boxed_str(),
@@ -5882,7 +5882,7 @@ fn tc_046_17_an_offending_line_leaves_only_a_bounded_neutralised_type_and_action
     assert!(matches!(rig.send("m"), Err(SocketError::Pending(_))));
     let file = fs::read_to_string(rig.home.status()).unwrap();
     assert!(!file.contains("secret"), "no body or path");
-    assert!(!file.contains("/home/peter"));
+    assert!(!file.contains("/home/example"));
     let last = versions_of(&rig)[0].last[0].clone();
     for text in [last.line_type.unwrap(), last.action.unwrap()] {
         assert!(text.chars().count() <= 64, "{}", text.chars().count());

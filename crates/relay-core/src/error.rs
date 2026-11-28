@@ -27,7 +27,7 @@ pub enum Error {
     #[error("unknown agent {0}: it has not registered on the bus (see `agent-msg who`)")]
     UnknownAgent(AgentName),
     /// Text was not an exact public tab address.
-    #[error("invalid address {input:?}: expected server:workspace:tab, e.g. draco:ix-relay:code")]
+    #[error("invalid address {input:?}: expected server:workspace:tab, e.g. host-a:ix-relay:code")]
     InvalidAddress {
         /// The rejected input.
         input: String,

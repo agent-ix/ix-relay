@@ -11,12 +11,12 @@ fn tc_069_16_three_hosts_publish_lane_lists_and_the_registry_is_their_union() {
         return;
     };
     for (host, lanes) in [
-        ("draco", vec!["draco:QSL:plan".to_owned()]),
+        ("host-a", vec!["host-a:QSL:plan".to_owned()]),
         (
-            "titan",
-            vec!["titan:IR:code".to_owned(), "titan:IR:plan".to_owned()],
+            "host-d",
+            vec!["host-d:IR:code".to_owned(), "host-d:IR:plan".to_owned()],
         ),
-        ("luna", vec!["luna:QSL:plan".to_owned()]),
+        ("host-b", vec!["host-b:QSL:plan".to_owned()]),
     ] {
         bus.relay
             .publish_lane_list(&host.parse().unwrap(), &lanes)
@@ -25,14 +25,14 @@ fn tc_069_16_three_hosts_publish_lane_lists_and_the_registry_is_their_union() {
     let read = bus.relay.lane_lists().unwrap();
     assert_eq!(read.lists.len(), 3);
     assert_eq!(read.unreadable, 0);
-    let registry = fleet_registry(&read.lists, &["terra:EA:code".to_owned()], read.now_ms);
+    let registry = fleet_registry(&read.lists, &["host-c:EA:code".to_owned()], read.now_ms);
     assert_eq!(registry.len(), 5);
     assert!(registry.iter().all(|l| !l.stale));
     // Ninety seconds on, with no refresh, every published lane is kept and stale;
     // the registration still lists its own lane.
     let later = fleet_registry(
         &read.lists,
-        &["terra:EA:code".to_owned()],
+        &["host-c:EA:code".to_owned()],
         read.now_ms + 90_000,
     );
     assert_eq!(later.len(), 5);
