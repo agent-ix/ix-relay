@@ -1,5 +1,4 @@
 //! Invalid send inputs fail before contacting any relay.
-#![expect(clippy::unwrap_used, reason = "test fixtures")]
 mod support;
 
 use ix_trace_rs::trace;
