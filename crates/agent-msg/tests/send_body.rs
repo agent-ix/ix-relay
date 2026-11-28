@@ -2,9 +2,11 @@
 #![expect(clippy::unwrap_used, reason = "test fixtures")]
 mod support;
 
+use ix_trace_rs::trace;
 use support::{Scratch, base_cmd, run};
 
-
+#[trace("FR-010-AC-8")]
+#[trace("FR-010-AC-9")]
 #[test]
 fn bad_sources_fail_before_connecting() {
     let scratch = Scratch::new("send-body-inputs-");
@@ -81,6 +83,7 @@ fn bad_sources_fail_before_connecting() {
     }
 }
 
+#[trace("FR-010-AC-8")]
 #[test]
 fn help_recommends_literal_sources() {
     let result = run(base_cmd(&["send", "--help"], None), "");

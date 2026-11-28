@@ -433,6 +433,7 @@ enum HookKind {
     Codex,
 }
 
+#[implements("FR-039-AC-5")]
 fn main() -> ExitCode {
     // A hook must never fail an agent's turn with a nonzero exit, not even on a
     // bad `--as`/`AGENT_MSG_NAME` or an argv clap can't parse at all: Claude Code
@@ -568,6 +569,9 @@ pub(crate) type BoxError = Box<dyn std::error::Error>;
 #[implements("FR-071-AC-12")]
 #[implements("FR-012-AC-6")]
 #[implements("FR-012-AC-7")]
+#[implements("FR-010-AC-8")]
+#[implements("FR-010-AC-9")]
+#[implements("FR-039-AC-5")]
 fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxError> {
     let body = if let Cmd::Send { text, file, .. } = &cli.cmd {
         Some(

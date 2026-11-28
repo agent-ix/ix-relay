@@ -5,14 +5,15 @@ use std::{
     path::Path,
 };
 
+use ix_trace_rs::implements;
 use relay_core::{MAX_MESSAGE_BYTES, text::first_unsafe};
 
 const LITERAL_HINT: &str = "use --file PATH or --file - with a quoted heredoc to send literal text";
 
 /// Reads exactly one body source, without trimming, expanding or normalizing it.
-
-
-
+#[implements("FR-010-AC-8")]
+#[implements("FR-010-AC-9")]
+#[implements("FR-010-AC-4")]
 pub(crate) fn read(args: &[String], file: Option<&Path>, stdin: impl Read) -> io::Result<String> {
     let text = match file {
         Some(path) if path == Path::new("-") => literal(stdin)?,
@@ -61,7 +62,8 @@ pub(crate) fn read(args: &[String], file: Option<&Path>, stdin: impl Read) -> io
     Ok(text)
 }
 
-
+#[implements("FR-010-AC-8")]
+#[implements("FR-010-AC-4")]
 fn literal(reader: impl Read) -> io::Result<String> {
     let mut bytes = Vec::new();
     reader
@@ -94,7 +96,7 @@ enum Suspicion {
 
 // An argv string cannot prove what the shell removed. Refuse only strong
 // artefacts; ambiguous punctuation warns and preserves the body unchanged.
-
+#[implements("FR-010-AC-9")]
 fn inspect(body: &str) -> Suspicion {
     let body = body.trim();
     if body.is_empty() {
@@ -167,7 +169,7 @@ fn inspect(body: &str) -> Suspicion {
 }
 
 /// Distinguish an isolated empty run from paired Markdown code delimiters.
-
+#[implements("FR-010-AC-9")]
 fn backticks(body: &str) -> Suspicion {
     let mut runs = Vec::new();
     let mut chars = body.chars().peekable();
@@ -205,8 +207,9 @@ fn backticks(body: &str) -> Suspicion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ix_trace_rs::trace;
 
-
+    #[trace("FR-010-AC-9")]
     #[test]
     fn handwritten_damage_and_legitimate_punctuation() {
         for body in [
@@ -251,7 +254,8 @@ mod tests {
         }
     }
 
-
+    #[trace("FR-010-AC-8")]
+    #[trace("FR-010-AC-4")]
     #[test]
     fn literal_reader_preserves_bytes_and_bounds_allocation() {
         let body = " leading [ \" `` $()\nλ\ttrailing \n";

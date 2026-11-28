@@ -1,6 +1,7 @@
 //! Send errors retain the stage and distinguish pre-enqueue from uncertain writes.
 use std::fmt;
 
+use ix_trace_rs::implements;
 
 use crate::BoxError;
 
@@ -36,7 +37,7 @@ struct Failure {
 }
 
 impl fmt::Display for Failure {
-
+    #[implements("FR-039-AC-5")]
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             out,
@@ -61,7 +62,7 @@ impl fmt::Display for Failure {
 }
 
 /// Wrap an error without losing its original typed cause.
-
+#[implements("FR-039-AC-5")]
 pub(crate) fn failure(stage: Stage, cause: BoxError) -> BoxError {
     Box::new(Failure { stage, cause })
 }

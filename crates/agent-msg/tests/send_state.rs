@@ -423,6 +423,8 @@ fn tc_041_05_a_machine_name_that_is_not_hostname_shaped_is_never_printed() {
     assert!(tried > 0, "no odd machine name could be registered");
 }
 
+#[trace("FR-010-AC-8")]
+#[trace("FR-010-AC-1")]
 #[test]
 fn literal_body_sources_reach_the_other_session_unchanged() {
     let Some(url) = test_url() else { return };
@@ -465,6 +467,7 @@ fn literal_body_sources_reach_the_other_session_unchanged() {
     assert_eq!(bus.relay.log(0, 10).unwrap().len(), 3);
 }
 
+#[trace("FR-010-AC-9")]
 #[test]
 fn ambiguous_argv_damage_warns_without_changing_the_message() {
     let Some(url) = test_url() else { return };
@@ -490,6 +493,7 @@ fn ambiguous_argv_damage_warns_without_changing_the_message() {
     assert_eq!(popped.messages[0].text, body);
 }
 
+#[trace("FR-039-AC-5")]
 #[test]
 fn connection_failure_explains_that_nothing_was_queued() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

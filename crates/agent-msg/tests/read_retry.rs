@@ -24,6 +24,7 @@ use std::{
     time::Duration,
 };
 
+use ix_trace_rs::trace;
 use relay_core::{AgentName, Message, Registration, Relay, Target};
 use support::{base_cmd, run};
 
@@ -214,8 +215,8 @@ fn tc_039_02_read_only_commands_retry_a_timed_out_read_on_a_fresh_connection() {
 /// It must not dial again: a retry would queue the message a second time. A
 /// `send` wrapped in the read retry does exactly that here, so this fails for it
 /// (checked by mutation).
-
-
+#[trace("FR-039-AC-3")]
+#[trace("FR-039-AC-5")]
 #[test]
 fn tc_039_03_send_is_never_retried() {
     let Some(url) = test_url() else { return };
@@ -285,6 +286,7 @@ fn tc_039_04_a_hard_down_redis_fails_read_only_commands_within_the_deadline() {
     });
 }
 
+#[trace("FR-039-AC-5")]
 #[test]
 fn resolution_timeout_explains_that_enqueue_was_not_attempted() {
     let Some(url) = test_url() else { return };
