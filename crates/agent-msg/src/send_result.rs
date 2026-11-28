@@ -17,6 +17,7 @@ pub(crate) enum Stage {
 }
 
 impl Stage {
+    #[implements("FR-039-AC-5")]
     fn label(self) -> &'static str {
         match self {
             Self::Configuration => "configuration",
