@@ -45,6 +45,23 @@ any other inbox.
 | FR-010-AC-6 | For every interleaving of one send with concurrent pops of the recipient's inbox, the message is returned by at most one pop. | Test |
 | FR-010-AC-7 | Given a send by bus name, and one by alias, the requests the sender makes never include a read of the whole registry, and the confirmation begins `queued for <bus name>` (followed by the recipient's state, [FR-041](./FR-041-send-prints-the-recipients-state.md), read in one further pipelined request); given a send by address, the registry is read and the confirmation names the shown address. | Test |
 
+## Literal CLI body sources
+
+The CLI accepts one body source: positional words, a positional `-` for stdin,
+or `--file PATH` (`--file -` also reads stdin). File/stdin text is the recommended
+form and preserves UTF-8 bytes, whitespace and punctuation without shell expansion.
+The 4096-byte and safe-character limits apply before connecting. Empty or unreadable
+bodies fail before enqueue. The CLI refuses obvious argv damage (an empty body,
+a lone path, empty inline backticks or an empty command substitution) and warns
+on ambiguous unbalanced quotes/backticks/brackets. File/stdin bypass those heuristics;
+they do not bypass size, encoding or control-character validation. A shell can remove
+text without leaving evidence; the CLI cannot reconstruct that text.
+
+| ID | Criteria | Verification |
+|----|----------|--------------|
+| FR-010-AC-8 | File, --file - and positional - bodies preserve UTF-8 bytes including whitespace, backticks, brackets and substitution syntax through enqueue and inbox read; missing/conflicting sources, unreadable files, empty input, invalid UTF-8, unsafe text and oversized input fail before enqueue. | Test |
+| FR-010-AC-9 | Hand-written argv damage inputs are refused for obvious damage and warned for ambiguous unbalanced quotes/backticks/brackets, with a literal-source remedy; ordinary apostrophes and balanced Markdown remain accepted. | Test |
+
 ## Dependencies
 
 - **Upstream**: [US-002](../usecase/US-002-receive-messages-without-losing-the-turn.md)

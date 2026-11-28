@@ -12,6 +12,26 @@ and `AGENT_MSG_NAME` do not determine identity. Preserve any existing
 
 Only leads use the relay. Subagents use their harness's reporting channel.
 
+## Send literal text (recommended)
+
+Write the body to a UTF-8 file, then send it without putting its content in shell arguments:
+
+```bash
+agent-msg send hub:project:code --file /tmp/message.txt
+agent-msg send :code --file - <<'MESSAGE'
+Check `function_name`, [criteria], and $(literal syntax).
+MESSAGE
+```
+
+A positional `-` also reads stdin. Quote the heredoc delimiter to prevent the
+shell expanding the body. These sources preserve whitespace and punctuation.
+The shell expands command substitutions and double-quoted Markdown before agent-msg
+runs. No heuristic can recover text it already removed.
+
+Argv bodies remain available for simple messages. Obvious damage is refused;
+unbalanced quotes/backticks/brackets warn. To send those characters intentionally,
+use file/stdin. All sources retain the 4096-byte, UTF-8 and safe-text limits.
+
 ## Send directly
 
 ```bash
@@ -36,8 +56,11 @@ for cold local recovery. Startup hooks register the genuine session and its
 verified location. Ambiguous ownership is rejected, never guessed.
 
 `queued for` means successful enqueue. Do not duplicate it through Herdr or
-retry merely because the watcher is delayed. For a timeout, check the log or
-an acknowledgement before retrying. Report queued, delivered, and acknowledged
+retry merely because the watcher is delayed. A failed send names its stage. Before enqueue, nothing was queued. A transport
+failure during enqueue has an unknown outcome and may already be queued: check
+`agent-msg log --since 1h --json` and `agent-msg log --json --receipts` before
+retrying. Receipts distinguish delivered, acknowledged, requeued and dead-lettered
+messages; a queued confirmation alone proves enqueue only. Report queued, delivered, and acknowledged
 outcomes separately.
 
 ## Inspect and diagnose

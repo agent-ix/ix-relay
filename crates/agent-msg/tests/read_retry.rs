@@ -214,6 +214,8 @@ fn tc_039_02_read_only_commands_retry_a_timed_out_read_on_a_fresh_connection() {
 /// It must not dial again: a retry would queue the message a second time. A
 /// `send` wrapped in the read retry does exactly that here, so this fails for it
 /// (checked by mutation).
+
+
 #[test]
 fn tc_039_03_send_is_never_retried() {
     let Some(url) = test_url() else { return };
@@ -221,7 +223,24 @@ fn tc_039_03_send_is_never_retried() {
     let mut relay = seeded(&url, &prefix);
     let proxy = Proxy::start(upstream_of(&url), Swallow::SlowReplyTo(b"XADD"));
     let r = agent_msg(&proxy, &prefix, &["send", "hub:EA:code", "once"]);
+    eprintln!(
+        "controlled enqueue timeout: status={} stderr={}",
+        r.status, r.stderr
+    );
     assert_ne!(r.status, 0, "the timed-out send is reported, not retried");
+    assert!(
+        r.stderr.contains("send failed during enqueue"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr.contains("outcome unknown")
+            && r.stderr.contains("may already be queued")
+            && r.stderr.contains("before resending"),
+        "{}",
+        r.stderr
+    );
+    assert!(r.stdout.is_empty());
     assert_eq!(proxy.accepted(), 1, "no second connection was opened");
     assert_eq!(
         relay.inbox_len(&name("receiver")).unwrap(),
@@ -264,4 +283,34 @@ fn tc_039_04_a_hard_down_redis_fails_read_only_commands_within_the_deadline() {
             });
         }
     });
+}
+
+#[test]
+fn resolution_timeout_explains_that_enqueue_was_not_attempted() {
+    let Some(url) = test_url() else { return };
+    let prefix = format!("test:{}:resolve-timeout:", std::process::id());
+    let mut relay = seeded(&url, &prefix);
+    let proxy = Proxy::start(upstream_of(&url), Swallow::SlowReplyTo(b"directory:"));
+    let result = agent_msg(&proxy, &prefix, &["send", "hub:EA:code", "hello"]);
+    assert_ne!(result.status, 0);
+    assert!(
+        result
+            .stderr
+            .contains("send failed during recipient resolution"),
+        "{}",
+        result.stderr
+    );
+    assert!(
+        result.stderr.contains("nothing queued"),
+        "{}",
+        result.stderr
+    );
+    assert!(
+        !result.stderr.contains("outcome unknown"),
+        "{}",
+        result.stderr
+    );
+    assert_eq!(proxy.accepted(), 1);
+    assert_eq!(relay.inbox_len(&name("receiver")).unwrap(), 0);
+    assert!(relay.log(0, 10).unwrap().is_empty());
 }

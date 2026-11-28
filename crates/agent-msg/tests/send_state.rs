@@ -422,3 +422,94 @@ fn tc_041_05_a_machine_name_that_is_not_hostname_shaped_is_never_printed() {
     }
     assert!(tried > 0, "no odd machine name could be registered");
 }
+
+#[test]
+fn literal_body_sources_reach_the_other_session_unchanged() {
+    let Some(url) = test_url() else { return };
+    let mut bus = Bus::new(&url, "literal-bodies", Some("w1:p1"));
+    let dir = support::Scratch::new("send-literal-");
+    let file = dir.join("message.txt");
+    // Hand-written data: never ask a shell to expand this test input.
+    let body = "  check `function` [criteria] \"quoted\" 'words' $(literal) ``\nλ\ttrailing \n";
+    std::fs::write(&file, body).unwrap();
+    let receiver =
+        relay_core::AgentName::for_session(&"hub".parse().unwrap(), &"s1".parse().unwrap());
+    for args in [
+        vec!["send", "hub:EA:code", "--file", file.to_str().unwrap()],
+        vec!["send", "hub:EA:code", "--file", "-"],
+        vec!["send", "hub:EA:code", "-"],
+    ] {
+        let mut cmd = base_cmd(&args, Some("hub:EA:sender"));
+        cmd.env("IX_RELAY_URL", &url)
+            .env("IX_RELAY_PREFIX", &bus.prefix)
+            .env("IX_RELAY_MACHINE", "node-a");
+        let result = run(cmd, body);
+        assert_eq!(result.status, 0, "{}", result.stderr);
+        assert!(
+            result.stdout.starts_with("queued for hub:EA:code"),
+            "{}",
+            result.stdout
+        );
+        assert!(
+            result.stderr.is_empty(),
+            "literal text bypasses argv heuristics: {}",
+            result.stderr
+        );
+        let popped = bus
+            .relay
+            .pop_inbox(&receiver, std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
+        assert_eq!(popped.messages.len(), 1);
+        assert_eq!(popped.messages[0].text, body);
+    }
+    assert_eq!(bus.relay.log(0, 10).unwrap().len(), 3);
+}
+
+#[test]
+fn ambiguous_argv_damage_warns_without_changing_the_message() {
+    let Some(url) = test_url() else { return };
+    let mut bus = Bus::new(&url, "argv-warnings", Some("w1:p1"));
+    let body = "check [cut and `unfinished";
+    let mut cmd = base_cmd(&["send", "hub:EA:code", body], Some("hub:EA:sender"));
+    cmd.env("IX_RELAY_URL", &url)
+        .env("IX_RELAY_PREFIX", &bus.prefix)
+        .env("IX_RELAY_MACHINE", "node-a");
+    let result = run(cmd, "");
+    assert_eq!(result.status, 0, "{}", result.stderr);
+    assert!(
+        result.stderr.contains("warning") && result.stderr.contains("--file"),
+        "{}",
+        result.stderr
+    );
+    let receiver =
+        relay_core::AgentName::for_session(&"hub".parse().unwrap(), &"s1".parse().unwrap());
+    let popped = bus
+        .relay
+        .pop_inbox(&receiver, std::num::NonZeroUsize::new(1).unwrap())
+        .unwrap();
+    assert_eq!(popped.messages[0].text, body);
+}
+
+#[test]
+fn connection_failure_explains_that_nothing_was_queued() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let mut cmd = base_cmd(&["send", "hub:EA:code", "hello"], None);
+    cmd.env("IX_RELAY_URL", format!("redis://{address}"));
+    let result = run(cmd, "");
+    assert_ne!(result.status, 0);
+    assert!(
+        result
+            .stderr
+            .contains("send failed during relay connection"),
+        "{}",
+        result.stderr
+    );
+    assert!(
+        result.stderr.contains("nothing queued"),
+        "{}",
+        result.stderr
+    );
+    assert!(result.stdout.is_empty());
+}
