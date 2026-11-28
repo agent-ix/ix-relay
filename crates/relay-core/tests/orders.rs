@@ -14,10 +14,10 @@ use relay_core::{
 };
 use relay_test_support::Bus;
 
-const LANE: &str = "terra:SWM:code";
+const LANE: &str = "host-c:SWM:code";
 
 fn lead(bus: &mut Bus, session: &str) -> (AgentName, Address) {
-    lead_on(bus, "terra", session)
+    lead_on(bus, "host-c", session)
 }
 
 fn lead_on(bus: &mut Bus, machine: &str, session: &str) -> (AgentName, Address) {
@@ -435,20 +435,20 @@ fn order_stats_count_unacted_orders_by_recipient_and_record_act_latency() {
             .unwrap();
     }
     bus.relay.send(&message(&name)).unwrap();
-    let terra: relay_core::MachineName = "terra".parse().unwrap();
-    let (_, stats) = bus.relay.hook_health_and_order_stats(10, &terra).unwrap();
+    let host_c: relay_core::MachineName = "host-c".parse().unwrap();
+    let (_, stats) = bus.relay.hook_health_and_order_stats(10, &host_c).unwrap();
     assert_eq!(stats.unacted.get(LANE), Some(&2));
     // Another host's watcher does not report the lanes of this one.
-    let luna: relay_core::MachineName = "luna".parse().unwrap();
-    let (_, elsewhere) = bus.relay.hook_health_and_order_stats(10, &luna).unwrap();
+    let host_b: relay_core::MachineName = "host-b".parse().unwrap();
+    let (_, elsewhere) = bus.relay.hook_health_and_order_stats(10, &host_b).unwrap();
     assert!(elsewhere.unacted.is_empty() && elsewhere.latency.count == 0);
     deliver(&mut bus, &name, 1);
     bus.relay
         .record_activity(&lane, &event(ActivityKind::Prompt, "s-1", 1))
         .unwrap();
-    let (_, stats) = bus.relay.hook_health_and_order_stats(10, &terra).unwrap();
+    let (_, stats) = bus.relay.hook_health_and_order_stats(10, &host_c).unwrap();
     assert_eq!(stats.unacted.get(LANE), Some(&1), "falls when one is acted");
-    let (_, elsewhere) = bus.relay.hook_health_and_order_stats(10, &luna).unwrap();
+    let (_, elsewhere) = bus.relay.hook_health_and_order_stats(10, &host_b).unwrap();
     assert_eq!(
         elsewhere.latency.count, 0,
         "the latency belongs to the host of the lane"
@@ -498,8 +498,8 @@ fn an_event_of_the_same_session_id_on_another_machine_does_not_act() {
     let Some(mut bus) = Bus::connect("acted-machine") else {
         return;
     };
-    let (name, _) = lead_on(&mut bus, "terra", "s-1");
-    let (_, other_lane) = lead_on(&mut bus, "luna", "s-1");
+    let (name, _) = lead_on(&mut bus, "host-c", "s-1");
+    let (_, other_lane) = lead_on(&mut bus, "host-b", "s-1");
     bus.relay.send(&message(&name)).unwrap();
     deliver(&mut bus, &name, 1);
     bus.relay
@@ -564,7 +564,7 @@ fn an_escalation_that_keeps_failing_is_given_up_and_does_not_block_the_rest() {
         return;
     };
     // A queue whose session part cannot be a session id: its escalation never validates.
-    let (poison, _) = lead_on(&mut bus, "terra", "bad_id");
+    let (poison, _) = lead_on(&mut bus, "host-c", "bad_id");
     for _ in 0..25 {
         bus.relay
             .send_as(&message(&poison), Some(&order(10_000, None)))
@@ -595,12 +595,12 @@ fn an_escalation_that_keeps_failing_is_given_up_and_does_not_block_the_rest() {
         filed, 1,
         "the good order is escalated behind 25 poisoned ones"
     );
-    let terra: relay_core::MachineName = "terra".parse().unwrap();
-    let (_, stats) = bus.relay.hook_health_and_order_stats(10, &terra).unwrap();
+    let host_c: relay_core::MachineName = "host-c".parse().unwrap();
+    let (_, stats) = bus.relay.hook_health_and_order_stats(10, &host_c).unwrap();
     assert_eq!(stats.escalation_failed, 25);
     // The count belongs to the host of the lane: another host's watcher reports none.
-    let luna: relay_core::MachineName = "luna".parse().unwrap();
-    let (_, elsewhere) = bus.relay.hook_health_and_order_stats(10, &luna).unwrap();
+    let host_b: relay_core::MachineName = "host-b".parse().unwrap();
+    let (_, elsewhere) = bus.relay.hook_health_and_order_stats(10, &host_b).unwrap();
     assert_eq!(elsewhere.escalation_failed, 0);
     assert!(
         bus.relay
@@ -620,7 +620,7 @@ fn an_order_to_a_recipient_without_a_lane_address_is_refused_and_nothing_is_queu
     bus.relay
         .register(&Registration {
             name: plain.clone(),
-            machine: "terra".parse().unwrap(),
+            machine: "host-c".parse().unwrap(),
             kind: "claude".into(),
             session_id: None,
             cwd: None,
@@ -696,7 +696,7 @@ fn expired_orders_lists_every_unacted_expired_order_and_changes_nothing() {
         .record_activity(&other_lane, &event(ActivityKind::PostTool, "s-2", 1))
         .unwrap();
     // A poisoned lane whose escalation fails.
-    let (poison, _) = lead_on(&mut bus, "terra", "bad_id");
+    let (poison, _) = lead_on(&mut bus, "host-c", "bad_id");
     bus.relay
         .send_as(&message(&poison), Some(&order(10_000, None)))
         .unwrap();
@@ -764,7 +764,7 @@ fn expired_orders_returns_at_most_the_cap_and_says_when_more_exist() {
         }
         expired = bus
             .relay
-            .hook_health_and_order_stats(1, &"terra".parse().unwrap())
+            .hook_health_and_order_stats(1, &"host-c".parse().unwrap())
             .map(|(_, s)| total - usize::try_from(s.unacted.values().sum::<u64>()).unwrap())
             .unwrap();
     }
@@ -897,15 +897,15 @@ fn the_list_reports_its_coverage_unreadable_rows_and_the_spelling_of_the_lane_li
     redis::cmd("HSET")
         .arg(&order_key)
         .arg("to")
-        .arg("TERRA:swm:CODE")
+        .arg("HOST-C:swm:CODE")
         .exec(&mut bus.raw)
         .unwrap();
     assert_eq!(
         bus.relay.expired_orders().unwrap().orders[0].recipient,
-        "TERRA:swm:CODE"
+        "HOST-C:swm:CODE"
     );
     bus.relay
-        .publish_lane_list(&"terra".parse().unwrap(), &[LANE.to_owned()])
+        .publish_lane_list(&"host-c".parse().unwrap(), &[LANE.to_owned()])
         .unwrap();
     assert_eq!(
         bus.relay.expired_orders().unwrap().orders[0].recipient,

@@ -51,10 +51,10 @@ fn session(id: &str) -> SessionId {
 
 fn binding(session_id: &str, pid: u32, verified_at: i64) -> OwnerBinding {
     OwnerBinding::new(
-        &machine("terra"),
+        &machine("host-c"),
         &session(session_id),
         Some(pid),
-        &format!("terra:QSL:{session_id}"),
+        &format!("host-c:QSL:{session_id}"),
         verified_at,
     )
 }
@@ -194,7 +194,7 @@ fn archive(bus: &mut Bus, id: &FocusId, owner: &OwnerBinding, now_ms: i64) {
 }
 
 fn pin(session_id: &str, revision: u64) -> NewPin {
-    pin_on("terra", session_id, revision)
+    pin_on("host-c", session_id, revision)
 }
 
 fn pin_on(machine_name: &str, session_id: &str, revision: u64) -> NewPin {
@@ -243,7 +243,7 @@ fn create_stores_revision_one_with_canonical_ids_and_the_caller_as_owner() {
     assert!(FocusId::is_well_formed(created.meta.focus_id.as_str()));
     assert_eq!(created.meta.latest_revision, 1);
     assert_eq!(created.owner.epoch, 1);
-    assert_eq!(created.owner.owner_id, "terra/sess-a");
+    assert_eq!(created.owner.owner_id, "host-c/sess-a");
     assert_eq!(created.owner.change.kind, ChangeKind::Create);
     // The stored document is the SDK's own encoding of the same selection, byte for byte, and
     // the version it carries is the SDK's, not a number spelled in the relay.
@@ -625,7 +625,7 @@ fn plans_by_name(bus: &mut Bus, by_name: &Resolved, owner: &OwnerBinding) -> Vec
                 by_name,
                 &caller(&claimant, 1, T0 + 2),
                 &ClaimRequest {
-                    observed_owner_id: "terra/sess-a",
+                    observed_owner_id: "host-c/sess-a",
                     force_reason: None,
                 },
                 &nobody(),
@@ -710,7 +710,7 @@ fn only_the_owner_session_writes_and_a_resumed_process_refreshes_its_binding() {
     // Another session, even at the same address, is not the owner.
     let other = binding("sess-b", 12, T0);
     let same_address = OwnerBinding::new(
-        &machine("terra"),
+        &machine("host-c"),
         &session("sess-b"),
         Some(12),
         &owner.address,
@@ -743,18 +743,18 @@ fn only_the_owner_session_writes_and_a_resumed_process_refreshes_its_binding() {
 
     // The same native session, resumed in a new process at a new address, is the same owner.
     let resumed = OwnerBinding::new(
-        &machine("terra"),
+        &machine("host-c"),
         &session("sess-a"),
         Some(99),
-        "terra:QSL:elsewhere",
+        "host-c:QSL:elsewhere",
         T0 + 5_000,
     );
     update(&mut bus, &id, 1, &content("Owned", &["p2"]), &resumed, 1).unwrap();
     let after = bus.relay.focus_get(&check(), &id).unwrap();
-    assert_eq!(after.summary.owner.owner_id, "terra/sess-a");
+    assert_eq!(after.summary.owner.owner_id, "host-c/sess-a");
     assert_eq!(after.summary.owner.epoch, 1);
     assert_eq!(after.summary.owner.binding.process_id, Some(99));
-    assert_eq!(after.summary.owner.binding.address, "terra:QSL:elsewhere");
+    assert_eq!(after.summary.owner.binding.address, "host-c:QSL:elsewhere");
     assert_eq!(after.summary.owner.binding.verified_at, T0 + 5_000);
     assert_eq!(after.summary.meta.latest_revision, 2);
 }
@@ -772,13 +772,13 @@ fn an_absent_or_replaced_owner_can_be_claimed_and_a_live_or_unknown_one_cannot()
     let id = create(&mut bus, "Claimed", &owner, T0).meta.focus_id;
     let target = Resolved::by_id(id.clone());
     let request = ClaimRequest {
-        observed_owner_id: "terra/sess-a",
+        observed_owner_id: "host-c/sess-a",
         force_reason: None,
     };
 
-    let live_owner = LivenessEvidence::complete(vec![live("terra", "sess-a")]);
+    let live_owner = LivenessEvidence::complete(vec![live("host-c", "sess-a")]);
     let unknown_owner = LivenessEvidence::unreadable();
-    let unverified_owner = LivenessEvidence::complete(vec![unverified("terra", "sess-a")]);
+    let unverified_owner = LivenessEvidence::complete(vec![unverified("host-c", "sess-a")]);
     for evidence in [&live_owner, &unknown_owner, &unverified_owner] {
         let error = bus
             .relay
@@ -803,9 +803,9 @@ fn an_absent_or_replaced_owner_can_be_claimed_and_a_live_or_unknown_one_cannot()
     );
 
     // A different session now occupies the owner's recorded address: replaced.
-    let replaced = LivenessEvidence::complete(vec![live("terra", "sess-c")]);
+    let replaced = LivenessEvidence::complete(vec![live("host-c", "sess-c")]);
     assert_eq!(
-        replaced.owner_state("terra/sess-a", "terra:QSL:sess-c"),
+        replaced.owner_state("host-c/sess-a", "host-c:QSL:sess-c"),
         SessionState::Replaced
     );
 
@@ -824,7 +824,7 @@ fn an_absent_or_replaced_owner_can_be_claimed_and_a_live_or_unknown_one_cannot()
 
     // The claim compares the observed old owner, never the caller's own ID.
     let wrong_observation = ClaimRequest {
-        observed_owner_id: "terra/sess-b",
+        observed_owner_id: "host-c/sess-b",
         force_reason: None,
     };
     let confused = bus
@@ -849,12 +849,12 @@ fn an_absent_or_replaced_owner_can_be_claimed_and_a_live_or_unknown_one_cannot()
             &nobody(),
         )
         .unwrap();
-    assert_eq!(claimed.owner_id, "terra/sess-b");
+    assert_eq!(claimed.owner_id, "host-c/sess-b");
     assert_eq!(claimed.epoch, 2);
     assert_eq!(claimed.change.kind, ChangeKind::Claim);
     assert_eq!(
         claimed.change.previous_owner_id.as_deref(),
-        Some("terra/sess-a")
+        Some("host-c/sess-a")
     );
 
     // The former owner is refused after the claim.
@@ -876,7 +876,7 @@ fn a_forced_claim_takes_a_live_owner_with_a_reason_and_records_it() {
     let claimant = binding("sess-b", 12, T0 + 1);
     let id = create(&mut bus, "Forced", &owner, T0).meta.focus_id;
     let target = Resolved::by_id(id.clone());
-    let evidence = LivenessEvidence::complete(vec![live("terra", "sess-a")]);
+    let evidence = LivenessEvidence::complete(vec![live("host-c", "sess-a")]);
     for reason in ["", "  ", "two\nlines"] {
         let error = bus
             .relay
@@ -885,7 +885,7 @@ fn a_forced_claim_takes_a_live_owner_with_a_reason_and_records_it() {
                 &target,
                 &caller(&claimant, 1, T0 + 2),
                 &ClaimRequest {
-                    observed_owner_id: "terra/sess-a",
+                    observed_owner_id: "host-c/sess-a",
                     force_reason: Some(reason),
                 },
                 &evidence,
@@ -901,7 +901,7 @@ fn a_forced_claim_takes_a_live_owner_with_a_reason_and_records_it() {
             &target,
             &caller(&claimant, 1, T0 + 2),
             &ClaimRequest {
-                observed_owner_id: "terra/sess-a",
+                observed_owner_id: "host-c/sess-a",
                 force_reason: Some(&too_long),
             },
             &evidence,
@@ -916,7 +916,7 @@ fn a_forced_claim_takes_a_live_owner_with_a_reason_and_records_it() {
             &target,
             &caller(&claimant, 1, T0 + 2),
             &ClaimRequest {
-                observed_owner_id: "terra/sess-a",
+                observed_owner_id: "host-c/sess-a",
                 force_reason: Some("the owner is wedged"),
             },
             &evidence,
@@ -1023,7 +1023,7 @@ fn a_transfer_racing_a_claim_of_the_same_epoch_yields_exactly_one_new_owner() {
             &target,
             &caller(&claimant, 1, T0 + 1),
             &ClaimRequest {
-                observed_owner_id: "terra/sess-a",
+                observed_owner_id: "host-c/sess-a",
                 force_reason: None,
             },
             &nobody(),
@@ -1052,10 +1052,10 @@ fn a_transfer_moves_ownership_and_a_stale_epoch_or_a_missing_target_changes_noth
     // A transfer target from the registry has no measured process yet (FR-061: it is known
     // when the target next writes), so the binding says so.
     let successor = OwnerBinding::new(
-        &machine("terra"),
+        &machine("host-c"),
         &session("sess-b"),
         None,
-        "terra:QSL:sess-b",
+        "host-c:QSL:sess-b",
         T0,
     );
     let id = create(&mut bus, "Handed", &owner, T0).meta.focus_id;
@@ -1079,7 +1079,7 @@ fn a_transfer_moves_ownership_and_a_stale_epoch_or_a_missing_target_changes_noth
         .focus_transfer(&check(), &target, &caller(&owner, 1, T0 + 1), &successor)
         .unwrap();
     assert_eq!(moved.epoch, 2);
-    assert_eq!(moved.owner_id, "terra/sess-b");
+    assert_eq!(moved.owner_id, "host-c/sess-b");
     assert_eq!(moved.change.kind, ChangeKind::Transfer);
     assert_eq!(
         moved.binding.process_id, None,
@@ -1341,11 +1341,11 @@ fn create_at_the_limit_removes_only_an_old_unpinned_archived_definition() {
     set_raw_field(
         &mut bus,
         &ids[0],
-        "pin:terra/sess-p/7",
-        br#"{"incarnation":"terra/sess-p/7","adopted_revision":1,"pinned_at":1}"#,
+        "pin:host-c/sess-p/7",
+        br#"{"incarnation":"host-c/sess-p/7","adopted_revision":1,"pinned_at":1}"#,
     );
     // Its session is live: it is kept; the next oldest is removed.
-    let evidence = LivenessEvidence::complete(vec![live("terra", "sess-p")]);
+    let evidence = LivenessEvidence::complete(vec![live("host-c", "sess-p")]);
     let first = bus
         .relay
         .focus_create(&check(), content("c-1", &[]), &owner, now, &evidence)
@@ -1446,7 +1446,7 @@ fn a_pin_is_one_per_incarnation_bounded_and_removed_only_when_unchanged() {
     let id = create(&mut bus, "Pinned", &owner, T0).meta.focus_id;
     let everyone = LivenessEvidence::complete(
         (0..=MAX_PINS)
-            .map(|n| live("terra", &format!("s{n:02}")))
+            .map(|n| live("host-c", &format!("s{n:02}")))
             .collect(),
     );
     bus.relay
@@ -1524,7 +1524,7 @@ fn dead_pins_are_reclaimed_for_a_33rd_and_live_or_unknown_pins_are_kept() {
     let owner = binding("sess-a", 11, T0);
     let all_live = LivenessEvidence::complete(
         (0..=MAX_PINS)
-            .map(|n| live("terra", &format!("s{n:02}")))
+            .map(|n| live("host-c", &format!("s{n:02}")))
             .collect(),
     );
     let newcomer = pin("s32", 1);
@@ -1545,7 +1545,7 @@ fn dead_pins_are_reclaimed_for_a_33rd_and_live_or_unknown_pins_are_kept() {
     };
 
     // Absent: a complete registry read shows none of the 32 sessions.
-    let absent = pinned("absent", "terra", &mut bus);
+    let absent = pinned("absent", "host-c", &mut bus);
     bus.relay
         .focus_pin_put(&check(), &absent, &newcomer, &nobody())
         .unwrap();
@@ -1554,8 +1554,8 @@ fn dead_pins_are_reclaimed_for_a_33rd_and_live_or_unknown_pins_are_kept() {
     assert!(pins[0].incarnation.contains("s32"));
 
     // Other sessions are registered, but none of the pinned ones: still absent.
-    let replaced = pinned("replaced", "terra", &mut bus);
-    let others = LivenessEvidence::complete(vec![live("terra", "someone-else")]);
+    let replaced = pinned("replaced", "host-c", &mut bus);
+    let others = LivenessEvidence::complete(vec![live("host-c", "someone-else")]);
     bus.relay
         .focus_pin_put(&check(), &replaced, &newcomer, &others)
         .unwrap();
@@ -1567,19 +1567,19 @@ fn dead_pins_are_reclaimed_for_a_33rd_and_live_or_unknown_pins_are_kept() {
     // Live, unknown (failed read), unverified placement and another machine: all kept.
     let unverified_here = LivenessEvidence::complete(
         (0..MAX_PINS)
-            .map(|n| unverified("terra", &format!("s{n:02}")))
+            .map(|n| unverified("host-c", &format!("s{n:02}")))
             .collect(),
     );
     let unverified_elsewhere = LivenessEvidence::complete(
         (0..MAX_PINS)
-            .map(|n| unverified("luna", &format!("s{n:02}")))
+            .map(|n| unverified("host-b", &format!("s{n:02}")))
             .collect(),
     );
     for (name, on, evidence) in [
-        ("live", "terra", all_live.clone()),
-        ("failed", "terra", LivenessEvidence::unreadable()),
-        ("unverified", "terra", unverified_here),
-        ("unverified-elsewhere", "luna", unverified_elsewhere),
+        ("live", "host-c", all_live.clone()),
+        ("failed", "host-c", LivenessEvidence::unreadable()),
+        ("unverified", "host-c", unverified_here),
+        ("unverified-elsewhere", "host-b", unverified_elsewhere),
     ] {
         let id = pinned(name, on, &mut bus);
         let before = dump(&mut bus);
@@ -1601,7 +1601,7 @@ fn a_skipped_registry_record_makes_every_pin_unknown_through_the_production_evid
     let owner = binding("sess-a", 11, T0);
     let everyone = LivenessEvidence::complete(
         (0..=MAX_PINS)
-            .map(|n| live("terra", &format!("s{n:02}")))
+            .map(|n| live("host-c", &format!("s{n:02}")))
             .collect(),
     );
     let full = |bus: &mut Bus, name: &str| -> FocusId {
@@ -1632,7 +1632,7 @@ fn a_skipped_registry_record_makes_every_pin_unknown_through_the_production_evid
 
     // One undecodable registry record: the read is partial, so no session may count as absent.
     let kept = full(&mut bus, "partial-read");
-    bus.plant("terra-garbage", b"\xff not a registration");
+    bus.plant("host-c-garbage", b"\xff not a registration");
     assert_eq!(
         bus.relay.agents().unwrap().skipped.len(),
         1,
@@ -1640,7 +1640,7 @@ fn a_skipped_registry_record_makes_every_pin_unknown_through_the_production_evid
     );
     let evidence = bus.relay.focus_evidence();
     for n in 0..MAX_PINS {
-        let state = evidence.state_of(&machine("terra"), &session(&format!("s{n:02}")), None);
+        let state = evidence.state_of(&machine("host-c"), &session(&format!("s{n:02}")), None);
         assert_eq!(state, SessionState::Unknown);
     }
     let before = dump(&mut bus);
@@ -1774,7 +1774,7 @@ fn an_unparseable_pin_value_is_kept_and_an_oversized_pin_is_refused() {
     };
     let owner = binding("sess-a", 11, T0);
     let id = create(&mut bus, "Odd", &owner, T0).meta.focus_id;
-    set_raw_field(&mut bus, &id, "pin:terra/mystery/1", b"not json at all");
+    set_raw_field(&mut bus, &id, "pin:host-c/mystery/1", b"not json at all");
     let read = bus.relay.focus_get(&check(), &id).unwrap();
     assert_eq!(read.pins.len(), 1);
     assert!(
@@ -1906,7 +1906,7 @@ fn of_two_claims_made_at_the_same_epoch_one_wins_epoch_two_and_the_other_is_told
     let target = Resolved::by_id(id.clone());
     let (b, c) = (binding("sess-b", 12, T0), binding("sess-c", 13, T0));
     let request = ClaimRequest {
-        observed_owner_id: "terra/sess-a",
+        observed_owner_id: "host-c/sess-a",
         force_reason: None,
     };
 
@@ -1937,7 +1937,7 @@ fn of_two_claims_made_at_the_same_epoch_one_wins_epoch_two_and_the_other_is_told
     assert!(
         matches!(
             &error,
-            FocusError::OwnerEpochConflict { owner_id, epoch: 2, focus } if owner_id == "terra/sess-b" && *focus == id
+            FocusError::OwnerEpochConflict { owner_id, epoch: 2, focus } if owner_id == "host-c/sess-b" && *focus == id
         ),
         "{error:?}"
     );
@@ -1949,7 +1949,7 @@ fn of_two_claims_made_at_the_same_epoch_one_wins_epoch_two_and_the_other_is_told
             .summary
             .owner
             .owner_id,
-        "terra/sess-b"
+        "host-c/sess-b"
     );
 }
 
@@ -1977,7 +1977,7 @@ fn two_claimants_racing_on_two_connections_yield_one_owner_and_one_conflict() {
                             &Resolved::by_id(id),
                             &caller(&claimant, 1, T0 + 2),
                             &ClaimRequest {
-                                observed_owner_id: "terra/sess-a",
+                                observed_owner_id: "host-c/sess-a",
                                 force_reason: None,
                             },
                             &nobody(),
@@ -1993,7 +1993,7 @@ fn two_claimants_racing_on_two_connections_yield_one_owner_and_one_conflict() {
     let (winner, won) = wins[0];
     let won = won.as_ref().unwrap();
     assert_eq!(won.epoch, 2);
-    assert_eq!(won.owner_id, format!("terra/{winner}"));
+    assert_eq!(won.owner_id, format!("host-c/{winner}"));
     let (_, lost) = results.iter().find(|(_, r)| r.is_err()).unwrap();
     assert!(
         matches!(
@@ -2051,7 +2051,7 @@ fn a_plan_is_refused_when_the_owner_left_and_came_back_at_a_later_epoch() {
     let stored = bus.relay.focus_get(&check(), &id).unwrap().summary.owner;
     assert_eq!(
         (stored.owner_id.as_str(), stored.epoch),
-        ("terra/sess-a", 3)
+        ("host-c/sess-a", 3)
     );
 
     let before = dump(&mut bus);
@@ -2065,7 +2065,7 @@ fn a_plan_is_refused_when_the_owner_left_and_came_back_at_a_later_epoch() {
             matches!(
                 &error,
                 FocusError::OwnerEpochConflict { owner_id, epoch: 3, focus }
-                    if owner_id == "terra/sess-a" && *focus == id
+                    if owner_id == "host-c/sess-a" && *focus == id
             ),
             "{what}: the same owner ID is not enough, the epoch moved: {error:?}"
         );
@@ -2196,7 +2196,7 @@ fn a_change_the_plan_never_saw_makes_each_commit_retry_and_the_wrappers_replan()
             &target,
             &caller(&claimant, 1, T0 + 1),
             &ClaimRequest {
-                observed_owner_id: "terra/sess-a",
+                observed_owner_id: "host-c/sess-a",
                 force_reason: None,
             },
             &nobody(),
@@ -2253,11 +2253,11 @@ fn a_replaced_owner_can_be_claimed_but_a_resumed_live_owner_and_a_remote_unverif
     // Replaced: another native session now holds the address the owner recorded.
     let owner = binding("sess-a", 11, T0);
     let id = create(&mut bus, "Replaced", &owner, T0).meta.focus_id;
-    let mut squatter = live("terra", "sess-c");
+    let mut squatter = live("host-c", "sess-c");
     squatter.place.as_mut().unwrap().tab = "sess-a".into();
     let replaced = LivenessEvidence::complete(vec![squatter]);
     assert_eq!(
-        replaced.owner_state("terra/sess-a", &owner.address),
+        replaced.owner_state("host-c/sess-a", &owner.address),
         SessionState::Replaced
     );
     let claimed = bus
@@ -2266,28 +2266,28 @@ fn a_replaced_owner_can_be_claimed_but_a_resumed_live_owner_and_a_remote_unverif
             &check(),
             &Resolved::by_id(id),
             &caller(&claimant, 1, T0 + 2),
-            &request("terra/sess-a"),
+            &request("host-c/sess-a"),
             &replaced,
         )
         .unwrap();
     assert_eq!((claimed.epoch, claimed.change.kind), (2, ChangeKind::Claim));
-    assert_eq!(claimed.owner_id, "terra/sess-z");
+    assert_eq!(claimed.owner_id, "host-c/sess-z");
 
     // Resumed: the same native session, in a new process at a new address, is still live.
     let id = create(&mut bus, "Resumed", &owner, T0).meta.focus_id;
     let resumed = OwnerBinding::new(
-        &machine("terra"),
+        &machine("host-c"),
         &session("sess-a"),
         Some(99),
-        "terra:QSL:elsewhere",
+        "host-c:QSL:elsewhere",
         T0 + 5,
     );
     update(&mut bus, &id, 1, &content("Resumed", &["p2"]), &resumed, 1).unwrap();
-    let mut moved = live("terra", "sess-a");
+    let mut moved = live("host-c", "sess-a");
     moved.place.as_mut().unwrap().tab = "elsewhere".into();
     let still_live = LivenessEvidence::complete(vec![moved]);
     let stored = bus.relay.focus_get(&check(), &id).unwrap().summary.owner;
-    assert_eq!(stored.binding.address, "terra:QSL:elsewhere");
+    assert_eq!(stored.binding.address, "host-c:QSL:elsewhere");
     assert_eq!(
         still_live.owner_state(&stored.owner_id, &stored.binding.address),
         SessionState::Live
@@ -2299,7 +2299,7 @@ fn a_replaced_owner_can_be_claimed_but_a_resumed_live_owner_and_a_remote_unverif
             &check(),
             &Resolved::by_id(id.clone()),
             &caller(&claimant, 1, T0 + 6),
-            &request("terra/sess-a"),
+            &request("host-c/sess-a"),
             &still_live,
         )
         .unwrap_err();
@@ -2308,16 +2308,16 @@ fn a_replaced_owner_can_be_claimed_but_a_resumed_live_owner_and_a_remote_unverif
 
     // Another machine, placement not verified: unknown, so refused without `--force`.
     let remote = OwnerBinding::new(
-        &machine("luna"),
+        &machine("host-b"),
         &session("sess-r"),
         Some(5),
-        "luna:QSL:sess-r",
+        "host-b:QSL:sess-r",
         T0,
     );
     let id = create(&mut bus, "Remote", &remote, T0).meta.focus_id;
-    let unverified_remote = LivenessEvidence::complete(vec![unverified("luna", "sess-r")]);
+    let unverified_remote = LivenessEvidence::complete(vec![unverified("host-b", "sess-r")]);
     assert_eq!(
-        unverified_remote.owner_state("luna/sess-r", &remote.address),
+        unverified_remote.owner_state("host-b/sess-r", &remote.address),
         SessionState::Unknown
     );
     let before = dump(&mut bus);
@@ -2327,7 +2327,7 @@ fn a_replaced_owner_can_be_claimed_but_a_resumed_live_owner_and_a_remote_unverif
             &check(),
             &Resolved::by_id(id),
             &caller(&claimant, 1, T0 + 6),
-            &request("luna/sess-r"),
+            &request("host-b/sess-r"),
             &unverified_remote,
         )
         .unwrap_err();
@@ -2355,13 +2355,13 @@ fn an_archived_definition_can_still_change_owner_by_a_claim_and_the_current_owne
             &target,
             &caller(&owner, 1, T0 + 2),
             &ClaimRequest {
-                observed_owner_id: "terra/sess-a",
+                observed_owner_id: "host-c/sess-a",
                 force_reason: None,
             },
             &nobody(),
         )
         .unwrap();
-    assert_eq!((again.owner_id.as_str(), again.epoch), ("terra/sess-a", 2));
+    assert_eq!((again.owner_id.as_str(), again.epoch), ("host-c/sess-a", 2));
     let stored = bus.relay.focus_get(&check(), &id).unwrap();
     assert_eq!(stored.summary.meta.state, DefinitionState::Archived);
     assert_eq!(stored.summary.owner.epoch, 2);
@@ -2376,7 +2376,7 @@ fn an_update_reclaims_pins_of_absent_sessions_before_trimming_and_keeps_live_and
         return;
     };
     let owner = binding("sess-a", 11, T0);
-    let both_live = LivenessEvidence::complete(vec![live("terra", "s00"), live("terra", "s01")]);
+    let both_live = LivenessEvidence::complete(vec![live("host-c", "s00"), live("host-c", "s01")]);
     for (what, evidence, pins_left) in [
         ("absent", nobody(), 0),
         ("live", both_live.clone(), 2),
@@ -2438,11 +2438,11 @@ fn create_at_the_limit_examines_eight_archived_definitions_and_no_more() {
     // Every archived definition is old enough; the oldest eight each carry a live pin, so the
     // ninth, which nothing pins, is outside what one create looks at.
     let ids = fill_to_the_limit(&mut bus, |n| T0 + n as i64);
-    let pinned_value = br#"{"incarnation":"terra/sess-p/7","adopted_revision":1,"pinned_at":1}"#;
+    let pinned_value = br#"{"incarnation":"host-c/sess-p/7","adopted_revision":1,"pinned_at":1}"#;
     for id in &ids[..REMOVAL_EXAMINED] {
-        set_raw_field(&mut bus, id, "pin:terra/sess-p/7", pinned_value);
+        set_raw_field(&mut bus, id, "pin:host-c/sess-p/7", pinned_value);
     }
-    let evidence = LivenessEvidence::complete(vec![live("terra", "sess-p")]);
+    let evidence = LivenessEvidence::complete(vec![live("host-c", "sess-p")]);
     let before = dump(&mut bus);
     let error = bus
         .relay
@@ -2463,7 +2463,7 @@ fn create_at_the_limit_examines_eight_archived_definitions_and_no_more() {
     // Control: release the pin of the eighth, and that one is the definition removed.
     redis::cmd("HDEL")
         .arg(def_key(&bus, &ids[REMOVAL_EXAMINED - 1]))
-        .arg("pin:terra/sess-p/7")
+        .arg("pin:host-c/sess-p/7")
         .exec(&mut bus.raw)
         .unwrap();
     let made = bus
@@ -2482,7 +2482,12 @@ fn a_removal_candidate_with_a_pin_nobody_can_read_is_kept() {
     let owner = binding("sess-a", 11, T0);
     let now = T0 + 100 * DAY;
     let ids = fill_to_the_limit(&mut bus, |n| T0 + n as i64);
-    set_raw_field(&mut bus, &ids[0], "pin:terra/mystery/1", b"not json at all");
+    set_raw_field(
+        &mut bus,
+        &ids[0],
+        "pin:host-c/mystery/1",
+        b"not json at all",
+    );
     let made = bus
         .relay
         .focus_create(&check(), content("extra", &[]), &owner, now, &nobody())

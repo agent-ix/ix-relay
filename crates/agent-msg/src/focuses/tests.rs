@@ -196,14 +196,14 @@ impl CallerSource for FakeCaller {
             &machine(),
             &self.session.parse().unwrap(),
             Some(self.pid),
-            &format!("terra:QSL:{}", self.session),
+            &format!("host-c:QSL:{}", self.session),
             now_ms,
         ))
     }
 }
 
 fn machine() -> MachineName {
-    "terra".parse().unwrap()
+    "host-c".parse().unwrap()
 }
 
 /// A registration whose placement is `Verified`: the session is live.
@@ -500,7 +500,7 @@ fn create_resolves_names_to_canonical_ids_and_show_reproduces_the_file_shape() {
     let id = made["focus_id"].as_str().unwrap().to_owned();
     assert!(id.starts_with("foc-"));
     assert_eq!(made["revision"], 1);
-    assert_eq!(made["owner_id"], "terra/sess-a");
+    assert_eq!(made["owner_id"], "host-c/sess-a");
     assert_eq!(made["owner_epoch"], 1);
 
     let shown = h.run(&["--json", "show", &id]).out();
@@ -565,7 +565,7 @@ fn the_plain_text_forms_print_the_same_facts() {
     assert!(
         shown
             .stdout
-            .contains("owner: terra/sess-a epoch 1 (absent)"),
+            .contains("owner: host-c/sess-a epoch 1 (absent)"),
         "{}",
         shown.stdout
     );
@@ -578,7 +578,7 @@ fn the_plain_text_forms_print_the_same_facts() {
     assert!(
         listed
             .stdout
-            .contains("\"Plan\" r1 active owner terra/sess-a epoch 1")
+            .contains("\"Plan\" r1 active owner host-c/sess-a epoch 1")
     );
 }
 
@@ -990,7 +990,7 @@ fn a_different_session_cannot_write_and_the_error_names_the_owner() {
     ]);
     let error = update.error();
     assert_eq!(error["code"], "not_owner");
-    assert_eq!(error["current_owner_id"], "terra/sess-a");
+    assert_eq!(error["current_owner_id"], "host-c/sess-a");
     assert_eq!(error["current_owner_epoch"], 1);
     assert_eq!(
         h.run(&["--json", "archive", &id, "--expected-revision", "1"])
@@ -1082,11 +1082,11 @@ fn claim_needs_a_gone_owner_and_force_needs_a_reason() {
             "the owner is wedged",
         ])
         .out();
-    assert_eq!(forced["owner_id"], "terra/sess-b");
+    assert_eq!(forced["owner_id"], "host-c/sess-b");
     assert_eq!(forced["owner_epoch"], 2);
     assert_eq!(forced["change"]["kind"], "forced_claim");
     assert_eq!(forced["change"]["reason"], "the owner is wedged");
-    assert_eq!(forced["change"]["previous_owner_id"], "terra/sess-a");
+    assert_eq!(forced["change"]["previous_owner_id"], "host-c/sess-a");
 
     // Now sess-b owns it; with sess-b absent, sess-a's registration is irrelevant to a claim by
     // a third session without force: the owner is gone.
@@ -1108,7 +1108,7 @@ fn transfer_goes_only_to_exactly_one_verified_live_session() {
     let before = h.focus_keys();
 
     // Zero sessions; a partial address; a registered session without verified placement.
-    for to in ["terra:QSL:nobody", "QSL:sess-b", "nonsense"] {
+    for to in ["host-c:QSL:nobody", "QSL:sess-b", "nonsense"] {
         let out = h.run(&[
             "--json",
             "transfer",
@@ -1128,7 +1128,7 @@ fn transfer_goes_only_to_exactly_one_verified_live_session() {
         "transfer",
         &id,
         "--to",
-        "terra:QSL:sess-b",
+        "host-c:QSL:sess-b",
         "--expected-owner-epoch",
         "1",
     ]);
@@ -1141,7 +1141,7 @@ fn transfer_goes_only_to_exactly_one_verified_live_session() {
         "transfer",
         &id,
         "--to",
-        "terra:QSL:sess-b",
+        "host-c:QSL:sess-b",
         "--expected-owner-epoch",
         "4",
     ]);
@@ -1154,12 +1154,12 @@ fn transfer_goes_only_to_exactly_one_verified_live_session() {
             "transfer",
             &id,
             "--to",
-            "terra:QSL:sess-b",
+            "host-c:QSL:sess-b",
             "--expected-owner-epoch",
             "1",
         ])
         .out();
-    assert_eq!(moved["owner_id"], "terra/sess-b");
+    assert_eq!(moved["owner_id"], "host-c/sess-b");
     assert_eq!(moved["owner_epoch"], 2);
     assert_eq!(moved["change"]["kind"], "transfer");
 
@@ -1215,14 +1215,14 @@ fn a_transfer_to_an_address_held_by_several_live_sessions_changes_nothing() {
         "transfer",
         &id,
         "--to",
-        "terra:QSL:shared",
+        "host-c:QSL:shared",
         "--expected-owner-epoch",
         "1",
     ]);
     assert_eq!(out.code(), "invalid_argument");
     assert_eq!(h.keys(), before, "no ownership change and no other write");
     let shown = h.run(&["--json", "show", &id]).out();
-    assert_eq!(shown["owner"]["owner_id"], "terra/sess-a");
+    assert_eq!(shown["owner"]["owner_id"], "host-c/sess-a");
     assert_eq!(shown["owner"]["epoch"], 1);
 }
 
@@ -1370,7 +1370,7 @@ fn the_commands_touch_no_inbox_no_registration_and_print_one_compact_line() {
             "transfer",
             &id,
             "--to",
-            "terra:QSL:sess-b",
+            "host-c:QSL:sess-b",
             "--expected-owner-epoch",
             "1",
         ]),
@@ -1987,7 +1987,7 @@ fn a_name_is_stored_as_one_safe_line_and_a_description_keeps_its_lines_but_print
     };
     let mut value = definition("unused");
     value["name"] = json!("Plan\u{1b}[31m\nSecond line");
-    value["description"] = json!("first\nowner: terra/forged epoch 9 (live)\u{1b}[2J");
+    value["description"] = json!("first\nowner: host-c/forged epoch 9 (live)\u{1b}[2J");
     let file = h.file("odd.json", &value);
     let made = h.run(&["--json", "create", "--file", &file]).out();
     let name = made["name"].as_str().unwrap();
@@ -2066,7 +2066,7 @@ fn the_second_of_two_claims_made_at_the_same_epoch_loses_and_is_told_who_won() {
     let won = h
         .run(&["--json", "claim", &id, "--expected-owner-epoch", "1"])
         .out();
-    assert_eq!(won["owner_id"], "terra/sess-b");
+    assert_eq!(won["owner_id"], "host-c/sess-b");
     assert_eq!(won["owner_epoch"], 2);
     let after_winner = h.focus_keys();
 
@@ -2075,7 +2075,7 @@ fn the_second_of_two_claims_made_at_the_same_epoch_loses_and_is_told_who_won() {
     let error = lost.error();
     assert_eq!(error["code"], "owner_epoch_conflict");
     assert_eq!(
-        error["current_owner_id"], "terra/sess-b",
+        error["current_owner_id"], "host-c/sess-b",
         "the winner is named"
     );
     assert_eq!(error["current_owner_epoch"], 2);
@@ -2105,7 +2105,7 @@ fn a_registry_read_that_skipped_a_record_shows_unknown_and_refuses_a_transfer_ta
         "a complete read of one verified registration"
     );
 
-    h.bus.plant("terra-garbage", b"\xff not a registration");
+    h.bus.plant("host-c-garbage", b"\xff not a registration");
     assert_eq!(h.bus.relay.agents().unwrap().skipped.len(), 1);
     assert_eq!(
         state(&mut h),
@@ -2118,7 +2118,7 @@ fn a_registry_read_that_skipped_a_record_shows_unknown_and_refuses_a_transfer_ta
         "transfer",
         &id,
         "--to",
-        "terra:QSL:sess-b",
+        "host-c:QSL:sess-b",
         "--expected-owner-epoch",
         "1",
     ]);
@@ -2127,7 +2127,7 @@ fn a_registry_read_that_skipped_a_record_shows_unknown_and_refuses_a_transfer_ta
 
     redis::cmd("HDEL")
         .arg(h.bus.key("agents"))
-        .arg("terra-garbage")
+        .arg("host-c-garbage")
         .exec(&mut h.bus.raw)
         .unwrap();
     let moved = h
@@ -2136,12 +2136,12 @@ fn a_registry_read_that_skipped_a_record_shows_unknown_and_refuses_a_transfer_ta
             "transfer",
             &id,
             "--to",
-            "terra:QSL:sess-b",
+            "host-c:QSL:sess-b",
             "--expected-owner-epoch",
             "1",
         ])
         .out();
-    assert_eq!(moved["owner_id"], "terra/sess-b");
+    assert_eq!(moved["owner_id"], "host-c/sess-b");
 }
 
 // --- AC-21: the stamps of a write are taken after the read -------------------------------------

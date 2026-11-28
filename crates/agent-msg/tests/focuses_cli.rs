@@ -49,7 +49,7 @@ fn build(
         cmd.env("IX_RELAY_URL", url);
     }
     cmd.env("IX_RELAY_PREFIX", prefix)
-        .env("IX_RELAY_MACHINE", "draco")
+        .env("IX_RELAY_MACHINE", "host-a")
         .env("HERDR_PANE_ID", pane)
         .env(
             "PATH",
@@ -246,17 +246,17 @@ fn test_url() -> Option<String> {
     url
 }
 
-/// A definition stored the way `create` stores one, owned by `<draco>/<session>`: seeded
+/// A definition stored the way `create` stores one, owned by `<host-a>/<session>`: seeded
 /// through the library because `create` itself needs Linear.
 fn seed(url: &str, prefix: &str, session: &str) -> FocusId {
     let mut relay = Relay::connect(url, Duration::from_secs(5))
         .unwrap()
         .with_prefix(prefix);
     let owner = OwnerBinding::new(
-        &"draco".parse().unwrap(),
+        &"host-a".parse().unwrap(),
         &session.parse().unwrap(),
         Some(1),
-        &format!("draco:misc:{session}"),
+        &format!("host-a:misc:{session}"),
         1,
     );
     let content = FocusContent {
@@ -327,7 +327,7 @@ fn the_calling_pane_verified_through_herdr_is_the_owner_that_archives_and_its_bi
 
     let after = shown(&dir, &url, &prefix, &id);
     let binding = &after["owner"]["binding"];
-    assert_eq!(after["owner"]["owner_id"], "draco/session-1");
+    assert_eq!(after["owner"]["owner_id"], "host-a/session-1");
     assert_eq!(
         after["owner"]["epoch"], 1,
         "the same owner: the epoch does not move"
@@ -337,7 +337,7 @@ fn the_calling_pane_verified_through_herdr_is_the_owner_that_archives_and_its_bi
         "the process measured through Herdr"
     );
     assert_eq!(
-        binding["address"], "draco:misc:code",
+        binding["address"], "host-a:misc:code",
         "the address Herdr reports for the pane, replacing the seeded one"
     );
     assert!(
@@ -392,7 +392,7 @@ fn a_caller_that_cannot_be_verified_or_does_not_own_the_definition_changes_nothi
     // A verified caller that is not the owner is refused, and the error names the owner.
     let error = typed_error(&run(archive(&theirs).to_vec(), "w1:p1"));
     assert_eq!(error["code"], "not_owner");
-    assert_eq!(error["current_owner_id"], "draco/someone-else");
+    assert_eq!(error["current_owner_id"], "host-a/someone-else");
     assert_eq!(error["current_owner_epoch"], 1);
 
     assert_eq!(
@@ -430,10 +430,13 @@ fn the_calling_pane_claims_a_definition_whose_owner_session_is_absent() {
     );
     assert_eq!(claimed.status, 0, "{}", claimed.stderr);
     let printed: Value = serde_json::from_str(&claimed.stdout).unwrap();
-    assert_eq!(printed["owner_id"], "draco/session-1");
+    assert_eq!(printed["owner_id"], "host-a/session-1");
     assert_eq!(printed["owner_epoch"], 2);
     assert_eq!(printed["change"]["kind"], "claim");
-    assert_eq!(printed["change"]["previous_owner_id"], "draco/gone-session");
+    assert_eq!(
+        printed["change"]["previous_owner_id"],
+        "host-a/gone-session"
+    );
     let after = shown(&dir, &url, &prefix, &id);
     assert_eq!(after["owner"]["binding"]["process_id"], 123);
     assert!(

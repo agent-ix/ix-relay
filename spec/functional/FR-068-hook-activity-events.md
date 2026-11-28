@@ -136,7 +136,7 @@ agent's turn, and it never changes a tool permission.
 - The Claude and Codex plugins SHALL register the hook handler for every event in the
   input list that the harness supports, with a harness timeout of at least the event's
   budget plus 1 second. This is implemented by the plugin lane, coordinated with
-  draco:ix-relay:dashboard, and this requirement states the contract, not the manifest
+  host-a:ix-relay:dashboard, and this requirement states the contract, not the manifest
   layout.
 
 ## Acceptance Criteria
@@ -168,7 +168,7 @@ agent's turn, and it never changes a tool permission.
   [NFR-002](../non-functional/NFR-002-bounded-resources.md).
 - Consumed by [FR-069](./FR-069-host-collector.md) (cwd to lane map) and
   [FR-067](./FR-067-persistent-delivery-receipts.md) (`Acted`).
-- Implementation dependency: coordinate with the plugin lane (draco:ix-relay:dashboard),
+- Implementation dependency: coordinate with the plugin lane (host-a:ix-relay:dashboard),
   which owns the plugin manifests.
 - The matching `_lead-bin` shell activity probes are replaced by this contract and
   [FR-069](./FR-069-host-collector.md); no Python and no logic-bearing shell.

@@ -9,10 +9,10 @@ Use this procedure when Claude Code or Codex on a Herdr machine is missing from 
 
 ## 1. Inspect the machine and existing configuration
 
-1. Confirm the Herdr server name and the active workspace, then inspect the machine's existing Claude Code, Codex, and ix-relay watcher configuration. On a remote machine, use its configured Herdr/SSH access. Do not assume that Terra's configuration applies to another server.
+1. Confirm the Herdr server name and the active workspace, then inspect the machine's existing Claude Code, Codex, and ix-relay watcher configuration. On a remote machine, use its configured Herdr/SSH access. Do not assume that another machine's configuration applies to this server.
 2. Read `~/.claude/settings.json`, `~/.codex/config.toml`, and `~/.ix/relay/config.toml` if present. Preserve existing keys, unrelated environment variables, auth headers, and exporter settings. Do not print secrets into chat or logs.
 3. Check whether relay-watcher is installed and running (`systemctl --user status relay-watcher` on Linux; `launchctl list` for `com.agent-ix.relay-watcher` on macOS). Record current state before changing anything.
-4. Determine the active Prometheus ingress host from the deployed `ix-local-observability` configuration or cluster ingress. Its hostname is `prometheus.<internalBaseDomain>`; discover the configured base domain from deployment values. Do not infer it from the Herdr server name or hardcode `luna.ix`.
+4. Determine the active Prometheus ingress host from the deployed `ix-local-observability` configuration or cluster ingress. Its hostname is `prometheus.<internalBaseDomain>`; discover the configured base domain from deployment values. Do not infer it from the Herdr server name.
 
 ## 2. Configure the relay watcher
 
@@ -33,7 +33,7 @@ Enable each installed agent's native OTLP metrics exporter and point it at the s
 - Claude Code configuration is in `~/.claude/settings.json` under `env`. Enable `CLAUDE_CODE_ENABLE_TELEMETRY`, enable the OTLP metrics exporter, set `OTEL_EXPORTER_OTLP_PROTOCOL` to `http/protobuf`, and set the metrics endpoint to `http://prometheus.<internalBaseDomain>/api/v1/otlp/v1/metrics`.
 - Codex configuration is in `~/.codex/config.toml` under `[otel]` and its OTLP HTTP metrics exporter table. Enable metrics and set its endpoint to `http://prometheus.<internalBaseDomain>/api/v1/otlp/v1/metrics` using the installed Codex version's accepted config fields. Preserve existing trace and log choices.
 
-Before writing, compare the configuration shape with known working Herdr machines (Terra, Draco, and Luna) where available. Adapt field names to the installed client version rather than replacing whole config files. Never copy machine identity or secrets from another server.
+Before writing, compare the configuration shape with other known working Herdr machines where available. Adapt field names to the installed client version rather than replacing whole config files. Never copy machine identity or secrets from another server.
 
 ## 4. Restart and verify
 

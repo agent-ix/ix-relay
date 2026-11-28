@@ -227,19 +227,19 @@ mod tests {
     use super::*;
     #[test]
     fn legacy_names_panes_and_partial_addresses_are_rejected() {
-        let machine = "draco".parse().unwrap();
+        let machine = "host-a".parse().unwrap();
         for input in [
             "filament-code-old-15",
             "wD:p1",
-            "draco:misc",
-            "draco:misc:code:wT:p1",
+            "host-a:misc",
+            "host-a:misc:code:wT:p1",
         ] {
             assert!(resolve_target(input, &machine, &[]).is_err(), "{input}");
         }
     }
     #[test]
     fn shortcuts_require_verified_sender_location() {
-        let machine = "draco".parse().unwrap();
+        let machine = "host-a".parse().unwrap();
         for input in [":code", ":misc:code"] {
             assert!(matches!(
                 resolve_target(input, &machine, &[]),

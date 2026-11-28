@@ -8,9 +8,9 @@ fn cold_send_and_public_surfaces_show_canonical_locations() {
     let Some(f) = Fixture::new("address-public") else {
         return;
     };
-    let sent = run(f.cmd(&["send", "DRACO:MISC:CODE", "address proof"]), "");
+    let sent = run(f.cmd(&["send", "HOST-A:MISC:CODE", "address proof"]), "");
     assert_eq!(sent.status, 0, "{}", sent.stderr);
-    assert!(sent.stdout.contains("queued for draco:misc:code"));
+    assert!(sent.stdout.contains("queued for host-a:misc:code"));
     for args in [
         vec!["who"],
         vec!["find", "--json"],
@@ -19,7 +19,7 @@ fn cold_send_and_public_surfaces_show_canonical_locations() {
     ] {
         let output = run(f.cmd(&args), "");
         assert_eq!(output.status, 0, "{}", output.stderr);
-        assert!(output.stdout.contains("draco:misc:"), "{}", output.stdout);
+        assert!(output.stdout.contains("host-a:misc:"), "{}", output.stdout);
         assert!(!output.stdout.contains("filament"));
         assert!(!output.stdout.contains("session/"));
     }
@@ -30,7 +30,7 @@ fn cold_send_and_public_surfaces_show_canonical_locations() {
     assert!(
         delivered
             .stdout
-            .contains("from draco:misc:agent-skills: address proof")
+            .contains("from host-a:misc:agent-skills: address proof")
     );
 }
 
@@ -55,8 +55,8 @@ fn unknown_containers_report_live_addresses_without_alias_suggestions() {
         return;
     };
     for (address, diagnostic) in [
-        ("draco:misc:typo", "no session-verified live lead"),
-        ("draco:typo:code", "no session-verified live lead"),
+        ("host-a:misc:typo", "no session-verified live lead"),
+        ("host-a:typo:code", "no session-verified live lead"),
         ("unknown:misc:code", "destination watcher on unknown"),
     ] {
         let out = run(f.cmd(&["send", address, "refuse"]), "");
@@ -72,8 +72,8 @@ fn duplicate_live_sessions_refuse_instead_of_creating_pane_or_number_aliases() {
         return;
     };
     f.state(true, true);
-    f.publish("draco");
-    let out = run(f.cmd(&["send", "draco:misc:code", "refuse"]), "");
+    f.publish("host-a");
+    let out = run(f.cmd(&["send", "host-a:misc:code", "refuse"]), "");
     assert_ne!(out.status, 0);
     assert!(out.stderr.contains("multiple live leads"), "{}", out.stderr);
     assert!(f.relay().log(0, 10).unwrap().is_empty());
@@ -87,8 +87,8 @@ fn bare_names_workspace_only_and_pane_qualified_addresses_are_rejected() {
     for address in [
         "filament-code-old-15",
         "w1:p2",
-        "draco:misc",
-        "draco:misc:code:w1-p2",
+        "host-a:misc",
+        "host-a:misc:code:w1-p2",
         ":misc:code:w1-p2",
     ] {
         let out = run(f.cmd(&["send", address, "refuse"]), "");

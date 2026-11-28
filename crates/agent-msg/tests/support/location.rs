@@ -13,7 +13,7 @@ impl Fixture {
         let dir = Scratch::new("ix-relay-location-");
         let script = r#"#!/bin/sh
 dir=$(dirname "$TEST_HERDR_STATE")
-machine=${TEST_LOCAL_MACHINE:-draco}
+machine=${TEST_LOCAL_MACHINE:-host-a}
 key=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -37,7 +37,7 @@ eval "set -- $last"
 while [ $# -gt 0 ] && [ "$1" != herdr ]; do shift; done
 [ $# -gt 0 ] || exit 1
 shift
-TEST_LOCAL_MACHINE=terra exec "$(dirname "$0")/herdr" "$@"
+TEST_LOCAL_MACHINE=host-c exec "$(dirname "$0")/herdr" "$@"
 "#,
         )
         .unwrap();
@@ -60,10 +60,10 @@ TEST_LOCAL_MACHINE=terra exec "$(dirname "$0")/herdr" "$@"
             agents.push(agent("second-session", "w1:p3", "w1:t2"));
         }
         let local = serde_json::json!({"agents":agents,"workspaces":[{"workspace_id":"w1","label":"misc"}],"tabs":[{"tab_id":"w1:t1","label":"agent-skills"},{"tab_id":"w1:t2","label":"code"}]});
-        let remote = serde_json::json!({"agents":[agent("terra-session","w1:p1","w1:t1")],"workspaces":[{"workspace_id":"w1","label":"laya"}],"tabs":[{"tab_id":"w1:t1","label":"code"}]});
-        let profiles = serde_json::json!([{"label":"terra","enabled":true,"target":"fixture-terra","session":"default"}]);
+        let remote = serde_json::json!({"agents":[agent("host-c-session","w1:p1","w1:t1")],"workspaces":[{"workspace_id":"w1","label":"laya"}],"tabs":[{"tab_id":"w1:t1","label":"code"}]});
+        let profiles = serde_json::json!([{"label":"host-c","enabled":true,"target":"fixture-host-c","session":"default"}]);
         self.write_state(
-            &serde_json::json!({"draco": local, "terra": remote, "profiles": profiles}),
+            &serde_json::json!({"host-a": local, "host-c": remote, "profiles": profiles}),
         );
     }
 
@@ -71,7 +71,7 @@ TEST_LOCAL_MACHINE=terra exec "$(dirname "$0")/herdr" "$@"
     /// are shell scripts reading one prepared file per answer: they run inside a hook's
     /// time budget, which an interpreter start on a loaded host can eat.
     pub fn write_state(&self, state: &serde_json::Value) {
-        for machine in ["draco", "terra"] {
+        for machine in ["host-a", "host-c"] {
             for (key, field) in [
                 ("agent", "agents"),
                 ("workspace", "workspaces"),
@@ -170,7 +170,7 @@ TEST_LOCAL_MACHINE=terra exec "$(dirname "$0")/herdr" "$@"
         let mut cmd = base_cmd(args, Some("filament-code-old-15"));
         cmd.env("IX_RELAY_URL", &self.url)
             .env("IX_RELAY_PREFIX", &self.prefix)
-            .env("IX_RELAY_MACHINE", "draco")
+            .env("IX_RELAY_MACHINE", "host-a")
             .env("HERDR_ENV", "1")
             .env("HERDR_PANE_ID", "wD:p1")
             .env("HERDR_TAB_ID", "wD:t1")

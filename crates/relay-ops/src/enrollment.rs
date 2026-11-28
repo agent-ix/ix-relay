@@ -279,7 +279,7 @@ mod tests {
         for kind in ["claude", "codex", "opencode"] {
             let session: SessionId = format!("{kind}-genuine-session").parse().unwrap();
             let mut view = MachineView {
-                machine: "luna".parse().unwrap(),
+                machine: "host-b".parse().unwrap(),
                 dropped: 0,
                 agents: vec![find::HerdrAgent {
                     kind: kind.into(),
@@ -306,7 +306,7 @@ mod tests {
             assert_eq!(entries[0].session_id, Some(session));
             assert_eq!(
                 entries[0].full_address().unwrap().to_string(),
-                "luna:IR:plan"
+                "host-b:IR:plan"
             );
             view.agents[0].session_id = None;
             assert!(registrations(&view).unwrap().is_empty());

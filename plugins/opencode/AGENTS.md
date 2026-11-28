@@ -10,7 +10,7 @@ Only leads use the relay. Subagents use their harness's reporting channel.
 ## Send directly
 
 ```bash
-agent-msg send draco:ix-relay:code "message"
+agent-msg send host-a:ix-relay:code "message"
 agent-msg send :ix-relay:code "message"
 agent-msg send :code "message"
 agent-msg send all "message for every lead"

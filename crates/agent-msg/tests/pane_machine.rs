@@ -11,12 +11,12 @@ fn repeated_pane_and_session_ids_are_scoped_by_machine() {
     };
     let mut state: serde_json::Value =
         serde_json::from_slice(&std::fs::read(f.dir.join("state.json")).unwrap()).unwrap();
-    state["terra"]["agents"][0]["agent_session"]["value"] = "sender-session".into();
+    state["host-c"]["agents"][0]["agent_session"]["value"] = "sender-session".into();
     f.write_state(&state);
     let mut relay = f.relay();
     for (machine, expected) in [
-        ("draco", "draco:misc:agent-skills"),
-        ("terra", "terra:laya:code"),
+        ("host-a", "host-a:misc:agent-skills"),
+        ("host-c", "host-c:laya:code"),
     ] {
         let mut cmd = f.cmd(&["register"]);
         cmd.env("IX_RELAY_MACHINE", machine);
@@ -27,7 +27,7 @@ fn repeated_pane_and_session_ids_are_scoped_by_machine() {
         assert!(result.stdout.contains(expected));
         relay
             .send(&Message {
-                from: "draco:misc:code".parse().unwrap(),
+                from: "host-a:misc:code".parse().unwrap(),
                 to: Target::Agent(AgentName::for_session(
                     &machine.parse().unwrap(),
                     &"sender-session".parse().unwrap(),
@@ -38,7 +38,7 @@ fn repeated_pane_and_session_ids_are_scoped_by_machine() {
             })
             .unwrap();
     }
-    for machine in ["draco", "terra"] {
+    for machine in ["host-a", "host-c"] {
         let mut cmd = f.cmd(&["inbox", "--json"]);
         cmd.env("IX_RELAY_MACHINE", machine)
             .env("TEST_LOCAL_MACHINE", machine);

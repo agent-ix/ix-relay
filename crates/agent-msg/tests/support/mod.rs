@@ -480,7 +480,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$key" in
-  machine) echo '[{"label":"hub","enabled":true,"target":"fixture-hub","session":"default"},{"label":"node-a","enabled":true,"target":"fixture-node-a","session":"default"},{"label":"terra","enabled":true,"target":"fixture-terra","session":"default"}]' ;;
+  machine) echo '[{"label":"hub","enabled":true,"target":"fixture-hub","session":"default"},{"label":"node-a","enabled":true,"target":"fixture-node-a","session":"default"},{"label":"host-c","enabled":true,"target":"fixture-host-c","session":"default"}]' ;;
   agent) echo '{"result":{"agents":[{"pane_id":"w1:p1","tab_id":"w1:t1","workspace_id":"w1","agent_status":"idle","agent_session":{"kind":"id","value":"s1"}},{"pane_id":"w1:p2","tab_id":"w1:t2","workspace_id":"w1","agent_status":"idle","agent_session":{"kind":"id","value":"sender-session"}}]}}' ;;
   workspace) echo '{"result":{"workspaces":[{"workspace_id":"w1","label":"EA"}]}}' ;;
   tab) echo '{"result":{"tabs":[{"tab_id":"w1:t1","label":"code"},{"tab_id":"w1:t2","label":"sender"}]}}' ;;

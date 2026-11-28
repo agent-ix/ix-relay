@@ -14,7 +14,7 @@ relationships:
 where the host profile expects it, compiler processes attributed to lanes, and the state
 of each lane's pane, and SHALL publish the results as the series of
 [FR-045](./FR-045-watcher-pushes-metrics-over-otlp.md). It runs natively on every host,
-including inside WSL on the Windows host (terra), with no ssh from another machine, and
+including inside WSL on the Windows host (host-c), with no ssh from another machine, and
 replaces the shell and Python probes previously kept outside this repository. The
 collector is implemented in Rust, and its host readers live in the `host-probe` crate, which
 holds no Redis or OTLP code so the build scheduler can read the same probes.
@@ -124,7 +124,7 @@ holds no Redis or OTLP code so the build scheduler can read the same probes.
 | FR-069-AC-20 | Given an unsupported pressure read, `ix_fleet_probe_unavailable` is exported for `pressure`, no `probe_ok` 0 and no failed source; given an unreadable one, `probe_ok` is 0 and no value is exported. | Test |
 | FR-069-AC-21 | Given a pressure read refused as unsupported (`EOPNOTSUPP`, PSI disabled at boot) the read is `unsupported`; any other read failure is `unreadable`. | Test |
 | FR-069-AC-22 | Given a `pressure` source that failed and then reads `unsupported`, the failed state is cleared: no failed source is listed and `probe_unavailable` is exported. | Test |
-| FR-069-AC-15 | On each of the hosts draco, titan, luna and terra (terra inside WSL), `relay-watcher` run on that host alone, without an ssh session from another machine, exports the host series, per-lane series for the host's lanes and `ix_fleet_probe_ok`, and they are queried in Prometheus by their `ix_fleet_*` names with that host's label. | Demonstration |
+| FR-069-AC-15 | On each of the hosts host-a, host-d, host-b and host-c (host-c inside WSL), `relay-watcher` run on that host alone, without an ssh session from another machine, exports the host series, per-lane series for the host's lanes and `ix_fleet_probe_ok`, and they are queried in Prometheus by their `ix_fleet_*` names with that host's label. | Demonstration |
 
 ## Dependencies
 

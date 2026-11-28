@@ -2554,7 +2554,7 @@ mod tests {
             .exec(&mut raw)
             .expect("plant the expired lane list");
         let writer = AssignWriter {
-            name: "draco:SWM:plan".into(),
+            name: "host-a:SWM:plan".into(),
             orchestrator: true,
             caller_lane: None,
         };

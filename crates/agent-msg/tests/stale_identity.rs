@@ -11,7 +11,7 @@ fn verified_caller_ignores_a_newer_stale_record_for_the_inherited_pane() {
     };
     let old = Registration {
         name: "filament-code-old-15".parse().unwrap(),
-        machine: "draco".parse().unwrap(),
+        machine: "host-a".parse().unwrap(),
         kind: "codex".into(),
         session_id: Some("old-session".parse().unwrap()),
         cwd: None,
@@ -24,7 +24,7 @@ fn verified_caller_ignores_a_newer_stale_record_for_the_inherited_pane() {
     for args in [vec!["whoami", "--json"], vec!["register"]] {
         let result = run(f.cmd(&args), "");
         assert_eq!(result.status, 0, "{}", result.stderr);
-        assert!(result.stdout.contains("draco:misc:agent-skills"));
+        assert!(result.stdout.contains("host-a:misc:agent-skills"));
         assert!(!result.stdout.contains("filament"));
         assert_eq!(
             relay.agent(&old.name).unwrap().unwrap().last_seen_ms,
@@ -32,7 +32,7 @@ fn verified_caller_ignores_a_newer_stale_record_for_the_inherited_pane() {
         );
     }
     let genuine = AgentName::for_session(
-        &"draco".parse().unwrap(),
+        &"host-a".parse().unwrap(),
         &"sender-session".parse().unwrap(),
     );
     assert_eq!(

@@ -106,7 +106,7 @@ mod tests {
     #[test]
     fn reports_a_direct_message_with_its_rendered_line() {
         let popped = PopResult {
-            messages: entries(msg("draco:qsl:code", "terra:tl:code", "hi")),
+            messages: entries(msg("host-a:qsl:code", "host-c:tl:code", "hi")),
             rejected: vec![],
         };
         let report = InboxReport::new(&popped, &AddressBook::default());
@@ -114,11 +114,11 @@ mod tests {
             serde_json::to_value(&report).unwrap(),
             json!({
                 "messages": [{
-                    "from": "draco:qsl:code",
-                    "to": "terra:tl:code",
+                    "from": "host-a:qsl:code",
+                    "to": "host-c:tl:code",
                     "text": "hi",
                     "sent_at_ms": 42,
-                    "rendered": "[ix-relay] from draco:qsl:code: hi",
+                    "rendered": "[ix-relay] from host-a:qsl:code: hi",
                 }],
                 "rejected": [],
             })
@@ -128,14 +128,14 @@ mod tests {
     #[test]
     fn a_broadcast_renders_with_to_all_and_reports_to_as_all() {
         let popped = PopResult {
-            messages: entries(msg("draco:qsl:code", "all", "merged AGE-2007")),
+            messages: entries(msg("host-a:qsl:code", "all", "merged AGE-2007")),
             rejected: vec![],
         };
         let report = InboxReport::new(&popped, &AddressBook::default());
         assert_eq!(report.messages[0].to, "all");
         assert_eq!(
             report.messages[0].rendered,
-            "[ix-relay] from draco:qsl:code (to all): merged AGE-2007"
+            "[ix-relay] from host-a:qsl:code (to all): merged AGE-2007"
         );
     }
 

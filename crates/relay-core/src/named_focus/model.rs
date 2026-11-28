@@ -1007,10 +1007,10 @@ mod tests {
     #[trace("FR-061-AC-6")]
     #[test]
     fn an_owner_binding_keeps_the_members_it_does_not_define() {
-        let stored = r#"{"machine":"terra","native_session_id":"s","process_id":7,
-            "address":"terra:QSL:a","verified_at":3,"from_the_future":[1,2]}"#;
+        let stored = r#"{"machine":"host-c","native_session_id":"s","process_id":7,
+            "address":"host-c:QSL:a","verified_at":3,"from_the_future":[1,2]}"#;
         let binding: OwnerBinding = serde_json::from_str(stored).unwrap();
-        assert_eq!(binding.owner_id(), "terra/s");
+        assert_eq!(binding.owner_id(), "host-c/s");
         let again = serde_json::to_value(&binding).unwrap();
         assert_eq!(again["from_the_future"], json!([1, 2]));
         assert_eq!(again["process_id"], 7);
@@ -1019,16 +1019,16 @@ mod tests {
     #[trace("FR-061-AC-15")]
     #[test]
     fn an_incarnation_names_a_machine_session_and_process() {
-        let incarnation: Incarnation = "terra/sess-a/4242".parse().unwrap();
+        let incarnation: Incarnation = "host-c/sess-a/4242".parse().unwrap();
         assert_eq!(incarnation.process_id, 4242);
-        assert_eq!(incarnation.session_key(), "terra/sess-a");
-        assert_eq!(incarnation.to_string(), "terra/sess-a/4242");
+        assert_eq!(incarnation.session_key(), "host-c/sess-a");
+        assert_eq!(incarnation.to_string(), "host-c/sess-a/4242");
         for bad in [
             "",
-            "terra",
-            "terra/sess-a",
-            "terra/sess-a/x",
-            "terra/sess-a/-1",
+            "host-c",
+            "host-c/sess-a",
+            "host-c/sess-a/x",
+            "host-c/sess-a/-1",
         ] {
             assert!(bad.parse::<Incarnation>().is_err(), "{bad:?}");
         }

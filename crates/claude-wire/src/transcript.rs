@@ -6,7 +6,7 @@
 //! only when the id is a UUID. Everything else on the line is ignored. This is
 //! pure scanning of text already read; the file access stays with the caller.
 //! Claude Code 2.1.302 also records mid-turn consumption under
-//! `attachment.origin.msg_id` in a `queued_command` attachment (captured on titan).
+//! `attachment.origin.msg_id` in a `queued_command` attachment (captured on host-d).
 //!
 //! The scan is drift-aware: a line that *contains* our id but has no
 //! structured `origin.msg_id` is [`TranscriptMatch::ShapeUnrecognised`], not

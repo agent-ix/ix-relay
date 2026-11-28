@@ -483,12 +483,12 @@ mod tests {
     fn replacement_cannot_change_attribution_and_department_data_survives() {
         let now = Instant::now();
         let original = relay_core::work::WorkBinding {
-            machine: "luna".parse().unwrap(),
+            machine: "host-b".parse().unwrap(),
             pane: "w1:p1".parse().unwrap(),
             session: "session-a".parse().unwrap(),
             process_id: 42,
             kind: "codex".into(),
-            address: "luna:SWM:code".into(),
+            address: "host-b:SWM:code".into(),
         };
         let mut replacement = original.clone();
         replacement.session = "session-b".parse().unwrap();

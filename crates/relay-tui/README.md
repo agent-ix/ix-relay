@@ -6,7 +6,7 @@
 Monitor one measured native lead session:
 
 ```sh
-cargo run -p relay-tui --bin team-leader-dashboard -- --lead luna:SWM:code --session <native-session-id>
+cargo run -p relay-tui --bin team-leader-dashboard -- --lead host-b:SWM:code --session <native-session-id>
 ```
 
 Scope defaults to the bound workspace team (for example IR); `--team IR` overrides

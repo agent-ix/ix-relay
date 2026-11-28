@@ -22,16 +22,16 @@ fn genuine_startup_ignores_stale_pane_and_explicit_alias_then_caches_session() {
     assert_eq!(regs.len(), 1, "{}", result.stderr);
     assert_eq!(
         regs[0].full_address().unwrap().to_string(),
-        "draco:misc:agent-skills"
+        "host-a:misc:agent-skills"
     );
     assert_eq!(regs[0].herdr_pane.as_ref().unwrap().as_str(), "w1:p1");
     let who = run(f.cmd(&["whoami", "--json"]), "");
     assert_eq!(
         who.stdout,
-        "{\"name\":\"draco:misc:agent-skills\",\"source\":\"location\",\"address\":\"draco:misc:agent-skills\"}\n"
+        "{\"name\":\"host-a:misc:agent-skills\",\"source\":\"location\",\"address\":\"host-a:misc:agent-skills\"}\n"
     );
     let value: serde_json::Value = serde_json::from_str(&who.stdout).unwrap();
-    assert_eq!(value["name"], "draco:misc:agent-skills");
+    assert_eq!(value["name"], "host-a:misc:agent-skills");
     assert!(!who.stdout.contains("filament"));
     assert_eq!(
         relay
@@ -46,15 +46,20 @@ fn cold_send_enrolls_local_and_remote_recipient_and_shortcuts_work() {
     let Some(f) = Fixture::new("location-cold-send") else {
         return;
     };
-    f.publish("terra");
-    for address in ["draco:misc:code", ":misc:code", ":code", "terra:laya:code"] {
+    f.publish("host-c");
+    for address in [
+        "host-a:misc:code",
+        ":misc:code",
+        ":code",
+        "host-c:laya:code",
+    ] {
         let result = run(f.cmd(&["send", address, "cold message"]), "");
         assert_eq!(result.status, 0, "{address}: {}", result.stderr);
         assert!(
-            result.stdout.contains(if address.starts_with("terra") {
-                "queued for terra:laya:code"
+            result.stdout.contains(if address.starts_with("host-c") {
+                "queued for host-c:laya:code"
             } else {
-                "queued for draco:misc:code"
+                "queued for host-a:misc:code"
             }),
             "{}",
             result.stdout
@@ -62,11 +67,13 @@ fn cold_send_enrolls_local_and_remote_recipient_and_shortcuts_work() {
     }
     let mut relay = f.relay();
     let local = AgentName::for_session(
-        &"draco".parse().unwrap(),
+        &"host-a".parse().unwrap(),
         &"recipient-session".parse().unwrap(),
     );
-    let remote =
-        AgentName::for_session(&"terra".parse().unwrap(), &"terra-session".parse().unwrap());
+    let remote = AgentName::for_session(
+        &"host-c".parse().unwrap(),
+        &"host-c-session".parse().unwrap(),
+    );
     assert_eq!(relay.inbox_len(&local).unwrap(), 3);
     assert_eq!(relay.inbox_len(&remote).unwrap(), 1);
     assert!(
@@ -74,7 +81,7 @@ fn cold_send_enrolls_local_and_remote_recipient_and_shortcuts_work() {
             .log(0, 10)
             .unwrap()
             .iter()
-            .all(|m| m.from.as_str() == "draco:misc:agent-skills")
+            .all(|m| m.from.as_str() == "host-a:misc:agent-skills")
     );
 }
 #[test]
@@ -83,12 +90,12 @@ fn ambiguous_and_unverified_live_recipients_never_enqueue() {
         return;
     };
     f.state(true, true);
-    let result = run(f.cmd(&["send", "draco:misc:code", "refuse"]), "");
+    let result = run(f.cmd(&["send", "host-a:misc:code", "refuse"]), "");
     assert_ne!(result.status, 0);
     assert!(result.stderr.contains("multiple live leads"));
     f.state(false, false);
-    f.publish("draco");
-    let result = run(f.cmd(&["send", "draco:misc:code", "refuse"]), "");
+    f.publish("host-a");
+    let result = run(f.cmd(&["send", "host-a:misc:code", "refuse"]), "");
     assert_ne!(result.status, 0);
     assert!(result.stderr.contains("session-verified"));
     assert!(f.relay().log(0, 10).unwrap().is_empty());
@@ -101,8 +108,8 @@ fn bare_names_panes_and_four_part_addresses_are_rejected_without_queueing() {
     for address in [
         "filament-code-old-15",
         "w1:p2",
-        "draco:misc",
-        "draco:misc:code:w1:p2",
+        "host-a:misc",
+        "host-a:misc:code:w1:p2",
     ] {
         let result = run(f.cmd(&["send", address, "refuse"]), "");
         assert_ne!(result.status, 0, "{address}");
@@ -116,17 +123,17 @@ fn all_excludes_the_canonical_sender_and_queues_one_copy_per_recipient() {
         return;
     };
     assert_eq!(
-        run(f.cmd(&["send", "draco:misc:code", "enroll"]), "").status,
+        run(f.cmd(&["send", "host-a:misc:code", "enroll"]), "").status,
         0
     );
     assert_eq!(run(f.cmd(&["send", "all", "broadcast"]), "").status, 0);
     let mut relay = f.relay();
     let sender = AgentName::for_session(
-        &"draco".parse().unwrap(),
+        &"host-a".parse().unwrap(),
         &"sender-session".parse().unwrap(),
     );
     let recipient = AgentName::for_session(
-        &"draco".parse().unwrap(),
+        &"host-a".parse().unwrap(),
         &"recipient-session".parse().unwrap(),
     );
     assert_eq!(relay.inbox_len(&sender).unwrap(), 0);
@@ -138,7 +145,7 @@ fn post_tool_stop_and_subagent_hooks_preserve_delivery_semantics() {
         return;
     };
     assert_eq!(
-        run(f.cmd(&["send", "draco:misc:code", "first"]), "").status,
+        run(f.cmd(&["send", "host-a:misc:code", "first"]), "").status,
         0
     );
     let sub = run(
@@ -153,13 +160,13 @@ fn post_tool_stop_and_subagent_hooks_preserve_delivery_semantics() {
     );
     assert_eq!(first.status, 0);
     assert!(
-        first.stdout.contains("draco:misc:agent-skills: first"),
+        first.stdout.contains("host-a:misc:agent-skills: first"),
         "{} {}",
         first.stdout,
         first.stderr
     );
     assert_eq!(
-        run(f.cmd(&["send", "draco:misc:code", "second"]), "").status,
+        run(f.cmd(&["send", "host-a:misc:code", "second"]), "").status,
         0
     );
     let second = run(
@@ -168,7 +175,7 @@ fn post_tool_stop_and_subagent_hooks_preserve_delivery_semantics() {
     );
     assert!(second.stdout.contains("second"));
     assert_eq!(
-        run(f.cmd(&["send", "draco:misc:code", "third"]), "").status,
+        run(f.cmd(&["send", "host-a:misc:code", "third"]), "").status,
         0
     );
     let third = run(
@@ -179,7 +186,7 @@ fn post_tool_stop_and_subagent_hooks_preserve_delivery_semantics() {
     assert_eq!(value["decision"], "block");
     assert!(value["reason"].as_str().unwrap().contains("third"));
     let id = AgentName::for_session(
-        &"draco".parse().unwrap(),
+        &"host-a".parse().unwrap(),
         &"recipient-session".parse().unwrap(),
     );
     assert_eq!(f.relay().inbox_len(&id).unwrap(), 0);
@@ -190,7 +197,7 @@ fn concurrent_cold_sends_share_one_session_registration_without_duplicate_messag
         return;
     };
     let commands: Vec<_> = (0..8)
-        .map(|_| f.cmd(&["send", "draco:misc:code", "concurrent"]))
+        .map(|_| f.cmd(&["send", "host-a:misc:code", "concurrent"]))
         .collect();
     let results = std::thread::scope(|scope| {
         commands
@@ -208,7 +215,7 @@ fn concurrent_cold_sends_share_one_session_registration_without_duplicate_messag
     );
     let mut relay = f.relay();
     let id = AgentName::for_session(
-        &"draco".parse().unwrap(),
+        &"host-a".parse().unwrap(),
         &"recipient-session".parse().unwrap(),
     );
     assert_eq!(relay.agents().unwrap().registrations.len(), 2);
@@ -221,16 +228,16 @@ fn renamed_tabs_keep_the_session_queue_and_preserve_public_history_snapshots() {
     let Some(f) = Fixture::new("location-rename-history") else {
         return;
     };
-    let sent = run(f.cmd(&["send", "draco:misc:code", "before rename"]), "");
+    let sent = run(f.cmd(&["send", "host-a:misc:code", "before rename"]), "");
     assert_eq!(sent.status, 0, "{}", sent.stderr);
     let mut state: serde_json::Value =
         serde_json::from_slice(&std::fs::read(f.dir.join("state.json")).unwrap()).unwrap();
-    state["draco"]["tabs"][1]["label"] = "review".into();
+    state["host-a"]["tabs"][1]["label"] = "review".into();
     f.write_state(&state);
     // The owning watcher, not the sender, publishes topology changes.
-    f.publish("draco");
+    f.publish("host-a");
     let old = run(
-        f.cmd(&["send", "draco:misc:code", "refuse old address"]),
+        f.cmd(&["send", "host-a:misc:code", "refuse old address"]),
         "",
     );
     assert_ne!(old.status, 0);
@@ -238,7 +245,7 @@ fn renamed_tabs_keep_the_session_queue_and_preserve_public_history_snapshots() {
     assert_eq!(new.status, 0, "{}", new.stderr);
     let mut relay = f.relay();
     let id = AgentName::for_session(
-        &"draco".parse().unwrap(),
+        &"host-a".parse().unwrap(),
         &"recipient-session".parse().unwrap(),
     );
     assert_eq!(relay.inbox_len(&id).unwrap(), 2);
@@ -250,17 +257,17 @@ fn renamed_tabs_keep_the_session_queue_and_preserve_public_history_snapshots() {
             .full_address()
             .unwrap()
             .to_string(),
-        "draco:misc:review"
+        "host-a:misc:review"
     );
     let messages = relay.log(0, 10).unwrap();
     let before = messages.iter().find(|m| m.text == "before rename").unwrap();
     let after = messages.iter().find(|m| m.text == "after rename").unwrap();
-    assert_eq!(before.to.to_string(), "draco:misc:code");
-    assert_eq!(after.to.to_string(), "draco:misc:review");
+    assert_eq!(before.to.to_string(), "host-a:misc:code");
+    assert_eq!(after.to.to_string(), "host-a:misc:review");
     assert!(
         messages
             .iter()
-            .all(|m| m.from.as_str() == "draco:misc:agent-skills")
+            .all(|m| m.from.as_str() == "host-a:misc:agent-skills")
     );
 }
 
@@ -271,9 +278,9 @@ fn one_session_claimed_by_multiple_panes_is_not_enrolled_even_in_separate_tabs()
     };
     let mut state: serde_json::Value =
         serde_json::from_slice(&std::fs::read(f.dir.join("state.json")).unwrap()).unwrap();
-    state["draco"]["agents"][0]["agent_session"]["value"] = "recipient-session".into();
+    state["host-a"]["agents"][0]["agent_session"]["value"] = "recipient-session".into();
     f.write_state(&state);
-    let result = run(f.cmd(&["send", "draco:misc:code", "refuse"]), "");
+    let result = run(f.cmd(&["send", "host-a:misc:code", "refuse"]), "");
     assert_ne!(result.status, 0);
     assert!(
         result.stderr.contains("multiple live leads"),
@@ -290,7 +297,7 @@ fn cold_send_repairs_an_unreadable_genuine_session_record_from_live_evidence() {
         return;
     };
     let id = AgentName::for_session(
-        &"draco".parse().unwrap(),
+        &"host-a".parse().unwrap(),
         &"recipient-session".parse().unwrap(),
     );
     let mut raw = redis::Client::open(f.url.as_str())
@@ -304,7 +311,7 @@ fn cold_send_repairs_an_unreadable_genuine_session_record_from_live_evidence() {
         "not JSON",
     )
     .unwrap();
-    let result = run(f.cmd(&["send", "draco:misc:code", "repaired"]), "");
+    let result = run(f.cmd(&["send", "host-a:misc:code", "repaired"]), "");
     assert_eq!(result.status, 0, "{}", result.stderr);
     let mut relay = f.relay();
     assert_eq!(relay.inbox_len(&id).unwrap(), 1);
@@ -316,7 +323,7 @@ fn cold_send_repairs_an_unreadable_genuine_session_record_from_live_evidence() {
             .full_address()
             .unwrap()
             .to_string(),
-        "draco:misc:code"
+        "host-a:misc:code"
     );
 }
 
@@ -330,12 +337,12 @@ fn malformed_topology_and_unaddressable_labels_never_create_fallback_identities(
     for changed in ["invalid-id", "colon-label", "overlong-label"] {
         let mut state = original.clone();
         match changed {
-            "invalid-id" => state["draco"]["agents"][1]["pane_id"] = "".into(),
-            "colon-label" => state["draco"]["tabs"][1]["label"] = "bad:label".into(),
-            _ => state["draco"]["tabs"][1]["label"] = "x".repeat(200).into(),
+            "invalid-id" => state["host-a"]["agents"][1]["pane_id"] = "".into(),
+            "colon-label" => state["host-a"]["tabs"][1]["label"] = "bad:label".into(),
+            _ => state["host-a"]["tabs"][1]["label"] = "x".repeat(200).into(),
         }
         f.write_state(&state);
-        let result = run(f.cmd(&["send", "draco:misc:code", "refuse"]), "");
+        let result = run(f.cmd(&["send", "host-a:misc:code", "refuse"]), "");
         assert_ne!(result.status, 0, "{changed}: {}", result.stdout);
         assert!(f.relay().log(0, 100).unwrap().is_empty());
         assert!(
@@ -347,11 +354,11 @@ fn malformed_topology_and_unaddressable_labels_never_create_fallback_identities(
                 .all(|registration| {
                     registration.name
                         == AgentName::for_session(
-                            &"draco".parse().unwrap(),
+                            &"host-a".parse().unwrap(),
                             &"sender-session".parse().unwrap(),
                         )
                         && registration.full_address().unwrap().to_string()
-                            == "draco:misc:agent-skills"
+                            == "host-a:misc:agent-skills"
                 })
         );
     }
@@ -363,8 +370,8 @@ fn relay_hit_sends_with_no_herdr_or_ssh_access_for_sender_or_recipient() {
     let Some(f) = Fixture::new("location-relay-only") else {
         return;
     };
-    f.publish("draco");
-    f.publish("terra");
+    f.publish("host-a");
+    f.publish("host-c");
     std::fs::write(
         f.dir.join("herdr"),
         "#!/bin/sh\necho forbidden-herdr >&2\nexit 99\n",
@@ -375,7 +382,7 @@ fn relay_hit_sends_with_no_herdr_or_ssh_access_for_sender_or_recipient() {
         "#!/bin/sh\necho forbidden-ssh >&2\nexit 99\n",
     )
     .unwrap();
-    for address in ["terra:laya:code", ":code", ":misc:code"] {
+    for address in ["host-c:laya:code", ":code", ":misc:code"] {
         let result = run(f.cmd(&["send", address, "redis-only proof"]), "");
         assert_eq!(result.status, 0, "{address}: {}", result.stderr);
         assert!(!result.stderr.contains("forbidden"));
@@ -384,9 +391,13 @@ fn relay_hit_sends_with_no_herdr_or_ssh_access_for_sender_or_recipient() {
     assert_eq!(found.status, 0, "{}", found.stderr);
     assert_eq!(
         found.stdout,
-        "{\"address\":\"terra:laya:code\",\"bus_name\":\"terra:laya:code\",\"machine\":\"terra\",\"workspace_label\":\"laya\",\"tab_label\":\"code\",\"pane_id\":\"w1:p1\",\"session_name\":null,\"herdr_status\":\"unknown\",\"on_bus\":true}\n"
+        "{\"address\":\"host-c:laya:code\",\"bus_name\":\"host-c:laya:code\",\"machine\":\"host-c\",\"workspace_label\":\"laya\",\"tab_label\":\"code\",\"pane_id\":\"w1:p1\",\"session_name\":null,\"herdr_status\":\"unknown\",\"on_bus\":true}\n"
     );
-    assert!(found.stdout.contains("terra:laya:code"), "{}", found.stdout);
+    assert!(
+        found.stdout.contains("host-c:laya:code"),
+        "{}",
+        found.stdout
+    );
     assert!(!found.stderr.contains("forbidden"));
     let missing = run(f.cmd(&["find", "no-such-workspace", "--json"]), "");
     assert_eq!(missing.status, 0, "{}", missing.stderr);
@@ -399,7 +410,7 @@ fn cold_remote_send_waits_for_destination_watcher_without_remote_herdr() {
     let Some(f) = Fixture::new("location-remote-refresh") else {
         return;
     };
-    f.publish("draco");
+    f.publish("host-a");
     std::fs::write(
         f.dir.join("herdr"),
         "#!/bin/sh\necho forbidden-herdr >&2\nexit 99\n",
@@ -413,7 +424,7 @@ fn cold_remote_send_waits_for_destination_watcher_without_remote_herdr() {
     std::thread::scope(|scope| {
         let sender = scope.spawn(|| {
             run(
-                f.cmd(&["send", "terra:laya:code", "cold redis-only proof"]),
+                f.cmd(&["send", "host-c:laya:code", "cold redis-only proof"]),
                 "",
             )
         });
@@ -424,7 +435,7 @@ fn cold_remote_send_waits_for_destination_watcher_without_remote_herdr() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let requested: bool =
-                redis::Commands::exists(&mut raw, format!("{}directory-refresh:terra", f.prefix))
+                redis::Commands::exists(&mut raw, format!("{}directory-refresh:host-c", f.prefix))
                     .unwrap();
             if requested {
                 break;
@@ -435,10 +446,10 @@ fn cold_remote_send_waits_for_destination_watcher_without_remote_herdr() {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        f.publish("terra");
+        f.publish("host-c");
         let result = sender.join().unwrap();
         assert_eq!(result.status, 0, "{}", result.stderr);
-        assert!(result.stdout.contains("queued for terra:laya:code"));
+        assert!(result.stdout.contains("queued for host-c:laya:code"));
     });
     assert_eq!(f.relay().log(0, 10).unwrap().len(), 1);
 }

@@ -12,12 +12,12 @@ use relay_test_support::Bus;
 
 fn binding() -> WorkBinding {
     WorkBinding {
-        machine: "luna".parse().unwrap(),
+        machine: "host-b".parse().unwrap(),
         pane: "w1:p1".parse().unwrap(),
         session: "session-a".parse().unwrap(),
         process_id: 42,
         kind: "codex".into(),
-        address: "luna:SWM:code".into(),
+        address: "host-b:SWM:code".into(),
     }
 }
 fn agent(id: &str) -> AgentWork {
@@ -98,7 +98,7 @@ fn scope_focus_and_concurrent_agents_survive_independent_updates_and_are_session
         assert_eq!(bus.relay.work_report(&changed).unwrap(), None);
     }
     let renamed = WorkBinding {
-        address: "luna:SWM:renamed".into(),
+        address: "host-b:SWM:renamed".into(),
         ..owner.clone()
     };
     bus.relay
@@ -193,7 +193,7 @@ fn report_validation_and_read_bounds_refuse_unsafe_or_oversized_data() {
         bus.relay.report_work_agent(&owner, &agent("overflow")),
         Err(Error::Work(WorkError::AgentLimit))
     ));
-    let key = "work:luna:session-a:42";
+    let key = "work:host-b:session-a:42";
     bus.hset_raw(key, "focus", &"x".repeat(65_537));
     assert!(matches!(
         bus.relay.work_report(&owner),

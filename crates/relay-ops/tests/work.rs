@@ -62,7 +62,7 @@ impl ProcessRunner for Runner {
 /// Trace: FR-048-AC-1
 #[test]
 fn binding_uses_measured_resume_identity_and_refuses_ambiguity_conflict_and_replacement() {
-    let machine = "luna".parse().unwrap();
+    let machine = "host-b".parse().unwrap();
     let runner = Runner {
         session: None,
         resume: "session-a",
@@ -71,7 +71,7 @@ fn binding_uses_measured_resume_identity_and_refuses_ambiguity_conflict_and_repl
         profile: false,
         harness: "codex",
     };
-    let got = resolve_work_target(&runner, Some("luna:SWM:code"), &machine).unwrap();
+    let got = resolve_work_target(&runner, Some("host-b:SWM:code"), &machine).unwrap();
     assert_eq!(got.binding.session.as_str(), "session-a");
     assert_eq!(got.binding.process_id, 42);
     assert_eq!(got.binding.pane.as_str(), "w1:p1");
@@ -82,7 +82,7 @@ fn binding_uses_measured_resume_identity_and_refuses_ambiguity_conflict_and_repl
                 profile: true,
                 ..runner
             },
-            Some("luna:SWM:code"),
+            Some("host-b:SWM:code"),
             &machine
         ),
         Err(OpsError::WorkSessionUnavailable)
@@ -94,7 +94,7 @@ fn binding_uses_measured_resume_identity_and_refuses_ambiguity_conflict_and_repl
                 harness: "claude",
                 ..runner
             },
-            Some("luna:SWM:code"),
+            Some("host-b:SWM:code"),
             &machine
         ),
         Err(OpsError::WorkIdentityConflict)
@@ -105,7 +105,7 @@ fn binding_uses_measured_resume_identity_and_refuses_ambiguity_conflict_and_repl
                 duplicate: true,
                 ..runner
             },
-            Some("luna:SWM:code"),
+            Some("host-b:SWM:code"),
             &machine
         ),
         Err(OpsError::WorkTargetCardinality { matches: 2 })
@@ -116,7 +116,7 @@ fn binding_uses_measured_resume_identity_and_refuses_ambiguity_conflict_and_repl
                 session: Some("other"),
                 ..runner
             },
-            Some("luna:SWM:code"),
+            Some("host-b:SWM:code"),
             &machine
         ),
         Err(OpsError::WorkIdentityConflict)
@@ -176,7 +176,7 @@ impl<R: ProcessRunner> ProcessRunner for ProcessDetails<R> {
 /// Trace: FR-048-AC-1, FR-048-AC-10
 #[test]
 fn optional_process_details_preserve_native_binding_and_refuse_missing_evidence() {
-    let machine = "luna".parse().unwrap();
+    let machine = "host-b".parse().unwrap();
     for argv in [None, Some(serde_json::Value::Null)] {
         let runner = ProcessDetails {
             inner: Runner {
@@ -190,7 +190,7 @@ fn optional_process_details_preserve_native_binding_and_refuse_missing_evidence(
             argv,
             omit_processes: false,
         };
-        let observed = resolve_work_target(&runner, Some("luna:SWM:code"), &machine).unwrap();
+        let observed = resolve_work_target(&runner, Some("host-b:SWM:code"), &machine).unwrap();
         assert_eq!(observed.binding.session.as_str(), "session-a");
         assert_eq!(observed.binding.process_id, 42);
         let unreported = ProcessDetails {
@@ -201,7 +201,7 @@ fn optional_process_details_preserve_native_binding_and_refuse_missing_evidence(
             ..runner
         };
         assert!(matches!(
-            resolve_work_target(&unreported, Some("luna:SWM:code"), &machine),
+            resolve_work_target(&unreported, Some("host-b:SWM:code"), &machine),
             Err(OpsError::WorkSessionUnavailable)
         ));
         let empty = ProcessDetails {
@@ -209,7 +209,7 @@ fn optional_process_details_preserve_native_binding_and_refuse_missing_evidence(
             ..unreported
         };
         assert!(matches!(
-            resolve_work_target(&empty, Some("luna:SWM:code"), &machine),
+            resolve_work_target(&empty, Some("host-b:SWM:code"), &machine),
             Err(OpsError::WorkProcessAmbiguous)
         ));
     }
@@ -226,7 +226,7 @@ fn optional_process_details_preserve_native_binding_and_refuse_missing_evidence(
         omit_processes: false,
     };
     assert!(matches!(
-        resolve_work_target(&invalid, Some("luna:SWM:code"), &machine),
+        resolve_work_target(&invalid, Some("host-b:SWM:code"), &machine),
         Err(OpsError::Herdr(ProcessError::BadOutput { .. }))
     ));
 }
@@ -273,7 +273,7 @@ impl ProcessRunner for ClaudeProcesses {
 #[test]
 #[trace("FR-048-AC-1", "FR-048-AC-10")]
 fn claude_binding_matches_exact_executable_basename_with_optional_arguments() {
-    let machine = "draco".parse().unwrap();
+    let machine = "host-a".parse().unwrap();
     for process in [
         serde_json::json!({"name":"2.1.329", "argv0":"claude", "pid":42, "argv":["claude"]}),
         serde_json::json!({"name":"2.1.329", "argv0":"/Users/test/.local/bin/claude", "pid":42}),
@@ -286,18 +286,18 @@ fn claude_binding_matches_exact_executable_basename_with_optional_arguments() {
             process,
             {"name":"filament-mcp", "argv":["filament-mcp", "claude"], "pid":44}
         ]));
-        let observed = resolve_work_target(&runner, Some("draco:SWM:plan"), &machine).unwrap();
+        let observed = resolve_work_target(&runner, Some("host-a:SWM:plan"), &machine).unwrap();
         assert_eq!(observed.binding.session.as_str(), "session-a");
         assert_eq!(observed.binding.process_id, 42);
         assert_eq!(observed.binding.kind, "claude");
-        assert_eq!(observed.binding.address, "draco:SWM:plan");
+        assert_eq!(observed.binding.address, "host-a:SWM:plan");
     }
 }
 
 #[test]
 #[trace("FR-048-AC-1", "FR-048-AC-10")]
 fn claude_binding_refuses_helpers_ambiguous_candidates_and_zero_pid() {
-    let machine = "draco".parse().unwrap();
+    let machine = "host-a".parse().unwrap();
     let process = serde_json::json!({"name":"2.1.329", "argv0":"claude", "pid":42});
     for processes in [
         serde_json::json!([]),
@@ -312,7 +312,7 @@ fn claude_binding_refuses_helpers_ambiguous_candidates_and_zero_pid() {
         assert!(matches!(
             resolve_work_target(
                 &ClaudeProcesses::new(processes),
-                Some("draco:SWM:plan"),
+                Some("host-a:SWM:plan"),
                 &machine
             ),
             Err(OpsError::WorkProcessAmbiguous)
@@ -323,7 +323,7 @@ fn claude_binding_refuses_helpers_ambiguous_candidates_and_zero_pid() {
         ..ClaudeProcesses::new(serde_json::json!([process]))
     };
     assert!(matches!(
-        resolve_work_target(&runner, Some("draco:SWM:plan"), &machine),
+        resolve_work_target(&runner, Some("host-a:SWM:plan"), &machine),
         Err(OpsError::WorkSessionUnavailable)
     ));
     let runner = ClaudeProcesses {
@@ -331,7 +331,7 @@ fn claude_binding_refuses_helpers_ambiguous_candidates_and_zero_pid() {
         ..runner
     };
     assert!(matches!(
-        resolve_work_target(&runner, Some("draco:SWM:plan"), &machine),
+        resolve_work_target(&runner, Some("host-a:SWM:plan"), &machine),
         Err(OpsError::WorkIdentityConflict)
     ));
 }
@@ -339,7 +339,7 @@ fn claude_binding_refuses_helpers_ambiguous_candidates_and_zero_pid() {
 #[test]
 #[trace("FR-048-AC-10")]
 fn claude_binding_refuses_malformed_optional_argument_types() {
-    let machine = "draco".parse().unwrap();
+    let machine = "host-a".parse().unwrap();
     for process in [
         serde_json::json!({"name":"claude", "pid":42, "argv0":42}),
         serde_json::json!({"name":"claude", "pid":42, "argv0":["claude"]}),
@@ -349,7 +349,7 @@ fn claude_binding_refuses_malformed_optional_argument_types() {
         assert!(matches!(
             resolve_work_target(
                 &ClaudeProcesses::new(serde_json::json!([process])),
-                Some("draco:SWM:plan"),
+                Some("host-a:SWM:plan"),
                 &machine,
             ),
             Err(OpsError::Herdr(ProcessError::BadOutput { .. }))

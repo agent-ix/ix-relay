@@ -688,7 +688,7 @@ mod tests {
         let result = gather_machine_view(
             &OverrunHerdr,
             None,
-            &"draco".parse().unwrap(),
+            &"host-a".parse().unwrap(),
             Duration::from_millis(5),
         );
         assert!(matches!(result, Err(ProcessError::Timeout { .. })));
@@ -726,17 +726,17 @@ mod tests {
     #[test]
     fn remote_reads_use_the_exact_saved_target_session_and_cached_profiles() {
         let herdr = RealFindHerdr::with_runner(ProfileRunner {
-            profiles: serde_json::json!([{"label":"terra","enabled":true,"target":"cave","session":"default' ; printf bad"}]),
+            profiles: serde_json::json!([{"label":"host-c","enabled":true,"target":"cave","session":"default' ; printf bad"}]),
             calls: Mutex::new(vec![]),
         });
         herdr
-            .agent_list(Some("TERRA"), Duration::from_secs(1))
+            .agent_list(Some("HOST-C"), Duration::from_secs(1))
             .unwrap();
         herdr
-            .workspace_list(Some("terra"), Duration::from_secs(1))
+            .workspace_list(Some("host-c"), Duration::from_secs(1))
             .unwrap();
         herdr
-            .tab_list(Some("terra"), Duration::from_secs(1))
+            .tab_list(Some("host-c"), Duration::from_secs(1))
             .unwrap();
         let calls = herdr.runner.calls.lock().unwrap();
         assert_eq!(calls.len(), 4, "one profile read plus three remote reads");
@@ -756,10 +756,10 @@ mod tests {
     #[test]
     fn missing_disabled_ambiguous_or_option_like_profiles_never_start_ssh() {
         for profiles in [
-            serde_json::json!([{ "label":"terra","enabled":true }]),
-            serde_json::json!([{ "label":"terra","enabled":false,"target":"cave","session":"default" }]),
-            serde_json::json!([{ "label":"terra","enabled":true,"target":"-oProxyCommand=bad","session":"default" }]),
-            serde_json::json!([{ "label":"terra","enabled":true,"target":"cave","session":"default" },{ "label":"TERRA","enabled":true,"target":"other","session":"default" }]),
+            serde_json::json!([{ "label":"host-c","enabled":true }]),
+            serde_json::json!([{ "label":"host-c","enabled":false,"target":"cave","session":"default" }]),
+            serde_json::json!([{ "label":"host-c","enabled":true,"target":"-oProxyCommand=bad","session":"default" }]),
+            serde_json::json!([{ "label":"host-c","enabled":true,"target":"cave","session":"default" },{ "label":"HOST-C","enabled":true,"target":"other","session":"default" }]),
         ] {
             let herdr = RealFindHerdr::with_runner(ProfileRunner {
                 profiles,
@@ -767,7 +767,7 @@ mod tests {
             });
             assert!(
                 herdr
-                    .agent_list(Some("terra"), Duration::from_secs(1))
+                    .agent_list(Some("host-c"), Duration::from_secs(1))
                     .is_err()
             );
             assert!(

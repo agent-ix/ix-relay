@@ -288,7 +288,7 @@ mod tests {
                 .is_empty()
         );
 
-        let machine = "titan".parse().expect("valid machine");
+        let machine = "host-d".parse().expect("valid machine");
         let capacity = relay
             .set_server_capacity(
                 &machine,

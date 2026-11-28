@@ -7,7 +7,7 @@ use relay_core::{
 use relay_test_support::Bus;
 
 fn registration(session: &str, tab: &str) -> Registration {
-    let machine = "terra".parse().unwrap();
+    let machine = "host-c".parse().unwrap();
     let session = session.parse().unwrap();
     Registration {
         name: AgentName::for_session(&machine, &session),
@@ -33,7 +33,7 @@ fn registration(session: &str, tab: &str) -> Registration {
 fn resolved(bus: &mut Bus) -> relay_core::DirectoryRecipient {
     let DirectoryRead::Unique(recipient) = bus
         .relay
-        .directory_recipient(&"terra:QSL:plan".parse().unwrap())
+        .directory_recipient(&"host-c:QSL:plan".parse().unwrap())
         .unwrap()
     else {
         panic!("unique expected")
@@ -42,7 +42,7 @@ fn resolved(bus: &mut Bus) -> relay_core::DirectoryRecipient {
 }
 fn message(recipient: &relay_core::DirectoryRecipient) -> Message {
     Message {
-        from: "luna:IR:code".parse().unwrap(),
+        from: "host-b:IR:code".parse().unwrap(),
         to: Target::Agent(recipient.registration.name.clone()),
         text: "one-way network proof".into(),
         sent_at_ms: 1,
@@ -54,7 +54,7 @@ fn fenced_enqueue_rejects_replacement_and_preserves_original_session_mail() {
     let Some(mut bus) = Bus::connect("directory-replacement") else {
         return;
     };
-    let machine = "terra".parse().unwrap();
+    let machine = "host-c".parse().unwrap();
     let old = registration("old-session", "plan");
     bus.relay
         .commit_identity(&IdentityCommit {
@@ -93,7 +93,7 @@ fn delayed_and_replayed_publications_cannot_restore_expired_ownership() {
     let Some(mut bus) = Bus::connect("directory-fence") else {
         return;
     };
-    let machine = "terra".parse().unwrap();
+    let machine = "host-c".parse().unwrap();
     let old = bus.relay.begin_directory_observation(&machine).unwrap();
     let new = bus.relay.begin_directory_observation(&machine).unwrap();
     assert!(
@@ -108,7 +108,7 @@ fn delayed_and_replayed_publications_cannot_restore_expired_ownership() {
             .unwrap()
     );
     let _: i64 = redis::cmd("DEL")
-        .arg(bus.key("directory:terra"))
+        .arg(bus.key("directory:host-c"))
         .query(&mut bus.raw)
         .unwrap();
     assert!(
@@ -118,7 +118,7 @@ fn delayed_and_replayed_publications_cannot_restore_expired_ownership() {
     );
     assert!(matches!(
         bus.relay
-            .directory_recipient(&"terra:QSL:plan".parse().unwrap())
+            .directory_recipient(&"host-c:QSL:plan".parse().unwrap())
             .unwrap(),
         DirectoryRead::Unavailable
     ));
@@ -130,7 +130,7 @@ fn socket_only_fallback_does_not_replace_a_snapshot_published_after_the_absence_
     let Some(mut bus) = Bus::connect("directory-fallback-if-absent") else {
         return;
     };
-    let machine = "terra".parse().unwrap();
+    let machine = "host-c".parse().unwrap();
     let complete = registration("layout-session", "plan");
     let fallback = registration("socket-session", "plan");
     let complete_revision = bus.relay.begin_directory_observation(&machine).unwrap();
@@ -163,7 +163,7 @@ fn expired_or_ambiguous_directory_does_not_route_even_with_a_registry_record() {
     let Some(mut bus) = Bus::connect("directory-ambiguity-expiry") else {
         return;
     };
-    let machine = "terra".parse().unwrap();
+    let machine = "host-c".parse().unwrap();
     let one = registration("one", "plan");
     let two = registration("two", "plan");
     let revision = bus.relay.begin_directory_observation(&machine).unwrap();
@@ -172,7 +172,7 @@ fn expired_or_ambiguous_directory_does_not_route_even_with_a_registry_record() {
         .unwrap();
     assert!(matches!(
         bus.relay
-            .directory_recipient(&"terra:QSL:plan".parse().unwrap())
+            .directory_recipient(&"host-c:QSL:plan".parse().unwrap())
             .unwrap(),
         DirectoryRead::Ambiguous
     ));
@@ -182,7 +182,7 @@ fn expired_or_ambiguous_directory_does_not_route_even_with_a_registry_record() {
         .unwrap();
     let recipient = resolved(&mut bus);
     let _: bool = redis::cmd("PEXPIRE")
-        .arg(bus.key("directory:terra"))
+        .arg(bus.key("directory:host-c"))
         .arg(1)
         .query(&mut bus.raw)
         .unwrap();
@@ -199,7 +199,7 @@ fn wrong_log_type_never_leaves_a_partial_enqueue() {
     let Some(mut bus) = Bus::connect("directory-wrong-type") else {
         return;
     };
-    let machine = "terra".parse().unwrap();
+    let machine = "host-c".parse().unwrap();
     let revision = bus.relay.begin_directory_observation(&machine).unwrap();
     bus.relay
         .publish_directory(&machine, revision, &[registration("one", "plan")])
@@ -227,8 +227,8 @@ proptest::proptest! {
     fn redis_directory_refines_the_state_machine_over_generated_lifecycle_traces(events in proptest::collection::vec(0u8..10, 1..48)) {
         use relay_core::directory::{Binding, Directory, Fence, Resolution, Snapshot};
         let Some(mut bus) = Bus::connect("directory-model-trace") else { return Ok(()); };
-        let machine = "terra".parse().unwrap();
-        let address = "terra:QSL:plan".parse().unwrap();
+        let machine = "host-c".parse().unwrap();
+        let address = "host-c:QSL:plan".parse().unwrap();
         let mut model = Directory::<AgentName>::default();
         let mut revisions = Vec::new();
         let mut now = 0;
@@ -269,26 +269,26 @@ proptest::proptest! {
                 }
                 6 => {
                     if let DirectoryRead::Unique(recipient) = bus.relay.directory_recipient(&address).unwrap() {
-                        let Resolution::Unique { fence, .. } = model.resolve("terra:QSL:plan", now) else { panic!("model/store disagreement"); };
+                        let Resolution::Unique { fence, .. } = model.resolve("host-c:QSL:plan", now) else { panic!("model/store disagreement"); };
                         held = Some((*recipient, fence));
                     }
                 }
                 7 => {
                     if let Some((recipient, fence)) = &held {
-                        let expected = model.permits_enqueue("terra:QSL:plan", *fence, now);
+                        let expected = model.permits_enqueue("host-c:QSL:plan", *fence, now);
                         let actual = bus.relay.send_directory(&message(recipient), recipient).is_ok();
                         proptest::prop_assert_eq!(actual, expected);
                         if actual { queued += 1; }
                     }
                 }
                 8 => {
-                    let _: i64 = redis::cmd("DEL").arg(bus.key("directory:terra")).query(&mut bus.raw).unwrap();
+                    let _: i64 = redis::cmd("DEL").arg(bus.key("directory:host-c")).query(&mut bus.raw).unwrap();
                     now += 1000;
                 }
                 _ => unreachable!(),
             }
             let actual = bus.relay.directory_recipient(&address).unwrap();
-            match model.resolve("terra:QSL:plan", now) {
+            match model.resolve("host-c:QSL:plan", now) {
                 Resolution::Unknown | Resolution::Expired => proptest::prop_assert!(matches!(actual, DirectoryRead::Unavailable)),
                 Resolution::Absent => proptest::prop_assert!(matches!(actual, DirectoryRead::Absent)),
                 Resolution::Ambiguous => proptest::prop_assert!(matches!(actual, DirectoryRead::Ambiguous)),

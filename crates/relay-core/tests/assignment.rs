@@ -8,11 +8,11 @@ use relay_core::{
 };
 use relay_test_support::Bus;
 
-const LANE: &str = "draco:SWM:code";
+const LANE: &str = "host-a:SWM:code";
 
 fn orchestrator() -> AssignWriter {
     AssignWriter {
-        name: "draco:SWM:plan".into(),
+        name: "host-a:SWM:plan".into(),
         orchestrator: true,
         caller_lane: None,
     }
@@ -31,9 +31,9 @@ fn set(ids: &[&str]) -> AssignWrite {
 
 fn bus(test: &str) -> Option<Bus> {
     let mut bus = Bus::connect(test)?;
-    let lanes = [LANE.to_owned(), "draco:SWM:review".to_owned()];
+    let lanes = [LANE.to_owned(), "host-a:SWM:review".to_owned()];
     bus.relay
-        .publish_lane_list(&"draco".parse().unwrap(), &lanes)
+        .publish_lane_list(&"host-a".parse().unwrap(), &lanes)
         .unwrap();
     Some(bus)
 }
@@ -116,10 +116,10 @@ fn append_remove_and_reorder_follow_in_order_one_transition_each() {
     assert_eq!(
         seen,
         [
-            ("set", "draco:SWM:plan", 1),
-            ("append", "draco:SWM:plan", 2),
-            ("remove", "draco:SWM:plan", 3),
-            ("reorder", "draco:SWM:plan", 4)
+            ("set", "host-a:SWM:plan", 1),
+            ("append", "host-a:SWM:plan", 2),
+            ("remove", "host-a:SWM:plan", 3),
+            ("reorder", "host-a:SWM:plan", 4)
         ]
     );
     assert_eq!(events[3].tickets, ["C-3", "A-1"]);
@@ -233,7 +233,7 @@ fn bounds_and_an_unknown_lane_are_refused_and_the_list_is_unchanged() {
         AssignError::UnknownLane("nowhere:SWM:code".into())
     );
     assert_eq!(
-        refused(bus.relay.assign(&w, "draco:SWM", &set(&["A-1"]), None)),
+        refused(bus.relay.assign(&w, "host-a:SWM", &set(&["A-1"]), None)),
         AssignError::InvalidLane
     );
     let read = bus.relay.assignment(LANE).unwrap().unwrap();
@@ -286,7 +286,7 @@ fn reads_change_nothing_and_pop_no_inbox() {
         .assign(&w, LANE, &set(&["A-1", "B-2"]), None)
         .unwrap();
     bus.relay
-        .assign(&w, "draco:SWM:review", &set(&["C-3"]), None)
+        .assign(&w, "host-a:SWM:review", &set(&["C-3"]), None)
         .unwrap();
     bus.rpush_raw("inbox:some-lead", b"queued");
     let snapshot = |bus: &mut Bus| -> Vec<(String, Vec<u8>)> {
@@ -325,21 +325,21 @@ fn a_list_follows_a_lane_to_its_new_address_with_one_move_transition() {
         .unwrap();
     assert_eq!(
         bus.relay
-            .assignment_follow(LANE, "draco:SWM:review")
+            .assignment_follow(LANE, "host-a:SWM:review")
             .unwrap(),
         FollowOutcome::Moved
     );
     assert_eq!(bus.relay.assignment(LANE).unwrap(), None);
-    let moved = bus.relay.assignment("draco:SWM:review").unwrap().unwrap();
+    let moved = bus.relay.assignment("host-a:SWM:review").unwrap().unwrap();
     assert_eq!((ids(&moved), moved.version), (vec!["A-1", "B-2"], 2));
     let last = history(&mut bus).pop().unwrap();
     assert_eq!(last.op, "move");
-    assert_eq!(last.lane, "draco:SWM:review");
-    assert_eq!(last.from.as_deref(), Some("draco:SWM:code"));
+    assert_eq!(last.lane, "host-a:SWM:review");
+    assert_eq!(last.from.as_deref(), Some("host-a:SWM:code"));
     assert_eq!(bus.relay.assignments().unwrap().len(), 1);
     // Nothing follows from a lane with no list.
     assert_eq!(
-        bus.relay.assignment_follow(LANE, "draco:SWM:x").unwrap(),
+        bus.relay.assignment_follow(LANE, "host-a:SWM:x").unwrap(),
         FollowOutcome::NoList
     );
 }
@@ -350,7 +350,7 @@ fn a_renamed_registration_carries_its_list_to_the_new_tab() {
     let Some(mut bus) = Bus::connect("assign-rename") else {
         return;
     };
-    let machine: relay_core::MachineName = "terra".parse().unwrap();
+    let machine: relay_core::MachineName = "host-c".parse().unwrap();
     let session: relay_core::SessionId = "s-1".parse().unwrap();
     let place = |tab: &str| Place {
         workspace: "SWM".into(),
@@ -375,18 +375,18 @@ fn a_renamed_registration_carries_its_list_to_the_new_tab() {
     };
     bus.relay.register(&reg).unwrap();
     bus.relay
-        .assign(&orchestrator(), "terra:SWM:code", &set(&["A-1"]), None)
+        .assign(&orchestrator(), "host-c:SWM:code", &set(&["A-1"]), None)
         .unwrap();
     bus.relay
         .refresh_place(&reg.name, &place("review"), 5, true)
         .unwrap();
-    assert_eq!(bus.relay.assignment("terra:SWM:code").unwrap(), None);
-    let list = bus.relay.assignment("terra:SWM:review").unwrap().unwrap();
+    assert_eq!(bus.relay.assignment("host-c:SWM:code").unwrap(), None);
+    let list = bus.relay.assignment("host-c:SWM:review").unwrap().unwrap();
     assert_eq!(ids(&list), ["A-1"]);
     let last = history(&mut bus).pop().unwrap();
     assert_eq!(
         (last.op.as_str(), last.from.as_deref()),
-        ("move", Some("terra:SWM:code"))
+        ("move", Some("host-c:SWM:code"))
     );
 }
 
@@ -488,7 +488,7 @@ fn each_transition_stores_the_order_id_its_write_carried() {
 }
 
 fn lead(bus: &mut Bus, session: &str, pane: &str, tab: &str) -> Registration {
-    let machine: relay_core::MachineName = "terra".parse().unwrap();
+    let machine: relay_core::MachineName = "host-c".parse().unwrap();
     let session: relay_core::SessionId = session.parse().unwrap();
     let reg = Registration {
         name: AgentName::for_session(&machine, &session),
@@ -525,10 +525,10 @@ fn any_spelling_of_an_address_reads_and_writes_the_one_list() {
         return;
     };
     bus.relay
-        .assign(&orchestrator(), "DRACO:swm:CODE", &set(&["A-1"]), None)
+        .assign(&orchestrator(), "HOST-A:swm:CODE", &set(&["A-1"]), None)
         .unwrap();
     assert_eq!(bus.relay.assignments().unwrap()[0].lane, LANE);
-    for spelling in [LANE, "DRACO:swm:CODE", "draco:SWM:Code"] {
+    for spelling in [LANE, "HOST-A:swm:CODE", "host-a:SWM:Code"] {
         let list = bus.relay.assignment(spelling).unwrap().unwrap();
         assert_eq!((list.lane.as_str(), ids(&list)), (LANE, vec!["A-1"]));
     }
@@ -542,18 +542,23 @@ fn addresses_fold_case_beyond_ascii_as_address_equality_does() {
     };
     bus.relay
         .publish_lane_list(
-            &"draco".parse().unwrap(),
-            &["draco:SWM:Caf\u{e9}".to_owned()],
+            &"host-a".parse().unwrap(),
+            &["host-a:SWM:Caf\u{e9}".to_owned()],
         )
         .unwrap();
     let list = bus
         .relay
-        .assign(&orchestrator(), "draco:SWM:CAF\u{c9}", &set(&["A-1"]), None)
+        .assign(
+            &orchestrator(),
+            "host-a:SWM:CAF\u{c9}",
+            &set(&["A-1"]),
+            None,
+        )
         .unwrap();
-    assert_eq!(list.lane, "draco:SWM:Caf\u{e9}");
+    assert_eq!(list.lane, "host-a:SWM:Caf\u{e9}");
     assert!(
         bus.relay
-            .assignment("draco:swm:caf\u{c9}")
+            .assignment("host-a:swm:caf\u{c9}")
             .unwrap()
             .is_some()
     );
@@ -567,7 +572,7 @@ fn a_case_only_rename_moves_the_list() {
     };
     let reg = lead(&mut bus, "s-1", "w1:p1", "code");
     bus.relay
-        .assign(&orchestrator(), "terra:SWM:code", &set(&["A-1"]), None)
+        .assign(&orchestrator(), "host-c:SWM:code", &set(&["A-1"]), None)
         .unwrap();
     let session = reg.session_id.clone().unwrap();
     bus.relay
@@ -575,12 +580,12 @@ fn a_case_only_rename_moves_the_list() {
         .unwrap();
     let all = bus.relay.assignments().unwrap();
     assert_eq!(all.len(), 1);
-    assert_eq!(all[0].lane, "terra:SWM:CODE");
+    assert_eq!(all[0].lane, "host-c:SWM:CODE");
     assert_eq!(ids(&all[0]), ["A-1"]);
     let last = history(&mut bus).pop().unwrap();
     assert_eq!(
         (last.op.as_str(), last.from.as_deref()),
-        ("move", Some("terra:SWM:code"))
+        ("move", Some("host-c:SWM:code"))
     );
 }
 
@@ -593,16 +598,16 @@ fn a_move_onto_an_address_that_holds_a_list_is_recorded_and_changes_no_list() {
     let w = orchestrator();
     bus.relay.assign(&w, LANE, &set(&["A-1"]), None).unwrap();
     bus.relay
-        .assign(&w, "draco:SWM:review", &set(&["B-2"]), None)
+        .assign(&w, "host-a:SWM:review", &set(&["B-2"]), None)
         .unwrap();
     let outcome = bus
         .relay
-        .assignment_follow(LANE, "draco:SWM:review")
+        .assignment_follow(LANE, "host-a:SWM:review")
         .unwrap();
     assert_eq!(outcome, FollowOutcome::Failed("target_occupied".into()));
     assert_eq!(ids(&bus.relay.assignment(LANE).unwrap().unwrap()), ["A-1"]);
     assert_eq!(
-        ids(&bus.relay.assignment("draco:SWM:review").unwrap().unwrap()),
+        ids(&bus.relay.assignment("host-a:SWM:review").unwrap().unwrap()),
         ["B-2"]
     );
     let last = history(&mut bus).pop().unwrap();
@@ -615,7 +620,7 @@ fn a_move_onto_an_address_that_holds_a_list_is_recorded_and_changes_no_list() {
         ),
         (
             "move_failed",
-            "draco:SWM:review",
+            "host-a:SWM:review",
             Some(LANE),
             Some("target_occupied")
         )
@@ -629,11 +634,11 @@ fn a_move_onto_an_address_that_holds_a_list_is_recorded_and_changes_no_list() {
             defects[0].to.as_str(),
             defects[0].reason.as_str()
         ),
-        (LANE, "draco:SWM:review", "target_occupied")
+        (LANE, "host-a:SWM:review", "target_occupied")
     );
     // A write to either lane settles it.
     bus.relay
-        .assign(&w, "draco:SWM:review", &set(&["B-2"]), None)
+        .assign(&w, "host-a:SWM:review", &set(&["B-2"]), None)
         .unwrap();
     assert!(bus.relay.assignment_move_defects().unwrap().is_empty());
 }
@@ -649,13 +654,13 @@ fn a_move_the_store_cannot_take_is_recorded_as_failed() {
         .unwrap();
     // The new address's list key holds the wrong type: the move script writes nothing.
     redis::cmd("SET")
-        .arg(bus.key("assign-list:draco:SWM:review"))
+        .arg(bus.key("assign-list:host-a:SWM:review"))
         .arg("x")
         .query::<()>(&mut bus.raw)
         .unwrap();
     let outcome = bus
         .relay
-        .assignment_follow(LANE, "draco:SWM:review")
+        .assignment_follow(LANE, "host-a:SWM:review")
         .unwrap();
     assert_eq!(outcome, FollowOutcome::Failed("unreadable_storage".into()));
     assert_eq!(ids(&bus.relay.assignment(LANE).unwrap().unwrap()), ["A-1"]);
@@ -677,10 +682,10 @@ fn two_lanes_that_swap_tab_names_keep_their_lists_and_raise_the_defect() {
     let b = lead(&mut bus, "s-b", "w1:p2", "review");
     let w = orchestrator();
     bus.relay
-        .assign(&w, "terra:SWM:code", &set(&["A-1"]), None)
+        .assign(&w, "host-c:SWM:code", &set(&["A-1"]), None)
         .unwrap();
     bus.relay
-        .assign(&w, "terra:SWM:review", &set(&["B-2"]), None)
+        .assign(&w, "host-c:SWM:review", &set(&["B-2"]), None)
         .unwrap();
     let (sa, sb) = (a.session_id.clone().unwrap(), b.session_id.clone().unwrap());
     bus.relay
@@ -691,11 +696,11 @@ fn two_lanes_that_swap_tab_names_keep_their_lists_and_raise_the_defect() {
         .unwrap();
     // Neither list was overwritten or swapped.
     assert_eq!(
-        ids(&bus.relay.assignment("terra:SWM:code").unwrap().unwrap()),
+        ids(&bus.relay.assignment("host-c:SWM:code").unwrap().unwrap()),
         ["A-1"]
     );
     assert_eq!(
-        ids(&bus.relay.assignment("terra:SWM:review").unwrap().unwrap()),
+        ids(&bus.relay.assignment("host-c:SWM:review").unwrap().unwrap()),
         ["B-2"]
     );
     let failed = history(&mut bus)
@@ -707,17 +712,17 @@ fn two_lanes_that_swap_tab_names_keep_their_lists_and_raise_the_defect() {
     // Correcting lane A (now at `review`) settles only the defect that ends at `review`: lane
     // B still reads the wrong list at `code`, and its defect stands.
     bus.relay
-        .assign(&w, "terra:SWM:review", &set(&["A-1"]), None)
+        .assign(&w, "host-c:SWM:review", &set(&["A-1"]), None)
         .unwrap();
     let left = bus.relay.assignment_move_defects().unwrap();
     assert_eq!(left.len(), 1);
     assert_eq!(
         (left[0].from.as_str(), left[0].to.as_str()),
-        ("terra:SWM:review", "terra:SWM:code")
+        ("host-c:SWM:review", "host-c:SWM:code")
     );
     // A successful move of another pair does not end it either.
     bus.relay
-        .assignment_follow("terra:SWM:x", "terra:SWM:y")
+        .assignment_follow("host-c:SWM:x", "host-c:SWM:y")
         .unwrap();
     assert_eq!(bus.relay.assignment_move_defects().unwrap().len(), 1);
 }
@@ -763,14 +768,14 @@ fn the_writer_is_built_from_the_config_role_and_the_guard_lives_in_assign() {
     let Some(mut bus) = bus("assign-from-config") else {
         return;
     };
-    let machine: relay_core::MachineName = "draco".parse().unwrap();
+    let machine: relay_core::MachineName = "host-a".parse().unwrap();
     let on: relay_core::config::AssignFile = toml::from_str("orchestrator = true").unwrap();
     let off = relay_core::config::AssignFile::default();
     let own: Address = LANE.parse().unwrap();
     let writer = AssignWriter::from_config(&on, &machine, None).unwrap();
     assert_eq!(
         (writer.name.as_str(), writer.orchestrator),
-        ("orchestrator@draco", true)
+        ("orchestrator@host-a", true)
     );
     bus.relay
         .assign(&writer, LANE, &set(&["A-1"]), None)
@@ -781,7 +786,7 @@ fn the_writer_is_built_from_the_config_role_and_the_guard_lives_in_assign() {
         AssignError::NotOrchestrator
     );
     let lane_writer = AssignWriter::from_config(&on, &machine, Some(own)).unwrap();
-    assert_eq!(lane_writer.name, "draco:SWM:code");
+    assert_eq!(lane_writer.name, "host-a:SWM:code");
     assert_eq!(
         refused(bus.relay.assign(&lane_writer, LANE, &set(&["X-1"]), None)),
         AssignError::OwnLane
@@ -799,10 +804,10 @@ fn a_move_defect_never_expires_while_the_list_is_still_under_the_old_address() {
     let w = orchestrator();
     bus.relay.assign(&w, LANE, &set(&["A-1"]), None).unwrap();
     bus.relay
-        .assign(&w, "draco:SWM:review", &set(&["B-2"]), None)
+        .assign(&w, "host-a:SWM:review", &set(&["B-2"]), None)
         .unwrap();
     bus.relay
-        .assignment_follow(LANE, "draco:SWM:review")
+        .assignment_follow(LANE, "host-a:SWM:review")
         .unwrap();
     let ttl: i64 = redis::cmd("TTL")
         .arg(bus.key("assign-move-defects"))
@@ -814,7 +819,7 @@ fn a_move_defect_never_expires_while_the_list_is_still_under_the_old_address() {
     assert_eq!(bus.relay.assignment_move_defects().unwrap().len(), 1);
     // Once the list is no longer under the old address nothing is split.
     redis::cmd("DEL")
-        .arg(bus.key("assign-list:draco:SWM:code"))
+        .arg(bus.key("assign-list:host-a:SWM:code"))
         .query::<()>(&mut bus.raw)
         .unwrap();
     bus.relay.prune_assignments().unwrap();
