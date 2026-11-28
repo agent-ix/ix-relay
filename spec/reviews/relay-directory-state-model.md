@@ -1,7 +1,7 @@
 # Relay directory and harness lifecycle design
 
 Status: 0.3.2 implementation in progress. The Rust directory model and Redis
-refinement tests pass; live host-b cross-server acceptance and native fleet
+refinement tests pass; live Luna cross-server acceptance and native fleet
 rollout are recorded in `relay-0.3.2-live-acceptance.md`.
 Bounded exploration is not an unbounded formal proof.
 
@@ -123,12 +123,12 @@ identity on timeout.
   restart, duplicate watchers, delayed publication, partial topology, skew.
 - Real Redis: snapshot atomic replacement and enqueue fencing, wrong key
   types, offline/recovered watcher, request coalescing and deadline bounds.
-- One-way network acceptance: host-b has no remote profiles and no outbound
-  SSH; fresh and cold host-b -> host-c and host-b -> host-a sends and replies work
-  through Redis. Run sends from the actual host-b IR lead, without `find`
+- One-way network acceptance: Luna has no remote profiles and no outbound
+  SSH; fresh and cold Luna -> Terra and Luna -> Draco sends and replies work
+  through Redis. Run sends from the actual Luna IR lead, without `find`
   first or adding remote Herdr profiles. Record its version and verified
   identity, successful enqueue, recipient receipt, and reply separately.
-  A host-a-originating send to host-b does not satisfy this release gate.
+  A Draco-originating send to Luna does not satisfy this release gate.
 - Kill/crash between claim, adapter acceptance and ack for each harness;
   record duplicate/loss behavior and distinguish queue, delivery and reply.
 - Genuine fresh/resumed startup for Claude, Codex and OpenCode; subagent
