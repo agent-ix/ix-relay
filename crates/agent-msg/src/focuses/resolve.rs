@@ -202,57 +202,6 @@ pub(crate) fn source_error(error: &ix_board::Error) -> FocusError {
     unavailable(reason_of(error), error)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ix_trace_rs::trace;
-
-    #[test]
-    #[trace("FR-061-AC-21")]
-    fn updated_sdk_errors_preserve_typed_source_failures() {
-        let cases = [
-            (ix_board::Error::LinearCliUnavailable, SourceReason::Missing),
-            (
-                ix_board::Error::RefreshLockHeld {
-                    path: "/fixture/linear.sqlite.refresh.lock".into(),
-                    holder: "pid=123 age=1s".into(),
-                },
-                SourceReason::Failed,
-            ),
-            (
-                ix_board::Error::RetroEvaluationRequestBudgetExceeded { limit: 5 },
-                SourceReason::Failed,
-            ),
-            (
-                ix_board::Error::Cadence("fixture failure".into()),
-                SourceReason::Failed,
-            ),
-            (
-                ix_board::Error::CachePathUnavailable {
-                    path: "/fixture/private-cache.sqlite".into(),
-                    source: Box::new(ix_board::Error::CachePermissions(
-                        std::io::ErrorKind::PermissionDenied.into(),
-                    )),
-                },
-                SourceReason::Failed,
-            ),
-        ];
-        for (error, expected) in cases {
-            let FocusError::SourceUnavailable {
-                reason,
-                origin,
-                message,
-            } = source_error(&error)
-            else {
-                panic!("SDK source failure lost its typed envelope");
-            };
-            assert_eq!(reason, expected);
-            assert_eq!(origin, SOURCE);
-            assert_eq!(message, error.to_string());
-        }
-    }
-}
-
 /// How the bounded canonicalization failed: a fault of the caller's reference, or of the read.
 pub(crate) fn unresolved(error: ix_board::Error) -> FocusError {
     use ix_board::Error as E;
@@ -458,4 +407,55 @@ pub(crate) fn resolve(
             &selection.exclude,
         )?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ix_trace_rs::trace;
+
+    #[test]
+    #[trace("FR-061-AC-21")]
+    fn updated_sdk_errors_preserve_typed_source_failures() {
+        let cases = [
+            (ix_board::Error::LinearCliUnavailable, SourceReason::Missing),
+            (
+                ix_board::Error::RefreshLockHeld {
+                    path: "/fixture/linear.sqlite.refresh.lock".into(),
+                    holder: "pid=123 age=1s".into(),
+                },
+                SourceReason::Failed,
+            ),
+            (
+                ix_board::Error::RetroEvaluationRequestBudgetExceeded { limit: 5 },
+                SourceReason::Failed,
+            ),
+            (
+                ix_board::Error::Cadence("fixture failure".into()),
+                SourceReason::Failed,
+            ),
+            (
+                ix_board::Error::CachePathUnavailable {
+                    path: "/fixture/private-cache.sqlite".into(),
+                    source: Box::new(ix_board::Error::CachePermissions(
+                        std::io::ErrorKind::PermissionDenied.into(),
+                    )),
+                },
+                SourceReason::Failed,
+            ),
+        ];
+        for (error, expected) in cases {
+            let FocusError::SourceUnavailable {
+                reason,
+                origin,
+                message,
+            } = source_error(&error)
+            else {
+                panic!("SDK source failure lost its typed envelope");
+            };
+            assert_eq!(reason, expected);
+            assert_eq!(origin, SOURCE);
+            assert_eq!(message, error.to_string());
+        }
+    }
 }
