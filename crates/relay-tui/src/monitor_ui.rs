@@ -1069,6 +1069,9 @@ pub(crate) mod tests {
                 blocked_by: vec![],
                 created_at: None,
                 updated_at: None,
+                started_at: None,
+                completed_at: None,
+                pull_requests: vec![],
                 attachment_urls: vec![],
                 attachments_complete: true,
             }

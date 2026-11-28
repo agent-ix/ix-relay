@@ -43,7 +43,7 @@ toml = "1.1.6"
 # malformed-file-with-line/column reporting (AGE-2017). Follow main; Cargo.lock
 # records the resolved commit (see agent-ix/ix-cli-kit README, "Consuming this crate").
 ix-cli-kit = { git = "https://github.com/agent-ix/ix-cli-kit", branch = "main" }
-ix-board = { git = "https://github.com/agent-ix/ix-board", rev = "237f4ff53474bce34995e2183282c978ac291ed3" }
+ix-board = { git = "https://github.com/agent-ix/ix-board", rev = "a1b7894693dda3fbdcb39c9a7477106694947f07" }
 
 [workspace.lints.rust]
 missing_docs = "deny"
