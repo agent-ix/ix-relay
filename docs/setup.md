@@ -264,8 +264,8 @@ Enroll each remote machine using its existing public key and native `add-peer`;
 set `RELAY_ENDPOINT=198.51.100.21` when generating peer instructions. Address
 allocation follows enrollment order, so install the printed address on each
 peer rather than assuming the previous assignment. The old hub can reuse its existing
-hub key locally as its new peer key, without transferring it. Use `add-user
-<hub-label>` for the new hub itself. Each machine gets a fresh Redis URL; install it in its
+hub key locally as its new peer key, without transferring it. Use `add-user <hub-label>` for the new hub itself, replacing `<hub-label>`
+with that machine’s configured Herdr host label. Each machine gets a fresh Redis URL; install it in its
 local config and remove stale URL environment overrides. Keep secrets out of
 chat, tickets, logs, and shell history. Restart watchers and verify genuine live
 Herdr sessions repopulate the directory without fabricated registrations.
