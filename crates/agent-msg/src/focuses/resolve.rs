@@ -34,6 +34,7 @@ use ix_board::{
     LinearGraphQlSource, ListKind, NamedMember, NamedMemberInput, NamedSelectionInput, ReadPolicy,
     ReadService, ResolvedNamedSelection,
 };
+use ix_trace_rs::implements;
 use relay_core::named_focus::{
     FocusContent, FocusError, FocusResult, Member, MemberKind, SourceReason,
 };
@@ -93,6 +94,7 @@ impl<S: WorkspaceSource, C: Clock> SnapshotSource for ServiceSnapshots<S, C> {
     }
 }
 
+#[implements("FR-061-AC-21")]
 fn unavailable(reason: SourceReason, error: &ix_board::Error) -> FocusError {
     FocusError::SourceUnavailable {
         reason,
@@ -106,6 +108,7 @@ fn unavailable(reason: SourceReason, error: &ix_board::Error) -> FocusError {
 /// Every variant of the SDK error is listed, with no catch-all and no `_`: the SDK enum is not
 /// `non_exhaustive`, so a variant added by a later pin stops this from compiling and is placed
 /// by a person, instead of becoming `failed` unnoticed.
+#[implements("FR-061-AC-21")]
 fn reason_of(error: &ix_board::Error) -> SourceReason {
     use ix_board::Error as E;
     match error {
@@ -194,6 +197,7 @@ fn reason_of(error: &ix_board::Error) -> SourceReason {
 }
 
 /// How a failed read is reported: a `source_unavailable` with the reason of [`reason_of`].
+#[implements("FR-061-AC-21")]
 pub(crate) fn source_error(error: &ix_board::Error) -> FocusError {
     unavailable(reason_of(error), error)
 }
