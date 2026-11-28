@@ -111,7 +111,11 @@ fn reason_of(error: &ix_board::Error) -> SourceReason {
     match error {
         E::ReadTimeout { .. } => SourceReason::Timeout,
         // No credential was available to read with.
-        E::MissingApiKey | E::Credential(_) | E::CredentialInput(_) | E::EmptyCredentialInput => {
+        E::MissingApiKey
+        | E::LinearCliUnavailable
+        | E::Credential(_)
+        | E::CredentialInput(_)
+        | E::EmptyCredentialInput => {
             SourceReason::Missing
         }
         // The data the read returned is incomplete, so nothing may be validated against it.
@@ -137,6 +141,8 @@ fn reason_of(error: &ix_board::Error) -> SourceReason {
         // returns no snapshot, so the read failed whatever the decision's hold.
         | E::QuotaAdmissionRefused { .. }
         | E::RefreshLockTimeout
+        | E::RefreshLockHeld { .. }
+        | E::RetroEvaluationRequestBudgetExceeded { .. }
         | E::LinearQueryComplexityExceeded { .. }
         | E::InvalidQuotaConfig { .. }
         | E::InvalidQuotaReservation { .. }
@@ -149,6 +155,7 @@ fn reason_of(error: &ix_board::Error) -> SourceReason {
         | E::CacheDirectory(_)
         | E::Cache(_)
         | E::CachePermissions(_)
+        | E::CachePathUnavailable { .. }
         | E::CacheTimestamp
         | E::CacheDecode(_)
         | E::CacheEncode(_)
@@ -161,6 +168,9 @@ fn reason_of(error: &ix_board::Error) -> SourceReason {
         | E::DriftInputDecode { .. }
         | E::Drift(_)
         | E::Retro(_)
+        | E::Cadence(_)
+        | E::Fleet(_)
+        | E::Assign(_)
         | E::Agents(_)
         | E::ProjectNotFound { .. }
         | E::InvalidProjectStatus { .. }
@@ -186,6 +196,57 @@ fn reason_of(error: &ix_board::Error) -> SourceReason {
 /// How a failed read is reported: a `source_unavailable` with the reason of [`reason_of`].
 pub(crate) fn source_error(error: &ix_board::Error) -> FocusError {
     unavailable(reason_of(error), error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ix_trace_rs::trace;
+
+    #[test]
+    #[trace("FR-061-AC-21")]
+    fn updated_sdk_errors_preserve_typed_source_failures() {
+        let cases = [
+            (ix_board::Error::LinearCliUnavailable, SourceReason::Missing),
+            (
+                ix_board::Error::RefreshLockHeld {
+                    path: "/fixture/linear.sqlite.refresh.lock".into(),
+                    holder: "pid=123 age=1s".into(),
+                },
+                SourceReason::Failed,
+            ),
+            (
+                ix_board::Error::RetroEvaluationRequestBudgetExceeded { limit: 5 },
+                SourceReason::Failed,
+            ),
+            (
+                ix_board::Error::Cadence("fixture failure".into()),
+                SourceReason::Failed,
+            ),
+            (
+                ix_board::Error::CachePathUnavailable {
+                    path: "/fixture/private-cache.sqlite".into(),
+                    source: Box::new(ix_board::Error::CachePermissions(
+                        std::io::ErrorKind::PermissionDenied.into(),
+                    )),
+                },
+                SourceReason::Failed,
+            ),
+        ];
+        for (error, expected) in cases {
+            let FocusError::SourceUnavailable {
+                reason,
+                origin,
+                message,
+            } = source_error(&error)
+            else {
+                panic!("SDK source failure lost its typed envelope");
+            };
+            assert_eq!(reason, expected);
+            assert_eq!(origin, SOURCE);
+            assert_eq!(message, error.to_string());
+        }
+    }
 }
 
 /// How the bounded canonicalization failed: a fault of the caller's reference, or of the read.
