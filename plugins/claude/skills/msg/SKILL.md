@@ -17,9 +17,12 @@ Only leads use the relay. Subagents use their harness's reporting channel.
 Write the body to a UTF-8 file, then send it without putting its content in shell arguments:
 
 ```bash
-agent-msg send hub:project:code --file /tmp/message.txt
+cat > /tmp/message.txt <<'MESSAGE'
+Documentation verification only: `function_name`, [criteria], and $(literal syntax).
+MESSAGE
+agent-msg send host-a:project:code --file /tmp/message.txt
 agent-msg send :code --file - <<'MESSAGE'
-Check `function_name`, [criteria], and $(literal syntax).
+Documentation verification only: `function_name`, [criteria], and $(literal syntax).
 MESSAGE
 ```
 
@@ -31,6 +34,21 @@ runs. No heuristic can recover text it already removed.
 Argv bodies remain available for simple messages. Obvious damage is refused;
 unbalanced quotes/backticks/brackets warn. To send those characters intentionally,
 use file/stdin. All sources retain the 4096-byte, UTF-8 and safe-text limits.
+
+Check `agent-msg send --help` for `--file <PATH>` and optional `[TEXT]...`.
+Older installed binaries can report the same package version while lacking this
+flag. Update the executable through the owning installation workflow if help
+still requires `<TEXT>...` and omits `--file`.
+
+Both forms above were run against the current-main binary in a genuine lead
+session. Each exited 0 with this anonymized confirmation:
+
+```text
+queued for host-a:project:code (watcher heartbeat from host-a (last tick 0s ago), 1 waiting)
+```
+
+The log retained the literal backticks, brackets and `$(literal syntax)`.
+This confirmation proves enqueue; use the log and receipts to verify delivery.
 
 ## Send directly
 
@@ -87,6 +105,90 @@ adds `--no-daemon`. A shared Codex daemon inherits its startup terminal's old
 context. Keep Herdr's SessionStart helper before the relay's SessionStart hook.
 Changing an active session's launch mode needs an authorized restart/resume;
 do not interrupt its work automatically.
+
+### No session-verified live lead
+
+A send to an absent local tab was run against current main and exited 1:
+
+```bash
+agent-msg send host-a:project:absent --file /tmp/message.txt
+```
+
+```text
+agent-msg: send failed during recipient resolution: no session-verified live lead at host-a:project:absent; nothing queued
+```
+
+The local topology refresh found no uniquely placed genuine harness session
+at that address. A tab label or terminal alone is insufficient. Verification
+requires the same harness session in Herdr's live agent inventory and the
+current workspace/tab topology. Multiple sessions in one tab are ambiguous.
+There is no fixed list of verified lane names: it depends on current sessions.
+
+After a failed send, run these diagnostics:
+
+```bash
+agent-msg who
+agent-msg find code
+agent-msg whoami --json
+agent-msg doctor --json
+```
+
+`who` lists registrations and marks `location unverified` when placement is
+missing; an old registration alone does not prove a live session. `find code`
+shows matching live topology. Run `whoami` inside the affected lead; it can
+refresh that genuine session's enrollment. `doctor` is read-only.
+Observed output in a verified lead was:
+
+```json
+{"name":"host-a:project:code","source":"location","address":"host-a:project:code"}
+```
+
+A remote shell without a harness session printed `{"lead":false}` and a
+diagnostic saying it had no genuine harness session identity.
+
+To restore registration, repair the affected lead's genuine SessionStart
+integration and its matching live Herdr session. Enrollment then occurs at
+startup, on send, or during watcher reconciliation. Repair watcher/Herdr
+failures before retrying. A stale Codex daemon context needs the authorized
+restart/resume procedure in the [doctor skill](../doctor/SKILL.md).
+Manual registration of inherited pane variables cannot repair session evidence.
+Never fabricate a session or choose a nearby pane.
+
+### Doctor lines and actions
+
+`agent-msg doctor` prints severity, code, subject, then `cause:` and `fix:`.
+`agent-msg doctor --json` returns `ok`, `strict` and `checks`; each check has
+`check`, `code`, `status`, `subject`, `message`, `cause`, `fix` and `details`.
+Use `code` for automation and follow the check's concrete `fix`.
+
+Observed lines, with subjects anonymized:
+
+```text
+     ok  redis: redis at redis://***@host-a:6380 answers in 21 ms
+   warn  watcher_heartbeat_missing [host-b]: no watcher heartbeat from host-b
+   warn  registration_no_place [session-id]: session has a pane and no place, so it has no address
+   FAIL  herdr_missing [herdr]: herdr cannot be run: No such file or directory (os error 2)
+```
+
+Map the reported code to the repair:
+
+| Code | Action |
+|---|---|
+| `redis_unreachable`, `redis_read_failed` | Check configured bus connectivity and credentials. |
+| `watcher_heartbeat_missing`, `watcher_heartbeat_stale` | Inspect the destination watcher service and its bus connection. |
+| `herdr_missing` | Put Herdr on the failing process's executable search path. |
+| `registration_no_place` | Repair watcher/Herdr reads; watcher fills in placement. |
+| `registration_pane_gone`, `registration_stale` | Verify the genuine session still exists before repairing startup. |
+| `collector_source_failed` | Repair the named collector source on the reported host. |
+| `hook_spool_pending`, `hook_failures_recorded` | Inspect stage/error_kind; repair the failing stage and preserve history. |
+| `inbox_stuck` | Check the destination watcher and lead's next hook read. |
+| `socket_fallback`, `socket_wire_drift` | Follow socket details; route wire incompatibility to the relay owner. |
+
+The first doctor run above exited 1 with a `FAIL`; the login-shell run with
+Herdr on its executable search path exited 0 while retaining warnings.
+Warnings alone exit 0 unless
+`--strict` is selected; unknown checks do not fail the exit. A successful
+Redis check or doctor exit 0 alone does not prove session placement or delivery.
 
 ## Message format
 
