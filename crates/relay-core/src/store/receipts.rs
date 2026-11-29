@@ -200,6 +200,7 @@ impl Relay {
     /// Unreadable source evidence is returned as explicitly unavailable coverage.
     /// The request's interval is measured by observation time, including when the
     /// source event time is unknown or moves backwards.
+    #[implements("FR-067-AC-6", "FR-067-AC-7")]
     pub fn receipt_export(&mut self, request: &ReceiptRequest) -> Result<ReceiptExport> {
         validate_request(request)?;
         let mut export = empty_export(request);
@@ -285,6 +286,9 @@ pub(crate) fn empty_export(request: &ReceiptRequest) -> ReceiptExport {
         covered_until_ms: None,
         instrumentation_start_ms: None,
         retention_boundary_ms: request.now_ms.saturating_sub(RECEIPT_WINDOW_MS),
+        recording_gap_start_ms: None,
+        recording_gap_end_ms: None,
+        pending_observations: 0,
         complete: false,
         reasons: Vec::new(),
         events: Vec::new(),
@@ -293,6 +297,7 @@ pub(crate) fn empty_export(request: &ReceiptRequest) -> ReceiptExport {
     }
 }
 
+#[implements("FR-067-AC-5", "FR-067-AC-6")]
 fn populate_export(
     request: &ReceiptRequest,
     metadata: &BTreeMap<String, String>,
@@ -322,14 +327,23 @@ fn populate_export(
         && first <= request.until_ms
         && last >= request.since_ms
     {
+        export.recording_gap_start_ms = Some(first);
+        export.recording_gap_end_ms = Some(last);
         export.reasons.push(ReceiptCoverageReason::RecordingGap);
     }
-    if metadata.iter().any(|(key, value)| {
-        key.starts_with("pending:")
-            && value
-                .parse::<i64>()
-                .is_ok_and(|start| start <= request.until_ms)
-    }) {
+    export.pending_observations = u64::try_from(
+        metadata
+            .iter()
+            .filter(|(key, value)| {
+                key.starts_with("pending:")
+                    && value
+                        .parse::<i64>()
+                        .is_ok_and(|start| start <= request.until_ms)
+            })
+            .count(),
+    )
+    .unwrap_or(u64::MAX);
+    if export.pending_observations > 0 {
         export
             .reasons
             .push(ReceiptCoverageReason::ObservationPending);
@@ -844,6 +858,54 @@ fn decode_queue(queue: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ix_trace_rs::trace;
+
+    #[test]
+    #[trace("FR-067-AC-5", "FR-067-AC-6")]
+    fn receipt_coverage_explains_retention_gap_and_pending_counts() {
+        let request = ReceiptRequest {
+            since_ms: 10,
+            until_ms: 100,
+            now_ms: 100,
+            page_size: 1,
+            after: None,
+        };
+        let metadata = BTreeMap::from([
+            ("instrumentation_start_ms".into(), "1".into()),
+            ("evicted_through_ms".into(), "20".into()),
+            ("gap_start".into(), "30".into()),
+            ("gap_end".into(), "40".into()),
+            ("pending:first".into(), "50".into()),
+            ("pending:second".into(), "60".into()),
+            ("pending:future".into(), "101".into()),
+        ]);
+        let mut export = empty_export(&request);
+        populate_export(&request, &metadata, Vec::new(), &mut export).unwrap();
+        assert_eq!(export.retention_boundary_ms, 21);
+        assert_eq!(export.recording_gap_start_ms, Some(30));
+        assert_eq!(export.recording_gap_end_ms, Some(40));
+        assert_eq!(export.pending_observations, 2);
+        assert_eq!(
+            export.reasons,
+            [
+                ReceiptCoverageReason::Retention,
+                ReceiptCoverageReason::RecordingGap,
+                ReceiptCoverageReason::ObservationPending
+            ]
+        );
+        assert!(!export.complete);
+        let later = ReceiptRequest {
+            since_ms: 70,
+            until_ms: 80,
+            ..request
+        };
+        let mut export = empty_export(&later);
+        populate_export(&later, &metadata, Vec::new(), &mut export).unwrap();
+        assert_eq!(export.recording_gap_start_ms, None);
+        assert_eq!(export.recording_gap_end_ms, None);
+        assert_eq!(export.pending_observations, 2);
+        assert_eq!(export.reasons, [ReceiptCoverageReason::ObservationPending]);
+    }
 
     /// The activity write is sent on every prompt and tool call of every lane, and the
     /// scan every tick of every watcher: both stay a fraction of the full receipt script.

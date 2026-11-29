@@ -219,6 +219,15 @@ pub struct ReceiptExport {
     pub instrumentation_start_ms: Option<i64>,
     /// Age/count retention boundary.
     pub retention_boundary_ms: i64,
+    /// First potentially missing observation, when recording was interrupted.
+    #[serde(default)]
+    pub recording_gap_start_ms: Option<i64>,
+    /// Last potentially missing observation, when recording was interrupted.
+    #[serde(default)]
+    pub recording_gap_end_ms: Option<i64>,
+    /// Attempts awaiting an observation in the requested interval.
+    #[serde(default)]
+    pub pending_observations: u64,
     /// True only when the entire requested interval has available evidence.
     pub complete: bool,
     /// The limitations that prevent complete coverage.

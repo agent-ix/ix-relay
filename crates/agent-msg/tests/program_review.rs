@@ -44,6 +44,50 @@ fn assert_json_keys(value: &serde_json::Value, expected: &[&str]) {
     assert_eq!(actual, expected.iter().copied().collect());
 }
 
+#[test]
+#[trace("FR-008-AC-4")]
+fn who_json_preserves_unplaced_registration_evidence_without_mutation() {
+    use redis::Commands;
+    let Some(url) = test_url() else { return };
+    let prefix = format!("test:{}:who-evidence:", std::process::id());
+    let mut relay = Relay::connect(&url, Duration::from_secs(2))
+        .unwrap()
+        .with_prefix(prefix.clone());
+    let registration = Registration {
+        name: "historical-session".parse().unwrap(),
+        machine: "hub".parse().unwrap(),
+        kind: "codex".into(),
+        session_id: Some("closed-session".parse().unwrap()),
+        cwd: None,
+        herdr_pane: Some("w1:p1".parse().unwrap()),
+        place: None,
+        last_seen_ms: 1,
+    };
+    relay.register(&registration).unwrap();
+    let mut raw = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let key = format!("{prefix}agents");
+    let _: () = raw.hset(&key, "corrupt", "{broken-json").unwrap();
+    let raw_before: std::collections::BTreeMap<String, String> = raw.hgetall(&key).unwrap();
+    let before = relay.agents().unwrap().registrations;
+    let args = ["who", "--json"];
+    let result = run(&args, "hub:EA:code", &url, &prefix);
+    assert_success(&result, &args);
+    assert!(result.stderr.contains("corrupt"));
+    let listed: Vec<Registration> = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(listed, before);
+    assert_eq!(listed[0].place, None);
+    assert_eq!(
+        listed[0].session_id.as_ref().unwrap().as_str(),
+        "closed-session"
+    );
+    assert_eq!(relay.agents().unwrap().registrations, before);
+    let raw_after: std::collections::BTreeMap<String, String> = raw.hgetall(&key).unwrap();
+    assert_eq!(raw_after, raw_before);
+}
+
 /// Trace: FR-056-AC-1, FR-056-AC-2, FR-056-AC-3, FR-056-AC-4, FR-056-AC-5, FR-056-AC-7
 #[test]
 #[trace("FR-056-AC-1")]
