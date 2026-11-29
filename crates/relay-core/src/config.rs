@@ -355,6 +355,7 @@ pub fn load_core(flags: CoreFlags) -> Result<CoreSettings, ConfigError> {
 /// `IX_RELAY_WATCHER_INTERVAL_SECS` is set to a non-empty value that doesn't
 /// parse as a number: an unparsable env value is refused, never silently
 /// skipped in favor of the file or the default.
+#[implements("FR-008-AC-6")]
 pub fn load(flags: Flags) -> Result<Settings, ConfigError> {
     let file = load_file()?.unwrap_or(FileConfig::default());
     retention_from_file(&file)?;

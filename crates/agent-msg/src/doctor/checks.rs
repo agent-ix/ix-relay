@@ -105,6 +105,7 @@ fn ago(ms: i64) -> String {
 }
 
 /// Every check, in the order they are reported.
+#[implements("FR-029-AC-7")]
 pub(crate) fn evaluate(f: &Facts) -> Vec<Check> {
     let mut checks = Vec::new();
     if let Some(error) = &f.registration_retention_error {

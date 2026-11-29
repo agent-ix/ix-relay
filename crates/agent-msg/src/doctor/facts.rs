@@ -720,6 +720,7 @@ impl Probes for RealProbes {
         herdr_check::check_within(&RealProcessRunner, PROBE_TIMEOUT, PROBE_BUDGET)
     }
 
+    #[implements("FR-029-AC-7")]
     fn herdr_panes(&self) -> Result<HashSet<PaneId>, String> {
         herdr_panes_with(&RealProcessRunner)
     }
@@ -729,6 +730,7 @@ impl Probes for RealProbes {
     }
 }
 
+#[implements("FR-029-AC-7")]
 fn herdr_panes_with(runner: &impl ProcessRunner) -> Result<HashSet<PaneId>, String> {
     let value: serde_json::Value =
         herdr_cli::call(runner, "herdr", &["pane", "list"], PROBE_TIMEOUT)
