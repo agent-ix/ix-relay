@@ -877,6 +877,7 @@ fn heartbeats_cut(cut: ScanCut) -> Check {
     )
 }
 
+#[implements("FR-029-AC-7", "FR-045-AC-18")]
 fn heartbeat_check(
     f: &Facts,
     machine: &MachineName,
@@ -1910,7 +1911,7 @@ fn registrations(f: &Facts, up: &RedisUp, checks: &mut Vec<Check>) {
     }
 }
 
-#[implements("FR-074-AC-1", "FR-074-AC-3")]
+#[implements("FR-074-AC-1", "FR-074-AC-3", "FR-029-AC-7")]
 fn registration_problems(
     f: &Facts,
     up: &RedisUp,

@@ -30,6 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ix_trace_rs::implements;
 use relay_core::health::{MAX_OTLP_TEXT_CHARS, OtlpCounters, OtlpStatus};
 
 use super::{
@@ -222,6 +223,7 @@ impl StatusHandle {
 
     /// [`StatusHandle::get`] at `now`.
     #[must_use]
+    #[implements("FR-045-AC-8", "FR-045-AC-18")]
     pub fn get_at(&self, now: Instant) -> OtlpStatus {
         let inner = self.lock();
         let counters = self.stats.counters();
@@ -397,6 +399,7 @@ impl Sender {
         }
     }
 
+    #[implements("FR-045-AC-18")]
     fn fail(&mut self, reason: &str, diagnostic: Option<String>) {
         let diagnostic: Option<String> =
             diagnostic.map(|text| text.chars().take(MAX_OTLP_TEXT_CHARS).collect());
@@ -420,12 +423,14 @@ impl Sender {
     }
 
     /// Records a send that panicked as a failed push and ends its in-flight mark.
+    #[implements("FR-045-AC-19")]
     fn aborted(&mut self) {
         self.status.end();
         self.fail("internal_error", None);
     }
 
     /// Sends `registry` at `now`, unless still backing off.
+    #[implements("FR-045-AC-18")]
     pub fn send(
         &mut self,
         registry: &Registry,

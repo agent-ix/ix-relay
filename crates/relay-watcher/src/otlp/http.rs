@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ix_trace_rs::implements;
 use relay_core::config::otlp::{OtlpEndpoint, OtlpHeaders};
 
 /// The longest a connect may take.
@@ -59,6 +60,7 @@ pub enum TransportError {
 impl TransportError {
     /// A short stable code, for the heartbeat and logs.
     #[must_use]
+    #[implements("FR-045-AC-8", "FR-045-AC-18")]
     pub fn code(self) -> &'static str {
         match self {
             Self::Connect | Self::Resolve { .. } | Self::ConnectIo { .. } => "connect_failed",
@@ -70,6 +72,7 @@ impl TransportError {
 
     /// Safe diagnostic for logs and the heartbeat. No endpoint, headers or arbitrary
     /// resolver message is copied into it.
+    #[implements("FR-045-AC-18")]
     pub fn diagnostic(self) -> Option<String> {
         let (stage, kind, os_error) = match self {
             Self::Resolve { kind, os_error } => ("resolve", kind, os_error),
@@ -218,6 +221,7 @@ impl HttpTransport {
     /// lookup. A failed or empty lookup is never cached; when one fails at expiry the
     /// expired addresses are used again (and the next push looks up again), so a
     /// name-server blip does not fail pushes.
+    #[implements("FR-045-AC-26")]
     fn addrs(&mut self) -> Result<Vec<SocketAddr>, TransportError> {
         let now = (self.clock)();
         if let Some(cached) = &self.cache
@@ -254,6 +258,7 @@ impl HttpTransport {
     /// Connects to the first of `addrs` that accepts. When every address was tried and
     /// failed, the cache is dropped so the next push looks the name up again; when the
     /// deadline ends the attempt before every address was tried, the cache is kept.
+    #[implements("FR-045-AC-10", "FR-045-AC-25", "FR-045-AC-18")]
     fn connect(
         &mut self,
         addrs: &[SocketAddr],
