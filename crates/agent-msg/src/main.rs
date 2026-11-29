@@ -490,7 +490,10 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
         };
-        let activity_state = activity_state::ActivityState::in_config_dir();
+        let activity_state = activity_state::ActivityState::in_config_dir(
+            &settings.url.value,
+            &settings.prefix.value,
+        );
         // A configuration that cannot say keeps the default, sockets.
         let claude_inbox = (matches!(kind, HookKind::Claude)
             && relay_core::config::watcher_delivery()
@@ -644,6 +647,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 json,
                 &mut out,
                 now_ms(),
+                &settings.machine.value,
             )?;
         }
         Cmd::Work(args) => work::run(args, &mut relay, settings, &mut out)?,

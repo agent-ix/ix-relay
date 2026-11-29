@@ -2737,6 +2737,7 @@ dependencies = [
  "relay-work-wire 0.6.6",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "toml 1.1.6+spec-1.1.0",

@@ -520,7 +520,7 @@ fn connection_failure_explains_that_nothing_was_queued() {
 }
 
 #[test]
-#[trace("FR-041-AC-1")]
+#[trace("FR-041-AC-1", "FR-041-AC-7")]
 fn sender_and_status_query_expose_mid_turn_age_and_transport_acknowledgement() {
     let Some(url) = test_url() else {
         return;
@@ -600,6 +600,8 @@ fn sender_and_status_query_expose_mid_turn_age_and_transport_acknowledgement() {
     let value: serde_json::Value = serde_json::from_str(&acknowledged.stdout).unwrap();
     assert_eq!(value["messages"][0]["state"], "acknowledged");
     assert_eq!(value["messages"][0]["reason"], "transport_acknowledged");
+    assert_eq!(value["messages"][0]["consumption"], "unconfirmed");
+    assert_eq!(value["recipient_input"], "not_codex");
     let at = now_ms();
     let request = relay_core::receipts::ReceiptRequest {
         since_ms: at - 60_000,
@@ -680,4 +682,45 @@ fn sender_and_status_query_expose_mid_turn_age_and_transport_acknowledgement() {
     let value: serde_json::Value = serde_json::from_str(&historical.stdout).unwrap();
     assert_eq!(value["messages"][0]["message_id"], message_id);
     assert_eq!(value["messages"][0]["state"], "acknowledged");
+}
+
+#[test]
+#[trace("FR-041-AC-7")]
+fn transcript_confirmed_delivery_survives_later_ack_as_consumption_evidence() {
+    let Some(url) = test_url() else {
+        return;
+    };
+    let mut bus = Bus::new(&url, "consumption-confirmed", Some("w1:p1"));
+    let sent = bus.send(&url, "hub:EA:code");
+    assert_eq!(sent.status, 0, "{}", sent.stderr);
+    let receiver =
+        relay_core::AgentName::for_session(&"hub".parse().unwrap(), &"s1".parse().unwrap());
+    let popped = bus
+        .relay
+        .pop_inbox_budget(
+            &receiver,
+            std::num::NonZeroUsize::new(10).unwrap(),
+            10_000,
+            relay_core::Claim::new(relay_core::Popper::Watcher),
+        )
+        .unwrap();
+    bus.relay
+        .ack_delivered(
+            &receiver,
+            popped.batch.unwrap(),
+            relay_core::Popper::Watcher,
+            relay_core::receipts::DeliveryEvidence::SocketConfirmed,
+        )
+        .unwrap();
+    let mut cmd = base_cmd(&["delivery-status", "hub:EA:code", "--json"], None);
+    cmd.env("IX_RELAY_URL", &url)
+        .env("IX_RELAY_PREFIX", &bus.prefix);
+    let result = run(cmd, "");
+    assert_eq!(result.status, 0, "{}", result.stderr);
+    let report: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(report["messages"][0]["state"], "acknowledged");
+    assert_eq!(
+        report["messages"][0]["consumption"],
+        "confirmed_in_transcript"
+    );
 }

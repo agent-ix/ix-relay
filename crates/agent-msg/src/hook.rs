@@ -93,7 +93,7 @@ where
 pub enum Event {
     /// A session started or resumed: register, then deliver the backlog.
     SessionStart,
-    /// Mid-turn, after a tool call.
+    /// Mid-turn, after a tool call; activity is handed to the watcher locally.
     PostToolUse,
     /// The user just submitted a prompt.
     UserPromptSubmit,
@@ -139,7 +139,7 @@ impl Event {
     pub fn delivers_mail(self) -> bool {
         !matches!(
             self,
-            Self::PreToolUse | Self::Notification | Self::SessionEnd
+            Self::PreToolUse | Self::PostToolUse | Self::Notification | Self::SessionEnd
         )
     }
 }

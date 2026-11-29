@@ -11,8 +11,8 @@ relationships:
 ## Description
 
 When a hook event for a lead pops one or more messages, the hook handler shall
-print them as added context for `SessionStart`, `UserPromptSubmit` and
-`PostToolUse`, and as a blocking decision whose reason is the messages for
+print them as added context for `SessionStart` and `UserPromptSubmit`,
+and as a blocking decision whose reason is the messages for
 `Stop`, followed by a count line when more messages remain queued.
 
 ## Behavior
@@ -41,13 +41,13 @@ print them as added context for `SessionStart`, `UserPromptSubmit` and
 
 | ID | Criteria | Verification |
 |----|----------|--------------|
-| FR-018-AC-1 | Given two queued messages and a `PostToolUse` event, stdout is `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":...}}` with both rendered messages in queue order. | Test |
+| FR-018-AC-1 | Given two queued messages and a `UserPromptSubmit` event, stdout is `{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":...}}` with both rendered messages in queue order. PostToolUse is local activity-only under FR-068-AC-17 and does not pop or print mail. | Test |
 | FR-018-AC-2 | Given two queued messages and a `Stop` event, stdout is `{"decision":"block","reason":...}` with both rendered messages. | Test |
 | FR-018-AC-3 | Given more queued messages than fit the 6 KiB budget, the output ends with a pending-count line equal to the number still queued, and the next hook call delivers the next oldest. | Test |
 | FR-018-AC-4 | Every hook output, for any inbox contents, has text of at most 6 KiB plus the rendered length of one message plus the pending-count line. | Test |
 | FR-018-AC-5 | Given a fresh connection, the hook handler has sent no command until its first read. | Test |
 | FR-018-AC-6 | Given a `UserPromptSubmit` for a lead in a herdr pane whose registration has a place, the requests before the pop are at most 3 for a derived name (one pipelined session read, one registration read, one commit) and at most 2 for an explicit name (registration read, commit), and none reads the whole registry. | Test |
-| FR-018-AC-7 | Given a `PostToolUse` or `Stop` for a session whose name is cached, the requests before the pop are one pipelined session read; given an explicit name, none. | Test |
+| FR-018-AC-7 | Given a `Stop` for a session whose name is cached, the requests before the pop are one pipelined session read; PostToolUse opens no remote connection and spools its activity locally under FR-068-AC-17. | Test |
 
 ## Dependencies
 

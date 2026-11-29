@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ix_trace_rs::implements;
 use relay_core::hook_skips::{self, Reason};
 use serde::{Deserialize, Serialize};
 
@@ -59,25 +60,46 @@ pub(crate) struct ActivityCounts {
 #[derive(Debug, Clone)]
 pub(crate) struct ActivityState {
     path: PathBuf,
+    spool: relay_core::activity_spool::ActivitySpool,
 }
 
 impl ActivityState {
     /// `spool/activity.json` beside `config.toml`; `None` when the config
     /// directory is unknown or relative (same rule as the spool).
-    pub(crate) fn in_config_dir() -> Option<Self> {
-        let dir = relay_core::config::config_dir()?;
-        dir.is_absolute().then(|| Self {
-            path: dir.join("spool").join("activity.json"),
+    #[implements("FR-068-AC-17")]
+    pub(crate) fn in_config_dir(url: &str, prefix: &str) -> Option<Self> {
+        let path = Self::configured_state_path()?;
+        Some(Self {
+            spool: relay_core::activity_spool::ActivitySpool::for_route(
+                path.with_file_name("events"),
+                url,
+                prefix,
+            ),
+            path,
         })
+    }
+    /// Shared counter-file path; reading counters does not choose a telemetry route.
+    pub(crate) fn configured_state_path() -> Option<PathBuf> {
+        let dir = relay_core::config::config_dir()?;
+        dir.is_absolute()
+            .then(|| dir.join("spool").join("activity.json"))
     }
 
     /// A state file at `path`.
     #[cfg(test)]
     pub(crate) fn at(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            spool: relay_core::activity_spool::ActivitySpool::at(path.with_file_name("events")),
+            path,
+        }
+    }
+    /// Route-scoped local telemetry handoff.
+    pub(crate) fn spool(&self) -> &relay_core::activity_spool::ActivitySpool {
+        &self.spool
     }
 
     /// The state file's path, which the skip sidecars sit beside.
+    #[cfg(test)]
     pub(crate) fn state_path(&self) -> &std::path::Path {
         &self.path
     }

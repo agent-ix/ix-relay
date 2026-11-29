@@ -6,9 +6,22 @@
 //! names, classes and bounded strings. [`ActivityEvent::encode`] applies every
 //! bound, so a caller cannot write an oversized or control-character event.
 
+use ix_trace_rs::implements;
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+/// Whether a captured Codex pane has the live queued-followup editor at its bottom.
+/// Working footers above it do not establish consumption of the queued input.
+#[implements("FR-041-AC-7")]
+pub fn codex_followup_queued(tail: &str) -> bool {
+    // Header/payload may be above the capture or contain unmatched Markdown
+    // fences. The terminal editor control at the bottom remains live evidence.
+    tail.trim_end()
+        .lines()
+        .next_back()
+        .is_some_and(|line| line.trim() == "⇧← edit last queued message")
+}
 
 /// Most events the activity stream keeps.
 pub const ACTIVITY_MAX_EVENTS: usize = 20_000;
@@ -34,7 +47,7 @@ pub const ACTIVITY_MAX_SKILL_VERSION_BYTES: usize = 32;
 const WRITE_OVERHEAD_BYTES: usize = ACTIVITY_MAX_FIELD_BYTES + 64;
 
 /// The kind of one activity event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityKind {
     /// A tool call is about to run.
@@ -73,7 +86,7 @@ impl ActivityKind {
 }
 
 /// Which harness wrote the event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Harness {
     /// Claude Code.
@@ -83,7 +96,7 @@ pub enum Harness {
 }
 
 /// What a `Stop` event says about the final assistant message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LastClass {
     /// The message asks the user something.
@@ -95,7 +108,7 @@ pub enum LastClass {
 }
 
 /// Why a `blocked` event blocked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockedReason {
     /// A permission prompt.
@@ -103,7 +116,8 @@ pub enum BlockedReason {
 }
 
 /// One hook activity event, before the relay adds the lane address and server time.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActivityEvent {
     /// The harness session id.
     pub session: String,

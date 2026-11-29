@@ -561,7 +561,7 @@ const EVENTS: [&str; 4] = ["SessionStart", "PostToolUse", "UserPromptSubmit", "S
 /// ACs: FR-044-AC-17
 #[test]
 fn socket_hooks_register_but_never_pop_or_ack() {
-    for event in EVENTS {
+    for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
         for has_socket in [true, false] {
             let h = Harness::new().with_inbox(&["socket mail"]);
             let inbox = ClaudeInbox {
@@ -753,8 +753,9 @@ fn tc_030_07_a_user_prompt_submit_with_too_little_budget_defers_the_pop_and_reco
 /// The same shortfall on `PostToolUse` or `Stop` really delays delivery, so it
 /// is recorded.
 #[test]
-fn tc_030_06_a_post_tool_use_or_stop_with_too_little_budget_records_a_budget_failure() {
-    for event in ["PostToolUse", "Stop"] {
+fn tc_030_06_a_stop_with_too_little_budget_records_a_budget_failure() {
+    {
+        let event = "Stop";
         let h = Harness::new()
             .with_latency(Op::Connect, 880)
             .with_inbox(&["a", "b"]);
@@ -1075,7 +1076,7 @@ fn tc_n001_m_05_a_late_payload_is_read_and_meets_its_events_budget() {
     }
 
     let h = Harness::new().with_inbox(&["waiting"]);
-    h.run(true, &mut late_payload(&h, "PostToolUse", 500), false);
+    h.run(true, &mut late_payload(&h, "Stop", 500), false);
     assert_eq!(h.world.borrow().connect_timeouts, [ms(400)]);
     assert!(h.world.borrow().inbox.is_empty(), "popped and delivered");
 }
@@ -1236,7 +1237,7 @@ fn tc_030_10_a_herdr_failure_that_names_no_session_leaves_one_record() {
         (true, (Stage::Budget, ErrorKind::BudgetExhausted)),
         (false, (Stage::Derive, ErrorKind::HerdrFailed)),
     ] {
-        for event in ["SessionStart", "PostToolUse", "Stop"] {
+        for event in ["SessionStart", "Stop"] {
             let h = Harness::new().with_inbox(&["kept"]);
             h.world.borrow_mut().herdr_failed = Some(budget_spent);
             let out = h.run(false, &mut input(event).as_bytes(), false);
@@ -1272,7 +1273,7 @@ fn tc_030_11_a_herdr_outage_records_once_per_session_and_the_derivation_retries(
     let h = Harness::new();
     h.world.borrow_mut().herdr_failed = Some(false);
     for _ in 0..5 {
-        let out = h.run(false, &mut input("PostToolUse").as_bytes(), false);
+        let out = h.run(false, &mut input("Stop").as_bytes(), false);
         assert_eq!(out.stdout, "");
     }
     let records = h.all_records();
@@ -1301,7 +1302,7 @@ fn tc_030_11_a_herdr_outage_records_once_per_session_and_the_derivation_retries(
         w.herdr_failed = None;
         w.identity = Some(Derived::cached(name("qsl")));
     }
-    h.run(false, &mut input("PostToolUse").as_bytes(), false);
+    h.run(false, &mut input("Stop").as_bytes(), false);
     assert_eq!(derives(&h), 6);
     assert_eq!(h.all_records().len(), 1, "recovery adds no record");
     assert!(
@@ -2621,17 +2622,68 @@ fn tc_030_12_a_crash_after_shipping_and_before_removing_ships_nothing_twice() {
 
 // ---- Activity events (FR-068) ----------------------------------------------
 
+#[test]
+#[trace("FR-068-AC-17")]
+fn activity_only_hooks_spool_during_remote_outage_without_connect_or_derivation() {
+    for kind in [relay_core::Harness::Claude, relay_core::Harness::Codex] {
+        for event in ["PreToolUse", "PostToolUse", "Notification", "SessionEnd"] {
+            let mut h = Harness::new()
+                .with_fault(Op::Connect)
+                .with_inbox(&["unread"]);
+            h.kind = kind;
+            let result = h.run(
+                true,
+                &mut payload(event, r#","notification_type":"idle_prompt""#).as_bytes(),
+                false,
+            );
+            assert!(result.stdout.is_empty());
+            assert!(h.world.borrow().calls.is_empty(), "{kind:?}/{event}");
+            assert_eq!(h.world.borrow().inbox.len(), 1);
+            assert!(h.all_records().is_empty());
+            let spool = relay_core::activity_spool::ActivitySpool::at(
+                h.state.state_path().with_file_name("events"),
+            );
+            assert_eq!(spool.pending().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+#[trace("FR-041-AC-7")]
+fn codex_prompt_submission_never_claims_a_queued_message_was_consumed() {
+    let mut h = Harness::new();
+    h.kind = relay_core::Harness::Codex;
+    h.run(true, &mut payload("UserPromptSubmit", "").as_bytes(), false);
+    let world = h.world.borrow();
+    assert_eq!(world.activity.len(), 1);
+    assert_eq!(world.activity[0].1.kind, relay_core::ActivityKind::Prompt);
+    assert!(
+        world.activity[0].1.delivered_mail,
+        "submission to an old turn's queue is not consumption"
+    );
+}
+
 fn payload(event: &str, extra: &str) -> String {
     format!(r#"{{"hook_event_name":"{event}","session_id":"s1","cwd":"/work"{extra}}}"#)
 }
 
 fn events(h: &Harness) -> Vec<serde_json::Value> {
-    h.world
+    let mut events: Vec<_> = h
+        .world
         .borrow()
         .activity
         .iter()
         .map(|(_, e)| serde_json::from_str(&e.encode()).unwrap())
-        .collect()
+        .collect();
+    let pending = relay_core::activity_spool::ActivitySpool::at(
+        h.state.state_path().with_file_name("events"),
+    )
+    .pending()
+    .unwrap();
+    events.extend(pending.into_iter().map(|(_, record)| {
+        serde_json::from_str::<serde_json::Value>(&record.event.encode()).unwrap()
+    }));
+    events
 }
 
 fn activity_calls(h: &Harness) -> usize {
@@ -2655,7 +2707,10 @@ fn both_harnesses_write_one_event_of_the_same_schema_without_tool_data() {
         h.run(true, &mut payload("PostToolUse", extra).as_bytes(), false);
         let evs = events(&h);
         assert_eq!(evs.len(), 1);
-        assert_eq!(h.world.borrow().activity[0].0.to_string(), "hub:EA:code");
+        assert!(
+            h.world.borrow().calls.is_empty(),
+            "PostToolUse never connects"
+        );
         assert_eq!(evs[0]["kind"], "post_tool");
         assert_eq!(evs[0]["tool"], "Bash");
         assert_eq!(evs[0]["session"], "s1");
@@ -2675,11 +2730,7 @@ fn both_harnesses_write_one_event_of_the_same_schema_without_tool_data() {
 #[test]
 fn the_event_of_a_call_that_delivered_mail_is_marked_so_it_never_records_acted() {
     let delivering = Harness::new().with_inbox(&["queued"]);
-    delivering.run(
-        true,
-        &mut payload("PostToolUse", r#","tool_name":"Bash""#).as_bytes(),
-        false,
-    );
+    delivering.run(true, &mut payload("UserPromptSubmit", "").as_bytes(), false);
     assert!(
         delivering.world.borrow().inbox.is_empty(),
         "the mail was delivered"
@@ -2687,11 +2738,7 @@ fn the_event_of_a_call_that_delivered_mail_is_marked_so_it_never_records_acted()
     assert!(delivering.world.borrow().activity[0].1.delivered_mail);
     // The next call of the session has nothing to deliver: its event may record Acted.
     let later = Harness::new();
-    later.run(
-        true,
-        &mut payload("PreToolUse", r#","tool_name":"Bash""#).as_bytes(),
-        false,
-    );
+    later.run(true, &mut payload("UserPromptSubmit", "").as_bytes(), false);
     assert!(!later.world.borrow().activity[0].1.delivered_mail);
 }
 
@@ -2712,7 +2759,9 @@ fn pre_tool_notification_and_session_end_print_nothing_and_leave_mail_queued() {
         let w = h.world.borrow();
         assert_eq!(w.inbox.len(), 1, "{event}: mail is not popped");
         assert!(!w.calls.contains(&Op::Pop), "{event}");
-        assert_eq!(w.activity.len(), 1, "{event}");
+        assert!(w.calls.is_empty(), "{event}: no remote connection");
+        drop(w);
+        assert_eq!(events(&h).len(), 1, "{event}");
     }
 }
 
@@ -2737,7 +2786,7 @@ fn a_subagent_and_a_non_lead_write_no_event() {
     assert!(h.world.borrow().activity.is_empty());
     let h = Harness::new();
     h.world.borrow_mut().identity = None;
-    h.run(true, &mut payload("PostToolUse", "").as_bytes(), false);
+    h.run(true, &mut payload("UserPromptSubmit", "").as_bytes(), false);
     assert!(h.world.borrow().activity.is_empty());
 }
 
@@ -2750,7 +2799,7 @@ fn a_lead_with_no_verified_lane_address_is_counted_and_never_ends_a_backoff() {
     h.world.borrow_mut().probe_registration = None;
     h.state.failed(h.clock.now_ms());
     h.clock.advance(ms(6_000));
-    h.run(true, &mut payload("PostToolUse", "").as_bytes(), false);
+    h.run(true, &mut payload("UserPromptSubmit", "").as_bytes(), false);
     assert_eq!(activity_calls(&h), 0);
     let c = h.state.counts();
     assert_eq!(c.unregistered, 1);
@@ -2761,7 +2810,7 @@ fn a_lead_with_no_verified_lane_address_is_counted_and_never_ends_a_backoff() {
 #[trace("FR-068-AC-12")]
 #[test]
 fn every_event_kind_writes_after_the_mail_and_the_spool_flush() {
-    for event in ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"] {
+    for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
         let h = Harness::new().with_inbox(&["m1"]);
         let subject = crate::spool::Subject::on("hub".parse().unwrap());
         h.spool
@@ -2786,14 +2835,7 @@ fn every_event_kind_writes_after_the_mail_and_the_spool_flush() {
 #[trace("FR-068-AC-8")]
 #[test]
 fn a_write_that_never_answers_is_dropped_within_budget_recorded_and_never_replayed() {
-    for (event, budget) in [
-        ("PreToolUse", 300),
-        ("Notification", 900),
-        ("SessionEnd", 900),
-        ("PostToolUse", 900),
-        ("Stop", 900),
-        ("UserPromptSubmit", 300),
-    ] {
+    for (event, budget) in [("Stop", 900), ("UserPromptSubmit", 300)] {
         let extra = r#","notification_type":"idle_prompt""#;
         let h = Harness::new().with_latency(Op::Activity, 60_000);
         h.run(true, &mut payload(event, extra).as_bytes(), false);
@@ -2825,7 +2867,7 @@ fn a_write_that_never_answers_is_dropped_within_budget_recorded_and_never_replay
 fn a_bus_failure_starts_the_backoff_and_activity_only_calls_then_skip_the_network() {
     for op in [Op::Connect, Op::Probe, Op::Derive, Op::Activity] {
         let h = Harness::new().with_fault(op);
-        h.run(true, &mut payload("PreToolUse", "").as_bytes(), false);
+        h.run(true, &mut payload("UserPromptSubmit", "").as_bytes(), false);
         assert_eq!(h.state.counts().backoff_ms, 5_000, "{op:?}");
         assert_eq!(h.state.counts().dropped, 1, "{op:?}");
         let calls = h.world.borrow().calls.len();
@@ -2837,7 +2879,8 @@ fn a_bus_failure_starts_the_backoff_and_activity_only_calls_then_skip_the_networ
         }
         assert_eq!(h.world.borrow().calls.len(), calls, "{op:?}: no network");
         let c = h.state.counts();
-        assert_eq!((c.skipped, c.dropped), (3, 1), "{op:?}");
+        assert_eq!((c.skipped, c.dropped), (0, 1), "{op:?}");
+        assert_eq!(events(&h).len(), 3, "local events survive remote backoff");
     }
 }
 
@@ -2848,13 +2891,13 @@ fn a_bus_failure_starts_the_backoff_and_activity_only_calls_then_skip_the_networ
 fn the_backoff_doubles_ends_on_success_and_never_blocks_mail() {
     let h = Harness::new().with_fault(Op::Activity);
     let call = |h: &Harness| {
-        h.run(true, &mut payload("PostToolUse", "").as_bytes(), false);
+        h.run(true, &mut payload("UserPromptSubmit", "").as_bytes(), false);
     };
     call(&h);
     assert_eq!(h.state.counts().backoff_ms, 5_000);
     h.world.borrow_mut().inbox.push(message("mail"));
     h.clock.advance(ms(1_000));
-    let out = h.run(true, &mut payload("PostToolUse", "").as_bytes(), false);
+    let out = h.run(true, &mut payload("UserPromptSubmit", "").as_bytes(), false);
     assert!(out.stdout.contains("mail"), "mail still delivered");
     assert_eq!(activity_calls(&h), 1, "no write inside the backoff");
     assert_eq!(h.state.counts().skipped, 1);
@@ -2874,7 +2917,7 @@ fn the_backoff_doubles_ends_on_success_and_never_blocks_mail() {
 #[test]
 fn a_failing_mail_call_leaves_one_record_and_counts_its_event_as_dropped() {
     let h = Harness::new().with_fault(Op::Pop).with_inbox(&["m"]);
-    h.run(true, &mut payload("PostToolUse", "").as_bytes(), false);
+    h.run(true, &mut payload("UserPromptSubmit", "").as_bytes(), false);
     let records = h.all_records();
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0].stage, Stage::Pop);
@@ -2882,7 +2925,7 @@ fn a_failing_mail_call_leaves_one_record_and_counts_its_event_as_dropped() {
     assert_eq!(activity_calls(&h), 0);
     // A failure that is not the bus's (the output write) counts a drop only.
     let h = Harness::new().with_inbox(&["m"]);
-    h.run(true, &mut payload("PostToolUse", "").as_bytes(), true);
+    h.run(true, &mut payload("UserPromptSubmit", "").as_bytes(), true);
     let c = h.state.counts();
     assert_eq!((c.dropped, c.backoff_ms), (1, 0));
     assert_eq!(h.all_records().len(), 1);
@@ -2907,12 +2950,12 @@ fn a_herdr_failure_or_spent_budget_counts_a_drop_and_starts_no_backoff() {
     for budget_spent in [false, true] {
         let h = Harness::new();
         h.world.borrow_mut().herdr_failed = Some(budget_spent);
-        h.run(true, &mut payload("PreToolUse", "").as_bytes(), false);
+        h.run(true, &mut payload("UserPromptSubmit", "").as_bytes(), false);
         let c = h.state.counts();
         assert_eq!((c.dropped, c.backoff_ms), (1, 0), "{budget_spent}");
         let calls = h.world.borrow().calls.len();
         h.clock.advance(ms(1_000));
-        h.run(true, &mut payload("PreToolUse", "").as_bytes(), false);
+        h.run(true, &mut payload("UserPromptSubmit", "").as_bytes(), false);
         assert!(
             h.world.borrow().calls.len() > calls,
             "{budget_spent}: not skipped"

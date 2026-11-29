@@ -529,6 +529,127 @@ fn the_hook_call_that_delivered_the_mail_never_acts_but_the_next_event_does() {
     assert_eq!(count(&mut bus, ReceiptOutcome::Acted), 1);
 }
 
+#[test]
+#[trace("FR-068-AC-17", "FR-067-AC-10")]
+fn old_spooled_activity_never_acts_on_mail_delivered_after_capture() {
+    let Some(mut bus) = Bus::connect("spooled-before-delivery") else {
+        return;
+    };
+    let (name, lane) = lead(&mut bus, "s-1");
+    bus.relay
+        .send_as(&message(&name), Some(&order(10_000, None)))
+        .unwrap();
+    deliver(&mut bus, &name, 1);
+    bus.relay
+        .record_spooled_activity(
+            &lane,
+            &event(ActivityKind::PostTool, "s-1", 1),
+            60_000,
+            "old-activity",
+        )
+        .unwrap();
+    assert_eq!(count(&mut bus, ReceiptOutcome::Acted), 0);
+    bus.relay
+        .record_activity(&lane, &event(ActivityKind::Prompt, "s-1", 1))
+        .unwrap();
+    assert_eq!(count(&mut bus, ReceiptOutcome::Acted), 1);
+}
+
+#[test]
+#[trace("FR-068-AC-17", "FR-067-AC-10")]
+fn delivery_between_capture_anchor_and_delayed_publication_never_acts() {
+    use std::{
+        io::{Read, Write},
+        net::{Shutdown, TcpListener, TcpStream},
+        sync::mpsc,
+        thread,
+    };
+    let Some(mut bus) = Bus::connect("spooled-delayed-publication") else {
+        return;
+    };
+    let info = redis::Client::open(bus.url.as_str())
+        .unwrap()
+        .get_connection_info()
+        .clone();
+    let redis::ConnectionAddr::Tcp(host, port) = info.addr().clone() else {
+        return;
+    };
+    let (name, lane) = lead(&mut bus, "s-1");
+    bus.relay
+        .send_as(&message(&name), Some(&order(10_000, None)))
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_url = format!("redis://{}", listener.local_addr().unwrap());
+    let (blocked_tx, blocked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let proxy = thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut upstream = TcpStream::connect((host.as_str(), port)).unwrap();
+        upstream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut response = upstream.try_clone().unwrap();
+        let mut output = client.try_clone().unwrap();
+        let replies = thread::spawn(move || {
+            let _ = std::io::copy(&mut response, &mut output);
+        });
+        let mut held = false;
+        loop {
+            let mut command = Vec::new();
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = client.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                command.extend_from_slice(&chunk[..n]);
+                if redis::parse_redis_value(&command).is_ok() {
+                    break;
+                }
+            }
+            if command.is_empty() {
+                break;
+            }
+            if !held
+                && command
+                    .windows(b"delayed-id".len())
+                    .any(|part| part == b"delayed-id")
+            {
+                held = true;
+                blocked_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            if upstream.write_all(&command).is_err() {
+                break;
+            }
+        }
+        let _ = upstream.shutdown(Shutdown::Both);
+        replies.join().unwrap();
+    });
+    let prefix = bus.prefix.clone();
+    let published = thread::spawn(move || {
+        let mut relay = relay_core::Relay::connect(&proxy_url, Duration::from_secs(5))
+            .unwrap()
+            .with_prefix(prefix);
+        relay
+            .record_spooled_activity(
+                &lane,
+                &event(ActivityKind::PostTool, "s-1", 1),
+                0,
+                "delayed-id",
+            )
+            .unwrap()
+    });
+    blocked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    deliver(&mut bus, &name, 1);
+    release_tx.send(()).unwrap();
+    assert!(published.join().unwrap());
+    proxy.join().unwrap();
+    assert_eq!(count(&mut bus, ReceiptOutcome::Acted), 0);
+}
+
 #[trace("FR-071-AC-5")]
 #[test]
 fn a_plain_inbox_pop_of_an_order_records_delivered_so_it_can_be_acted() {

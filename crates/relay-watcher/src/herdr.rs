@@ -22,8 +22,8 @@ use std::{
 
 pub use herdr_cli::ProcessError;
 use relay_core::{MachineName, PaneId, Place, SessionId};
+use relay_ops::find::AgentGetResult as GetResult;
 use relay_ops::{find::MachineView, herdr_check::HerdrCheck};
-use serde::Deserialize;
 
 use crate::deliver::{DeliverError, Deliverer};
 
@@ -202,19 +202,6 @@ impl RealHerdr {
         }
         result
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct GetResult {
-    agent: AgentInfo,
-}
-
-#[derive(Debug, Deserialize)]
-struct AgentInfo {
-    agent_status: String,
-    state_change_seq: u64,
-    #[serde(default)]
-    agent_session: Option<relay_ops::find::ListedSession>,
 }
 
 /// herdr's code for "no agent in that pane" (`herdr agent get`). Reported as

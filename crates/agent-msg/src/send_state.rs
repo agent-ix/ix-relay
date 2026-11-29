@@ -12,6 +12,7 @@
 //! sender already has (the recipient's registration) plus that reply.
 
 use ix_trace_rs::implements;
+use relay_ops::composer::RecipientInput;
 use std::time::Duration;
 
 use relay_core::{
@@ -320,6 +321,15 @@ struct MessageStatus {
     state: relay_core::receipts::ReceiptOutcome,
     age_secs: i64,
     reason: String,
+    consumption: Consumption,
+}
+
+/// Transport and activity receipts do not themselves establish turn consumption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Consumption {
+    Unconfirmed,
+    ConfirmedInTranscript,
 }
 
 #[derive(serde::Serialize)]
@@ -327,10 +337,11 @@ struct StatusReport {
     address: String,
     queue_reason: String,
     complete: bool,
+    recipient_input: RecipientInput,
     messages: Vec<MessageStatus>,
 }
 
-#[implements("FR-041-AC-1")]
+#[implements("FR-041-AC-1", "FR-041-AC-7")]
 pub(crate) fn query(
     relay: &mut Relay,
     address: &relay_core::Address,
@@ -338,6 +349,7 @@ pub(crate) fn query(
     json_output: bool,
     out: &mut impl std::io::Write,
     now: i64,
+    local: &relay_core::MachineName,
 ) -> Result<(), crate::BoxError> {
     if address.tab().is_none() {
         return Err("delivery-status requires server:workspace:tab".into());
@@ -349,6 +361,14 @@ pub(crate) fn query(
         .iter()
         .find(|reg| reg.full_address().as_ref() == Some(address));
     let seen = registration.and_then(|reg| observe(relay, &reg.name, reg));
+    let recipient_input = registration.map_or(RecipientInput::Unknown, |reg| {
+        relay_ops::composer::observe(
+            &herdr_cli::RealProcessRunner,
+            reg,
+            local,
+            Duration::from_secs(2),
+        )
+    });
     relay.set_timeout(Duration::from_secs(2))?;
     let queue_reason = if registration.is_none() && !registrations.skipped.is_empty() {
         "destination_unverified"
@@ -368,6 +388,7 @@ pub(crate) fn query(
     let mut complete = registration.is_some() || message_id.is_some();
     let mut messages =
         std::collections::BTreeMap::<String, (i64, relay_core::receipts::ReceiptEvent)>::new();
+    let mut consumed = std::collections::BTreeSet::new();
     let target = registration.map(|reg| reg.name.as_str());
     for page_number in 0..=10 {
         let page = relay.receipt_export(&request)?;
@@ -380,6 +401,9 @@ pub(crate) fn query(
                     && event.target != address.to_string())
             {
                 continue;
+            }
+            if event.evidence == Some(relay_core::receipts::DeliveryEvidence::SocketConfirmed) {
+                consumed.insert(event.original_id.clone());
             }
             let entry = messages
                 .entry(event.original_id.clone())
@@ -399,9 +423,15 @@ pub(crate) fn query(
         address: address.to_string(),
         queue_reason: queue_reason.into(),
         complete,
+        recipient_input,
         messages: messages
             .into_iter()
             .map(|(message_id, (at, event))| MessageStatus {
+                consumption: if consumed.contains(&message_id) {
+                    Consumption::ConfirmedInTranscript
+                } else {
+                    Consumption::Unconfirmed
+                },
                 message_id,
                 state: event.outcome,
                 age_secs: now.saturating_sub(at).max(0) / 1000,
@@ -431,19 +461,21 @@ pub(crate) fn query(
     } else {
         writeln!(
             out,
-            "{} reason={} complete={}",
+            "{} reason={} complete={} recipient_input={:?}; transport acknowledgment and activity are not read receipts",
             relay_core::text::neutralise(&report.address),
             report.queue_reason,
-            report.complete
+            report.complete,
+            report.recipient_input
         )?;
         for message in report.messages {
             writeln!(
                 out,
-                "{} {:?} age={}s reason={}",
+                "{} {:?} age={}s reason={} consumption={:?}",
                 relay_core::text::neutralise(&message.message_id),
                 message.state,
                 message.age_secs,
-                relay_core::text::neutralise(&message.reason)
+                relay_core::text::neutralise(&message.reason),
+                message.consumption
             )?;
         }
     }

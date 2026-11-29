@@ -278,7 +278,7 @@ fn the_first_pop_on_a_fresh_redis_is_one_eval_and_delivers() {
     );
 
     // PostToolUse has a 300 ms budget: room for a 30 ms link.
-    let (stdout, records) = hook_via(&proxy.url(), &prefix, "PostToolUse");
+    let (stdout, records) = hook_via(&proxy.url(), &prefix, "Stop");
 
     assert_eq!(stdout.matches("message ").count(), 3, "stdout: {stdout}");
     assert_eq!(relay.inbox_len(&name("receiver")).unwrap(), 0);
@@ -298,7 +298,7 @@ fn a_hook_with_budget_to_spare_pops_and_delivers() {
     let mut relay = seeded(&url, &prefix, 3);
     let proxy = FaultProxy::start(upstream_of(&url), Vec::new());
 
-    let (stdout, records) = hook_via(&proxy.url(), &prefix, "PostToolUse");
+    let (stdout, records) = hook_via(&proxy.url(), &prefix, "Stop");
 
     assert_eq!(stdout.matches("message ").count(), 3, "stdout: {stdout}");
     assert_eq!(relay.inbox_len(&name("receiver")).unwrap(), 0);
