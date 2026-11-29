@@ -1284,3 +1284,50 @@ fn resumed_dead_letter_maintenance_reaches_beyond_one_thousand_legacy_lists() {
         assert!((604700..=604800).contains(&ttl), "list {n}: {ttl}");
     }
 }
+
+#[test]
+#[trace("FR-067-AC-4", "FR-067-AC-5", "FR-067-AC-6", "FR-067-AC-7")]
+fn receipts_new_gap_does_not_bridge_expired_legacy_gap_and_export_is_read_only() {
+    let Some(mut bus) = bus() else { return };
+    send(&mut bus);
+    let at = now(&mut bus);
+    let meta = bus.key("receipt-meta");
+    let _: () = bus
+        .raw
+        .hset_multiple(
+            &meta,
+            &[
+                ("gap_start", at - RECEIPT_WINDOW_MS - 20),
+                ("gap_end", at - RECEIPT_WINDOW_MS - 10),
+            ],
+        )
+        .unwrap();
+    claim(&mut bus, at).batch.unwrap();
+    bus.relay
+        .reap_expired(&name("receiver"), Now::AtMs(at + 20))
+        .unwrap();
+    let mut request = request(&mut bus);
+    request.since_ms = at - 100;
+    request.until_ms = at - 1;
+    request.now_ms = at + 100;
+    let before: BTreeMap<String, String> = bus.raw.hgetall(&meta).unwrap();
+    let report = bus.relay.receipt_export(&request).unwrap();
+    let after: BTreeMap<String, String> = bus.raw.hgetall(&meta).unwrap();
+    assert_eq!(before, after);
+    assert!(
+        !report
+            .reasons
+            .contains(&ReceiptCoverageReason::RecordingGap),
+        "{report:?}"
+    );
+    request.since_ms = at;
+    request.until_ms = at + 100;
+    let report = bus.relay.receipt_export(&request).unwrap();
+    assert!(
+        report
+            .reasons
+            .contains(&ReceiptCoverageReason::RecordingGap),
+        "{report:?}"
+    );
+    assert!(!report.complete);
+}

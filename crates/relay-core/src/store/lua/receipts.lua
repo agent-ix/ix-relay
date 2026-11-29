@@ -121,8 +121,7 @@ receipt_finish = function(entry, now, uncertain)
         local key = 'pending:' .. meta.original .. '/' .. meta.attempt
         local pending = redis.call('HGET', receipt_meta, key)
         if pending and uncertain then
-            receipt_gap(tonumber(pending))
-            receipt_gap(now)
+            receipt_gap(now, tonumber(pending))
         end
         redis.call('HDEL', receipt_meta, key)
     end
