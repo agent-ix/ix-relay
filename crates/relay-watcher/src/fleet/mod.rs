@@ -1436,8 +1436,11 @@ mod tests {
     fn tc_069_08_matched_pane_text_reaches_no_series_and_no_log_line() {
         let marker = "SECRET-MARKER-9f3a";
         let mut c = Collector::new(host(), Profile::default(), sources(None), INTERVAL);
-        c.sources.pane_tail =
-            Arc::new(move |_, _| Ok(format!("{marker} Do you want to proceed?\n")));
+        c.sources.pane_tail = Arc::new(move |_, _| {
+            Ok(format!(
+                "{marker}\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
+            ))
+        });
         let t0 = Instant::now();
         let mut lines = Vec::new();
         c.set_lanes(t0, vec![lane("hub:QSL:plan", "w1:p1", Harness::Claude)]);
@@ -1578,7 +1581,7 @@ mod tests {
             if timeout < took {
                 Err(ErrorClass::Timeout)
             } else {
-                Ok("Do you want to proceed?\n".to_owned())
+                Ok("Do you want to proceed?\n❯ 1. Yes\n  2. No\n".to_owned())
             }
         });
         let t0 = Instant::now();

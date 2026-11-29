@@ -139,7 +139,7 @@ struct Pattern {
     needles: &'static [&'static str],
 }
 
-/// The substring catalogue. Current usage-limit prompts are structural, below,
+/// The prompt catalogue. Current usage-limit prompts are structural, below,
 /// and outrank these entries. Login outranks dialog, then queued notices.
 const CATALOGUE: &[Pattern] = &[
     Pattern {
@@ -277,6 +277,78 @@ fn current_usage_limit(tail: &str, harness: Harness) -> bool {
     false
 }
 
+/// Only a current, unquoted harness prompt may match the catalogue.
+fn current_prompt(tail: &str, pattern: &Pattern) -> bool {
+    let mut fenced = false;
+    let lines: Vec<_> = tail
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.starts_with("```") || line.starts_with("~~~") {
+                fenced = !fenced;
+            }
+            (!line.is_empty()).then_some((line, fenced))
+        })
+        .collect();
+    let start = lines.len().saturating_sub(LIMIT_PROMPT_LINES);
+    lines
+        .iter()
+        .enumerate()
+        .skip(start)
+        .any(|(index, (line, fenced))| {
+            if *fenced || line.starts_with('>') {
+                return false;
+            }
+            let text = line
+                .strip_prefix("⎿ ")
+                .or_else(|| line.strip_prefix("■ "))
+                .unwrap_or(line);
+            let matched = pattern
+                .needles
+                .iter()
+                .any(|needle| text.starts_with(needle));
+            if !matched {
+                return false;
+            }
+            let following = &lines[index + 1..];
+            let option = |line: &str| {
+                let line = line.trim_start_matches(['❯', '›']).trim();
+                line.starts_with("1. ")
+                    || line.starts_with("2. ")
+                    || line.starts_with("3. ")
+                    || line.starts_with("yes, proceed")
+                    || line == "enter select · esc back"
+                    || line == "esc to cancel"
+            };
+            let command_end = if pattern.class == PaneClass::Dialog
+                && following
+                    .first()
+                    .is_some_and(|(line, _)| line.starts_with("$ "))
+            {
+                following
+                    .iter()
+                    .position(|(line, _)| option(line))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            following[..command_end]
+                .iter()
+                .all(|(line, fenced)| !fenced && !line.starts_with('>'))
+                && following[command_end..].iter().all(|(line, fenced)| {
+                    !fenced
+                        && match pattern.class {
+                            PaneClass::Dialog => option(line),
+                            PaneClass::Login => matches!(*line, "❯" | "›"),
+                            PaneClass::QueuedQuestion => option(line),
+                            PaneClass::UsageLimit | PaneClass::WaitLoop | PaneClass::None => false,
+                        }
+                })
+                && (pattern.class != PaneClass::Dialog
+                    || following.iter().any(|(line, _)| option(line)))
+        })
+}
+
 /// The last [`TAIL_LINES`] lines of `text`, and of those the last [`TAIL_BYTES`]
 /// bytes: all a classification ever reads.
 #[must_use]
@@ -313,7 +385,7 @@ pub fn classify(tail: &str, harness: Harness) -> PaneClass {
         return PaneClass::UsageLimit;
     }
     for pattern in CATALOGUE.iter().filter(|p| p.harness == harness) {
-        if pattern.needles.iter().any(|n| tail.contains(n)) {
+        if current_prompt(&tail, pattern) {
             return pattern.class;
         }
     }
@@ -343,19 +415,30 @@ mod tests {
     /// The fixture tail of each class for each harness.
     fn fixture(harness: Harness, class: PaneClass) -> String {
         let body = match (harness, class) {
-            (Harness::Claude, PaneClass::Dialog) => "Do you want to proceed?\n❯ 1. Yes\n  2. No",
-            (Harness::Codex, PaneClass::Dialog) => {
-                "Would you like to run the following command?\n  Yes, proceed (y)"
+            (Harness::Claude, PaneClass::Dialog) => {
+                include_str!("../../fixtures/pane-tail/claude-dialog.txt")
             }
-            (Harness::Claude, PaneClass::Login) => "Invalid API key · Please run /login",
-            (Harness::Codex, PaneClass::Login) => "Not signed in. Run `codex login`",
+            (Harness::Codex, PaneClass::Dialog) => {
+                include_str!("../../fixtures/pane-tail/codex-dialog.txt")
+            }
+            (Harness::Claude, PaneClass::Login) => {
+                include_str!("../../fixtures/pane-tail/claude-login.txt")
+            }
+            (Harness::Codex, PaneClass::Login) => {
+                include_str!("../../fixtures/pane-tail/codex-login.txt")
+            }
             (Harness::Claude, PaneClass::UsageLimit) => {
                 include_str!("../../fixtures/pane-tail/claude-usage-limit.txt")
             }
             (Harness::Codex, PaneClass::UsageLimit) => {
                 include_str!("../../fixtures/pane-tail/codex-approaching-limit.txt")
             }
-            (_, PaneClass::QueuedQuestion) => "Queued follow-up inputs\n  1. continue",
+            (Harness::Claude, PaneClass::QueuedQuestion) => {
+                include_str!("../../fixtures/pane-tail/claude-queued-question.txt")
+            }
+            (Harness::Codex, PaneClass::QueuedQuestion) => {
+                include_str!("../../fixtures/pane-tail/codex-queued-question.txt")
+            }
             (_, PaneClass::WaitLoop) => {
                 "sleep 30 # wait for ci\nsleep 30 # wait for ci\nsleep 30 # wait for ci"
             }
@@ -393,7 +476,7 @@ mod tests {
         assert_eq!(classify(&text, Harness::Claude), PaneClass::None);
         assert!(bound_tail(&text).len() <= TAIL_BYTES);
         // Inside the bound it is seen.
-        let text = format!("{long}\nDo you want to proceed?\nlast\n");
+        let text = format!("{long}\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n");
         assert_eq!(classify(&text, Harness::Claude), PaneClass::Dialog);
         // A multi-byte character at the cut does not panic.
         let wide = "é".repeat(TAIL_BYTES);
@@ -457,6 +540,34 @@ mod tests {
         }
         let old = format!("{codex}{}", "\n❯\n".repeat(8));
         assert_ne!(classify(&old, Harness::Codex), PaneClass::UsageLimit);
+    }
+
+    #[trace("FR-069-AC-23")]
+    #[test]
+    fn every_prompt_requires_current_unquoted_footer() {
+        for harness in Harness::ALL {
+            for class in [
+                PaneClass::Dialog,
+                PaneClass::Login,
+                PaneClass::QueuedQuestion,
+            ] {
+                let prompt = fixture(harness, class);
+                assert_eq!(classify(&prompt, harness), class);
+                for text in [
+                    format!("{prompt}test codegen ... ok\n"),
+                    format!("{prompt}{}", "test codegen ... ok\n".repeat(30)),
+                    format!("```text\n{prompt}```\n"),
+                    prompt.lines().map(|line| format!("> {line}\n")).collect(),
+                    format!("test says {}", prompt.lines().nth(1).unwrap()),
+                ] {
+                    assert_eq!(
+                        classify(&text, harness),
+                        PaneClass::None,
+                        "{harness:?}/{class:?}: {text}"
+                    );
+                }
+            }
+        }
     }
 
     #[trace("FR-069-AC-12")]

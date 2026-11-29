@@ -645,7 +645,8 @@ fn tc_045_30_a_pane_class_with_a_reason_read_after_the_newest_event_blocks_the_l
         Windows::default(),
         Duration::ZERO,
     );
-    c.sources.pane_tail = Arc::new(|_, _| Ok("Do you want to proceed?\n".to_owned()));
+    c.sources.pane_tail =
+        Arc::new(|_, _| Ok("Do you want to proceed?\n❯ 1. Yes\n  2. No\n".to_owned()));
     c.sample(now, &mut |_| {});
     let r = registry_of(&c, now);
     assert_eq!(state_of(&r, "hub:S:a"), ["blocked"]);
