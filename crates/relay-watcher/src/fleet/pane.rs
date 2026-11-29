@@ -43,6 +43,8 @@ impl Harness {
 /// What a pane tail shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PaneClass {
+    /// A live working footer, including while follow-up inputs are queued.
+    Working,
     /// A confirmation prompt awaiting input.
     Dialog,
     /// An authentication prompt.
@@ -60,7 +62,8 @@ pub enum PaneClass {
 impl PaneClass {
     /// Every class.
     #[cfg(test)]
-    pub const ALL: [PaneClass; 6] = [
+    pub const ALL: [PaneClass; 7] = [
+        PaneClass::Working,
         PaneClass::Dialog,
         PaneClass::Login,
         PaneClass::UsageLimit,
@@ -78,7 +81,7 @@ impl PaneClass {
             PaneClass::UsageLimit => Some(BlockedReason::UsageLimit),
             PaneClass::QueuedQuestion => Some(BlockedReason::QueuedQuestion),
             PaneClass::WaitLoop => Some(BlockedReason::WaitLoop),
-            PaneClass::None => None,
+            PaneClass::None | PaneClass::Working => None,
         }
     }
 }
@@ -342,7 +345,10 @@ fn current_prompt(tail: &str, pattern: &Pattern) -> bool {
                             PaneClass::Dialog => option(line),
                             PaneClass::Login => matches!(*line, "❯" | "›"),
                             PaneClass::QueuedQuestion => option(line),
-                            PaneClass::UsageLimit | PaneClass::WaitLoop | PaneClass::None => false,
+                            PaneClass::UsageLimit
+                            | PaneClass::WaitLoop
+                            | PaneClass::None
+                            | PaneClass::Working => false,
                         }
                 })
                 && (pattern.class != PaneClass::Dialog
@@ -382,11 +388,32 @@ pub fn bound_tail(text: &str) -> &str {
 #[implements("FR-069-AC-7", "FR-069-AC-23")]
 pub fn classify(tail: &str, harness: Harness) -> PaneClass {
     let tail = bound_tail(tail).to_lowercase();
-    if current_usage_limit(&tail, harness) {
+    let tail = if tail.trim_end().ends_with("⇧← edit last queued message") {
+        tail.rsplit_once("\nqueued follow-up inputs")
+            .map_or(tail.as_str(), |(current, _)| current)
+    } else {
+        tail.as_str()
+    };
+    let current = tail.lines().rev().map(str::trim).find(|line| {
+        !line.is_empty()
+            && !matches!(*line, "›" | "❯" | "? for shortcuts")
+            && !(line.contains("% left") && line.contains(" · "))
+    });
+    if harness == Harness::Codex
+        && current.is_some_and(|line| {
+            line.starts_with("• working (") && line.contains("esc to interrupt)")
+        })
+    {
+        return PaneClass::Working;
+    }
+    if current_usage_limit(tail, harness) {
         return PaneClass::UsageLimit;
     }
-    for pattern in CATALOGUE.iter().filter(|p| p.harness == harness) {
-        if current_prompt(&tail, pattern) {
+    for pattern in CATALOGUE
+        .iter()
+        .filter(|p| p.harness == harness && p.class != PaneClass::QueuedQuestion)
+    {
+        if current_prompt(tail, pattern) {
             return pattern.class;
         }
     }
@@ -416,6 +443,7 @@ mod tests {
     /// The fixture tail of each class for each harness.
     fn fixture(harness: Harness, class: PaneClass) -> String {
         let body = match (harness, class) {
+            (_, PaneClass::Working) => "• Working (1s • esc to interrupt)",
             (Harness::Claude, PaneClass::Dialog) => {
                 include_str!("../../fixtures/pane-tail/claude-dialog.txt")
             }
@@ -455,7 +483,13 @@ mod tests {
             for class in PaneClass::ALL {
                 assert_eq!(
                     classify(&fixture(harness, class), harness),
-                    class,
+                    if class == PaneClass::QueuedQuestion
+                        || (class == PaneClass::Working && harness != Harness::Codex)
+                    {
+                        PaneClass::None
+                    } else {
+                        class
+                    },
                     "{harness:?} {class:?}"
                 );
             }
@@ -609,5 +643,24 @@ mod tests {
         }
         assert_eq!(Harness::from_kind("codex"), Harness::Codex);
         assert_eq!(Harness::from_kind("claude"), Harness::Claude);
+    }
+}
+
+#[cfg(test)]
+mod working_tests {
+    use super::*;
+    use ix_trace_rs::trace;
+
+    #[test]
+    #[trace("FR-069-AC-23")]
+    fn working_footer_outranks_queued_input_and_never_reads_it_as_a_prompt() {
+        let tail = include_str!("../../fixtures/pane-tail/codex-working-queued.txt");
+        assert_eq!(classify(tail, Harness::Codex), PaneClass::Working);
+        assert_eq!(
+            classify("Queued follow-up inputs\n", Harness::Codex),
+            PaneClass::None
+        );
+        let later = format!("{tail}\nNot signed in\n›\n");
+        assert_eq!(classify(&later, Harness::Codex), PaneClass::Login);
     }
 }
