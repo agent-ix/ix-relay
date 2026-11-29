@@ -5,6 +5,7 @@
 //! classification names the class only: the matched text is never returned,
 //! stored or exported.
 
+use ix_trace_rs::implements;
 use std::collections::HashMap;
 
 /// The most lines of a pane read.
@@ -138,28 +139,9 @@ struct Pattern {
     needles: &'static [&'static str],
 }
 
-/// The catalogue. Order is precedence: a limit or login notice outranks a
-/// dialog, which outranks a queued notice. `wait_loop` is structural, below.
+/// The substring catalogue. Current usage-limit prompts are structural, below,
+/// and outrank these entries. Login outranks dialog, then queued notices.
 const CATALOGUE: &[Pattern] = &[
-    Pattern {
-        harness: Harness::Claude,
-        class: PaneClass::UsageLimit,
-        needles: &[
-            "usage limit reached",
-            "5-hour limit reached",
-            "you've hit your limit",
-            "rate limit reached",
-        ],
-    },
-    Pattern {
-        harness: Harness::Codex,
-        class: PaneClass::UsageLimit,
-        needles: &[
-            "you've hit your usage limit",
-            "usage limit. upgrade",
-            "try again at",
-        ],
-    },
     Pattern {
         harness: Harness::Claude,
         class: PaneClass::Login,
@@ -214,6 +196,86 @@ const WAIT_WORDS: &[&str] = &["sleep ", "sleeping", "waiting", "polling", "check
 /// How many times the same wait line must repeat to be a loop.
 const WAIT_REPEATS: usize = 3;
 
+/// A usage notice must still occupy the prompt, not merely appear in scrollback.
+const LIMIT_PROMPT_LINES: usize = 8;
+
+#[implements("FR-069-AC-23")]
+fn current_usage_limit(tail: &str, harness: Harness) -> bool {
+    let mut fenced = false;
+    let lines: Vec<_> = tail
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.starts_with("```") || line.starts_with("~~~") {
+                fenced = !fenced;
+            }
+            (!line.is_empty()).then_some((line, fenced))
+        })
+        .collect();
+    let start = lines.len().saturating_sub(LIMIT_PROMPT_LINES);
+    for (index, &(line, fenced)) in lines.iter().enumerate().skip(start) {
+        if fenced {
+            continue;
+        }
+        let following = &lines[index + 1..];
+        if harness == Harness::Codex && line == "approaching rate limits" {
+            // The real selection dialog can wrap its third option onto another line.
+            let expected = [
+                "switch to ",
+                "1. switch to ",
+                "2. keep current model",
+                "3. keep current model (never show again)",
+            ];
+            if following.len() >= 5
+                && expected
+                    .iter()
+                    .zip(following)
+                    .all(|(prefix, (line, fenced))| {
+                        !fenced && line.strip_prefix("› ").unwrap_or(line).starts_with(prefix)
+                    })
+                && following[4..].iter().all(|(line, fenced)| {
+                    !fenced && matches!(*line, "switching models" | "enter select · esc back")
+                })
+                && following
+                    .last()
+                    .is_some_and(|(line, _)| *line == "enter select · esc back")
+            {
+                return true;
+            }
+        }
+        let banner = match harness {
+            Harness::Claude => {
+                let line = line.strip_prefix("⎿ ").unwrap_or(line).trim_start();
+                [
+                    "you've hit your limit",
+                    "5-hour limit reached",
+                    "usage limit reached",
+                    "rate limit reached",
+                ]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+                    && line.contains("resets ")
+            }
+            Harness::Codex => {
+                line.starts_with("■ you've hit your usage limit.")
+                    && (line.contains("try again at") || line.contains("upgrade"))
+            }
+        };
+        if banner
+            && following.iter().all(|(line, fenced)| {
+                !fenced
+                    && match harness {
+                        Harness::Claude => *line == "❯",
+                        Harness::Codex => *line == "›",
+                    }
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// The last [`TAIL_LINES`] lines of `text`, and of those the last [`TAIL_BYTES`]
 /// bytes: all a classification ever reads.
 #[must_use]
@@ -243,8 +305,12 @@ pub fn bound_tail(text: &str) -> &str {
 /// Classifies a pane `tail` read from a `harness` pane. Only the bounded tail is
 /// read, and only the class is returned.
 #[must_use]
+#[implements("FR-069-AC-7", "FR-069-AC-23")]
 pub fn classify(tail: &str, harness: Harness) -> PaneClass {
     let tail = bound_tail(tail).to_lowercase();
+    if current_usage_limit(&tail, harness) {
+        return PaneClass::UsageLimit;
+    }
     for pattern in CATALOGUE.iter().filter(|p| p.harness == harness) {
         if pattern.needles.iter().any(|n| tail.contains(n)) {
             return pattern.class;
@@ -282,9 +348,11 @@ mod tests {
             }
             (Harness::Claude, PaneClass::Login) => "Invalid API key · Please run /login",
             (Harness::Codex, PaneClass::Login) => "Not signed in. Run `codex login`",
-            (Harness::Claude, PaneClass::UsageLimit) => "5-hour limit reached ∙ resets 3pm",
+            (Harness::Claude, PaneClass::UsageLimit) => {
+                include_str!("../../fixtures/pane-tail/claude-usage-limit.txt")
+            }
             (Harness::Codex, PaneClass::UsageLimit) => {
-                "You've hit your usage limit. Upgrade or try again at 3pm"
+                include_str!("../../fixtures/pane-tail/codex-approaching-limit.txt")
             }
             (_, PaneClass::QueuedQuestion) => "Queued follow-up inputs\n  1. continue",
             (_, PaneClass::WaitLoop) => {
@@ -331,6 +399,63 @@ mod tests {
         assert!(bound_tail(&wide).len() <= TAIL_BYTES);
     }
 
+    #[trace("FR-069-AC-23")]
+    #[test]
+    fn usage_limit_requires_a_current_harness_prompt() {
+        let codex = include_str!("../../fixtures/pane-tail/codex-approaching-limit.txt");
+        let exhausted = include_str!("../../fixtures/pane-tail/codex-usage-limit.txt");
+        let claude = include_str!("../../fixtures/pane-tail/claude-usage-limit.txt");
+        for (harness, fixture) in [
+            (Harness::Codex, codex),
+            (Harness::Codex, exhausted),
+            (Harness::Claude, claude),
+        ] {
+            assert_eq!(classify(fixture, harness), PaneClass::UsageLimit);
+            for suffix in [
+                "test limit_notice ... ok\n",
+                "test suite ... ok\n".repeat(30).as_str(),
+                "• Working (1s • esc to interrupt)\n",
+            ] {
+                assert_ne!(
+                    classify(&format!("{fixture}{suffix}"), harness),
+                    PaneClass::UsageLimit,
+                    "later output must clear {harness:?}: {suffix}"
+                );
+            }
+            assert_ne!(
+                classify(&format!("```text\n{fixture}```\n"), harness),
+                PaneClass::UsageLimit
+            );
+            let quoted = fixture
+                .lines()
+                .map(|line| format!("> {line}\n"))
+                .collect::<String>();
+            assert_ne!(classify(&quoted, harness), PaneClass::UsageLimit);
+            for other in Harness::ALL {
+                if other != harness {
+                    assert_ne!(classify(fixture, other), PaneClass::UsageLimit);
+                }
+            }
+        }
+        let selected_second = codex.replace("› 1.", "  1.").replace("  2.", "› 2.");
+        assert_eq!(
+            classify(&selected_second, Harness::Codex),
+            PaneClass::UsageLimit
+        );
+        for harness in Harness::ALL {
+            for text in [
+                "test says usage limit reached: expected false\n",
+                "let message = \"You've hit your limit · resets 4am\";\n",
+                "try again at 4am\n",
+                "Approaching rate limits\nSwitch to a different model?\n",
+            ] {
+                assert_ne!(classify(text, harness), PaneClass::UsageLimit);
+            }
+        }
+        let old = format!("{codex}{}", "\n❯\n".repeat(8));
+        assert_ne!(classify(&old, Harness::Codex), PaneClass::UsageLimit);
+    }
+
     #[trace("FR-069-AC-12")]
     #[test]
     fn tc_069_12_every_class_has_a_reason_and_every_reason_is_reachable() {
@@ -357,7 +482,6 @@ mod tests {
             for class in [
                 PaneClass::Dialog,
                 PaneClass::Login,
-                PaneClass::UsageLimit,
                 PaneClass::QueuedQuestion,
             ] {
                 assert!(
