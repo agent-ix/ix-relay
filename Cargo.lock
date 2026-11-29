@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "agent-msg"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "clap",
  "claude-wire",
@@ -25,7 +25,7 @@ dependencies = [
  "ix-trace-rs",
  "proptest",
  "redis",
- "relay-core 0.6.7",
+ "relay-core 0.6.8",
  "relay-ops",
  "relay-test-support",
  "rustix",
@@ -498,7 +498,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "claude-wire"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "proptest",
  "serde",
@@ -1174,7 +1174,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "herdr-cli"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "rustix",
  "serde",
@@ -1215,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "host-probe"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "ix-trace-rs",
  "libc",
@@ -1502,8 +1502,8 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "ix-board"
-version = "0.12.12"
-source = "git+https://github.com/agent-ix/ix-board?rev=2ed175722eaa05d424b0c888a619f176e9898239#2ed175722eaa05d424b0c888a619f176e9898239"
+version = "0.12.14"
+source = "git+https://github.com/agent-ix/ix-board?rev=0730a11348e6ec5abde67803d31c996cd90768ad#0730a11348e6ec5abde67803d31c996cd90768ad"
 dependencies = [
  "chrono",
  "clap",
@@ -1511,8 +1511,8 @@ dependencies = [
  "ix-cli-kit",
  "ix-trace-rs",
  "redis",
- "relay-core 0.6.6",
- "relay-work-wire 0.6.6",
+ "relay-core 0.6.7",
+ "relay-work-wire 0.6.7",
  "reqwest",
  "rpassword",
  "rusqlite",
@@ -2705,8 +2705,8 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "relay-core"
-version = "0.6.6"
-source = "git+https://github.com/agent-ix/ix-relay?rev=654ae68f28b0a799f02888893f64f46d98b626ae#654ae68f28b0a799f02888893f64f46d98b626ae"
+version = "0.6.7"
+source = "git+https://github.com/agent-ix/ix-relay?rev=a683062047a2bcc5a17acca941b3e8c2085f905a#a683062047a2bcc5a17acca941b3e8c2085f905a"
 dependencies = [
  "gethostname",
  "ix-cli-kit",
@@ -2714,7 +2714,7 @@ dependencies = [
  "jiff",
  "nix 0.29.0",
  "redis",
- "relay-work-wire 0.6.6",
+ "relay-work-wire 0.6.7",
  "serde",
  "serde_json",
  "sha2",
@@ -2724,7 +2724,7 @@ dependencies = [
 
 [[package]]
 name = "relay-core"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "gethostname",
  "ix-board",
@@ -2735,7 +2735,7 @@ dependencies = [
  "proptest",
  "redis",
  "relay-test-support",
- "relay-work-wire 0.6.7",
+ "relay-work-wire 0.6.8",
  "serde",
  "serde_json",
  "sha2",
@@ -2746,14 +2746,14 @@ dependencies = [
 
 [[package]]
 name = "relay-ops"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "herdr-cli",
  "ix-board",
  "ix-trace-rs",
  "jiff",
  "redis",
- "relay-core 0.6.7",
+ "relay-core 0.6.8",
  "relay-test-support",
  "serde",
  "serde_json",
@@ -2763,21 +2763,21 @@ dependencies = [
 
 [[package]]
 name = "relay-test-support"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "redis",
- "relay-core 0.6.7",
+ "relay-core 0.6.8",
 ]
 
 [[package]]
 name = "relay-tools"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "base64 0.22.1",
  "ix-trace-rs",
  "nix 0.29.0",
  "redis",
- "relay-core 0.6.7",
+ "relay-core 0.6.8",
  "rustix",
  "serde",
  "serde_json",
@@ -2787,7 +2787,7 @@ dependencies = [
 
 [[package]]
 name = "relay-tui"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "clap",
  "herdr-cli",
@@ -2796,7 +2796,7 @@ dependencies = [
  "ix-trace-rs",
  "ratatui",
  "redis",
- "relay-core 0.6.7",
+ "relay-core 0.6.8",
  "relay-ops",
  "serde",
  "serde_json",
@@ -2806,7 +2806,7 @@ dependencies = [
 
 [[package]]
 name = "relay-watcher"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "clap",
  "claude-wire",
@@ -2819,7 +2819,7 @@ dependencies = [
  "nix 0.29.0",
  "proptest",
  "redis",
- "relay-core 0.6.7",
+ "relay-core 0.6.8",
  "relay-ops",
  "relay-test-support",
  "serde",
@@ -2831,15 +2831,15 @@ dependencies = [
 
 [[package]]
 name = "relay-work-wire"
-version = "0.6.6"
-source = "git+https://github.com/agent-ix/ix-relay?rev=654ae68f28b0a799f02888893f64f46d98b626ae#654ae68f28b0a799f02888893f64f46d98b626ae"
+version = "0.6.7"
+source = "git+https://github.com/agent-ix/ix-relay?rev=a683062047a2bcc5a17acca941b3e8c2085f905a#a683062047a2bcc5a17acca941b3e8c2085f905a"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "relay-work-wire"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "serde",
 ]
