@@ -281,6 +281,13 @@ fleet_gauge!(
     "Source health, 1 or 0, for each source the host profile expects."
 );
 fleet_gauge!(
+    /// `ix.fleet.probe_failure`: fixed-cardinality safe diagnostics.
+    FLEET_PROBE_FAILURE,
+    "ix.fleet.probe_failure",
+    "1",
+    "One-hot capacity failure class and safe message; all classes read 0 when healthy."
+);
+fleet_gauge!(
     /// `ix.fleet.probe_unavailable`.
     FLEET_PROBE_UNAVAILABLE,
     "ix.fleet.probe_unavailable",
@@ -340,6 +347,10 @@ pub(crate) const CATALOGUE: &[(&Instrument, &[&str])] = &[
     (&FLEET_CAPACITY_SLOTS, &["host"]),
     (&FLEET_CAPACITY_CONFIGURED, &["host"]),
     (&FLEET_NATIVE_WINDOWS, &["host"]),
+    (
+        &FLEET_PROBE_FAILURE,
+        &["host", "source", "error_class", "error_message"],
+    ),
     (&FLEET_PROBE_OK, &["host", "source"]),
     (&FLEET_PROBE_UNAVAILABLE, &["host", "source"]),
 ];

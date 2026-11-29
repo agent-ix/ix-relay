@@ -404,8 +404,10 @@ fn refresh_fleet(
                 .map_or(fleet::CapacityRead::NotEntered, fleet::CapacityRead::Slots),
             true,
         ),
-        Err(_) => (
-            fleet::CapacityRead::Failed(host_probe::ErrorClass::Unreadable),
+        Err(error) => (
+            fleet::CapacityRead::Failed(relay_core::lane_registry::CapacityFailure::from_error(
+                &error,
+            )),
             false,
         ),
     };
@@ -2451,6 +2453,168 @@ mod tests {
         assert!(
             got.herdr_ids.is_some(),
             "the refreshed place carries Herdr proof"
+        );
+    }
+
+    /// Replays the observed absent store, a current record and corrupt store shapes
+    /// through the real capacity reader and the watcher's refresh path.
+    #[trace(
+        "FR-058-AC-1",
+        "FR-058-AC-4",
+        "FR-070-AC-2",
+        "FR-070-AC-5",
+        "FR-070-AC-8"
+    )]
+    #[test]
+    fn capacity_store_fixtures_reach_probe_and_heartbeat_without_leaking_data() {
+        use relay_core::lane_registry::CapacityFailure;
+        let Some(mut bus) = relay_test_support::Bus::connect("capacity-fixtures") else {
+            return;
+        };
+        let here: MachineName = "host-a".parse().unwrap();
+        let view = relay_ops::find::MachineView {
+            machine: here.clone(),
+            agents: vec![],
+            workspaces: vec![],
+            tabs: vec![],
+            dropped: 0,
+        };
+        let mut collector = fleet::Collector::new(
+            here.clone(),
+            fleet::health::Profile::default(),
+            fleet::fixtures::sources(None),
+            fleet::fixtures::INTERVAL,
+        );
+        let key = bus.key("lane:server-capacity");
+        let observation: serde_json::Value = serde_json::from_str(include_str!(
+            "../../relay-core/tests/fixtures/capacity/observation.json"
+        ))
+        .unwrap();
+        assert_eq!(observation["key_type"], "none");
+        let key_type: String = redis::cmd("TYPE").arg(&key).query(&mut bus.raw).unwrap();
+        assert_eq!(key_type, "none");
+        assert!(bus.relay.server_capacities().unwrap().is_empty());
+        refresh_fleet(
+            &mut bus.relay,
+            &mut collector,
+            &view,
+            &[],
+            &here,
+            &mut |_| {},
+        );
+        assert!(
+            !collector
+                .failed_sources()
+                .contains(&fleet::health::Source::Capacity)
+        );
+        assert_eq!(collector.status().get().capacity_failure, None);
+        bus.hset_raw(
+            "lane:server-capacity",
+            "host-a",
+            include_str!("../../relay-core/tests/fixtures/capacity/current.json"),
+        );
+        let records = bus.relay.server_capacities().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].max_agents, Some(4));
+        refresh_fleet(
+            &mut bus.relay,
+            &mut collector,
+            &view,
+            &[],
+            &here,
+            &mut |_| {},
+        );
+        assert!(
+            !collector
+                .failed_sources()
+                .contains(&fleet::health::Source::Capacity)
+        );
+        for (payload, want) in [
+            ("{broken secret-token", CapacityFailure::Parse),
+            (
+                r#"{"machine":"host-a","cores":"secret-token"}"#,
+                CapacityFailure::Parse,
+            ),
+        ] {
+            bus.hset_raw("lane:server-capacity", "host-a", payload);
+            let error = bus.relay.server_capacities().unwrap_err();
+            assert_eq!(CapacityFailure::from_error(&error), want);
+            refresh_fleet(
+                &mut bus.relay,
+                &mut collector,
+                &view,
+                &[],
+                &here,
+                &mut |_| {},
+            );
+            assert_eq!(collector.status().get().capacity_failure, Some(want));
+            let mut registry = otlp::registry::Registry::new(2, 1);
+            collector.fill(&mut registry, Instant::now());
+            let point = registry
+                .points()
+                .iter()
+                .find(|p| {
+                    p.instrument.name == "ix.fleet.probe_failure"
+                        && p.value == otlp::registry::Value::Int(1)
+                        && p.attrs
+                            .pairs()
+                            .iter()
+                            .any(|(k, v)| *k == "source" && v == "capacity")
+                })
+                .unwrap();
+            assert!(
+                point
+                    .attrs
+                    .pairs()
+                    .iter()
+                    .any(|(k, v)| *k == "error_class" && v == want.class())
+            );
+            assert!(
+                point
+                    .attrs
+                    .pairs()
+                    .iter()
+                    .any(|(k, v)| *k == "error_message" && v == want.message())
+            );
+            assert!(!format!("{:?}", point.attrs).contains("secret-token"));
+        }
+        redis::cmd("DEL").arg(&key).exec(&mut bus.raw).unwrap();
+        redis::cmd("SET")
+            .arg(&key)
+            .arg("secret-token")
+            .exec(&mut bus.raw)
+            .unwrap();
+        let error = bus.relay.server_capacities().unwrap_err();
+        assert_eq!(
+            CapacityFailure::from_error(&error),
+            CapacityFailure::WrongType
+        );
+        refresh_fleet(
+            &mut bus.relay,
+            &mut collector,
+            &view,
+            &[],
+            &here,
+            &mut |_| {},
+        );
+        assert_eq!(
+            collector.status().get().capacity_failure,
+            Some(CapacityFailure::WrongType)
+        );
+        redis::cmd("DEL").arg(&key).exec(&mut bus.raw).unwrap();
+        refresh_fleet(
+            &mut bus.relay,
+            &mut collector,
+            &view,
+            &[],
+            &here,
+            &mut |_| {},
+        );
+        assert_eq!(collector.status().get().capacity_failure, None);
+        assert!(
+            !collector
+                .failed_sources()
+                .contains(&fleet::health::Source::Capacity)
         );
     }
 

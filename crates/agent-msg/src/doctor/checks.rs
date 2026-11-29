@@ -981,11 +981,18 @@ fn fleet_checks(machine: &MachineName, beat: Option<&MachineHeartbeat>) -> Vec<C
     };
     let mut out = Vec::new();
     if !hb.fleet_failed_sources.is_empty() {
-        let named: Vec<String> = hb
+        let mut named: Vec<String> = hb
             .fleet_failed_sources
             .iter()
             .map(|s| relay_core::text::neutralise(s))
             .collect();
+        if let Some(failure) = hb.capacity_failure {
+            named.push(format!(
+                "capacity ({}): {}",
+                failure.class(),
+                failure.message()
+            ));
+        }
         out.push(Check::warn(
             Family::Watcher,
             Code::CollectorSourceFailed,
@@ -2279,6 +2286,7 @@ mod tests {
                 leads_watched: 1,
                 otlp: Some(OtlpStatus::Disabled),
                 fleet_failed_sources: Vec::new(),
+                capacity_failure: None,
                 fleet_lanes_dropped: 0,
                 last_error: Some(HeartbeatError {
                     kind: HeartbeatErrorKind::PollFailed,
@@ -2519,6 +2527,28 @@ mod tests {
         assert_eq!(status_of(&both, Code::CollectorSourceFailed), Status::Warn);
         assert_eq!(status_of(&both, Code::FleetLanesDropped), Status::Warn);
         assert!(statuses(&with(&[], 0)).is_empty());
+    }
+
+    #[trace("FR-070-AC-5")]
+    #[test]
+    fn capacity_failure_doctor_names_class_and_safe_message() {
+        let mut heartbeat = beat("hub", 42, 1_000);
+        let HeartbeatRead::Live(hb) = &mut heartbeat.read else {
+            panic!("live fixture");
+        };
+        hb.fleet_failed_sources = vec!["capacity".into()];
+        hb.capacity_failure = Some(relay_core::lane_registry::CapacityFailure::WrongType);
+        let checks = fleet_checks(&"hub".parse().unwrap(), Some(&heartbeat));
+        let warning = checks
+            .iter()
+            .find(|check| check.code == Code::CollectorSourceFailed)
+            .unwrap();
+        assert!(
+            warning
+                .message
+                .contains("capacity (wrong_type): capacity store key must be a Redis hash")
+        );
+        assert!(warning.message.len() < 256);
     }
 
     /// Tracing: TC-045-08

@@ -133,6 +133,7 @@ fn heartbeat_full() -> WatcherHeartbeat {
             counters: Default::default(),
         }),
         fleet_failed_sources: Vec::new(),
+        capacity_failure: None,
         fleet_lanes_dropped: 0,
         last_error: Some(HeartbeatError {
             kind: HeartbeatErrorKind::RedisUnreachable,
@@ -162,6 +163,7 @@ fn a_heartbeat_and_the_watcher_file_are_byte_identical_to_main() {
         leads_watched: 0,
         otlp: Some(OtlpStatus::Disabled),
         fleet_failed_sources: Vec::new(),
+        capacity_failure: None,
         fleet_lanes_dropped: 0,
         last_error: None,
     };

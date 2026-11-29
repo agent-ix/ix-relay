@@ -1,0 +1,1 @@
+{"key_suffix":"lane:server-capacity","key_type":"none","entries":[],"observed_at":"2026-11-29","note":"Read-only TYPE and HGETALL; agent-msg who --servers successfully reports unset. No stored record exists to decode."}

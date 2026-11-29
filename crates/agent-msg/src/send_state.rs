@@ -138,6 +138,7 @@ mod tests {
             leads_watched: 1,
             otlp: Some(relay_core::health::OtlpStatus::Disabled),
             fleet_failed_sources: Vec::new(),
+            capacity_failure: None,
             fleet_lanes_dropped: 0,
             last_error: None,
         }))
