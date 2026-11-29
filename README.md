@@ -61,11 +61,12 @@ Delivery is at-least-once. A pop moves a batch into the lead's in-flight record 
 
 ## Install
 
-Build both binaries and put them on `PATH`:
+Build both binaries with the repository's Rust 1.100.0 toolchain and put them
+on `PATH`. The workspace minimum supported Rust version remains 1.98.1.
 
 ```bash
-cargo install --git https://github.com/agent-ix/ix-relay agent-msg --locked
-cargo install --git https://github.com/agent-ix/ix-relay relay-watcher --locked
+cargo +1.100.0 install --git https://github.com/agent-ix/ix-relay agent-msg --locked
+cargo +1.100.0 install --git https://github.com/agent-ix/ix-relay relay-watcher --locked
 ```
 
 Install the plugin in each lead's harness:
