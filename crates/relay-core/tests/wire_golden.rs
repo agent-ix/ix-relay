@@ -130,6 +130,7 @@ fn heartbeat_full() -> WatcherHeartbeat {
         otlp: Some(OtlpStatus::Failing {
             target: "collector:4318".into(),
             reason: "timeout".into(),
+            diagnostic: None,
             counters: Default::default(),
         }),
         fleet_failed_sources: Vec::new(),

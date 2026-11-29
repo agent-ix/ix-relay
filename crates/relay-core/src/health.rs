@@ -145,6 +145,10 @@ pub enum OtlpStatus {
         /// Why, as a code such as `connect_failed`, `timeout`, `http_503`,
         /// `rejected_points` or `stuck`.
         reason: String,
+        /// Bounded OS diagnostic, separate from the stable reason code. Absent
+        /// in older heartbeats; never contains endpoint credentials or headers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnostic: Option<String>,
         /// What the exporter has done since the watcher started.
         #[serde(default, skip_serializing_if = "OtlpCounters::is_empty")]
         counters: OtlpCounters,
@@ -291,6 +295,33 @@ pub struct LastError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ix_trace_rs::trace;
+
+    #[test]
+    #[trace("FR-045-AC-8", "FR-045-AC-18")]
+    fn otlp_os_diagnostic_is_optional_and_round_trips_without_changing_reason() {
+        let old = r#"{"state":"failing","target":"collector:80","reason":"connect_failed"}"#;
+        let mut status: OtlpStatus = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&status).unwrap(), old);
+        let OtlpStatus::Failing {
+            reason, diagnostic, ..
+        } = &mut status
+        else {
+            panic!("not failing")
+        };
+        assert_eq!(reason, "connect_failed");
+        assert_eq!(*diagnostic, None);
+        *diagnostic = Some("connect: EHOSTUNREACH HostUnreachable (os error 65)".into());
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(value["reason"], "connect_failed");
+        assert_eq!(
+            serde_json::from_value::<OtlpStatus>(value.clone()).unwrap(),
+            status
+        );
+        let mut malformed = value;
+        malformed["diagnostic"] = serde_json::json!(65);
+        assert!(serde_json::from_value::<OtlpStatus>(malformed).is_err());
+    }
 
     fn sample() -> WatcherHeartbeat {
         WatcherHeartbeat {
@@ -310,6 +341,7 @@ mod tests {
             otlp: Some(OtlpStatus::Failing {
                 target: "collector:4318".into(),
                 reason: "timeout".into(),
+                diagnostic: None,
                 counters: OtlpCounters::default(),
             }),
             fleet_failed_sources: Vec::new(),

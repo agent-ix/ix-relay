@@ -34,6 +34,20 @@ pub const ADDR_CACHE_TTL: Duration = Duration::from_secs(300);
 pub enum TransportError {
     /// The name did not resolve, or no address accepted the connection.
     Connect,
+    /// Name lookup failed. Only numeric OS evidence is retained, never resolver text.
+    Resolve {
+        /// The system error category.
+        kind: io::ErrorKind,
+        /// The OS errno, when the resolver supplied one.
+        os_error: Option<i32>,
+    },
+    /// A socket connect failed, with the OS evidence preserved.
+    ConnectIo {
+        /// The system error category.
+        kind: io::ErrorKind,
+        /// The OS errno, when available.
+        os_error: Option<i32>,
+    },
     /// The connect or the whole request ran out of time.
     Timeout,
     /// The connection failed or closed mid-exchange.
@@ -47,10 +61,35 @@ impl TransportError {
     #[must_use]
     pub fn code(self) -> &'static str {
         match self {
-            Self::Connect => "connect_failed",
+            Self::Connect | Self::Resolve { .. } | Self::ConnectIo { .. } => "connect_failed",
             Self::Timeout => "timeout",
             Self::Io => "io_error",
             Self::BadResponse => "bad_response",
+        }
+    }
+
+    /// Safe diagnostic for logs and the heartbeat. No endpoint, headers or arbitrary
+    /// resolver message is copied into it.
+    pub fn diagnostic(self) -> Option<String> {
+        let (stage, kind, os_error) = match self {
+            Self::Resolve { kind, os_error } => ("resolve", kind, os_error),
+            Self::ConnectIo { kind, os_error } => ("connect", kind, os_error),
+            Self::Connect | Self::Timeout | Self::Io | Self::BadResponse => return None,
+        };
+        let symbol = match kind {
+            io::ErrorKind::HostUnreachable => "EHOSTUNREACH",
+            io::ErrorKind::NetworkUnreachable => "ENETUNREACH",
+            io::ErrorKind::ConnectionRefused => "ECONNREFUSED",
+            _ => "",
+        };
+        let detail = os_error.map_or_else(
+            || format!("{kind:?}"),
+            |errno| format!("{kind:?} (os error {errno})"),
+        );
+        if symbol.is_empty() {
+            Some(format!("{stage}: {detail}"))
+        } else {
+            Some(format!("{stage}: {symbol} {detail}"))
         }
     }
 }
@@ -198,11 +237,17 @@ impl HttpTransport {
                 });
                 Ok(addrs)
             }
-            _ => self
+            found => self
                 .cache
                 .as_ref()
                 .map(|stale| stale.addrs.clone())
-                .ok_or(TransportError::Connect),
+                .ok_or_else(|| match found {
+                    Err(error) => TransportError::Resolve {
+                        kind: error.kind(),
+                        os_error: error.raw_os_error(),
+                    },
+                    Ok(_) => TransportError::Connect,
+                }),
         }
     }
 
@@ -223,6 +268,12 @@ impl HttpTransport {
             match TcpStream::connect_timeout(addr, self.timeouts.connect.min(left)) {
                 Ok(stream) => return Ok(stream),
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => last = TransportError::Timeout,
+                Err(e) if last != TransportError::Timeout => {
+                    last = TransportError::ConnectIo {
+                        kind: e.kind(),
+                        os_error: e.raw_os_error(),
+                    }
+                }
                 Err(_) => {}
             }
         }
@@ -420,6 +471,7 @@ fn dechunk(mut raw: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use ix_trace_rs::trace;
     use std::net::TcpListener;
 
     use super::*;
@@ -496,13 +548,14 @@ mod tests {
     /// Tracing: TC-045-10
     /// ACs: FR-045-AC-10
     #[test]
+    #[trace("FR-045-AC-10")]
     fn tc_045_10_garbage_and_an_unresolvable_host_are_errors_not_panics() {
         let collector =
             FakeCollector::start(vec![Reply::Raw(b"\x00\x01 not http\r\n\r\n".to_vec())]);
         let mut t = transport(&collector.url(), "", Timeouts::default());
         assert_eq!(t.post(b"{}"), Err(TransportError::BadResponse));
         let mut t = transport("http://collector.invalid:4318", "", Timeouts::default());
-        assert_eq!(t.post(b"{}"), Err(TransportError::Connect));
+        assert!(matches!(t.post(b"{}"), Err(TransportError::Resolve { .. })));
         // A connection closed before any answer is an I/O error.
         let collector = FakeCollector::start(vec![Reply::Raw(Vec::new())]);
         let mut t = transport(&collector.url(), "", Timeouts::default());
@@ -691,13 +744,19 @@ mod tests {
     /// Tracing: TC-045-25
     /// ACs: FR-045-AC-25
     #[test]
+    #[trace("FR-045-AC-25", "FR-045-AC-18")]
     fn tc_045_25_when_every_cached_address_fails_the_next_push_resolves_again() {
         let collector = FakeCollector::start(vec![Reply::json(200, "{}")]);
         let mut h = harness(vec![
             Ok(vec![dead_addr(), other_dead_addr()]),
             Ok(vec![live_addr(&collector)]),
         ]);
-        assert_eq!(h.transport.post(b"{}"), Err(TransportError::Connect));
+        let error = h.transport.post(b"{}").unwrap_err();
+        assert!(matches!(error, TransportError::ConnectIo { .. }));
+        assert!(
+            error.diagnostic().unwrap().contains("ECONNREFUSED"),
+            "{error:?}"
+        );
         assert_eq!(h.calls.load(Ordering::SeqCst), 1);
         // No time has passed, yet the failure dropped the cache.
         assert_eq!(h.transport.post(b"{}").unwrap().status, 200);
@@ -707,6 +766,7 @@ mod tests {
     /// Tracing: TC-045-26
     /// ACs: FR-045-AC-26
     #[test]
+    #[trace("FR-045-AC-26")]
     fn tc_045_26_a_failed_or_empty_resolve_is_not_cached() {
         let collector = FakeCollector::start(vec![Reply::json(200, "{}")]);
         let mut h = harness(vec![
@@ -714,10 +774,37 @@ mod tests {
             Ok(Vec::new()),
             Ok(vec![live_addr(&collector)]),
         ]);
-        assert_eq!(h.transport.post(b"{}"), Err(TransportError::Connect));
+        assert!(matches!(
+            h.transport.post(b"{}"),
+            Err(TransportError::Resolve { .. })
+        ));
         assert_eq!(h.transport.post(b"{}"), Err(TransportError::Connect));
         assert_eq!(h.transport.post(b"{}").unwrap().status, 200);
         assert_eq!(h.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    #[trace("FR-045-AC-18", "FR-045-AC-26")]
+    fn resolver_diagnostic_does_not_copy_arbitrary_error_text() {
+        let mut h = harness(vec![Err(io::Error::other("Authorization=secret"))]);
+        let error = h.transport.post(b"{}").unwrap_err();
+        assert_eq!(error.diagnostic().as_deref(), Some("resolve: Other"));
+        assert_eq!(error.code(), "connect_failed");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[trace("FR-045-AC-18")]
+    fn macos_connect_diagnostic_names_the_real_errno() {
+        let error = io::Error::from_raw_os_error(libc::EHOSTUNREACH);
+        let failure = TransportError::ConnectIo {
+            kind: error.kind(),
+            os_error: error.raw_os_error(),
+        };
+        assert_eq!(
+            failure.diagnostic().as_deref(),
+            Some("connect: EHOSTUNREACH HostUnreachable (os error 65)")
+        );
     }
 
     /// Tracing: TC-045-25
