@@ -25,6 +25,7 @@
 use std::path::{Path, PathBuf};
 
 use ix_cli_kit::config::{self, ParseLocation};
+use ix_trace_rs::implements;
 use serde::Deserialize;
 
 pub mod otlp;
@@ -95,6 +96,8 @@ impl DeliveryMode {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WatcherFile {
+    /// Idle seconds before an abandoned, empty registration may be pruned.
+    pub registration_retention_secs: Option<toml::Value>,
     /// How often `relay-watcher` polls, in seconds.
     pub interval_secs: Option<u64>,
     /// The OTLP collector the watcher pushes metrics to (FR-045); absent means
@@ -352,8 +355,10 @@ pub fn load_core(flags: CoreFlags) -> Result<CoreSettings, ConfigError> {
 /// `IX_RELAY_WATCHER_INTERVAL_SECS` is set to a non-empty value that doesn't
 /// parse as a number: an unparsable env value is refused, never silently
 /// skipped in favor of the file or the default.
+#[implements("FR-008-AC-6")]
 pub fn load(flags: Flags) -> Result<Settings, ConfigError> {
     let file = load_file()?.unwrap_or(FileConfig::default());
+    retention_from_file(&file)?;
     let core = resolve_core(flags.core, &file)?;
     let watcher_interval_secs = resolve_watcher_interval(flags.watcher_interval_secs, &file)?;
     let watcher_otlp = otlp::resolve(&file)?;
@@ -364,6 +369,49 @@ pub fn load(flags: Flags) -> Result<Settings, ConfigError> {
         delivery: delivery_from_file(&file)?,
         fleet: file.fleet.clone(),
     })
+}
+
+/// Default idle retention for abandoned registrations.
+pub const DEFAULT_REGISTRATION_RETENTION_SECS: u64 = 86_400;
+
+/// Read the same validated idle retention used by the watcher and doctor.
+///
+/// # Errors
+/// Returns a configuration error for an unreadable file or a zero/overflowing duration.
+#[implements("FR-008-AC-6")]
+pub fn registration_retention() -> Result<std::time::Duration, ConfigError> {
+    retention_from_file(&load_file()?.unwrap_or(FileConfig::default()))
+}
+
+#[implements("FR-008-AC-6")]
+fn retention_from_file(file: &FileConfig) -> Result<std::time::Duration, ConfigError> {
+    let secs = match file.watcher.registration_retention_secs.as_ref() {
+        None => DEFAULT_REGISTRATION_RETENTION_SECS,
+        Some(toml::Value::Integer(secs)) if *secs > 0 => u64::try_from(*secs).map_err(|_| {
+            empty_value_error(
+                config_path().as_deref(),
+                "watcher.registration_retention_secs",
+            )
+        })?,
+        Some(_) => {
+            return Err(empty_value_error(
+                config_path().as_deref(),
+                "watcher.registration_retention_secs (expected positive integer seconds)",
+            ));
+        }
+    };
+    if secs == 0
+        || secs
+            .checked_mul(1000)
+            .and_then(|ms| i64::try_from(ms).ok())
+            .is_none()
+    {
+        return Err(empty_value_error(
+            config_path().as_deref(),
+            "watcher.registration_retention_secs (expected positive, representable milliseconds)",
+        ));
+    }
+    Ok(std::time::Duration::from_secs(secs))
 }
 
 fn resolve_core(flags: CoreFlags, file: &FileConfig) -> Result<CoreSettings, ConfigError> {
@@ -613,6 +661,50 @@ mod evidence;
 mod tests {
     use super::*;
     use crate::test_env::{ENV_LOCK, EnvGuard};
+    use ix_trace_rs::trace;
+
+    #[test]
+    #[trace("FR-008-AC-6")]
+    fn abandoned_registration_retention_is_positive_bounded_and_configurable() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = scratch_dir("retention");
+        let path = write_config(&dir, "");
+        let _env = EnvGuard::isolated(&[
+            (CONFIG_PATH_ENV, path.to_str().unwrap()),
+            ("IX_RELAY_MACHINE", "host-a"),
+        ]);
+        assert_eq!(
+            retention_from_file(&FileConfig::default())
+                .unwrap()
+                .as_secs(),
+            86_400
+        );
+        let file: FileConfig =
+            toml::from_str("[watcher]\nregistration_retention_secs = 7200\n").unwrap();
+        assert_eq!(retention_from_file(&file).unwrap().as_secs(), 7200);
+        for secs in [0, i64::MAX] {
+            let mut file = FileConfig::default();
+            file.watcher.registration_retention_secs = Some(toml::Value::Integer(secs));
+            assert!(retention_from_file(&file).is_err());
+        }
+        for raw in ["-1", "\"7200\"", "false"] {
+            let file: FileConfig =
+                toml::from_str(&format!("[watcher]\nregistration_retention_secs = {raw}\n"))
+                    .unwrap();
+            assert!(retention_from_file(&file).is_err());
+            assert!(
+                resolve_core(CoreFlags::default(), &file).is_ok(),
+                "watcher-only malformed retention must not suppress hooks"
+            );
+            write_config(
+                &dir,
+                &format!("[watcher]\nregistration_retention_secs = {raw}\n"),
+            );
+            assert!(load_core(CoreFlags::default()).is_ok());
+            assert!(load(Flags::default()).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn write_config(dir: &std::path::Path, contents: &str) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();

@@ -11,7 +11,8 @@ use relay_core::text::sanitise_line;
 use serde::Serialize;
 
 /// The most detail lines one check keeps.
-const MAX_DETAILS: usize = 12;
+// Keep hook provenance as well as the six session/machine and stage/kind groups.
+const MAX_DETAILS: usize = 20;
 
 /// The most characters of one detail line.
 const MAX_LINE_CHARS: usize = 200;
@@ -94,6 +95,8 @@ pub(crate) enum Code {
     HeartbeatScanTruncated,
     /// `config.toml`'s watcher-only OTLP keys hold a value the watcher would refuse.
     WatcherOtlpConfigInvalid,
+    /// The watcher's abandoned registration retention is invalid.
+    WatcherRetentionConfigInvalid,
     /// A watcher reports herdr failing its check.
     WatcherHerdrProblem,
     /// A watcher cannot push metrics to its OTLP collector and is backing off.
@@ -434,6 +437,7 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ix_trace_rs::trace;
 
     /// The wire name of every code. Exhaustive on purpose: a new [`Code`] must be
     /// named here, and a rename fails the pin below (scripts key on these).
@@ -449,6 +453,7 @@ mod tests {
             Code::WatcherHeartbeatStale => "watcher_heartbeat_stale",
             Code::HeartbeatScanTruncated => "heartbeat_scan_truncated",
             Code::WatcherOtlpConfigInvalid => "watcher_otlp_config_invalid",
+            Code::WatcherRetentionConfigInvalid => "watcher_retention_config_invalid",
             Code::WatcherHerdrProblem => "watcher_herdr_problem",
             Code::WatcherOtlpFailing => "watcher_otlp_failing",
             Code::CollectorSourceFailed => "collector_source_failed",
@@ -503,6 +508,7 @@ mod tests {
     /// Tracing: TC-029-06
     /// ACs: FR-029-AC-6
     #[test]
+    #[trace("FR-029-AC-6")]
     fn tc_029_06_every_code_serialises_to_its_pinned_name() {
         for code in [
             Code::Ok,
@@ -515,6 +521,7 @@ mod tests {
             Code::WatcherHeartbeatStale,
             Code::HeartbeatScanTruncated,
             Code::WatcherOtlpConfigInvalid,
+            Code::WatcherRetentionConfigInvalid,
             Code::WatcherHerdrProblem,
             Code::WatcherOtlpFailing,
             Code::CollectorSourceFailed,

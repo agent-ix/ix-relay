@@ -1572,6 +1572,7 @@ fn episode_lines(
 /// [`last_seen::refresh_if_live`] (FR-042), so only a genuinely abandoned
 /// registration — one whose session hasn't touched the bus in a full day and
 /// whose pane herdr no longer vouches for — is ever a candidate.
+#[cfg(test)]
 const PRUNE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How long a record whose pane id this binary refuses is kept when herdr cannot
@@ -1579,9 +1580,11 @@ const PRUNE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const REFUSED_PANE_PRUNE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Whether a registration last seen at `last_seen_ms` has reached [`PRUNE_AGE`].
+#[implements("FR-008-AC-6")]
 fn old_enough_to_prune(last_seen_ms: i64) -> bool {
     let age_ms = now_ms().saturating_sub(last_seen_ms);
-    age_ms >= i64::try_from(PRUNE_AGE.as_millis()).unwrap_or(i64::MAX)
+    relay_core::config::registration_retention()
+        .is_ok_and(|retention| age_ms >= i64::try_from(retention.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// Unbound registrations cannot be visited by the pane delivery loop. Apply the

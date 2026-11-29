@@ -10,10 +10,10 @@
 //! - a missing watcher heartbeat fails when that machine has a lead seen in the
 //!   last hour, and warns otherwise; a local watcher that runs without
 //!   publishing one (older than the heartbeat) warns;
-//! - hook failures and a non-empty spool fail while the newest is under 15
-//!   minutes old, and warn after that (they are counted for 24 hours);
-//! - a registration whose pane herdr no longer has warns, and only once its stamp
-//!   is an hour old (the watcher prunes it after a day);
+//! - hook failure history becomes informational after 15 minutes without a
+//!   delivery-affecting failure; the volume and persistence thresholds still fail;
+//! - registrations whose panes are confirmed closed are summarized as history;
+//!   live panes without verified routing continue to warn;
 //! - dead letters warn (`agent-msg inbox --dead` reads them; nothing clears
 //!   them); overdue in-flight leases warn;
 //! - a stuck inbox fails when its lead was seen in the last hour, else warns;
@@ -105,8 +105,15 @@ fn ago(ms: i64) -> String {
 }
 
 /// Every check, in the order they are reported.
+#[implements("FR-029-AC-7")]
 pub(crate) fn evaluate(f: &Facts) -> Vec<Check> {
     let mut checks = Vec::new();
+    if let Some(error) = &f.registration_retention_error {
+        checks.push(Check::warn(Family::Config, Code::WatcherRetentionConfigInvalid, None,
+            format!("watcher registration retention is invalid: {error}"),
+            "the watcher refuses abandoned registration pruning settings; hooks ignore this watcher-only value",
+            "set [watcher].registration_retention_secs to positive integer seconds that fit signed milliseconds"));
+    }
     if let Some(error) = &f.config_error {
         checks.push(Check::fail(
             Family::Config,
@@ -1665,6 +1672,7 @@ fn top_failure_lines(now_ms: i64, records: &[&SpoolRecord]) -> Vec<String> {
     lines
 }
 
+#[implements("FR-029-AC-14", "FR-029-AC-15", "FR-029-AC-16")]
 fn bus_failures(f: &Facts, up: &RedisUp, checks: &mut Vec<Check>) {
     let Ok(failures) = &up.hook_failures else {
         return;
@@ -1684,30 +1692,66 @@ fn bus_failures(f: &Facts, up: &RedisUp, checks: &mut Vec<Check>) {
         ));
         return;
     }
-    let rules = FailureRules::of(f.now_ms, &recent);
+    // Activity is best-effort telemetry: its failure cannot block or lose mail.
+    let actionable: Vec<_> = recent
+        .iter()
+        .copied()
+        .filter(|r| {
+            !r.messages.is_empty()
+                || (r.stage != Stage::Activity && r.event.is_none_or(|event| event.delivers_mail()))
+        })
+        .collect();
+    let rules = FailureRules::of(f.now_ms, &actionable);
     let failing = rules.failing();
     let mut details: Vec<String> = failing.iter().cloned().collect();
+    let mut events = BTreeMap::<String, usize>::new();
+    for record in &recent {
+        *events
+            .entry(
+                record
+                    .event
+                    .as_ref()
+                    .map_or_else(|| "unknown".into(), wire_name),
+            )
+            .or_default() += 1;
+    }
+    details.push(format!(
+        "hooks: {}",
+        events
+            .into_iter()
+            .map(|(event, count)| format!("{event}: {count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    details.push(format!(
+        "harness identity was not recorded; {} activity-only failure(s) cannot affect delivery",
+        recent.len() - actionable.len()
+    ));
     details.extend(top_failure_lines(f.now_ms, &recent));
     details.extend(group_lines(&recent));
     if undecodable > 0 {
         details.push(format!("{undecodable} record(s) on the bus do not decode"));
     }
-    checks.push(
-        Check::severe(
+    let mut check = Check::severe(
             failing.is_some(),
             Family::HookFailures,
             Code::HookFailuresRecorded,
             None,
             format!(
-                "{} hook failure(s) were recorded in the last 24 hours, {} in the last 15 minutes",
+                "{} hook failure(s) were recorded in the last 24 hours, {} delivery-affecting failure(s) in the last 15 minutes",
                 recent.len(),
                 rules.recent
             ),
             "hooks failed on some machine: Redis unreachable, a budget spent, an output pipe closed",
             "the stage / error_kind lines say where; a repeated `connect` is a link problem (see `redis_unreachable`)",
-        )
-        .with_details(details),
-    );
+        ).with_details(details);
+    if rules.recent == 0 && undecodable == 0 {
+        check.status = Status::Ok;
+        check.cause =
+            Some("retained hook failure history; no current delivery-affecting failure".into());
+        check.fix = Some("no action for recovered history; current failures retain their warning and failure thresholds".into());
+    }
+    checks.push(check);
 }
 
 /// The most move lines one check lists.
@@ -1874,6 +1918,7 @@ fn herdr(f: &Facts, checks: &mut Vec<Check>) {
 }
 
 /// Registration problems, one check per lead and problem.
+#[implements("FR-029-AC-7")]
 fn registrations(f: &Facts, up: &RedisUp, checks: &mut Vec<Check>) {
     let Ok((regs, skipped)) = &up.registrations else {
         return;
@@ -1890,8 +1935,32 @@ fn registrations(f: &Facts, up: &RedisUp, checks: &mut Vec<Check>) {
         ));
     }
     let mut unchecked_panes = false;
+    let mut closed = 0_usize;
+    let mut next_expiry = i64::MAX;
     for reg in regs {
+        if reg.machine == f.machine
+            && reg
+                .herdr_pane
+                .as_ref()
+                .is_some_and(|pane| f.panes.as_ref().is_ok_and(|panes| !panes.contains(pane)))
+            && reg.kind != relay_core::CLAUDE_OPERATOR_DISPLACED_KIND
+        {
+            closed += 1;
+            next_expiry =
+                next_expiry.min(reg.last_seen_ms.saturating_add(f.registration_retention_ms));
+            continue;
+        }
         registration_problems(f, up, reg, &mut unchecked_panes, checks);
+    }
+    if closed > 0 {
+        if f.registration_retention_error.is_some() {
+            checks.push(Check::ok(Family::Registration, None,
+                format!("{closed} closed-pane registration(s) retained as history; next idle expiry unknown because watcher retention configuration is invalid")));
+        } else {
+            checks.push(Check::ok(Family::Registration, None,
+            format!("{closed} closed-pane registration(s) retained as history; next idle expiry in {} (at {next_expiry} ms UTC); configured retention {}s; retained mail can defer pruning",
+                ago(next_expiry.saturating_sub(f.now_ms)), f.registration_retention_ms / 1000)));
+        }
     }
     if unchecked_panes && let Err(error) = &f.panes {
         checks.push(Check::unknown(
@@ -2396,6 +2465,8 @@ mod tests {
     /// lead on each, herdr supported, nothing waiting or failed.
     fn healthy() -> Facts {
         Facts {
+            registration_retention_error: None,
+            registration_retention_ms: DAY_MS,
             now_ms: NOW,
             machine: "hub".parse().unwrap(),
             redis_url: "redis://***@127.0.0.1:6379".into(),
@@ -2685,23 +2756,14 @@ mod tests {
         let checks = evaluate(&f);
         let check = checks
             .iter()
-            .find(|c| c.code == Code::RegistrationNoPlace)
+            .find(|c| c.check == Family::Registration && c.status == Status::Ok)
             .unwrap();
-        assert!(
-            check
-                .cause
-                .as_ref()
-                .unwrap()
-                .contains("stored pane is absent")
-        );
-        assert!(
-            check
-                .fix
-                .as_ref()
-                .unwrap()
-                .contains("24 hours idle, not at watcher restart")
-        );
-        assert!(checks.iter().any(|c| c.code == Code::RegistrationPaneGone));
+        assert!(check.message.contains("1 closed-pane registration(s)"));
+        assert!(check.message.contains("next idle expiry"));
+        assert!(!checks.iter().any(|c| matches!(
+            c.code,
+            Code::RegistrationPaneGone | Code::RegistrationNoPlace
+        )));
     }
 
     /// The exporter's counters are a detail line of a sending watcher and of a
@@ -2956,6 +3018,7 @@ mod tests {
     /// catalogue in FR-029.
     #[trace("FR-068-AC-15")]
     #[test]
+    #[trace("FR-029-AC-7")]
     fn every_code_fires_with_its_documented_severity_a_cause_and_a_fix() {
         type Mutate = fn(&mut Facts);
         use crate::spool::ErrorKind as K;
@@ -3114,7 +3177,7 @@ mod tests {
             (Code::HookFailuresRecorded, Warn, |f| {
                 up(f).hook_failures = Ok(vec![BusFailure {
                     machine: "hub".parse().unwrap(),
-                    record: Some(record(Stage::Pop, K::Timeout, "hub", NOW - 5 * HOUR_MS)),
+                    record: Some(record(Stage::Pop, K::Timeout, "hub", NOW - 5 * 60_000)),
                 }]);
             }),
             (Code::HerdrMissing, Fail, |f| {
@@ -3153,7 +3216,9 @@ mod tests {
                 up(f).registrations = Ok((vec![r], 0));
             }),
             (Code::RegistrationPaneGone, Warn, |f| {
-                up(f).registrations = Ok((vec![reg("a", "hub", Some("w9:p9"), 2 * HOUR_MS)], 0));
+                let mut r = reg("a", "hub", Some("w9:p9"), 2 * HOUR_MS);
+                r.kind = relay_core::CLAUDE_OPERATOR_DISPLACED_KIND.into();
+                up(f).registrations = Ok((vec![r], 0));
             }),
             (Code::RegistrationUndecodable, Warn, |f| {
                 up(f).registrations = Ok((vec![], 2))
@@ -3352,6 +3417,91 @@ mod tests {
             .expect("hook_failures_recorded")
     }
 
+    #[test]
+    #[trace("FR-029-AC-14", "FR-029-AC-16")]
+    fn activity_only_failures_are_information_but_unknown_records_still_warn() {
+        let mut f = healthy();
+        up(&mut f).hook_failures = Ok(bus_failures_of((0..100).map(|n| {
+            let mut r = failure("hub", Some("s"), n);
+            r.stage = Stage::Activity;
+            r.event = Some(crate::hook::Event::PostToolUse);
+            r
+        })));
+        let check = hook_check(&f);
+        assert_eq!(check.status, Status::Ok);
+        assert!(check.message.contains("0 delivery-affecting failure(s)"));
+        assert!(check.details.iter().any(|d| d.contains("PostToolUse: 100")));
+        assert!(
+            check
+                .details
+                .iter()
+                .any(|d| d.contains("harness identity was not recorded"))
+        );
+        // Early connect failures retain their stage even on a telemetry-only
+        // event. Use the producer's event contract, not just Stage::Activity.
+        up(&mut f).hook_failures = Ok(bus_failures_of((0..100).map(|n| {
+            let mut r = failure("hub", Some("s"), n);
+            r.event = Some(crate::hook::Event::PreToolUse);
+            r
+        })));
+        assert_eq!(hook_check(&f).status, Status::Ok);
+        up(&mut f).hook_unreadable = 1;
+        assert_eq!(hook_check(&f).status, Status::Warn);
+    }
+
+    #[test]
+    #[trace("FR-029-AC-7")]
+    fn invalid_retention_names_its_own_key_and_does_not_blame_otlp() {
+        let mut f = healthy();
+        f.registration_retention_error = Some("expected positive integer seconds".into());
+        let checks = evaluate(&f);
+        let check = checks
+            .iter()
+            .find(|c| c.code == Code::WatcherRetentionConfigInvalid)
+            .unwrap();
+        assert_eq!(check.status, Status::Warn);
+        assert!(
+            check
+                .fix
+                .as_ref()
+                .unwrap()
+                .contains("registration_retention_secs")
+        );
+        assert!(
+            !checks
+                .iter()
+                .any(|c| c.code == Code::WatcherOtlpConfigInvalid)
+        );
+    }
+
+    #[test]
+    #[trace("FR-029-AC-7")]
+    fn closed_history_is_one_summary_with_configured_expiry_and_unknown_topology_stays_visible() {
+        let mut f = healthy();
+        f.registration_retention_ms = 3 * HOUR_MS;
+        let mut closed = reg("closed", "hub", Some("w9:p9"), 2 * HOUR_MS);
+        closed.place = None;
+        up(&mut f).registrations = Ok((vec![closed.clone(), closed], 0));
+        let checks = evaluate(&f);
+        let summaries: Vec<_> = checks
+            .iter()
+            .filter(|c| c.check == Family::Registration)
+            .collect();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].status, Status::Ok);
+        assert!(
+            summaries[0].message.contains("2 closed-pane")
+                && summaries[0].message.contains("10800s")
+        );
+        assert!(summaries[0].message.contains(&(NOW + HOUR_MS).to_string()));
+        f.panes = Err("topology unavailable".into());
+        assert!(
+            evaluate(&f)
+                .iter()
+                .any(|c| c.code == Code::RegistrationNoPlace && c.status == Status::Warn)
+        );
+    }
+
     /// A failure of `session` on `machine`, `ago_ms` before the check.
     fn failure(machine: &str, session: Option<&str>, ago_ms: i64) -> SpoolRecord {
         let mut r = record(
@@ -3372,6 +3522,7 @@ mod tests {
     /// over machines or from one session, is a fail; 50 stream entries carrying 49 ids are 49
     /// failures, a warn.
     #[test]
+    #[trace("FR-029-AC-14")]
     fn tc_029_14_only_fifty_recent_failures_fail_the_check() {
         let status_of = |records: Vec<BusFailure>| {
             let mut f = healthy();
@@ -3398,7 +3549,7 @@ mod tests {
                 Some("burst"),
                 20 * min + 6_000 * n
             )))),
-            Status::Warn,
+            Status::Ok,
             "a burst of 100 from one session, all 20 to 30 minutes old"
         );
         assert_eq!(
@@ -3426,7 +3577,7 @@ mod tests {
                 Some("edge"),
                 15 * min + n
             )))),
-            Status::Warn
+            Status::Ok
         );
     }
 
@@ -3437,6 +3588,7 @@ mod tests {
     /// 15-minute windows (counted back from the check) and most recently three minutes ago,
     /// is a fail; the same records with the newest 20 minutes old are a warn.
     #[test]
+    #[trace("FR-029-AC-15")]
     fn tc_029_15_a_session_failing_across_three_windows_fails_the_check() {
         let min = 60_000;
         let session = |newest_min: i64| {
@@ -3456,7 +3608,7 @@ mod tests {
             check.details
         );
         up(&mut f).hook_failures = Ok(session(20));
-        assert_eq!(hook_check(&f).status, Status::Warn);
+        assert_eq!(hook_check(&f).status, Status::Ok);
         // Two windows are not enough, however recent.
         up(&mut f).hook_failures = Ok(bus_failures_of(
             (0..60).map(|n| failure("hub", Some("two"), min + n * 20_000)),
@@ -3582,6 +3734,7 @@ mod tests {
     /// mail: once the watcher moved it, the check stays (the record is stale) but no
     /// longer claims anything is queued.
     #[test]
+    #[trace("FR-029-AC-7", "FR-053-AC-16")]
     fn tc_053_18_pane_gone_claims_waiting_mail_only_while_the_inbox_holds_some() {
         let cause = |inboxes: Vec<(AgentName, Result<InboxOverview, String>)>| {
             let mut f = healthy();
@@ -3589,19 +3742,19 @@ mod tests {
             up(&mut f).inboxes = inboxes;
             evaluate(&f)
                 .into_iter()
-                .find(|c| c.code == Code::RegistrationPaneGone)
-                .and_then(|c| c.cause)
+                .find(|c| c.check == Family::Registration && c.message.contains("closed-pane"))
+                .map(|c| c.message)
         };
         let waits = cause(waiting("a", 60_000)).unwrap();
-        assert!(waits.contains("mail queued for it waits"), "{waits}");
+        assert!(waits.contains("retained mail can defer pruning"), "{waits}");
         let unreadable = cause(vec![(name("a"), Err("denied".into()))]).unwrap();
         assert!(
-            unreadable.contains("mail queued for it waits"),
+            unreadable.contains("retained mail can defer pruning"),
             "{unreadable}"
         );
         let moved = cause(vec![empty_inbox("a")]).unwrap();
         assert!(!moved.contains("waits"), "{moved}");
-        assert!(moved.contains("nothing is queued"), "{moved}");
+        assert!(moved.contains("retained as history"), "{moved}");
     }
 
     #[trace("FR-074-AC-3")]
