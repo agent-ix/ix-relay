@@ -310,6 +310,8 @@ pub(crate) enum RedisFacts {
 /// Everything the checks are made from.
 #[derive(Debug, Clone)]
 pub(crate) struct Facts {
+    /// Validated configured idle retention, in milliseconds.
+    pub registration_retention_ms: i64,
     /// Now, Unix milliseconds.
     pub now_ms: i64,
     /// This machine.
@@ -391,11 +393,18 @@ pub(crate) fn gather(
         env.socket_status_dir.as_deref(),
     );
     Facts {
+        registration_retention_ms: relay_core::config::registration_retention()
+            .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+            .unwrap_or(86_400_000),
         now_ms,
         machine: env.machine.clone(),
         redis_url: relay_core::config::redact_url(&env.url),
         watcher_config_problem: if config_error.is_none() {
-            relay_core::config::otlp::file_problem()
+            relay_core::config::otlp::file_problem().or_else(|| {
+                relay_core::config::registration_retention()
+                    .err()
+                    .map(|e| e.to_string())
+            })
         } else {
             None
         },
@@ -524,7 +533,7 @@ fn gather_redis(env: &Env) -> RedisFacts {
             moves: r.assignment_move_defects()?,
         })
     });
-    let health = reader.run(&mut relay, |r| r.hook_health(MAX_HOOK_RECORDS));
+    let health = reader.run(&mut relay, |r| r.hook_health_newest(MAX_HOOK_RECORDS));
     let hook_unreadable = health.as_ref().map_or(0, |h| h.unreadable);
     let hook_failures = health.map(|h| bus_failures_of(&h));
     RedisFacts::Up(Box::new(RedisUp {

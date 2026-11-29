@@ -58,6 +58,11 @@ record that still fails to decode, returning every other registration.
 
 ## Dependencies
 
+Abandoned empty registrations use `[watcher].registration_retention_secs`, default
+86400 seconds. The value must be positive and fit signed milliseconds. Both
+bound-pane and unbound pruning use this idle retention; live sessions and retained
+mail keep their existing guards. Doctor uses the same value for its next-expiry summary.
+
 - **Upstream**: [US-002](../usecase/US-002-receive-messages-without-losing-the-turn.md)
 - Constrained by [NFR-004](../non-functional/NFR-004-prerelease-no-compatibility-layers.md).
 - AGE-2027 phase B added `SessionId`, `PaneId`, `TabId`, `WorkspaceId`,

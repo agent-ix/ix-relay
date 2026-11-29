@@ -62,8 +62,9 @@ and shall exit 0 unless a check failed.
   the failures recorded in the last 24 hours, either (a) at least 50 are under 15 minutes old,
   fleet-wide, or (b) one session has failed in each of at least three distinct 15-minute
   windows of the last hour and its newest failure is under 15 minutes old. Otherwise it shall
-  give the code `warn`. A single recent record, fewer than 50 recent failures, or a burst that
-  ended more than 15 minutes ago, is a `warn`; a burst of 50 or more under 15 minutes old is a
+  give the code `warn` while a delivery-affecting failure is under 15 minutes old or a record
+  cannot be decoded. Recovered history with no recent delivery-affecting failure is `ok`.
+  Activity-only telemetry failures do not enter the delivery failure thresholds. A single recent record or fewer than 50 recent failures is a `warn`; a burst of 50 or more under 15 minutes old is a
   `fail` by (a) whichever machine or session it came from. The four 15-minute windows of the
   last hour are counted back from the time of the check (under 15 minutes old, 15 to under 30,
   30 to under 45, 45 to under 60), not aligned to the clock. A failure is counted once per
@@ -77,7 +78,9 @@ and shall exit 0 unless a check failed.
 - The `hook_failures_recorded` detail shall name, whatever the severity, the three sessions
   with the most failures in the 24 hours (machine, lead, session id as the record cut it, the
   count, the stage and error kind that repeat most, and the newest time) and the three machines
-  with the most failures, and shall say which rule made it a `fail`.
+  with the most failures, and shall say which rule made it a `fail`. It shall also
+  count recorded hook events and state when harness identity was not recorded;
+  event spelling alone is not proof of a harness.
 - The doctor command shall show text from the bus, a binary or a file, and message
   text of a failed requeue (the only copy), as one neutralised line free of
   control characters.
@@ -108,12 +111,12 @@ and shall exit 0 unless a check failed.
 | | `hook_spool_unlocated` | unknown |
 | hook activity drops (FR-068; the sidecar counts beside `spool/activity.json`) | `activity_lock_skipped`, `activity_write_failed` | warn while the count grew in the last 24 h, else information; at the cap the count reads "at least"; deleting the sidecar resets it |
 | | `activity_skips_unreadable`, `activity_spool_unwritable` | warn |
-| hook failures on the bus, 24 h, by stage and error kind | `hook_failures_recorded` | fail while the recent failures reach the volume threshold or a session keeps failing (below), else warn |
+| hook failures on the bus, newest bounded records within 24 h, by stage and error kind | `hook_failures_recorded` | fail while recent delivery failures reach the volume threshold or a session keeps failing; warn for recent delivery failures or undecodable records; recovered history and activity-only failures are ok |
 | herdr | `herdr_missing`, `herdr_shape_mismatch` | fail |
 | | `herdr_unsupported_version`, `herdr_version_unreadable` | warn |
 | | `herdr_unchecked` | unknown |
 | registrations | `registration_stale` (over 24 h), `registration_no_place`, `registration_undecodable` | warn |
-| | `registration_pane_gone` (only once the stamp is an hour old) | warn |
+| | `registration_pane_gone` (displaced launcher ownership only) | warn; confirmed closed panes are one informational summary with count, configured idle retention and next expiry; retained mail may defer pruning |
 | | `panes_unchecked` | unknown |
 | dead letters | `dead_letters_present`, with the hint `agent-msg inbox --dead` and automatic retention | warn for registered/unknown destinations; ok for a destination proven gone |
 | in-flight, in entries and batches | `inflight_overdue` (a lease over 2 min past its deadline) | warn |
@@ -140,8 +143,8 @@ and shall exit 0 unless a check failed.
 | FR-029-AC-11 | Given a stuck inbox, the code is a `warn` under a fresh heartbeat and a `fail` under a wedged or missing one; given a spool with only undecodable lines, `hook_spool_pending` is a `fail` while the file is being written and a `warn` after 15 min. | Test |
 | FR-029-AC-12 | Given `node-a`'s watcher died and its leads' stamps stopped moving, `watcher_heartbeat_missing` for `node-a` is a `fail` half an hour, three hours and 23 hours after its last tick, and a `warn` after 25 hours. | Test |
 | FR-029-AC-13 | Given the bus refuses the password (including `NOAUTH` and `WRONGPASS`), refuses the connection, accepts and then drops it, does not answer, or has no route, `redis_unreachable`'s cause and fix name, respectively, the machine's ACL user, hub's forwarder, relay-redis behind the forwarder, the WireGuard link, and WireGuard not being up on this machine. | Test |
-| FR-029-AC-14 | Given one hook failure two minutes old, or 49 failures spread over several machines within 15 minutes, or a burst of 100 failures from one session all between 20 and 30 minutes old, `hook_failures_recorded` is a `warn`; given 50 failures under 15 minutes old (spread over machines, or all from one session), it is a `fail`; given 50 stream entries under 15 minutes old that carry only 49 distinct record ids, it is a `warn`. | Test |
-| FR-029-AC-15 | Given one session that failed 84 times with the same stage and error kind over the last hour, in at least three distinct 15-minute windows and most recently three minutes ago, `hook_failures_recorded` is a `fail`; given the same records with the newest 20 minutes old it is a `warn`. | Test |
+| FR-029-AC-14 | Given one delivery-affecting hook failure two minutes old or 49 within 15 minutes, the check is `warn`; 50 distinct failures under 15 minutes old yield `fail`, and duplicate ids do not inflate the count. A burst whose newest failure is 20 minutes old is informational `ok`. Activity-only failures are informational; undecodable records remain `warn`. | Test |
+| FR-029-AC-15 | Given one session that failed 84 times with the same stage and error kind over the last hour, in at least three distinct 15-minute windows and most recently three minutes ago, `hook_failures_recorded` is a `fail`; given the same records with the newest 20 minutes old it is `ok`. | Test |
 | FR-029-AC-16 | Given failures of several sessions on several machines, the check's detail names the three sessions and the three machines with the most failures, with their counts, repeating stage and error kind and newest time, and no text taken from a failure message. | Test |
 
 ## Dependencies
