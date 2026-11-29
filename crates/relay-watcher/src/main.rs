@@ -1317,8 +1317,10 @@ fn tick<H: Herdr + Deliverer>(
     state.last_len.retain(|name, _| seen.contains(name));
     state.last_examined.retain(|name, _| seen.contains(name));
     state.otlp.tick_took(started.elapsed());
+    prune_unbound(relay, herdr, machine, &mut regs)?;
     state.registry = Some((read_at, regs));
     prune_refused(relay, herdr, machine, state)?;
+    relay.retain_dead_letters()?;
     state
         .prune_checked
         .retain(|name, _| seen.contains(name) || state.refused.iter().any(|r| r.name == *name));
@@ -1577,6 +1579,38 @@ const REFUSED_PANE_PRUNE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 fn old_enough_to_prune(last_seen_ms: i64) -> bool {
     let age_ms = now_ms().saturating_sub(last_seen_ms);
     age_ms >= i64::try_from(PRUNE_AGE.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Unbound registrations cannot be visited by the pane delivery loop. Apply the
+/// same idle TTL here, preserving live socket sessions and any retained mail.
+#[implements("FR-008-AC-6")]
+fn prune_unbound(
+    relay: &mut Relay,
+    herdr: &impl Herdr,
+    machine: &MachineName,
+    regs: &mut Vec<relay_core::Registration>,
+) -> relay_core::Result<()> {
+    let mut removed = HashSet::new();
+    for reg in regs
+        .iter()
+        .filter(|reg| reg.machine == *machine && reg.herdr_pane.is_none())
+    {
+        if !old_enough_to_prune(reg.last_seen_ms)
+            || reg
+                .session_id
+                .as_ref()
+                .is_some_and(|session| herdr.session_alive(session))
+            || relay.inbox_len(&reg.name)? > 0
+            || relay.inflight_len(&reg.name)? > 0
+        {
+            continue;
+        }
+        if relay.prune(&reg.name, reg.last_seen_ms)?.is_some() {
+            removed.insert(reg.name.clone());
+        }
+    }
+    regs.retain(|reg| !removed.contains(&reg.name));
+    Ok(())
 }
 
 /// Whether the session in a pane is provably not the registered one: both
@@ -3528,6 +3562,29 @@ mod tests {
     /// play (no agent there at all, or a specific session id).
     struct PruneStubHerdr {
         answer: Option<&'static str>,
+    }
+
+    #[test]
+    #[ix_trace_rs::trace("FR-008-AC-6")]
+    fn stale_unbound_registrations_follow_ttl_but_young_remote_and_queued_survive() {
+        let Some(mut relay) = test_relay("prune-unbound") else { return; };
+        let old = now_ms() - i64::try_from(PRUNE_AGE.as_millis()).unwrap() - 1;
+        for (name, machine, at) in [
+            ("old", "node-a", old), ("young", "node-a", now_ms()),
+            ("remote", "node-b", old), ("queued", "node-a", old),
+        ] {
+            register_at(&mut relay, name, machine, None, None, at);
+        }
+        relay.send(&relay_core::Message {
+            from: "sender".parse().unwrap(), to: "queued".parse().unwrap(),
+            text: "retained".into(), sent_at_ms: now_ms(), forwarded: false,
+        }).unwrap();
+        let mut regs = relay.agents().unwrap().registrations;
+        prune_unbound(&mut relay, &PruneStubHerdr { answer: None }, &"node-a".parse().unwrap(), &mut regs).unwrap();
+        assert!(relay.agent(&"old".parse().unwrap()).unwrap().is_none());
+        for name in ["young", "remote", "queued"] {
+            assert!(relay.agent(&name.parse().unwrap()).unwrap().is_some(), "{name}");
+        }
     }
 
     impl Herdr for PruneStubHerdr {

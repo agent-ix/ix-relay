@@ -20,6 +20,7 @@ for _, entry in ipairs(items) do
     redis.call('RPUSH', KEYS[4], entry)
 end
 if #items > 0 then
+    retain_dead_letters(KEYS[4])
     redis.call('LTRIM', KEYS[2], #items, -1)
     local over = redis.call('LLEN', KEYS[4]) - tonumber(ARGV[3])
     if over > 0 then redis.call('LTRIM', KEYS[4], -tonumber(ARGV[3]), -1) end

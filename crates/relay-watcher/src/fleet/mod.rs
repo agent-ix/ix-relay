@@ -64,11 +64,11 @@ struct StaleHost {
 /// How much of one source slot the whole pane scan may use: the scan checks the
 /// time left before each read and caps the read at it, so it ends inside
 /// [`SOURCE_BUDGET`] with its completed reads kept.
-const PANE_SCAN_BUDGET: Duration = Duration::from_millis(400);
+const PANE_SCAN_BUDGET: Duration = Duration::from_millis(450);
 
 /// The longest one pane read may take, and the least time left worth starting one.
-const PANE_READ_MAX: Duration = Duration::from_millis(300);
-const PANE_READ_MIN: Duration = Duration::from_millis(20);
+const PANE_READ_MAX: Duration = Duration::from_millis(450);
+const PANE_READ_MIN: Duration = Duration::from_millis(100);
 
 type Read<T> = Arc<dyn Fn() -> Result<T, ErrorClass> + Send + Sync>;
 type PaneRead = Arc<dyn Fn(&PaneId, Duration) -> Result<String, ErrorClass> + Send + Sync>;
@@ -681,6 +681,7 @@ impl Collector {
 
     /// Reads pane tails round-robin until the scan budget is used, and keeps each
     /// lane's class. The source fails when every read of a scan failed.
+    #[implements("FR-069-AC-9")]
     fn scan_panes(&mut self, now: Instant, log: &mut impl FnMut(String)) {
         let targets: Vec<(String, PaneId, Harness)> = self
             .lanes
@@ -694,6 +695,9 @@ impl Collector {
         let start = self.scan_from % targets.len();
         let read = Arc::clone(&self.sources.pane_tail);
         let job_targets = targets.clone();
+        // Publish each completed read before starting another. A slow last pane
+        // must not discard earlier successful reads when the outer slot expires.
+        let (completed, reads) = std::sync::mpsc::channel();
         let scanned = self
             .slots
             .get(&Source::PaneTail)
@@ -701,7 +705,6 @@ impl Collector {
             .unwrap_or_default()
             .run(SOURCE_BUDGET, move || {
                 let began = Instant::now();
-                let mut done = Vec::new();
                 for offset in 0..job_targets.len() {
                     let left = PANE_SCAN_BUDGET.saturating_sub(began.elapsed());
                     if left < PANE_READ_MIN {
@@ -711,10 +714,17 @@ impl Collector {
                         &job_targets[(start + offset) % job_targets.len()];
                     let class = read(pane, left.min(PANE_READ_MAX))
                         .map(|tail| pane::classify(&tail, *harness));
-                    done.push((address.clone(), class));
+                    if completed.send((address.clone(), class)).is_err() {
+                        break;
+                    }
                 }
-                done
             });
+        let done: Vec<_> = reads.try_iter().collect();
+        let scanned = if done.is_empty() {
+            scanned.map(|()| done)
+        } else {
+            Ok(done)
+        };
         match scanned {
             Err(class) => self.record(Source::PaneTail, Outcome::Failed(class), log),
             Ok(done) => {
@@ -1598,6 +1608,30 @@ mod tests {
         );
         assert!(!c.classes.is_empty(), "completed reads are kept");
         assert!(c.scan_from > 0 && c.scan_from < 6, "{}", c.scan_from);
+    }
+
+    #[test]
+    #[trace("FR-069-AC-9")]
+    fn a_later_hung_pane_does_not_discard_completed_reads() {
+        let mut c = Collector::new(host(), Profile::default(), sources(None), INTERVAL);
+        let (release, blocked) = std::sync::mpsc::channel();
+        let blocked = std::sync::Mutex::new(blocked);
+        c.sources.pane_tail = Arc::new(move |pane, _| {
+            if pane.as_str() == "w1:p2" {
+                blocked.lock().unwrap().recv().unwrap();
+            }
+            Ok("Do you want to proceed?\n❯ 1. Yes\n  2. No\n".into())
+        });
+        let at = Instant::now();
+        c.set_lanes(at, vec![
+            lane("host-a:team:first", "w1:p1", Harness::Claude),
+            lane("host-a:team:second", "w1:p2", Harness::Claude),
+        ]);
+        c.scan_panes(at, &mut |_| {});
+        release.send(()).unwrap();
+        assert!(c.health.ok(Source::PaneTail));
+        assert_eq!(c.classes.get("host-a:team:first").map(|(class, _)| *class), Some(PaneClass::Dialog));
+        assert!(!c.classes.contains_key("host-a:team:second"));
     }
 
     /// The exporter half: the 51st lane is not folded into another, and the drop is counted.

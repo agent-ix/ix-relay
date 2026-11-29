@@ -39,7 +39,7 @@ use super::{
         BusFailure, Facts, FileState, RedisFacts, RedisUp, ServiceState, SocketFacts, SocketState,
         SpoolState,
     },
-    report::{Check, Code, Family, wire_name},
+    report::{Check, Code, Family, Status, wire_name},
 };
 use crate::spool::{SpoolRecord, Stage};
 
@@ -1991,6 +1991,7 @@ fn registration_problems(
 }
 
 /// Dead letters and in-flight entries, by lead.
+#[implements("FR-029-AC-9")]
 fn backlog(up: &RedisUp, checks: &mut Vec<Check>) {
     let Ok(found) = &up.backlog else {
         return;
@@ -2011,17 +2012,30 @@ fn backlog(up: &RedisUp, checks: &mut Vec<Check>) {
             ));
         } else if lead.dead > 0 {
             any_dead = true;
-            checks.push(Check::warn(
+            let destination_gone = up.registrations.as_ref().is_ok_and(|(regs, skipped)| {
+                *skipped == 0 && !regs.iter().any(|reg| reg.name.as_str() == lead.lead)
+            });
+            let mut check = Check::warn(
                 Family::DeadLetter,
                 Code::DeadLettersPresent,
                 Some(&lead.lead),
                 format!(
-                    "{} dead letter(s) for {}: messages that could not be delivered",
-                    lead.dead, lead.lead
+                    "{} dead letter(s) for {}: destination={}",
+                    lead.dead,
+                    lead.lead,
+                    if destination_gone {
+                        "gone"
+                    } else {
+                        "registered_or_unknown"
+                    }
                 ),
-                "a message failed delivery repeatedly and was set aside instead of dropped; they stay until the list's cap drops the oldest",
-                "read them with `agent-msg inbox --dead` as that lead",
-            ));
+                "retained delivery history; the watcher applies seven days of retention after the last dead letter for a queue, and a 1000-entry cap",
+                "read with `agent-msg inbox --dead` as that lead; expiry is automatic; do not delete relay data",
+            );
+            if destination_gone {
+                check.status = Status::Ok;
+            }
+            checks.push(check);
         }
     }
     if !any_dead {

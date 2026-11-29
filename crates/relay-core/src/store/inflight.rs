@@ -364,6 +364,29 @@ pub struct Backlog {
 }
 
 impl Relay {
+    /// Adds the documented seven-day expiry to legacy dead-letter lists that have
+    /// none. Existing deadlines are preserved. The bounded scan never pops mail.
+    ///
+    /// # Errors
+    /// Fails when Redis cannot read the keyspace or apply an expiry.
+    #[implements("FR-040-AC-4")]
+    pub fn retain_dead_letters(&mut self) -> Result<()> {
+        let scanned = self.scan_prefixed(&self.keys.dead_letter_stem(), BACKLOG_SCAN_BOUND)?;
+        if scanned.keys.is_empty() {
+            return Ok(());
+        }
+        let body = script(
+            include_str!("lua/common.lua"),
+            "for _, key in ipairs(KEYS) do if redis.call('TYPE', key)['ok'] == 'list' and redis.call('TTL', key) == -1 then retain_dead_letters(key) end end return 1",
+        );
+        let mut cmd = redis::cmd("EVAL");
+        cmd.arg(body).arg(scanned.keys.len());
+        for key in scanned.keys {
+            cmd.arg(key);
+        }
+        let _: i64 = cmd.query(&mut self.conn)?;
+        Ok(())
+    }
     /// Removes and returns pending messages for `agent`, oldest first, keeping
     /// the running total of their *rendered* size at or under `max_bytes` —
     /// except the first message, which is always taken even if it alone exceeds
