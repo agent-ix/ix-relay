@@ -90,6 +90,12 @@ holds no Redis or OTLP code so the build scheduler can read the same probes.
   stored or exported.
 - A hook event of kind `blocked` or `idle` newer than the pane tail SHALL take precedence
   over a pane classification.
+- A `usage_limit` SHALL require a harness-specific prompt/banner shape within the last
+  eight non-empty lines, outside a fenced code block, with no subsequent command or tool
+  output. Codex's model-switch selection dialog counts while it awaits input. A quoted
+  phrase or historical notice alone SHALL NOT block. There is no elapsed-time expiry:
+  the state persists while that prompt remains current and clears on the next sampled
+  tail containing subsequent output or a changed prompt; it need not scroll out of 80 lines.
 
 ### Runtime
 
@@ -125,6 +131,7 @@ holds no Redis or OTLP code so the build scheduler can read the same probes.
 | FR-069-AC-21 | Given a pressure read refused as unsupported (`EOPNOTSUPP`, PSI disabled at boot) the read is `unsupported`; any other read failure is `unreadable`. | Test |
 | FR-069-AC-22 | Given a `pressure` source that failed and then reads `unsupported`, the failed state is cleared: no failed source is listed and `probe_unavailable` is exported. | Test |
 | FR-069-AC-15 | On each of the hosts host-a, host-d, host-b and host-c (host-c inside WSL), `relay-watcher` run on that host alone, without an ssh session from another machine, exports the host series, per-lane series for the host's lanes and `ix_fleet_probe_ok`, and they are queried in Prometheus by their `ix_fleet_*` names with that host's label. | Demonstration |
+| FR-069-AC-23 | Current Codex model-switch and exhausted-limit prompts and a Claude usage-limit banner classify as usage_limit; a notice followed by one or thirty lines of tool output, a banner beyond eight non-empty lines, a phrase in test output, and fenced or quoted notices do not. | Test |
 
 ## Dependencies
 
