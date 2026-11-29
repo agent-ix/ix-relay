@@ -244,18 +244,19 @@ fn current_usage_limit(tail: &str, harness: Harness) -> bool {
             }
         }
         let banner = match harness {
-            Harness::Claude => {
-                let line = line.strip_prefix("⎿ ").unwrap_or(line).trim_start();
-                [
-                    "you've hit your limit",
-                    "5-hour limit reached",
-                    "usage limit reached",
-                    "rate limit reached",
-                ]
-                .iter()
-                .any(|prefix| line.starts_with(prefix))
-                    && line.contains("resets ")
-            }
+            Harness::Claude => line.strip_prefix("⎿ ").is_some_and(|line| {
+                let Some((notice, reset)) = line.trim_start().split_once(" · resets ") else {
+                    return false;
+                };
+                matches!(
+                    notice,
+                    "you've hit your limit"
+                        | "you've hit your weekly limit"
+                        | "5-hour limit reached"
+                        | "usage limit reached"
+                        | "rate limit reached"
+                ) && !reset.is_empty()
+            }),
             Harness::Codex => {
                 line.starts_with("■ you've hit your usage limit.")
                     && (line.contains("try again at") || line.contains("upgrade"))
@@ -445,6 +446,8 @@ mod tests {
         for harness in Harness::ALL {
             for text in [
                 "test says usage limit reached: expected false\n",
+                "usage limit reached in unit test; resets mock timer\n",
+                "You've hit your limit · resets 4am (UTC)\n",
                 "let message = \"You've hit your limit · resets 4am\";\n",
                 "try again at 4am\n",
                 "Approaching rate limits\nSwitch to a different model?\n",
