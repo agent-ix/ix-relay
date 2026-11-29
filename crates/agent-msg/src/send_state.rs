@@ -128,12 +128,10 @@ pub(crate) fn reason(seen: &Observed, now_ms: i64) -> &'static str {
     }
     if seen.mid_turn {
         "recipient_mid_turn"
+    } else if seen.destination_present.is_none() {
+        "destination_unverified"
     } else {
-        if seen.destination_present.is_none() {
-            "destination_unverified"
-        } else {
-            "awaiting_delivery"
-        }
+        "awaiting_delivery"
     }
 }
 

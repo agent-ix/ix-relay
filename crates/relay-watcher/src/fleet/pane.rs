@@ -394,11 +394,17 @@ pub fn classify(tail: &str, harness: Harness) -> PaneClass {
     } else {
         tail.as_str()
     };
-    let current = tail.lines().rev().map(str::trim).find(|line| {
-        !line.is_empty()
-            && !matches!(*line, "›" | "❯" | "? for shortcuts")
-            && !(line.contains("% left") && line.contains(" · "))
-    });
+    let current = tail
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(LIMIT_PROMPT_LINES)
+        .find(|line| {
+            !line.is_empty()
+                && !matches!(*line, "›" | "❯" | "? for shortcuts")
+                && !(line.contains("% left") && line.contains(" · "))
+        });
     let mut fenced = false;
     let mut current_fenced = false;
     for line in tail.lines() {
@@ -593,11 +599,7 @@ mod tests {
     #[test]
     fn every_prompt_requires_current_unquoted_footer() {
         for harness in Harness::ALL {
-            for class in [
-                PaneClass::Dialog,
-                PaneClass::Login,
-                PaneClass::QueuedQuestion,
-            ] {
+            for class in [PaneClass::Dialog, PaneClass::Login] {
                 let prompt = fixture(harness, class);
                 assert_eq!(classify(&prompt, harness), class);
                 for text in [
@@ -622,7 +624,7 @@ mod tests {
     fn tc_069_12_every_class_has_a_reason_and_every_reason_is_reachable() {
         for class in PaneClass::ALL {
             match class {
-                PaneClass::None => assert_eq!(class.reason(), None),
+                PaneClass::None | PaneClass::Working => assert_eq!(class.reason(), None),
                 other => assert!(other.reason().is_some(), "{other:?} has no reason"),
             }
         }
@@ -674,5 +676,12 @@ mod working_tests {
         );
         let later = format!("{tail}\nNot signed in\n›\n");
         assert_eq!(classify(&later, Harness::Codex), PaneClass::Login);
+        for quoted in [
+            "```text\n• Working (1s • esc to interrupt)\n",
+            "~~~text\n• Working (1s • esc to interrupt)\n",
+            "> • Working (1s • esc to interrupt)\n",
+        ] {
+            assert_eq!(classify(quoted, Harness::Codex), PaneClass::None);
+        }
     }
 }

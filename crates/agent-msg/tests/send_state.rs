@@ -567,7 +567,7 @@ fn sender_and_status_query_expose_mid_turn_age_and_transport_acknowledgement() {
         )
         .unwrap();
     bus.relay
-        .ack_with_evidence(
+        .ack_delivered(
             &receiver,
             popped.batch.unwrap(),
             relay_core::Popper::Watcher,
@@ -579,6 +579,50 @@ fn sender_and_status_query_expose_mid_turn_age_and_transport_acknowledgement() {
     let value: serde_json::Value = serde_json::from_str(&acknowledged.stdout).unwrap();
     assert_eq!(value["messages"][0]["state"], "acknowledged");
     assert_eq!(value["messages"][0]["reason"], "transport_acknowledged");
+    let at = now_ms();
+    let request = relay_core::receipts::ReceiptRequest {
+        since_ms: at - 60_000,
+        until_ms: at,
+        now_ms: at,
+        page_size: 1000,
+        after: None,
+    };
+    let mut event = bus
+        .relay
+        .receipt_export(&request)
+        .unwrap()
+        .events
+        .last()
+        .unwrap()
+        .event
+        .clone();
+    event.event_id.push_str("/fixture");
+    event.reason = Some("\u{1b}[31m\nforged line".into());
+    let mut raw = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let inserted: String = redis::cmd("XADD")
+        .arg(format!("{}receipts", bus.prefix))
+        .arg("*")
+        .arg("event")
+        .arg(serde_json::to_string(&event).unwrap())
+        .query(&mut raw)
+        .unwrap();
+    let _: usize = redis::cmd("HSET")
+        .arg(format!("{}receipt-meta", bus.prefix))
+        .arg("last_cursor")
+        .arg(inserted)
+        .query(&mut raw)
+        .unwrap();
+    let mut cmd = base_cmd(&["delivery-status", "hub:EA:code"], None);
+    cmd.env("IX_RELAY_URL", &url)
+        .env("IX_RELAY_PREFIX", &bus.prefix);
+    let human = run(cmd, "");
+    assert_eq!(human.status, 0, "{}", human.stderr);
+    assert!(human.stdout.contains("forged line"));
+    assert!(!human.stdout.contains('\u{1b}'));
+    assert!(!human.stdout.contains("\nforged line"));
     let message_id = value["messages"][0]["message_id"]
         .as_str()
         .unwrap()

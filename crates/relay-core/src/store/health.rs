@@ -21,6 +21,9 @@ use crate::health::{HeartbeatRead, MachineHeartbeat, WatcherHeartbeat};
 /// handful of machines; this only bounds a pathological keyspace.
 pub const MAX_HEARTBEAT_KEYS: usize = 256;
 
+/// The bounded recipient probe's one Redis reply.
+type RecipientProbeReply = (usize, Option<Vec<u8>>, Option<Vec<u8>>, Option<String>, i64);
+
 /// The most in-flight rows of one lead [`Relay::overdue_leases`] reads.
 const MAX_LEASE_ROWS: usize = 200;
 
@@ -316,13 +319,8 @@ impl Relay {
             cmd.arg(self.keys.directory_key(machine));
         }
         cmd.arg(agent.as_str());
-        let (inbox_len, heartbeat, oldest, activity_kind, present): (
-            usize,
-            Option<Vec<u8>>,
-            Option<Vec<u8>>,
-            Option<String>,
-            i64,
-        ) = cmd.query(&mut self.conn)?;
+        let (inbox_len, heartbeat, oldest, activity_kind, present): RecipientProbeReply =
+            cmd.query(&mut self.conn)?;
         Ok(RecipientProbe {
             destination_present: match present {
                 0 => Some(false),

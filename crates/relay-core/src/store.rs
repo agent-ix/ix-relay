@@ -410,6 +410,7 @@ impl Relay {
 
     /// Remove a registration only when its last-seen value still matches.
     /// Concurrent session refreshes are preserved.
+    #[implements("FR-008-AC-6")]
     pub fn prune(
         &mut self,
         name: &AgentName,
