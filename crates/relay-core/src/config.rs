@@ -97,7 +97,7 @@ impl DeliveryMode {
 #[serde(deny_unknown_fields)]
 pub struct WatcherFile {
     /// Idle seconds before an abandoned, empty registration may be pruned.
-    pub registration_retention_secs: Option<u64>,
+    pub registration_retention_secs: Option<toml::Value>,
     /// How often `relay-watcher` polls, in seconds.
     pub interval_secs: Option<u64>,
     /// The OTLP collector the watcher pushes metrics to (FR-045); absent means
@@ -384,10 +384,21 @@ pub fn registration_retention() -> Result<std::time::Duration, ConfigError> {
 
 #[implements("FR-008-AC-6")]
 fn retention_from_file(file: &FileConfig) -> Result<std::time::Duration, ConfigError> {
-    let secs = file
-        .watcher
-        .registration_retention_secs
-        .unwrap_or(DEFAULT_REGISTRATION_RETENTION_SECS);
+    let secs = match file.watcher.registration_retention_secs.as_ref() {
+        None => DEFAULT_REGISTRATION_RETENTION_SECS,
+        Some(toml::Value::Integer(secs)) if *secs > 0 => u64::try_from(*secs).map_err(|_| {
+            empty_value_error(
+                config_path().as_deref(),
+                "watcher.registration_retention_secs",
+            )
+        })?,
+        Some(_) => {
+            return Err(empty_value_error(
+                config_path().as_deref(),
+                "watcher.registration_retention_secs (expected positive integer seconds)",
+            ));
+        }
+    };
     if secs == 0
         || secs
             .checked_mul(1000)
@@ -654,6 +665,13 @@ mod tests {
     #[test]
     #[trace("FR-008-AC-6")]
     fn abandoned_registration_retention_is_positive_bounded_and_configurable() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = scratch_dir("retention");
+        let path = write_config(&dir, "");
+        let _env = EnvGuard::isolated(&[
+            (CONFIG_PATH_ENV, path.to_str().unwrap()),
+            ("IX_RELAY_MACHINE", "host-a"),
+        ]);
         assert_eq!(
             retention_from_file(&FileConfig::default())
                 .unwrap()
@@ -663,14 +681,28 @@ mod tests {
         let file: FileConfig =
             toml::from_str("[watcher]\nregistration_retention_secs = 7200\n").unwrap();
         assert_eq!(retention_from_file(&file).unwrap().as_secs(), 7200);
-        for secs in [0, u64::MAX] {
+        for secs in [0, i64::MAX] {
             let mut file = FileConfig::default();
-            file.watcher.registration_retention_secs = Some(secs);
+            file.watcher.registration_retention_secs = Some(toml::Value::Integer(secs));
             assert!(retention_from_file(&file).is_err());
         }
-        assert!(
-            toml::from_str::<FileConfig>("[watcher]\nregistration_retention_secs = -1\n").is_err()
-        );
+        for raw in ["-1", "\"7200\"", "false"] {
+            let file: FileConfig =
+                toml::from_str(&format!("[watcher]\nregistration_retention_secs = {raw}\n"))
+                    .unwrap();
+            assert!(retention_from_file(&file).is_err());
+            assert!(
+                resolve_core(CoreFlags::default(), &file).is_ok(),
+                "watcher-only malformed retention must not suppress hooks"
+            );
+            write_config(
+                &dir,
+                &format!("[watcher]\nregistration_retention_secs = {raw}\n"),
+            );
+            assert!(load_core(CoreFlags::default()).is_ok());
+            assert!(load(Flags::default()).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn write_config(dir: &std::path::Path, contents: &str) -> PathBuf {

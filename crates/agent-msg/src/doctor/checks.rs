@@ -107,6 +107,12 @@ fn ago(ms: i64) -> String {
 /// Every check, in the order they are reported.
 pub(crate) fn evaluate(f: &Facts) -> Vec<Check> {
     let mut checks = Vec::new();
+    if let Some(error) = &f.registration_retention_error {
+        checks.push(Check::warn(Family::Config, Code::WatcherRetentionConfigInvalid, None,
+            format!("watcher registration retention is invalid: {error}"),
+            "the watcher refuses abandoned registration pruning settings; hooks ignore this watcher-only value",
+            "set [watcher].registration_retention_secs to positive integer seconds that fit signed milliseconds"));
+    }
     if let Some(error) = &f.config_error {
         checks.push(Check::fail(
             Family::Config,
@@ -1694,8 +1700,6 @@ fn bus_failures(f: &Facts, up: &RedisUp, checks: &mut Vec<Check>) {
     let rules = FailureRules::of(f.now_ms, &actionable);
     let failing = rules.failing();
     let mut details: Vec<String> = failing.iter().cloned().collect();
-    details.extend(top_failure_lines(f.now_ms, &recent));
-    details.extend(group_lines(&recent));
     let mut events = BTreeMap::<String, usize>::new();
     for record in &recent {
         *events
@@ -1707,12 +1711,20 @@ fn bus_failures(f: &Facts, up: &RedisUp, checks: &mut Vec<Check>) {
             )
             .or_default() += 1;
     }
-    details.extend(
-        events.into_iter().map(|(event, count)| {
-            format!("hook {event}: {count}; harness identity was not recorded")
-        }),
-    );
-    details.push(format!("{} activity-only failure(s) cannot affect delivery; recovered history is informational after 15 minutes", recent.len() - actionable.len()));
+    details.push(format!(
+        "hooks: {}",
+        events
+            .into_iter()
+            .map(|(event, count)| format!("{event}: {count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    details.push(format!(
+        "harness identity was not recorded; {} activity-only failure(s) cannot affect delivery",
+        recent.len() - actionable.len()
+    ));
+    details.extend(top_failure_lines(f.now_ms, &recent));
+    details.extend(group_lines(&recent));
     if undecodable > 0 {
         details.push(format!("{undecodable} record(s) on the bus do not decode"));
     }
@@ -1722,7 +1734,7 @@ fn bus_failures(f: &Facts, up: &RedisUp, checks: &mut Vec<Check>) {
             Code::HookFailuresRecorded,
             None,
             format!(
-                "{} hook failure(s) were recorded in the last 24 hours, {} in the last 15 minutes",
+                "{} hook failure(s) were recorded in the last 24 hours, {} delivery-affecting failure(s) in the last 15 minutes",
                 recent.len(),
                 rules.recent
             ),
@@ -1937,9 +1949,14 @@ fn registrations(f: &Facts, up: &RedisUp, checks: &mut Vec<Check>) {
         registration_problems(f, up, reg, &mut unchecked_panes, checks);
     }
     if closed > 0 {
-        checks.push(Check::ok(Family::Registration, None,
+        if f.registration_retention_error.is_some() {
+            checks.push(Check::ok(Family::Registration, None,
+                format!("{closed} closed-pane registration(s) retained as history; next idle expiry unknown because watcher retention configuration is invalid")));
+        } else {
+            checks.push(Check::ok(Family::Registration, None,
             format!("{closed} closed-pane registration(s) retained as history; next idle expiry in {} (at {next_expiry} ms UTC); configured retention {}s; retained mail can defer pruning",
                 ago(next_expiry.saturating_sub(f.now_ms)), f.registration_retention_ms / 1000)));
+        }
     }
     if unchecked_panes && let Err(error) = &f.panes {
         checks.push(Check::unknown(
@@ -2444,6 +2461,7 @@ mod tests {
     /// lead on each, herdr supported, nothing waiting or failed.
     fn healthy() -> Facts {
         Facts {
+            registration_retention_error: None,
             registration_retention_ms: DAY_MS,
             now_ms: NOW,
             machine: "hub".parse().unwrap(),
@@ -2996,6 +3014,7 @@ mod tests {
     /// catalogue in FR-029.
     #[trace("FR-068-AC-15")]
     #[test]
+    #[trace("FR-029-AC-7")]
     fn every_code_fires_with_its_documented_severity_a_cause_and_a_fix() {
         type Mutate = fn(&mut Facts);
         use crate::spool::ErrorKind as K;
@@ -3406,12 +3425,8 @@ mod tests {
         })));
         let check = hook_check(&f);
         assert_eq!(check.status, Status::Ok);
-        assert!(
-            check
-                .details
-                .iter()
-                .any(|d| d.contains("hook PostToolUse: 100"))
-        );
+        assert!(check.message.contains("0 delivery-affecting failure(s)"));
+        assert!(check.details.iter().any(|d| d.contains("PostToolUse: 100")));
         assert!(
             check
                 .details
@@ -3420,6 +3435,31 @@ mod tests {
         );
         up(&mut f).hook_unreadable = 1;
         assert_eq!(hook_check(&f).status, Status::Warn);
+    }
+
+    #[test]
+    #[trace("FR-029-AC-7")]
+    fn invalid_retention_names_its_own_key_and_does_not_blame_otlp() {
+        let mut f = healthy();
+        f.registration_retention_error = Some("expected positive integer seconds".into());
+        let checks = evaluate(&f);
+        let check = checks
+            .iter()
+            .find(|c| c.code == Code::WatcherRetentionConfigInvalid)
+            .unwrap();
+        assert_eq!(check.status, Status::Warn);
+        assert!(
+            check
+                .fix
+                .as_ref()
+                .unwrap()
+                .contains("registration_retention_secs")
+        );
+        assert!(
+            !checks
+                .iter()
+                .any(|c| c.code == Code::WatcherOtlpConfigInvalid)
+        );
     }
 
     #[test]

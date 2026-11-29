@@ -91,6 +91,7 @@ and shall exit 0 unless a check failed.
 |---|---|---|
 | config | `config_invalid` | fail |
 | | `watcher_otlp_config_invalid` (a watcher-only `otlp_endpoint`, `otlp_headers` or `otlp_interval_secs` in the file that the watcher would refuse; [FR-045](./FR-045-watcher-pushes-metrics-over-otlp.md)) | warn |
+| | `watcher_retention_config_invalid` (watcher-only `registration_retention_secs` is not positive integer seconds fitting signed milliseconds; hooks ignore this raw value) | warn, naming that key and its allowed range |
 | Redis | `redis_unreachable` | fail |
 | | `redis_slow` (over 1 s) | warn |
 | | `redis_read_failed` (also: budget spent) | fail |

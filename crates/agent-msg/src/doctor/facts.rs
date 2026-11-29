@@ -311,6 +311,8 @@ pub(crate) enum RedisFacts {
 /// Everything the checks are made from.
 #[derive(Debug, Clone)]
 pub(crate) struct Facts {
+    /// Why watcher retention is unusable; ordinary hooks ignore this setting.
+    pub registration_retention_error: Option<String>,
     /// Validated configured idle retention, in milliseconds.
     pub registration_retention_ms: i64,
     /// Now, Unix milliseconds.
@@ -395,6 +397,9 @@ pub(crate) fn gather(
         env.socket_status_dir.as_deref(),
     );
     Facts {
+        registration_retention_error: relay_core::config::registration_retention()
+            .err()
+            .map(|e| e.to_string()),
         registration_retention_ms: relay_core::config::registration_retention()
             .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
             .unwrap_or(86_400_000),
@@ -402,11 +407,7 @@ pub(crate) fn gather(
         machine: env.machine.clone(),
         redis_url: relay_core::config::redact_url(&env.url),
         watcher_config_problem: if config_error.is_none() {
-            relay_core::config::otlp::file_problem().or_else(|| {
-                relay_core::config::registration_retention()
-                    .err()
-                    .map(|e| e.to_string())
-            })
+            relay_core::config::otlp::file_problem()
         } else {
             None
         },
@@ -720,25 +721,32 @@ impl Probes for RealProbes {
     }
 
     fn herdr_panes(&self) -> Result<HashSet<PaneId>, String> {
-        use relay_ops::find::{FindHerdr, RealFindHerdr};
-        let listed = RealFindHerdr::new()
-            .agent_list(None, PROBE_TIMEOUT)
-            .map_err(|e| e.to_string())?;
-        // A dropped entry may be a registered pane: with any dropped, the set is
-        // not the panes herdr has, and no registration is judged against it.
-        if listed.dropped > 0 {
-            return Err(format!(
-                "{} herdr agent entr{} could not be decoded",
-                listed.dropped,
-                if listed.dropped == 1 { "y" } else { "ies" }
-            ));
-        }
-        Ok(listed.entries.into_iter().map(|a| a.pane_id).collect())
+        herdr_panes_with(&RealProcessRunner)
     }
 
     fn service(&self) -> ServiceState {
         service_state(&RealProcessRunner)
     }
+}
+
+fn herdr_panes_with(runner: &impl ProcessRunner) -> Result<HashSet<PaneId>, String> {
+    let value: serde_json::Value =
+        herdr_cli::call(runner, "herdr", &["pane", "list"], PROBE_TIMEOUT)
+            .map_err(|e| e.to_string())?;
+    let panes = value
+        .get("panes")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("herdr pane list missing panes array")?;
+    panes
+        .iter()
+        .map(|pane| {
+            let id = pane
+                .get("pane_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("herdr pane list entry missing pane_id")?;
+            id.parse::<PaneId>().map_err(|e| e.to_string())
+        })
+        .collect()
 }
 
 /// Asks systemd (`--user`), or launchd where there is no systemctl.
@@ -807,6 +815,18 @@ mod tests {
 
     /// Answers by `program arg arg ..`; a program with no entry cannot be spawned.
     struct Runner(HashMap<&'static str, (i32, &'static str, &'static str)>);
+
+    #[test]
+    #[trace("FR-029-AC-7")]
+    fn pane_inventory_keeps_live_non_agent_panes_and_refuses_partial_records() {
+        let runner = |body| Runner(HashMap::from([("herdr pane list", (0, body, ""))]));
+        let panes = herdr_panes_with(&runner(r#"{"result":{"panes":[{"pane_id":"w1:p1"},{"pane_id":"w1:p2","agent_status":"unknown"}]}}"#)).unwrap();
+        assert_eq!(panes.len(), 2);
+        assert!(panes.contains(&"w1:p2".parse().unwrap()));
+        assert!(
+            herdr_panes_with(&runner(r#"{"result":{"panes":[{"pane_id":"w1:p1"},{}]}}"#)).is_err()
+        );
+    }
 
     impl ProcessRunner for Runner {
         fn run(&self, program: &str, args: &[&str], _: Duration) -> Result<Output, ProcessError> {
