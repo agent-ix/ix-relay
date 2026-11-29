@@ -1665,6 +1665,7 @@ fn top_failure_lines(now_ms: i64, records: &[&SpoolRecord]) -> Vec<String> {
     lines
 }
 
+#[implements("FR-029-AC-14", "FR-029-AC-15", "FR-029-AC-16")]
 fn bus_failures(f: &Facts, up: &RedisUp, checks: &mut Vec<Check>) {
     let Ok(failures) = &up.hook_failures else {
         return;
@@ -1901,6 +1902,7 @@ fn herdr(f: &Facts, checks: &mut Vec<Check>) {
 }
 
 /// Registration problems, one check per lead and problem.
+#[implements("FR-029-AC-7")]
 fn registrations(f: &Facts, up: &RedisUp, checks: &mut Vec<Check>) {
     let Ok((regs, skipped)) = &up.registrations else {
         return;

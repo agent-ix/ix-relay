@@ -1580,6 +1580,7 @@ const PRUNE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const REFUSED_PANE_PRUNE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Whether a registration last seen at `last_seen_ms` has reached [`PRUNE_AGE`].
+#[implements("FR-008-AC-6")]
 fn old_enough_to_prune(last_seen_ms: i64) -> bool {
     let age_ms = now_ms().saturating_sub(last_seen_ms);
     relay_core::config::registration_retention()

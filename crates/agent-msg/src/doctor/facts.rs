@@ -39,6 +39,7 @@ use std::{
 };
 
 use herdr_cli::{ProcessRunner, RealProcessRunner};
+use ix_trace_rs::implements;
 use relay_core::{
     AgentName, Backlog, Heartbeats, InboxOverview, LeaseState, LinkFault, MachineName, Moves,
     PaneId, Registration, Relay,
@@ -360,6 +361,7 @@ pub(crate) fn scrub(text: &str, url: &str) -> String {
 }
 
 /// Gathers the facts. `now_ms` is when the report is made.
+#[implements("FR-029-AC-7", "FR-029-AC-14", "FR-029-AC-16")]
 pub(crate) fn gather(
     env: &Env,
     config_error: Option<String>,
@@ -449,6 +451,7 @@ impl Budget {
 
 /// Connects and reads the bus. Any failure to connect or `PING` is
 /// [`RedisFacts::Down`]; a failing read after that is that read's own error.
+#[implements("FR-029-AC-14", "FR-029-AC-16")]
 fn gather_redis(env: &Env) -> RedisFacts {
     let budget = Budget {
         started: Instant::now(),

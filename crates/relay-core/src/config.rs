@@ -25,6 +25,7 @@
 use std::path::{Path, PathBuf};
 
 use ix_cli_kit::config::{self, ParseLocation};
+use ix_trace_rs::implements;
 use serde::Deserialize;
 
 pub mod otlp;
@@ -376,10 +377,12 @@ pub const DEFAULT_REGISTRATION_RETENTION_SECS: u64 = 86_400;
 ///
 /// # Errors
 /// Returns a configuration error for an unreadable file or a zero/overflowing duration.
+#[implements("FR-008-AC-6")]
 pub fn registration_retention() -> Result<std::time::Duration, ConfigError> {
     retention_from_file(&load_file()?.unwrap_or(FileConfig::default()))
 }
 
+#[implements("FR-008-AC-6")]
 fn retention_from_file(file: &FileConfig) -> Result<std::time::Duration, ConfigError> {
     let secs = file
         .watcher
