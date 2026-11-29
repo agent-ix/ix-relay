@@ -6,6 +6,15 @@ The plugin is for team leads. `agent-msg hook codex` stays silent for subagents,
 
 Codex has no `--plugin-dir` auto-loading for hooks. It reads one `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`), so this plugin's `hooks.json` is merged into that file by hand.
 
+The manifest also emits local lane activity for `UserPromptSubmit`, `PostToolUse`,
+and `Stop`, the supported activity events in this hook set.
+Those entries run separately from the relay hooks and remain silent if `ix-board`
+is unavailable or fails, with a two-second timeout.
+The collector reads additional turn, tool, and token events from Codex rollout files
+after a hook binds the rollout's session ID to a lane.
+Set the lane identity and configure one collector job per host as described in
+[lane activity collection](../claude/README.md#lane-activity-collection).
+
 ## Install
 
 1. Build `agent-msg` and put it on `PATH`.
@@ -31,7 +40,7 @@ Codex has no `--plugin-dir` auto-loading for hooks. It reads one `$CODEX_HOME/ho
    hooks = true
    ```
 
-3. Merge `hooks.json` into `$CODEX_HOME/hooks.json`. Codex reads one hooks file, so copy the four entries from this plugin's [`hooks.json`](./hooks.json) (`SessionStart`, `PostToolUse`, `UserPromptSubmit`, `Stop`, each running `agent-msg hook codex`) into the `"hooks"` object of `~/.codex/hooks.json`, alongside any entries already there. If `~/.codex/hooks.json` does not exist, copy this plugin's file in directly.
+3. Merge [`hooks.json`](./hooks.json) into `$CODEX_HOME/hooks.json`, preserving existing entries. Include every command in the four event groups (`SessionStart`, `PostToolUse`, `UserPromptSubmit`, `Stop`): both `agent-msg hook codex` and the separate lane-event commands. If the destination does not exist, copy this plugin's file in directly.
 
 4. Approve the new hook config. The first time Codex sees a hook configuration, it requires one-time trust approval before running it, recorded as a `trusted_hash` against the hook config. A lead runs an interactive `codex` session in the TUI, so the lead accepts a trust prompt the first time the session would run these hooks. This interactive prompt has not been verified live. This section is inferred from Codex's own error strings (`"plugin hook trust update was cancelled"`, `"failed to write hook trust"`) and `codex --help`, and the prompt was not observed in a real TUI session. If the prompt differs, report what Codex shows.
 
