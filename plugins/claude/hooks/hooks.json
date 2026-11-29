@@ -20,6 +20,11 @@
             "type": "command",
             "command": "agent-msg hook claude",
             "timeout": 2
+          },
+          {
+            "type": "command",
+            "command": "ix-board lane-event emit >/dev/null 2>&1 || :",
+            "timeout": 2
           }
         ]
       }
@@ -31,6 +36,11 @@
             "type": "command",
             "command": "agent-msg hook claude",
             "timeout": 2
+          },
+          {
+            "type": "command",
+            "command": "ix-board lane-event emit >/dev/null 2>&1 || :",
+            "timeout": 2
           }
         ]
       }
@@ -41,6 +51,46 @@
           {
             "type": "command",
             "command": "agent-msg hook claude",
+            "timeout": 2
+          },
+          {
+            "type": "command",
+            "command": "ix-board lane-event emit >/dev/null 2>&1 || :",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ix-board lane-event emit >/dev/null 2>&1 || :",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ix-board lane-event emit >/dev/null 2>&1 || :",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "ix-board lane-event emit >/dev/null 2>&1 || :",
             "timeout": 2
           }
         ]

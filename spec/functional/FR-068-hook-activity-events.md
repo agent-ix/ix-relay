@@ -139,6 +139,15 @@ agent's turn, and it never changes a tool permission.
   host-a:ix-relay:dashboard, and this requirement states the contract, not the manifest
   layout.
 
+- The plugin manifests SHALL also register separate local telemetry commands for
+  the events consumed by [ix-board lane events](ix://agent-ix/ix-board/FR-052):
+  `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `SubagentStop`, `Stop`, and
+  `Notification` on Claude; `UserPromptSubmit`, `PostToolUse`, and `Stop` on
+  Codex builds supporting this repository's hook manifest. Each command SHALL
+  pass the original JSON stdin to `ix-board lane-event emit`, suppress stdout
+  and stderr, exit zero when that executable is absent or returns nonzero, and
+  have a two-second harness timeout. Existing relay hooks SHALL remain registered.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -158,6 +167,7 @@ agent's turn, and it never changes a tool permission.
 | FR-068-AC-13 | The Claude and Codex plugin registrations are parsed by a test that fails unless every supported event of the input list maps to a registered hook with a timeout of at least its budget plus 1 second. | Test |
 | FR-068-AC-14 | Given several hooks updating the activity state file at once, and separately a hook that finds the file's lock held, the file holds exactly the updates that took the lock, none of them lost, and an update that finds the lock held is dropped and returns within the 50 millisecond lock bound plus a margin for scheduling, without waiting for the holder. | Test |
 | FR-068-AC-15 | Given hooks that cannot take the state file lock, and separately hooks that cannot write the state files, each dropped update is counted in the sidecar of its reason without the lock and without a wait, across separate hook processes; a count at the cap is exported with `ix.relay.hook.activity_skip_saturated` 1 and reads "at least" in doctor and warns whatever its age; `ix.relay.hook.activity_skipped` reports each reason, also when the state file is missing, and leaves out only a sidecar that cannot be read; and `agent-msg doctor` warns for a count that grew in the last 24 hours, reports an older one as information, and reports an unwritable spool directory. | Test |
+| FR-068-AC-16 | Parsed plugin manifests contain one local emitter command per supported lane-event kind (six Claude events and three Codex events), each with a two-second timeout; hand-written hook payloads reach the emitter unchanged on stdin, absent and failing emitters exit zero with no output, and existing relay registrations remain present. | Test |
 
 ## Dependencies
 
