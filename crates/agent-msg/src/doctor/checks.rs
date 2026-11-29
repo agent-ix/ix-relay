@@ -1696,7 +1696,10 @@ fn bus_failures(f: &Facts, up: &RedisUp, checks: &mut Vec<Check>) {
     let actionable: Vec<_> = recent
         .iter()
         .copied()
-        .filter(|r| r.stage != Stage::Activity)
+        .filter(|r| {
+            !r.messages.is_empty()
+                || (r.stage != Stage::Activity && r.event.is_none_or(|event| event.delivers_mail()))
+        })
         .collect();
     let rules = FailureRules::of(f.now_ms, &actionable);
     let failing = rules.failing();
@@ -3434,6 +3437,14 @@ mod tests {
                 .iter()
                 .any(|d| d.contains("harness identity was not recorded"))
         );
+        // Early connect failures retain their stage even on a telemetry-only
+        // event. Use the producer's event contract, not just Stage::Activity.
+        up(&mut f).hook_failures = Ok(bus_failures_of((0..100).map(|n| {
+            let mut r = failure("hub", Some("s"), n);
+            r.event = Some(crate::hook::Event::PreToolUse);
+            r
+        })));
+        assert_eq!(hook_check(&f).status, Status::Ok);
         up(&mut f).hook_unreadable = 1;
         assert_eq!(hook_check(&f).status, Status::Warn);
     }
