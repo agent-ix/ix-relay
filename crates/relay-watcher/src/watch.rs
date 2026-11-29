@@ -3,6 +3,7 @@
 //! Kept separate from `main`'s Redis-polling loop so [`try_deliver`] can be
 //! unit-tested against a fake [`Herdr`] with no live herdr session or Redis.
 
+use ix_trace_rs::implements;
 use relay_core::{BatchId, Message, PaneId, SessionId};
 
 use crate::{
@@ -336,7 +337,8 @@ pub(crate) fn session_matches(registered: Option<&SessionId>, live: Option<&Sess
 ///   doing, with no pane read, and never typed.
 /// - [`Route::Terminal`]: nothing while `terminal_blocked` (herdr's output cannot be
 ///   read, FR-036); otherwise typed, in this order: get, check the session id and
-///   readiness, recheck `state_change_seq`, only then `pop`, only then `prompt`, so
+///   readiness (including native mid-turn input support), recheck state and
+///   `state_change_seq`, only then `pop`, only then `prompt`, so
 ///   a lead that starts a turn (or gets replaced) between the check and the prompt
 ///   never gets typed into.
 ///
@@ -344,6 +346,7 @@ pub(crate) fn session_matches(registered: Option<&SessionId>, live: Option<&Sess
 /// acknowledgement when the [`Deliverer`] reports success, and, if it is certain
 /// nothing was delivered ([`DeliverError::NotSent`]), the requeue. An ambiguous
 /// failure does neither: the batch stays in flight (FR-020).
+#[implements("FR-014-AC-1", "FR-014-AC-5")]
 pub fn try_deliver<H: Herdr + Deliverer>(
     herdr: &H,
     lead: &str,
@@ -366,7 +369,14 @@ pub fn try_deliver<H: Herdr + Deliverer>(
             if terminal_blocked {
                 return Outcome::TerminalBlocked;
             }
-            if let Some(skip) = pane_not_ready(herdr, lead, pane, registered_session_id, notice) {
+            if let Some(skip) = pane_not_ready(
+                herdr,
+                lead,
+                pane,
+                registered_session_id,
+                notice,
+                herdr.accepts_midturn_input(kind),
+            ) {
                 return skip;
             }
             Via::Terminal
@@ -401,12 +411,14 @@ enum Via {
 
 /// The readiness checks of a lead that is about to be typed into: why nothing may
 /// be typed now, or `None` when it may.
+#[implements("FR-014-AC-1", "FR-014-AC-5")]
 fn pane_not_ready<H: Herdr>(
     herdr: &H,
     lead: &str,
     pane: &PaneId,
     registered_session_id: Option<&SessionId>,
     notice: Notice,
+    accepts_midturn_input: bool,
 ) -> Option<Outcome> {
     let first = match herdr.get(pane) {
         Ok(Some(info)) => info,
@@ -417,7 +429,7 @@ fn pane_not_ready<H: Herdr>(
         return Some(Outcome::StaleRegistration);
     }
     match first.status {
-        AgentStatus::Working => return Some(Outcome::SkippedWorking),
+        AgentStatus::Working if !accepts_midturn_input => return Some(Outcome::SkippedWorking),
         AgentStatus::Unknown => return Some(Outcome::SkippedUnknown),
         AgentStatus::Blocked => {
             match notice {
@@ -432,7 +444,7 @@ fn pane_not_ready<H: Herdr>(
                 Err(e) => Outcome::NotifyFailed(e),
             });
         }
-        AgentStatus::Idle | AgentStatus::Done => {}
+        AgentStatus::Idle | AgentStatus::Done | AgentStatus::Working => {}
     }
     let recheck = match herdr.get(pane) {
         Ok(Some(info)) => info,
@@ -442,7 +454,8 @@ fn pane_not_ready<H: Herdr>(
     if !session_matches(registered_session_id, recheck.session_id.as_ref()) {
         return Some(Outcome::StaleRegistration);
     }
-    (recheck.state_change_seq != first.state_change_seq).then_some(Outcome::SkippedSeqChanged)
+    (recheck.state_change_seq != first.state_change_seq || recheck.status != first.status)
+        .then_some(Outcome::SkippedSeqChanged)
 }
 
 /// Settles a popped batch by what its transport reported.
@@ -528,6 +541,7 @@ mod evidence;
 
 #[cfg(test)]
 mod tests {
+    use ix_trace_rs::trace;
     use std::{cell::RefCell, collections::VecDeque};
 
     use relay_core::PaneId;
@@ -561,6 +575,7 @@ mod tests {
         postponed: bool,
         /// The (lead, session, senders) each `deliver_to` was asked for.
         targets: RefCell<Vec<(String, Option<String>, String)>>,
+        midturn: bool,
     }
 
     impl FakeHerdr {
@@ -579,6 +594,7 @@ mod tests {
                 deferred: false,
                 postponed: false,
                 targets: RefCell::default(),
+                midturn: false,
             }
         }
     }
@@ -600,6 +616,9 @@ mod tests {
     }
 
     impl Deliverer for FakeHerdr {
+        fn accepts_midturn_input(&self, _kind: &str) -> bool {
+            self.midturn
+        }
         fn route(&self, _lead: &str, _kind: &str, _session: Option<&SessionId>) -> Route {
             self.route.clone()
         }
@@ -1018,6 +1037,91 @@ mod tests {
         let herdr = FakeHerdr::with_gets(vec![ready(AgentStatus::Working, 5)]);
         let outcome = deliver(&herdr, Notice::Needed, &mut FakeInbox::none());
         assert_eq!(outcome, Outcome::SkippedWorking);
+    }
+
+    #[test]
+    #[trace("FR-014-AC-5")]
+    fn working_native_input_is_submitted_once_without_interrupting() {
+        let mut herdr = FakeHerdr::with_gets(vec![
+            ready(AgentStatus::Working, 5),
+            ready(AgentStatus::Working, 5),
+        ]);
+        herdr.midturn = true;
+        let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("direct order")));
+        assert_eq!(
+            deliver(&herdr, Notice::Needed, &mut inbox),
+            Outcome::Delivered { messages: 1 }
+        );
+        assert_eq!(
+            *herdr.prompts.borrow(),
+            [(
+                "w1:p1".into(),
+                "[ix-relay] from qsl-lead: direct order".into()
+            )]
+        );
+        assert_eq!(inbox.acked.len(), 1);
+        assert!(inbox.requeued.is_empty());
+    }
+
+    /// Opt-in acceptance fixture. The caller must create its own scratch session
+    /// and supply its pane, genuine session id, kind and unique canary text.
+    #[test]
+    #[ignore = "requires an explicitly selected scratch Herdr session in a running turn"]
+    #[trace("FR-014-AC-5")]
+    fn live_native_midturn_delivery() {
+        let pane: PaneId = std::env::var("IX_RELAY_LIVE_PANE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let session: SessionId = std::env::var("IX_RELAY_LIVE_SESSION")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let kind = std::env::var("IX_RELAY_LIVE_KIND").unwrap();
+        let text = std::env::var("IX_RELAY_LIVE_MESSAGE").unwrap();
+        let herdr = crate::socket::Routed::herdr_only(crate::herdr::RealHerdr::default());
+        assert!(herdr.accepts_midturn_input(&kind));
+        let before = herdr.get(&pane).unwrap().unwrap();
+        assert_eq!(before.session_id.as_ref(), Some(&session));
+        assert_eq!(before.status, AgentStatus::Working);
+        let mut inbox = FakeInbox::once(PopOutcome::Popped(batch(&text)));
+        let outcome = try_deliver(
+            &herdr,
+            "scratch",
+            &kind,
+            &pane,
+            Some(&session),
+            Notice::Needed,
+            false,
+            &mut inbox,
+        );
+        assert_eq!(outcome, Outcome::Delivered { messages: 1 });
+        assert_eq!(inbox.acked.len(), 1);
+        println!(
+            "native input submitted: kind={kind} pane={pane} session={session}; consumption must be checked in the transcript"
+        );
+    }
+
+    #[test]
+    #[trace("FR-014-AC-1", "FR-014-AC-5")]
+    fn native_input_still_refuses_changed_session_state_and_dialogs() {
+        for second in [
+            ready_with_session(AgentStatus::Working, 5, Some("replacement")),
+            ready(AgentStatus::Working, 6),
+            ready(AgentStatus::Blocked, 5),
+            ready(AgentStatus::Unknown, 5),
+        ] {
+            let mut herdr = FakeHerdr::with_gets(vec![ready(AgentStatus::Working, 5), second]);
+            herdr.midturn = true;
+            deliver(&herdr, Notice::Needed, &mut FakeInbox::none());
+            assert!(herdr.prompts.borrow().is_empty());
+        }
+        let mut herdr = FakeHerdr::with_gets(vec![ready(AgentStatus::Blocked, 5)]);
+        herdr.midturn = true;
+        assert_eq!(
+            deliver(&herdr, Notice::Needed, &mut FakeInbox::none()),
+            Outcome::SkippedBlocked
+        );
     }
 
     #[test]

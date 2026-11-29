@@ -13,6 +13,7 @@
 use std::fmt;
 
 use herdr_cli::ProcessError;
+use ix_trace_rs::implements;
 use relay_core::{BatchId, PaneId, SessionId};
 
 /// How a lead's mail may reach it now (FR-044).
@@ -152,6 +153,13 @@ pub enum SettleAction {
 
 /// Gets a batch into a lead's session: typed into its pane, or posted to its socket.
 pub trait Deliverer {
+    /// Whether native input is accepted at a tool boundary during a running turn.
+    /// Unknown transports remain idle-only. This never authorizes an interrupt key.
+    #[implements("FR-014-AC-5")]
+    fn accepts_midturn_input(&self, _kind: &str) -> bool {
+        false
+    }
+
     /// Which transport may carry this lead's mail now. Asked before anything is popped.
     /// The default transport only types.
     fn route(&self, _lead: &str, _kind: &str, _session: Option<&SessionId>) -> Route {
