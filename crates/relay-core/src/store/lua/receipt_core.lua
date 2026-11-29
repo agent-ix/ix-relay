@@ -4,10 +4,16 @@ local receipt_stream, receipt_meta = ARGV[#ARGV - 1], ARGV[#ARGV]
 receipt_ready = function()
     return readable(receipt_stream, 'stream') and readable(receipt_meta, 'hash')
 end
-receipt_gap = function(now)
+receipt_gap = function(now, since)
     local first = tonumber(redis.call('HGET', receipt_meta, 'gap_start'))
     local last = tonumber(redis.call('HGET', receipt_meta, 'gap_end'))
-    redis.call('HSET', receipt_meta, 'gap_start', math.min(first or now, now),
+    local floor = math.max(now - 604800000,
+        tonumber(redis.call('HGET', receipt_meta, 'evicted_through_ms') or '0') + 1)
+    -- Expired failures must not bridge the healthy interval to a later failure.
+    -- Retained aggregates stay conservative for older installed writers.
+    if last and last < floor then first, last = nil, nil end
+    local begin = math.min(since or now, now)
+    redis.call('HSET', receipt_meta, 'gap_start', math.min(first or begin, begin),
         'gap_end', math.max(last or now, now))
 end
 

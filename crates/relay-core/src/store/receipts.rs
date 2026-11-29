@@ -324,12 +324,16 @@ fn populate_export(
     if request.since_ms < export.retention_boundary_ms {
         export.reasons.push(ReceiptCoverageReason::Retention);
     }
+    let floor = request.since_ms.max(export.retention_boundary_ms);
     if let (Some(first), Some(last)) = (number("gap_start"), number("gap_end"))
         && first <= request.until_ms
-        && last >= request.since_ms
+        && last >= floor
+        && floor <= request.until_ms
     {
-        export.recording_gap_start_ms = Some(first);
-        export.recording_gap_end_ms = Some(last);
+        export.recording_gap_start_ms = Some(first.max(floor));
+        export.recording_gap_end_ms = Some(last.min(request.until_ms));
+    }
+    if export.recording_gap_start_ms.is_some() {
         export.reasons.push(ReceiptCoverageReason::RecordingGap);
     }
     export.pending_observations = u64::try_from(
@@ -339,7 +343,7 @@ fn populate_export(
                 key.starts_with("pending:")
                     && value
                         .parse::<i64>()
-                        .is_ok_and(|start| start <= request.until_ms)
+                        .is_ok_and(|start| start >= floor && start <= request.until_ms)
             })
             .count(),
     )
@@ -863,6 +867,59 @@ mod tests {
     use ix_trace_rs::trace;
 
     #[test]
+    #[trace("FR-067-AC-5", "FR-067-AC-6", "FR-067-AC-7")]
+    fn receipt_gaps_and_pending_are_scoped_to_the_retained_requested_interval() {
+        let metadata = BTreeMap::from([
+            ("instrumentation_start_ms".into(), "1".into()),
+            ("evicted_through_ms".into(), "100".into()),
+            ("gap_start".into(), "200".into()),
+            ("gap_end".into(), "210".into()),
+            ("pending:expired".into(), "99".into()),
+            ("pending:current".into(), "150".into()),
+        ]);
+        for (since, until, gap, pending, complete) in [
+            (101, 149, None, 0, true),
+            (150, 199, None, 1, false),
+            (200, 200, Some((200, 200)), 0, false),
+            (205, 220, Some((205, 210)), 0, false),
+            (211, 220, None, 0, true),
+        ] {
+            let request = ReceiptRequest {
+                since_ms: since,
+                until_ms: until,
+                now_ms: 220,
+                page_size: 10,
+                after: None,
+            };
+            let mut export = empty_export(&request);
+            populate_export(&request, &metadata, Vec::new(), &mut export).unwrap();
+            assert_eq!(
+                export
+                    .recording_gap_start_ms
+                    .zip(export.recording_gap_end_ms),
+                gap,
+                "{since}..{until}"
+            );
+            assert_eq!(export.pending_observations, pending, "{since}..{until}");
+            assert_eq!(export.complete, complete, "{since}..{until}");
+        }
+        let mut legacy = metadata;
+        legacy.insert("gap_start".into(), "10".into());
+        legacy.insert("gap_end".into(), "100".into());
+        legacy.remove("pending:current");
+        let request = ReceiptRequest {
+            since_ms: 101,
+            until_ms: 199,
+            now_ms: RECEIPT_WINDOW_MS + 101,
+            page_size: 10,
+            after: None,
+        };
+        let mut export = empty_export(&request);
+        populate_export(&request, &legacy, Vec::new(), &mut export).unwrap();
+        assert!(export.complete, "{export:?}");
+    }
+
+    #[test]
     #[trace("FR-067-AC-5", "FR-067-AC-6")]
     fn receipt_coverage_explains_retention_gap_and_pending_counts() {
         let request = ReceiptRequest {
@@ -905,8 +962,9 @@ mod tests {
         populate_export(&later, &metadata, Vec::new(), &mut export).unwrap();
         assert_eq!(export.recording_gap_start_ms, None);
         assert_eq!(export.recording_gap_end_ms, None);
-        assert_eq!(export.pending_observations, 2);
-        assert_eq!(export.reasons, [ReceiptCoverageReason::ObservationPending]);
+        assert_eq!(export.pending_observations, 0);
+        assert!(export.reasons.is_empty());
+        assert!(export.complete);
     }
 
     /// The activity write is sent on every prompt and tool call of every lane, and the
