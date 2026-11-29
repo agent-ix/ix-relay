@@ -877,6 +877,7 @@ fn heartbeats_cut(cut: ScanCut) -> Check {
     )
 }
 
+#[implements("FR-029-AC-7", "FR-045-AC-18")]
 fn heartbeat_check(
     f: &Facts,
     machine: &MachineName,
@@ -948,6 +949,7 @@ fn heartbeat_check(
     if let Some(OtlpStatus::Failing {
         target,
         reason,
+        diagnostic,
         counters,
     }) = &hb.otlp
     {
@@ -956,12 +958,13 @@ fn heartbeat_check(
             Code::WatcherOtlpFailing,
             Some(machine.as_str()),
             format!(
-                "the watcher on {machine} cannot push metrics to {}: {}",
+                "the watcher on {machine} cannot push metrics to {}: {}{}",
                 relay_core::text::neutralise(target),
-                relay_core::text::neutralise(reason)
+                relay_core::text::neutralise(reason),
+                diagnostic.as_ref().map_or_else(String::new, |detail| format!("; {}", relay_core::text::neutralise(detail)))
             ),
             "the collector is down, unreachable, slow or refusing the data; deliveries are not affected",
-            "check the collector at that address, or unset [watcher] otlp_endpoint; the watcher retries by itself",
+            "check the collector/route; on macOS, if a shell connects, enable relay-watcher in System Settings > Privacy & Security > Local Network (or Allow its prompt); the watcher retries by itself",
         )
         .with_details(counters_line(counters));
     }
@@ -1908,7 +1911,7 @@ fn registrations(f: &Facts, up: &RedisUp, checks: &mut Vec<Check>) {
     }
 }
 
-#[implements("FR-074-AC-1", "FR-074-AC-3")]
+#[implements("FR-074-AC-1", "FR-074-AC-3", "FR-029-AC-7")]
 fn registration_problems(
     f: &Facts,
     up: &RedisUp,
@@ -1953,8 +1956,12 @@ fn registration_problems(
             Code::RegistrationNoPlace,
             Some(name),
             format!("{name} has a pane ({pane}) and no place, so it has no address"),
-            "the watcher has not read herdr's layout for it: it is down or herdr is failing",
-            "fix the watcher and herdr checks above; the watcher fills the place in",
+            if f.panes.as_ref().is_ok_and(|panes| !panes.contains(pane)) {
+                "the stored pane is absent from herdr; no current layout can supply its address"
+            } else {
+                "the watcher has not verified this registration against herdr's current layout and session"
+            },
+            "check the watcher and herdr checks above; an abandoned registration with no retained mail is pruned after 24 hours idle, not at watcher restart",
         ));
     }
     match &f.panes {
@@ -2585,6 +2592,7 @@ mod tests {
         let failed = with(Some(OtlpStatus::Failing {
             target: "collector:4318".into(),
             reason: "timeout\u{1b}[2J".into(),
+            diagnostic: None,
             counters: Default::default(),
         }));
         assert_eq!(status_of(&failed, Code::WatcherOtlpFailing), Status::Warn);
@@ -2642,6 +2650,60 @@ mod tests {
         }
     }
 
+    #[test]
+    #[trace("FR-029-AC-7", "FR-045-AC-18")]
+    fn doctor_preserves_socket_errno_and_explains_macos_local_network_permission() {
+        let mut f = healthy();
+        let mut b = beat("hub", 42, 1_000);
+        if let HeartbeatRead::Live(hb) = &mut b.read {
+            hb.otlp = Some(OtlpStatus::Failing {
+                target: "collector:80".into(),
+                reason: "connect_failed".into(),
+                diagnostic: Some("connect: EHOSTUNREACH HostUnreachable (os error 65)".into()),
+                counters: Default::default(),
+            });
+        }
+        up(&mut f).heartbeats = beats(vec![b]);
+        let check = evaluate(&f)
+            .into_iter()
+            .find(|c| c.code == Code::WatcherOtlpFailing)
+            .unwrap();
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.message.contains("EHOSTUNREACH") && check.message.contains("os error 65"));
+        let fix = check.fix.unwrap();
+        assert!(fix.contains("System Settings > Privacy & Security > Local Network"));
+        assert!(fix.contains("enable relay-watcher") && fix.contains("retries by itself"));
+    }
+
+    #[test]
+    #[trace("FR-029-AC-7")]
+    fn absent_pane_with_no_place_does_not_blame_a_healthy_watcher() {
+        let mut f = healthy();
+        let mut gone = reg("gone", "hub", Some("w9:p9"), 2 * HOUR_MS);
+        gone.place = None;
+        up(&mut f).registrations = Ok((vec![gone], 0));
+        let checks = evaluate(&f);
+        let check = checks
+            .iter()
+            .find(|c| c.code == Code::RegistrationNoPlace)
+            .unwrap();
+        assert!(
+            check
+                .cause
+                .as_ref()
+                .unwrap()
+                .contains("stored pane is absent")
+        );
+        assert!(
+            check
+                .fix
+                .as_ref()
+                .unwrap()
+                .contains("24 hours idle, not at watcher restart")
+        );
+        assert!(checks.iter().any(|c| c.code == Code::RegistrationPaneGone));
+    }
+
     /// The exporter's counters are a detail line of a sending watcher and of a
     /// failing one (`stuck` and `rejected_points` included), and only when not all
     /// zero.
@@ -2686,6 +2748,7 @@ mod tests {
             let f = with(OtlpStatus::Failing {
                 target: "c:1".into(),
                 reason: reason.into(),
+                diagnostic: None,
                 counters,
             });
             assert_eq!(status_of(&f, Code::WatcherOtlpFailing), Status::Warn);
@@ -2964,6 +3027,7 @@ mod tests {
                     hb.otlp = Some(OtlpStatus::Failing {
                         target: "collector:4318".into(),
                         reason: "timeout".into(),
+                        diagnostic: None,
                         counters: Default::default(),
                     });
                 }

@@ -30,6 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ix_trace_rs::implements;
 use relay_core::health::{MAX_OTLP_TEXT_CHARS, OtlpCounters, OtlpStatus};
 
 use super::{
@@ -222,6 +223,7 @@ impl StatusHandle {
 
     /// [`StatusHandle::get`] at `now`.
     #[must_use]
+    #[implements("FR-045-AC-8", "FR-045-AC-18")]
     pub fn get_at(&self, now: Instant) -> OtlpStatus {
         let inner = self.lock();
         let counters = self.stats.counters();
@@ -240,12 +242,19 @@ impl StatusHandle {
                 OtlpStatus::Failing {
                     target: target.clone(),
                     reason: "stuck".to_owned(),
+                    diagnostic: None,
                     counters,
                 }
             }
-            OtlpStatus::Failing { target, reason, .. } => OtlpStatus::Failing {
+            OtlpStatus::Failing {
+                target,
+                reason,
+                diagnostic,
+                ..
+            } => OtlpStatus::Failing {
                 target: target.clone(),
                 reason: reason.clone(),
+                diagnostic: diagnostic.clone(),
                 counters,
             },
             other => other.clone(),
@@ -390,15 +399,21 @@ impl Sender {
         }
     }
 
-    fn fail(&mut self, reason: &str) {
+    #[implements("FR-045-AC-18")]
+    fn fail(&mut self, reason: &str, diagnostic: Option<String>) {
+        let diagnostic: Option<String> =
+            diagnostic.map(|text| text.chars().take(MAX_OTLP_TEXT_CHARS).collect());
         self.stats.failed.fetch_add(1, Ordering::Relaxed);
         self.status.set(OtlpStatus::Failing {
             target: self.target.clone(),
             reason: reason.chars().take(MAX_OTLP_TEXT_CHARS).collect(),
+            diagnostic: diagnostic.clone(),
             counters: OtlpCounters::default(),
         });
         if !self.in_outage {
             self.in_outage = true;
+            let reason = diagnostic
+                .map_or_else(|| reason.to_owned(), |detail| format!("{reason}; {detail}"));
             (self.log)(format!(
                 "cannot push metrics to {} ({reason}); deliveries are not affected, retrying \
                  with backoff",
@@ -408,12 +423,14 @@ impl Sender {
     }
 
     /// Records a send that panicked as a failed push and ends its in-flight mark.
+    #[implements("FR-045-AC-19")]
     fn aborted(&mut self) {
         self.status.end();
-        self.fail("internal_error");
+        self.fail("internal_error", None);
     }
 
     /// Sends `registry` at `now`, unless still backing off.
+    #[implements("FR-045-AC-18")]
     pub fn send(
         &mut self,
         registry: &Registry,
@@ -428,7 +445,7 @@ impl Sender {
             Ok(encoded) => encoded,
             Err(_) => {
                 let wait = self.backoff.fail(now, None);
-                self.fail("encode_failed");
+                self.fail("encode_failed", None);
                 return SendOutcome::Backoff {
                     reason: "encode_failed".to_owned(),
                     wait,
@@ -441,7 +458,7 @@ impl Sender {
         match answer {
             Err(e) => {
                 let wait = self.backoff.fail(now, None);
-                self.fail(e.code());
+                self.fail(e.code(), e.diagnostic());
                 SendOutcome::Backoff {
                     reason: e.code().to_owned(),
                     wait,
@@ -460,7 +477,7 @@ impl Sender {
                 if encoded.points > 0 && rejected >= encoded.points {
                     // A 2xx that rejected every point delivered nothing: a collector
                     // that cannot use this encoding says so this way.
-                    self.fail("rejected_points");
+                    self.fail("rejected_points", None);
                     return SendOutcome::Refused {
                         reason: "rejected_points".to_owned(),
                     };
@@ -488,7 +505,7 @@ impl Sender {
                 if matches!(status, 400..=499) && status != 429 {
                     // The request itself is refused; backing off would not help
                     // and the next snapshot may well be accepted.
-                    self.fail(&reason);
+                    self.fail(&reason, None);
                     return SendOutcome::Refused { reason };
                 }
                 // 429, 5xx and a redirect (never followed, and a misconfigured
@@ -496,7 +513,7 @@ impl Sender {
                 let wait = self
                     .backoff
                     .fail(now, retry_after_secs.map(Duration::from_secs));
-                self.fail(&reason);
+                self.fail(&reason, None);
                 SendOutcome::Backoff { reason, wait }
             }
         }
@@ -575,6 +592,7 @@ impl Drop for Exporter {
 mod tests {
     use std::{collections::VecDeque, sync::mpsc};
 
+    use ix_trace_rs::trace;
     use relay_core::config::otlp::{OtlpEndpoint, OtlpHeaders};
 
     use super::*;
@@ -587,6 +605,45 @@ mod tests {
 
     fn snap(time: u64) -> Registry {
         snap_n(time, 1)
+    }
+
+    #[test]
+    #[trace("FR-045-AC-18")]
+    fn transport_errno_reaches_the_heartbeat_and_outage_log_with_stable_backoff_code() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let mut transport = HttpTransport::new(
+            OtlpEndpoint::parse(&format!("http://{addr}"), true).unwrap(),
+            OtlpHeaders::parse("Authorization=secret").unwrap(),
+            Timeouts::default(),
+            "ua".into(),
+        );
+        let (mut sender, status, stats, lines) = sender();
+        let t0 = Instant::now();
+        for at in [0, 600] {
+            assert!(
+                matches!(sender.send(&snap(1), t0 + Duration::from_secs(at), &mut transport),
+                SendOutcome::Backoff { reason, .. } if reason == "connect_failed")
+            );
+        }
+        let OtlpStatus::Failing {
+            reason, diagnostic, ..
+        } = status.get()
+        else {
+            panic!("missing failure")
+        };
+        assert_eq!(reason, "connect_failed");
+        let diagnostic = diagnostic.unwrap();
+        assert!(
+            diagnostic.contains("connect: ECONNREFUSED") && diagnostic.contains("os error"),
+            "{diagnostic}"
+        );
+        assert_eq!(stats.failed.load(Ordering::SeqCst), 2);
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains(&diagnostic));
+        assert!(!diagnostic.contains("secret") && !lines[0].contains("secret"));
     }
 
     /// A snapshot of `n` points.
