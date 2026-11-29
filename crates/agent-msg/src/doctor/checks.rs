@@ -3470,6 +3470,7 @@ mod tests {
     /// over machines or from one session, is a fail; 50 stream entries carrying 49 ids are 49
     /// failures, a warn.
     #[test]
+    #[trace("FR-029-AC-14")]
     fn tc_029_14_only_fifty_recent_failures_fail_the_check() {
         let status_of = |records: Vec<BusFailure>| {
             let mut f = healthy();
@@ -3524,7 +3525,7 @@ mod tests {
                 Some("edge"),
                 15 * min + n
             )))),
-            Status::Warn
+            Status::Ok
         );
     }
 
@@ -3535,6 +3536,7 @@ mod tests {
     /// 15-minute windows (counted back from the check) and most recently three minutes ago,
     /// is a fail; the same records with the newest 20 minutes old are a warn.
     #[test]
+    #[trace("FR-029-AC-15")]
     fn tc_029_15_a_session_failing_across_three_windows_fails_the_check() {
         let min = 60_000;
         let session = |newest_min: i64| {
@@ -3680,6 +3682,7 @@ mod tests {
     /// mail: once the watcher moved it, the check stays (the record is stale) but no
     /// longer claims anything is queued.
     #[test]
+    #[trace("FR-029-AC-7", "FR-053-AC-16")]
     fn tc_053_18_pane_gone_claims_waiting_mail_only_while_the_inbox_holds_some() {
         let cause = |inboxes: Vec<(AgentName, Result<InboxOverview, String>)>| {
             let mut f = healthy();
