@@ -50,7 +50,7 @@ for _, member in ipairs(members) do
                 delivered_at = h[7] and tonumber(h[7]) or cjson.null,
                 acted_at = h[8] and tonumber(h[8]) or cjson.null,
                 state = h[9],
-                receipt_state = (h[9] == 'expired' and h[11] or h[10]) or cjson.null,
+                receipt_state = (h[10] == 'ack_expired' and h[11] or h[10]) or cjson.null,
                 expired = h[9] == 'expired',
             }
         else

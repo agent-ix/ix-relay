@@ -974,7 +974,8 @@ fn the_list_reports_its_coverage_unreadable_rows_and_the_spelling_of_the_lane_li
 #[test]
 #[trace("FR-071-AC-12")]
 fn retained_order_pages_distinguish_terminal_receipts_from_lifecycle_status() {
-    for dead_letter in [false, true] {
+    for (dead_letter, expire_first) in [(false, false), (true, false), (false, true), (true, true)]
+    {
         let Some(mut bus) = Bus::connect(if dead_letter {
             "history-dead-letter"
         } else {
@@ -986,6 +987,10 @@ fn retained_order_pages_distinguish_terminal_receipts_from_lifecycle_status() {
         bus.relay
             .send_as(&message(&name), Some(&order(10_000, None)))
             .unwrap();
+        if expire_first {
+            let at = server_ms(&mut bus);
+            bus.relay.expire_orders(Now::AtMs(at + 20_000)).unwrap();
+        }
         if dead_letter {
             let popped = bus
                 .relay
@@ -1017,7 +1022,10 @@ fn retained_order_pages_distinguish_terminal_receipts_from_lifecycle_status() {
         let request =
             relay_core::receipts::OrderListRequest::new(0, 9_999_999_999_998, 500, None).unwrap();
         let page = bus.relay.orders(&request).unwrap();
-        assert_eq!(page.orders[0].state, "open");
+        assert_eq!(
+            page.orders[0].state,
+            if expire_first { "expired" } else { "open" }
+        );
         assert_eq!(page.orders[0].receipt_state.as_deref(), Some(expected));
         let at = server_ms(&mut bus);
         bus.relay.expire_orders(Now::AtMs(at + 20_000)).unwrap();
