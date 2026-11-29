@@ -3,6 +3,7 @@
 //! Kept separate from `main`'s Redis-polling loop so [`try_deliver`] can be
 //! unit-tested against a fake [`Herdr`] with no live herdr session or Redis.
 
+use ix_trace_rs::implements;
 use relay_core::{BatchId, Message, PaneId, SessionId};
 
 use crate::{
@@ -345,6 +346,7 @@ pub(crate) fn session_matches(registered: Option<&SessionId>, live: Option<&Sess
 /// acknowledgement when the [`Deliverer`] reports success, and, if it is certain
 /// nothing was delivered ([`DeliverError::NotSent`]), the requeue. An ambiguous
 /// failure does neither: the batch stays in flight (FR-020).
+#[implements("FR-014-AC-1", "FR-014-AC-5")]
 pub fn try_deliver<H: Herdr + Deliverer>(
     herdr: &H,
     lead: &str,
@@ -409,6 +411,7 @@ enum Via {
 
 /// The readiness checks of a lead that is about to be typed into: why nothing may
 /// be typed now, or `None` when it may.
+#[implements("FR-014-AC-1", "FR-014-AC-5")]
 fn pane_not_ready<H: Herdr>(
     herdr: &H,
     lead: &str,

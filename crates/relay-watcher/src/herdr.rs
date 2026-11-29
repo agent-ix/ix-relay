@@ -21,6 +21,7 @@ use std::{
 };
 
 pub use herdr_cli::ProcessError;
+use ix_trace_rs::implements;
 use relay_core::{MachineName, PaneId, Place, SessionId};
 use relay_ops::find::AgentGetResult as GetResult;
 use relay_ops::{find::MachineView, herdr_check::HerdrCheck};
@@ -281,6 +282,7 @@ impl Herdr for RealHerdr {
 
 /// The one transport today: `herdr agent prompt`.
 impl Deliverer for RealHerdr {
+    #[implements("FR-014-AC-5")]
     fn accepts_midturn_input(&self, kind: &str) -> bool {
         // Measured with Codex 0.171.0 and Claude Code 2.1.332: ordinary input
         // is consumed at a tool boundary without cancelling the running tool.

@@ -13,6 +13,7 @@
 use std::fmt;
 
 use herdr_cli::ProcessError;
+use ix_trace_rs::implements;
 use relay_core::{BatchId, PaneId, SessionId};
 
 /// How a lead's mail may reach it now (FR-044).
@@ -154,6 +155,7 @@ pub enum SettleAction {
 pub trait Deliverer {
     /// Whether native input is accepted at a tool boundary during a running turn.
     /// Unknown transports remain idle-only. This never authorizes an interrupt key.
+    #[implements("FR-014-AC-5")]
     fn accepts_midturn_input(&self, _kind: &str) -> bool {
         false
     }
