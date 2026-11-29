@@ -107,20 +107,16 @@ fn a_dead_redis_leaves_one_connect_record_and_exits_zero() {
 /// (Named by bus name rather than derived, which the spec's "after it
 /// identified a lead" covers too.)
 #[test]
-fn tc_030_01_three_failed_post_tool_use_hooks_leave_three_records() {
+fn tc_030_01_three_failed_mail_hooks_leave_three_records() {
     let env = Env::new();
     for _ in 0..3 {
-        let r = env.hook(
-            Some("hub:qsl:code"),
-            Some(DEAD_REDIS),
-            &payload("PostToolUse"),
-        );
+        let r = env.hook(Some("hub:qsl:code"), Some(DEAD_REDIS), &payload("Stop"));
         assert_eq!(r.status, 0);
         assert_eq!(r.stdout, "");
     }
     let records = env.records();
     assert_eq!(records.len(), 3, "{records:?}");
-    assert!(records.iter().all(|r| r["event"] == "PostToolUse"));
+    assert!(records.iter().all(|r| r["event"] == "Stop"));
 }
 
 /// Tracing: TC-017-05
@@ -249,7 +245,7 @@ fn tc_030_02_the_next_healthy_hook_ships_three_records_once() {
             env.hook(
                 Some("hub:qsl:code"),
                 Some(("redis://127.0.0.1:1", &prefix)),
-                &payload("PostToolUse"),
+                &payload("Stop"),
             );
         }
         assert_eq!(env.records().len(), 3);
@@ -257,7 +253,7 @@ fn tc_030_02_the_next_healthy_hook_ships_three_records_once() {
         let healthy = env.hook(
             Some("hub:qsl:code"),
             Some((&url, &prefix)),
-            &payload("PostToolUse"),
+            &payload("Stop"),
         );
         assert_eq!(healthy.status, 0, "stderr: {}", healthy.stderr);
         // A healthy hook with no time left ships nothing and leaves the spool as
@@ -294,7 +290,7 @@ fn tc_030_02_the_next_healthy_hook_ships_three_records_once() {
         env.hook(
             Some("hub:qsl:code"),
             Some((&url, &prefix)),
-            &payload("PostToolUse"),
+            &payload("Stop"),
         );
         assert_eq!(relay.hook_health(100).unwrap().entries.len(), 3);
         true

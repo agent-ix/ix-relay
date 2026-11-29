@@ -150,8 +150,42 @@ agent's turn, and it never changes a tool permission.
 
 ## Acceptance Criteria
 
+SWM-579 supersedes the direct-network clauses for activity-only calls:
+`PreToolUse`, `PostToolUse`, `Notification` and `SessionEnd` persist a normalized
+bounded event locally and never connect to Redis or derive identity through Herdr.
+The watcher verifies the captured machine/session against a unique current verified
+registration and publishes on its reusable connection. Missing identity is retained
+until expiry, never assigned to another session. Mail remains with the watcher,
+SessionStart, UserPromptSubmit and Stop paths; PostToolUse no longer pops mail.
+The spool holds at most 4096 records, reads batches of at most 256 and refuses
+busy/full/unwritable storage explicitly without waiting on a lock. Events older
+than 60 seconds or with a future timestamp are discarded as expired, never fresh.
+The exact Redis URL and prefix select a SHA-256 spool subdirectory; credentials
+are not stored in records or directory names. Corrupt records are quarantined
+individually and expire after 60 seconds by file age. Temporary files left by a
+dead writer are removed only under the exclusive spool lock. Neither condition
+blocks healthy replay. Redis append-stage progress permits retries after a
+partial write without losing or duplicating the event, retaining its first
+capture timestamp. A Redis TIME anchor minus the complete measured round-trip
+and capture age provides a conservative timestamp before publication; later
+transport delay cannot advance it across a delivery.
+Retries use stable record IDs; they neither duplicate events nor replace newer
+last-activity evidence. Replayed activity cannot act on mail delivered after that
+activity was captured. This extends AC-1/2/8/9/11/12: direct-mail events keep their
+existing failure/backoff behavior, local-only calls keep spooling during outages.
+
+Watcher logs retain timestamped per-machine hub connection duration and timeout
+budget on reconnect, and request/response duration on each backup sweep. TCP
+connect timing is distinct from Redis round-trip timing through a tunnel. The
+previous implementation opened a connection and performed identity requests for
+each tool hook under a 300/900 ms budget, without connection reuse; these calls
+can time out independently of hub health. The spool removes that path rather
+than enlarging every hook's budget. Logs preserve actual slow/failed samples;
+they do not infer a network root cause from the historical timeout counts alone.
+
 | ID | Criteria | Verification |
 |----|----------|--------------|
+| FR-068-AC-17 | Activity-only hooks, including PostToolUse, make zero network calls with Redis unavailable and durably queue bounded content-free events. The watcher publishes only uniquely verified local sessions, retains unacknowledged records across retries, deduplicates lost-reply replay, preserves original activity age and newer last evidence, and expires stale records without making them fresh. Busy/full spool failures are explicit and bounded. | Test |
 | FR-068-AC-1 | Given a `PostToolUse` payload for a registered lead, the stream gains exactly one event with `addr`, `session`, `ts`, `kind=post_tool`, `cwd`, `branch`, `harness` and `tool` equal to the tool name, and no tool input or output text anywhere in the event. | Test |
 | FR-068-AC-2 | Given the same payloads for `claude` and `codex`, both harnesses produce events of the same schema, differing only in `harness`, and every event's `addr` is the lane address. | Test |
 | FR-068-AC-3 | Given `Notification` payloads of type permission prompt, idle prompt and another type, the events are `blocked/permission`, `idle`, and none. | Test |

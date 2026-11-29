@@ -95,9 +95,9 @@ receipt_acted = function(queue_hex, session, now, limit)
     local ukey = receipt_meta .. ':unacted:' .. queue_hex
     local rows = redis.call('ZRANGE', ukey, 0, limit - 1)
     for _, row in ipairs(rows) do
-        redis.call('ZREM', ukey, row)
         local ok, m = pcall(cjson.decode, row)
-        if ok and type(m) == 'table' and type(m.o) == 'string' then
+        if ok and type(m) == 'table' and type(m.o) == 'string' and tonumber(m.d or 0) <= now then
+            redis.call('ZREM', ukey, row)
             local fresh = receipt_emit({
                 original = m.o, attempt = m.a, idpart = 'acted', outcome = 'acted',
                 sender = m.s, target = m.t, now = now, session = session,

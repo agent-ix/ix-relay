@@ -245,6 +245,8 @@ struct WatcherState {
     otlp: otlp::Publisher,
     /// The host collector (FR-069); `None` for `--once`.
     fleet: Option<fleet::Collector>,
+    /// Local handoff is enabled only for the production watcher, never default fixtures/--once.
+    activity_spool: Option<relay_core::activity_spool::ActivitySpool>,
 }
 
 impl WatcherState {
@@ -282,6 +284,7 @@ impl WatcherState {
             live: Liveness::default(),
             otlp: otlp::Publisher::disabled(),
             fleet: None,
+            activity_spool: None,
         }
     }
 
@@ -843,6 +846,10 @@ fn main() -> ExitCode {
         }
     };
     if !cli.once {
+        state.activity_spool = relay_core::activity_spool::ActivitySpool::in_config_dir(
+            &settings.core.url.value,
+            &settings.core.prefix.value,
+        );
         state.fleet = Some(fleet::Collector::with_config(
             machine.clone(),
             fleet_profile,
@@ -984,7 +991,20 @@ impl<H: Herdr + Deliverer> Bus for RedisBus<H> {
     /// [`Bus::wait`] hears rather than one lost. Timers of an earlier
     /// connection are dropped; the first poll is a sweep.
     fn connect(&mut self) -> relay_core::Result<Relay> {
-        let mut relay = Relay::connect(&self.url, REDIS_TIMEOUT)?.with_prefix(self.prefix.clone());
+        let started = Instant::now();
+        let connected = Relay::connect(&self.url, REDIS_TIMEOUT);
+        eprintln!(
+            "relay-watcher: hub_connect machine={} duration_ms={} budget_ms={} outcome={}",
+            self.machine,
+            started.elapsed().as_millis(),
+            REDIS_TIMEOUT.as_millis(),
+            if connected.is_ok() {
+                "connected"
+            } else {
+                "failed"
+            }
+        );
+        let mut relay = connected?.with_prefix(self.prefix.clone());
         match relay.log_tail_id() {
             Ok(id) => {
                 self.state.log_id = Some(id);
@@ -1075,6 +1095,69 @@ impl<H: Herdr + Deliverer> Bus for RedisBus<H> {
 /// reconnects. A data error reading or popping one lead's inbox is logged and
 /// that lead is skipped, so one bad lead never blocks the rest (AGE-2013's PR
 /// review, finding 8).
+#[implements("FR-068-AC-17")]
+fn flush_activity_spool(
+    relay: &mut Relay,
+    spool: &relay_core::activity_spool::ActivitySpool,
+    machine: &MachineName,
+    registrations: &[relay_core::Registration],
+    now: i64,
+    log: &mut impl FnMut(String),
+) -> relay_core::Result<()> {
+    let began = Instant::now();
+    let rows = match spool.pending() {
+        Ok(rows) => rows,
+        Err(error) => {
+            log(format!("activity_spool: local read failed: {error}"));
+            return Ok(());
+        }
+    };
+    for (path, record) in rows {
+        let age = now
+            .saturating_add(i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX))
+            .saturating_sub(record.event.ts);
+        if record.machine != *machine {
+            continue;
+        }
+        let expired = !(0..=relay_core::activity_spool::MAX_REPLAY_AGE_MS).contains(&age);
+        if !expired {
+            let mut matching = registrations.iter().filter(|registration| {
+                registration.machine == *machine
+                    && registration
+                        .session_id
+                        .as_ref()
+                        .is_some_and(|session| session.as_str() == record.event.session)
+            });
+            let Some(registration) = matching.next() else {
+                continue;
+            };
+            if matching.next().is_some() {
+                continue;
+            }
+            let Some(lane) = registration.full_address() else {
+                continue;
+            };
+            let id = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if !relay.record_spooled_activity(
+                &lane,
+                &record.event,
+                u64::try_from(age).unwrap_or(u64::MAX),
+                id,
+            )? {
+                log("activity_spool: publication refused; record retained".into());
+                continue;
+            }
+        }
+        if let Err(error) = spool.acknowledge(&path) {
+            log(format!("activity_spool: acknowledgment failed: {error}"));
+        }
+    }
+    Ok(())
+}
+
 fn tick<H: Herdr + Deliverer>(
     relay: &mut Relay,
     herdr: &H,
@@ -1083,6 +1166,21 @@ fn tick<H: Herdr + Deliverer>(
     log: &mut impl FnMut(String),
 ) -> relay_core::Result<()> {
     let started = Instant::now();
+    if state.wake == Wake::Sweep {
+        let sampled = Instant::now();
+        let response = relay.ping();
+        log(format!(
+            "hub_round_trip machine={machine} duration_ms={} budget_ms={} outcome={}",
+            sampled.elapsed().as_millis(),
+            REDIS_TIMEOUT.as_millis(),
+            if response.is_ok() {
+                "answered"
+            } else {
+                "failed"
+            }
+        ));
+        response?;
+    }
     // The registry is read by a sweep, and by a wake or retry once the copy is
     // older than REGISTRY_TTL; within it the copy is reused and a full look is
     // scheduled for when it expires, so a lead registered meanwhile is not lost.
@@ -1111,6 +1209,9 @@ fn tick<H: Herdr + Deliverer>(
             })
             .collect::<Vec<_>>(),
     );
+    if let Some(spool) = &state.activity_spool {
+        flush_activity_spool(relay, spool, machine, &regs, now_ms(), log)?;
+    }
     // A lead relinked by this refresh is left out of the rest of the tick (delivery,
     // refresh, prune) and looked at from the next one, from `regs` as updated: the
     // tick never works from the pane the lead just left.
@@ -3329,6 +3430,55 @@ mod tests {
         register(&mut relay, "tl-lead", "node-a", Some("w1:p1"), Some("s1"));
         queue(&mut relay, "tl-lead");
         Some(relay)
+    }
+
+    #[test]
+    #[trace("FR-068-AC-17")]
+    fn activity_spool_verifies_session_and_expires_old_records_without_publishing() {
+        let Some(mut relay) = test_relay("watcher-activity-spool") else {
+            return;
+        };
+        let machine: MachineName = "host-a".parse().unwrap();
+        let session: SessionId = "session-a".parse().unwrap();
+        let reg = relay_core::Registration {
+            name: AgentName::for_session(&machine, &session),
+            machine: machine.clone(),
+            kind: "codex".into(),
+            session_id: Some(session.clone()),
+            cwd: None,
+            herdr_pane: Some("pane-a".parse().unwrap()),
+            place: Some(relay_core::Place {
+                workspace: "workspace-a".into(),
+                tab: "code".into(),
+                herdr_ids: Some(relay_core::HerdrPlaceIds {
+                    workspace: "workspace-a".parse().unwrap(),
+                    tab: "tab-a".parse().unwrap(),
+                    pane: "pane-a".parse().unwrap(),
+                    session_id: session,
+                    verified_at_ms: 1,
+                }),
+            }),
+            last_seen_ms: 1,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let spool = relay_core::activity_spool::ActivitySpool::at(dir.path().join("events"));
+        let event = relay_core::ActivityEvent::new(
+            relay_core::ActivityKind::PostTool,
+            relay_core::Harness::Codex,
+            "session-a",
+            100_000,
+        );
+        spool.push(&machine, &event).unwrap();
+        flush_activity_spool(&mut relay, &spool, &machine, &[], 100_010, &mut |_| {}).unwrap();
+        assert_eq!(relay.activity_len().unwrap(), 0);
+        assert_eq!(spool.pending().unwrap().len(), 1);
+        flush_activity_spool(&mut relay, &spool, &machine, &[reg], 100_020, &mut |_| {}).unwrap();
+        assert_eq!(relay.activity_len().unwrap(), 1);
+        assert!(spool.pending().unwrap().is_empty());
+        spool.push(&machine, &event).unwrap();
+        flush_activity_spool(&mut relay, &spool, &machine, &[], 160_001, &mut |_| {}).unwrap();
+        assert!(spool.pending().unwrap().is_empty());
+        assert_eq!(relay.activity_len().unwrap(), 1);
     }
 
     fn tick_once(relay: &mut Relay, herdr: &ResultHerdr) {

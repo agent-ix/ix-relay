@@ -490,7 +490,10 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
         };
-        let activity_state = activity_state::ActivityState::in_config_dir();
+        let activity_state = activity_state::ActivityState::in_config_dir(
+            &settings.url.value,
+            &settings.prefix.value,
+        );
         // A configuration that cannot say keeps the default, sockets.
         let claude_inbox = (matches!(kind, HookKind::Claude)
             && relay_core::config::watcher_delivery()

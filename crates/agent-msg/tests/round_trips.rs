@@ -288,7 +288,19 @@ fn measure_with(
     // nothing about the path. Such a run is repeated, on a fresh bus.
     for attempt in 1..=support::OUT_OF_TIME_ATTEMPTS {
         let prefix = format!("test:{}:rt-{name}-{attempt}:", std::process::id());
-        let _relay = seeded(&url, &prefix, queued);
+        let mut relay = seeded(&url, &prefix, queued);
+        // Prime the script outside the counted path; local-only hooks no longer do so.
+        relay
+            .record_activity(
+                &"hub:EA:code".parse().unwrap(),
+                &relay_core::ActivityEvent::new(
+                    relay_core::ActivityKind::SessionStart,
+                    relay_core::Harness::Claude,
+                    "s1",
+                    1,
+                ),
+            )
+            .unwrap();
         let proxy = CountingProxy::start(upstream_of(&url));
         proxy.reset();
         let (stdout, stderr) = hook(&proxy, &prefix, event, explicit);
@@ -370,33 +382,28 @@ fn tc_018_06_an_explicit_name_user_prompt_submit_reaches_the_pop_in_two_requests
     );
 }
 
-/// Tracing: TC-018-07
-/// ACs: FR-018-AC-7
-///
-/// `PostToolUse` with a cached session name: one pipelined read, then the pop
-/// (and, when something was popped, the address book and the acknowledgement).
-/// Explicit name: the pop alone.
+/// Activity-only PostToolUse uses the local handoff, irrespective of cached identity.
+#[trace("FR-068-AC-17")]
 #[test]
-fn tc_018_07_post_tool_use_costs_one_read_then_the_pop() {
+fn post_tool_use_makes_zero_remote_requests() {
     let Some((before, _, _)) = measure("ptu-derived", "PostToolUse", false, 0) else {
         return;
     };
-    assert_eq!(before, 1, "derived, empty inbox");
+    assert_eq!(before, 0, "activity-only hook never connects");
     let Some((before, total, _)) = measure("ptu-explicit", "PostToolUse", true, 0) else {
         return;
     };
     assert_eq!(
         (before, total),
-        (1, 3),
-        "environment metadata does not bypass session lookup; the pop and the one activity write follow"
+        (0, 0),
+        "PostToolUse spools locally without Redis requests"
     );
 }
 
-/// `PreToolUse`, `Notification` and `SessionEnd` add exactly one request to the
-/// session read: the activity write (FR-068). No mail is popped.
-#[trace("FR-068-AC-12")]
+/// Activity-only calls spool locally. No mail is popped or network connection opened.
+#[trace("FR-068-AC-12", "FR-068-AC-17")]
 #[test]
-fn activity_only_events_cost_the_session_read_and_one_write() {
+fn activity_only_events_make_zero_remote_requests() {
     // The write goes by SHA; a server that has never seen the script takes the body once
     // (three requests), so one call primes the server cache before the measured ones.
     let _ = measure_with(
@@ -419,9 +426,6 @@ fn activity_only_events_cost_the_session_read_and_one_write() {
             return;
         };
         assert_eq!(stdout, "", "{event}");
-        assert_eq!(
-            total, 2,
-            "{event}: the session read, then one activity write"
-        );
+        assert_eq!(total, 0, "{event}: local handoff makes no network requests");
     }
 }

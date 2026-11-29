@@ -75,6 +75,7 @@ use std::{
     time::Duration,
 };
 
+use ix_trace_rs::implements;
 use serde::Deserialize;
 
 use relay_core::{
@@ -436,6 +437,9 @@ pub(crate) enum HookError {
     /// Writing the activity event failed. The event was dropped.
     #[error("could not write the activity event: {0}")]
     Activity(#[source] relay_core::Error),
+    /// The local activity handoff could not be persisted.
+    #[error("could not spool activity: {0}")]
+    ActivitySpool(#[source] io::Error),
     /// The budget was spent before the activity event could be written.
     #[error("hook time budget exhausted before writing the activity event")]
     ActivityBudget,
@@ -460,7 +464,7 @@ impl HookError {
             Self::RequeueFailed { .. } => Stage::RequeueFailed,
             Self::AckFailed { .. } | Self::AckStale => Stage::Ack,
             Self::InflightFull { .. } | Self::DeadLetterUnusable { .. } => Stage::Pop,
-            Self::Activity(_) | Self::ActivityBudget => Stage::Activity,
+            Self::Activity(_) | Self::ActivitySpool(_) | Self::ActivityBudget => Stage::Activity,
             Self::Panicked => Stage::Panic,
         }
     }
@@ -468,7 +472,7 @@ impl HookError {
     /// Why, as a stable code.
     pub(crate) fn kind(&self) -> ErrorKind {
         match self {
-            Self::ReadInput(_) | Self::Output(_) => ErrorKind::Io,
+            Self::ReadInput(_) | Self::Output(_) | Self::ActivitySpool(_) => ErrorKind::Io,
             Self::ParseInput(_) | Self::Encode(_) => ErrorKind::Malformed,
             Self::InputTooLarge => ErrorKind::TooLarge,
             Self::InputTimeout => ErrorKind::StdinTimeout,
@@ -509,6 +513,7 @@ impl HookError {
             | Self::InflightFull { .. }
             | Self::DeadLetterUnusable { .. }
             | Self::Activity(_)
+            | Self::ActivitySpool(_)
             | Self::ActivityBudget
             | Self::Panicked => None,
         }
@@ -534,6 +539,7 @@ impl HookError {
             | Self::InflightFull { .. }
             | Self::DeadLetterUnusable { .. }
             | Self::Activity(_)
+            | Self::ActivitySpool(_)
             | Self::ActivityBudget
             | Self::Panicked => &[],
         }
@@ -718,6 +724,7 @@ fn try_run<B: Bus>(
 
 /// One hook call. `pending` holds the call's activity event from the moment it
 /// is known until it is written or counted.
+#[implements("FR-068-AC-17")]
 fn try_call<B: Bus>(
     cx: &HookCtx<'_>,
     (clock, started): (&dyn Clock, Duration),
@@ -752,6 +759,22 @@ fn try_call<B: Bus>(
         return Ok(());
     }
     *pending = activity::from_input(event, &input, cx.harness, clock.now_ms());
+    if !event.delivers_mail() {
+        if let Some(mut activity) = pending.take() {
+            activity.branch = activity::branch_within(&activity.cwd, BRANCH_READ_LIMIT);
+            let queued = cx
+                .activity
+                .ok_or_else(|| std::io::Error::other("activity spool location unavailable"))
+                .and_then(|state| state.spool().push(cx.machine, &activity));
+            if let Err(error) = queued {
+                if let Some(state) = cx.activity {
+                    state.dropped();
+                }
+                return Err(HookError::ActivitySpool(error));
+            }
+        }
+        return Ok(());
+    }
     // During a backoff the event is skipped and counted before anything touches
     // the network; an activity-only call then has nothing left to do.
     if pending.is_some() && cx.activity.is_some_and(|state| state.skip(clock.now_ms())) {

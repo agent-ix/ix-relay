@@ -7,6 +7,7 @@
 //! the inbox, so delivery is at-least-once (AGE-2032).
 
 pub mod activity;
+pub mod activity_spool;
 mod address;
 pub mod assignment;
 pub mod config;

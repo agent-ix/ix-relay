@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Agent-IX
 //! The hook activity stream and the per-lane last-activity record (FR-068).
 
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{collections::BTreeMap, sync::LazyLock, time::Instant};
 
+use ix_trace_rs::implements;
 use redis::{Commands, streams::StreamRangeReply};
 
 use super::{
@@ -30,7 +31,49 @@ impl Relay {
     ///
     /// # Errors
     /// Fails when Redis cannot be reached or answers with an error.
+    #[implements("FR-068-AC-1", "FR-068-AC-17")]
     pub fn record_activity(&mut self, lane: &Address, event: &ActivityEvent) -> Result<bool> {
+        self.record_activity_inner(lane, event, None, "")
+    }
+
+    /// Publish a locally captured event without making replay look like fresh work.
+    /// `id` is a private spool filename, used to deduplicate retry after a lost reply.
+    #[implements("FR-068-AC-17")]
+    pub fn record_spooled_activity(
+        &mut self,
+        lane: &Address,
+        event: &ActivityEvent,
+        age_ms: u64,
+        id: &str,
+    ) -> Result<bool> {
+        if id.is_empty()
+            || id.len() > 100
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || age_ms > u64::try_from(crate::activity_spool::MAX_REPLAY_AGE_MS).unwrap_or(0)
+        {
+            return Ok(false);
+        }
+        // Anchor to Redis before publishing. Subtract the entire TIME request
+        // duration, including its return trip, so later network/queue delay can
+        // never move capture time forward across a Delivered receipt.
+        let started = Instant::now();
+        let server_ms = self.relay_time_ms()?;
+        let elapsed = u64::try_from(started.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let captured_at = server_ms
+            .saturating_sub(i64::try_from(age_ms.saturating_add(elapsed)).unwrap_or(i64::MAX));
+        self.record_activity_inner(lane, event, Some(captured_at), id)
+    }
+
+    #[implements("FR-068-AC-17")]
+    fn record_activity_inner(
+        &mut self,
+        lane: &Address,
+        event: &ActivityEvent,
+        captured_at_ms: Option<i64>,
+        id: &str,
+    ) -> Result<bool> {
         let machine = lane.server().to_owned();
         let lane = lane.to_string();
         if lane.len() > MAX_LABEL_BYTES {
@@ -56,6 +99,12 @@ impl Relay {
                 .arg(&queue)
                 .arg(&event.session)
                 .arg(acts)
+                .arg(captured_at_ms.map_or_else(String::new, |at| at.to_string()))
+                .arg(if id.is_empty() {
+                    String::new()
+                } else {
+                    format!("{activity}:spooled:{id}")
+                })
                 .arg(&stream)
                 .arg(&meta);
         })?;

@@ -1,6 +1,7 @@
 //! The per-host lane lists of the fleet registry (FR-069). Additive: one hash,
 //! one field per machine, stamped with the relay clock.
 
+use ix_trace_rs::implements;
 use redis::Commands;
 
 use super::{Relay, decode_bytes, encode};
@@ -21,7 +22,8 @@ pub struct LaneLists {
 }
 
 impl Relay {
-    fn relay_time_ms(&mut self) -> Result<i64> {
+    #[implements("FR-068-AC-17")]
+    pub(super) fn relay_time_ms(&mut self) -> Result<i64> {
         let (seconds, micros): (u64, u64) = redis::cmd("TIME").query(&mut self.conn)?;
         seconds
             .checked_mul(1_000)

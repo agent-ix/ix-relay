@@ -43,6 +43,107 @@ fn event(kind: ActivityKind) -> ActivityEvent {
     ActivityEvent::new(kind, Harness::Claude, "s-1", 1_000)
 }
 
+#[test]
+#[trace("FR-068-AC-17")]
+fn spooled_retry_is_idempotent_and_old_event_does_not_replace_new_last_activity() {
+    let Some(mut bus) = Bus::connect("spooled-activity") else {
+        return;
+    };
+    let lane = lane_of(&lead(&mut bus, true));
+    bus.relay
+        .record_activity(&lane, &event(ActivityKind::PostTool))
+        .unwrap();
+    let before = bus.relay.activity_last(&lane).unwrap();
+    assert!(
+        bus.relay
+            .record_spooled_activity(&lane, &event(ActivityKind::PostTool), 30_000, "record-1")
+            .unwrap()
+    );
+    assert!(
+        bus.relay
+            .record_spooled_activity(&lane, &event(ActivityKind::PostTool), 30_000, "record-1")
+            .unwrap()
+    );
+    assert_eq!(bus.relay.activity_len().unwrap(), 2);
+    assert_eq!(bus.relay.activity_last(&lane).unwrap(), before);
+    assert!(
+        !bus.relay
+            .record_spooled_activity(&lane, &event(ActivityKind::PostTool), 60_001, "record-old")
+            .unwrap()
+    );
+    assert_eq!(bus.relay.activity_len().unwrap(), 2);
+}
+
+#[test]
+#[trace("FR-068-AC-17")]
+fn failed_spooled_publication_never_acknowledges_an_unwritten_event() {
+    use redis::Commands;
+    let Some(mut bus) = Bus::connect("spooled-wrong-type") else {
+        return;
+    };
+    let lane = lane_of(&lead(&mut bus, true));
+    let key = bus.key("activity");
+    let _: () = bus.raw.set(&key, "wrong-type").unwrap();
+    assert!(
+        bus.relay
+            .record_spooled_activity(&lane, &event(ActivityKind::PostTool), 10, "retry-id")
+            .is_err()
+    );
+    let _: () = bus.raw.del(&key).unwrap();
+    assert!(
+        bus.relay
+            .record_spooled_activity(&lane, &event(ActivityKind::PostTool), 20, "retry-id")
+            .unwrap()
+    );
+    assert_eq!(bus.relay.activity_len().unwrap(), 1);
+    assert!(
+        bus.relay
+            .record_spooled_activity(&lane, &event(ActivityKind::PostTool), 30, "retry-id")
+            .unwrap()
+    );
+    assert_eq!(bus.relay.activity_len().unwrap(), 1);
+}
+
+#[test]
+#[trace("FR-068-AC-17")]
+fn partial_spooled_publication_resumes_without_duplicate_append_or_freshened_time() {
+    use redis::Commands;
+    let Some(mut bus) = Bus::connect("spooled-partial-write") else {
+        return;
+    };
+    let lane = lane_of(&lead(&mut bus, true));
+    let last = bus.key(&format!("activity-last:{lane}"));
+    let _: () = bus
+        .raw
+        .hset(&last, "any", r#"{"server_ms":"broken"}"#)
+        .unwrap();
+    let _: () = bus
+        .raw
+        .hset(&last, "kind:post_tool", r#"{"server_ms":{}}"#)
+        .unwrap();
+    let unacted = bus.key("receipt-meta:unacted:686f73742d63:732d31");
+    let _: () = bus.raw.set(&unacted, "wrong-type").unwrap();
+    for age in [20_000, 30_000] {
+        assert!(
+            bus.relay
+                .record_spooled_activity(&lane, &event(ActivityKind::PostTool), age, "partial-id")
+                .is_err()
+        );
+        assert_eq!(bus.relay.activity_len().unwrap(), 1);
+    }
+    let before = bus.relay.activity_events(10).unwrap();
+    let _: () = bus.raw.del(&unacted).unwrap();
+    assert!(
+        bus.relay
+            .record_spooled_activity(&lane, &event(ActivityKind::PostTool), 40_000, "partial-id")
+            .unwrap()
+    );
+    assert_eq!(bus.relay.activity_events(10).unwrap(), before);
+    let last = bus.relay.activity_last(&lane).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&last["any"]).unwrap();
+    assert!(value["server_ms"].is_i64());
+}
+
 #[trace("FR-068-AC-1", "FR-068-AC-2")]
 #[test]
 fn an_event_is_stored_with_the_lane_address_and_server_time() {
