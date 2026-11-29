@@ -975,6 +975,7 @@ fn heartbeat_check(
 
 /// The collector warnings of a heartbeat (FR-070, FR-045): each is its own check, so one
 /// never hides the other nor the heartbeat's own state.
+#[implements("FR-070-AC-5")]
 fn fleet_checks(machine: &MachineName, beat: Option<&MachineHeartbeat>) -> Vec<Check> {
     let Some(HeartbeatRead::Live(hb)) = beat.map(|b| &b.read) else {
         return Vec::new();

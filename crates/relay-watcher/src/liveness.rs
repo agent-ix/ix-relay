@@ -10,6 +10,7 @@
 //! [`Liveness`] is the one value [`crate::WatcherState`] carries for all three, so
 //! the tick loop has a hook per concern and none of the logic.
 
+use ix_trace_rs::implements;
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -283,6 +284,7 @@ impl Beat {
     }
 
     /// The record for a tick that just succeeded at `now_ms`.
+    #[implements("FR-070-AC-5")]
     fn snapshot(&self, now_ms: i64, leads: u32, herdr: &HerdrCheck) -> WatcherHeartbeat {
         let fleet = self.config.fleet.get();
         WatcherHeartbeat {

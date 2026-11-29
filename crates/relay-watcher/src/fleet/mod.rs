@@ -30,6 +30,7 @@ use host_probe::{
     pressure::{self, PressureSet, Resource},
     procs::Compiler,
 };
+use ix_trace_rs::implements;
 use relay_core::{MachineName, PaneId};
 
 use self::{
@@ -333,6 +334,7 @@ impl Collector {
         self.status.clone()
     }
 
+    #[implements("FR-070-AC-5")]
     fn publish_status(&self) {
         let failed = self
             .health
@@ -506,6 +508,7 @@ impl Collector {
     }
 
     /// What the last read of the store's capacity record gave.
+    #[implements("FR-070-AC-5", "FR-070-AC-8")]
     pub fn set_capacity(&mut self, read: CapacityRead, log: &mut impl FnMut(String)) {
         self.capacity = read;
         let outcome = match read {
@@ -759,6 +762,7 @@ impl Collector {
     /// Adds the fleet series of this host to `registry`. A source that does not
     /// read ok leaves its measured series out, and every expected source has its
     /// `probe_ok`.
+    #[implements("FR-070-AC-2", "FR-070-AC-5", "FR-070-AC-8", "FR-045-AC-11")]
     pub fn fill(&self, registry: &mut Registry, now: Instant) {
         let host = self.host.as_str();
         let host_attr = || Attrs::new().with("host", host);

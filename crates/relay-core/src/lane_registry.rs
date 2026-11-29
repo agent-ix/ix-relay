@@ -1,5 +1,6 @@
 //! Shared operator-set lane metadata used by `agent-msg who`.
 
+use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
 use crate::{AgentName, MachineName};
@@ -29,6 +30,7 @@ impl CapacityFailure {
     ];
 
     /// Classifies the typed store error without inspecting its display text.
+    #[implements("FR-070-AC-5")]
     pub fn from_error(error: &crate::Error) -> Self {
         match error {
             crate::Error::Decode { .. } => Self::Parse,
@@ -39,6 +41,7 @@ impl CapacityFailure {
     }
 
     /// Stable diagnostic class, also used as a telemetry label.
+    #[implements("FR-070-AC-5")]
     pub fn class(self) -> &'static str {
         match self {
             Self::Timeout => "timeout",
@@ -49,6 +52,7 @@ impl CapacityFailure {
     }
 
     /// Bounded explanation that contains no input, key, endpoint or credentials.
+    #[implements("FR-070-AC-5")]
     pub fn message(self) -> &'static str {
         match self {
             Self::Timeout => "capacity store read exceeded its time budget",

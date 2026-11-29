@@ -384,6 +384,7 @@ const PLACE_REFRESH_EVERY: Duration = Duration::from_secs(30);
 /// Publishes this host's lane list under its lease and reads its entered capacity (FR-069,
 /// FR-070). A store failure here is recorded as the `redis` source failing and never ends
 /// the refresh: the rest of the tick meets the same error where it must.
+#[implements("FR-070-AC-5", "FR-070-AC-8")]
 fn refresh_fleet(
     relay: &mut Relay,
     collector: &mut fleet::Collector,
