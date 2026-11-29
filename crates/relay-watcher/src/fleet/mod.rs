@@ -30,6 +30,7 @@ use host_probe::{
     pressure::{self, PressureSet, Resource},
     procs::Compiler,
 };
+use ix_trace_rs::implements;
 use relay_core::{MachineName, PaneId};
 
 use self::{
@@ -44,8 +45,8 @@ use crate::otlp::{
         FLEET_BUSY_RATIO, FLEET_CAPACITY_CONFIGURED, FLEET_CAPACITY_SLOTS, FLEET_CONFIG,
         FLEET_LANE_BLOCKED, FLEET_LANE_COMPILE_SECONDS, FLEET_LANE_DROPPED, FLEET_LANE_FOCUS_INFO,
         FLEET_LANE_LAST_ACTIVITY, FLEET_LANE_NO_EVENTS, FLEET_LANE_STATE, FLEET_MEMORY_TOTAL,
-        FLEET_MEMORY_USED, FLEET_NATIVE_WINDOWS, FLEET_PRESSURE, FLEET_PROBE_OK,
-        FLEET_PROBE_UNAVAILABLE, FLEET_TEMPERATURE, HOOK_ACTIVITY_SKIP_SATURATED,
+        FLEET_MEMORY_USED, FLEET_NATIVE_WINDOWS, FLEET_PRESSURE, FLEET_PROBE_FAILURE,
+        FLEET_PROBE_OK, FLEET_PROBE_UNAVAILABLE, FLEET_TEMPERATURE, HOOK_ACTIVITY_SKIP_SATURATED,
         HOOK_ACTIVITY_SKIPPED,
     },
 };
@@ -151,23 +152,34 @@ pub enum CapacityRead {
     /// Read: this many slots entered.
     Slots(u32),
     /// The read failed.
-    Failed(ErrorClass),
+    Failed(relay_core::lane_registry::CapacityFailure),
+}
+
+/// One coherent snapshot shared with the heartbeat writer.
+#[derive(Debug, Clone, Default)]
+pub struct CollectorStatus {
+    /// Names of sources whose last read failed.
+    pub failed_sources: Vec<String>,
+    /// Lanes omitted past the series cap.
+    pub dropped_lanes: u32,
+    /// Safe diagnostic for a failed capacity read.
+    pub capacity_failure: Option<relay_core::lane_registry::CapacityFailure>,
 }
 
 /// What the heartbeat reports of the collector, shared with the thread that writes it.
 #[derive(Debug, Clone, Default)]
-pub struct StatusHandle(Arc<std::sync::Mutex<(Vec<String>, u32)>>);
+pub struct StatusHandle(Arc<std::sync::Mutex<CollectorStatus>>);
 
 impl StatusHandle {
-    /// The failed source names and the registry lanes left out past the cap.
+    /// The failed sources, dropped lanes and optional capacity diagnostic, read together.
     #[must_use]
-    pub fn get(&self) -> (Vec<String>, u32) {
+    pub fn get(&self) -> CollectorStatus {
         self.0.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    fn set(&self, failed: Vec<String>, dropped: u32) {
+    fn set(&self, status: CollectorStatus) {
         if let Ok(mut g) = self.0.lock() {
-            *g = (failed, dropped);
+            *g = status;
         }
     }
 }
@@ -322,6 +334,7 @@ impl Collector {
         self.status.clone()
     }
 
+    #[implements("FR-070-AC-5")]
     fn publish_status(&self) {
         let failed = self
             .health
@@ -330,7 +343,14 @@ impl Collector {
             .map(|s| s.name().to_owned())
             .collect();
         let dropped = u32::try_from(self.lanes.len().saturating_sub(MAX_LANES)).unwrap_or(u32::MAX);
-        self.status.set(failed, dropped);
+        self.status.set(CollectorStatus {
+            failed_sources: failed,
+            dropped_lanes: dropped,
+            capacity_failure: match self.capacity {
+                CapacityRead::Failed(failure) => Some(failure),
+                _ => None,
+            },
+        });
     }
 
     /// The lanes of a layout refresh at `now`. A lane new to the registry is
@@ -488,17 +508,28 @@ impl Collector {
     }
 
     /// What the last read of the store's capacity record gave.
+    #[implements("FR-070-AC-5", "FR-070-AC-8")]
     pub fn set_capacity(&mut self, read: CapacityRead, log: &mut impl FnMut(String)) {
         self.capacity = read;
         let outcome = match read {
-            CapacityRead::Slots(_) => Outcome::Ok,
-            CapacityRead::Failed(class) => Outcome::Failed(class),
-            // No capacity entered is a standing failure of the source (FR-070).
-            CapacityRead::NotEntered | CapacityRead::Unread => {
-                Outcome::Failed(ErrorClass::Unavailable)
-            }
+            CapacityRead::Slots(_) | CapacityRead::NotEntered => Outcome::Ok,
+            CapacityRead::Failed(failure) => Outcome::Failed(match failure {
+                relay_core::lane_registry::CapacityFailure::Timeout => ErrorClass::Timeout,
+                relay_core::lane_registry::CapacityFailure::Parse => ErrorClass::Parse,
+                relay_core::lane_registry::CapacityFailure::WrongType
+                | relay_core::lane_registry::CapacityFailure::Unreadable => ErrorClass::Unreadable,
+            }),
+            // A read not attempted yet remains unhealthy; a missing entry is a successful read.
+            CapacityRead::Unread => Outcome::Failed(ErrorClass::Unavailable),
         };
-        self.record(Source::Capacity, outcome, log);
+        self.record(Source::Capacity, outcome, &mut |line| match read {
+            CapacityRead::Failed(failure) => log(format!(
+                "{line}: {}: {}",
+                failure.class(),
+                failure.message()
+            )),
+            _ => log(line),
+        });
     }
 
     /// Name of the `source` attribute of the stale-host assignment defect (FR-072).
@@ -731,6 +762,7 @@ impl Collector {
     /// Adds the fleet series of this host to `registry`. A source that does not
     /// read ok leaves its measured series out, and every expected source has its
     /// `probe_ok`.
+    #[implements("FR-070-AC-2", "FR-070-AC-5", "FR-070-AC-8", "FR-045-AC-11")]
     pub fn fill(&self, registry: &mut Registry, now: Instant) {
         let host = self.host.as_str();
         let host_attr = || Attrs::new().with("host", host);
@@ -754,6 +786,17 @@ impl Collector {
                 .with("host", stale)
                 .with("source", Self::STALE_HOST_SOURCE);
             registry.gauge(&FLEET_PROBE_OK, attrs, i64::from(state.recovered.is_some()));
+        }
+        // Emit every class on every push. Recovery and class changes explicitly
+        // clear prior diagnostic series without changing probe_ok's identity.
+        for failure in relay_core::lane_registry::CapacityFailure::ALL {
+            let attrs = host_attr()
+                .with("source", Source::Capacity.name())
+                .with("error_class", failure.class())
+                .with("error_message", failure.message());
+            let active = self.profile.expects(Source::Capacity)
+                && self.capacity == CapacityRead::Failed(failure);
+            registry.gauge(&FLEET_PROBE_FAILURE, attrs, i64::from(active));
         }
         if self.health.ok(Source::Cpu)
             && let Some(ratio) = self.ratio
@@ -1026,7 +1069,9 @@ pub(crate) mod fixtures {
             &mut log,
         );
         c.set_capacity(
-            all(Source::Capacity).map_or(CapacityRead::Slots(8), CapacityRead::Failed),
+            all(Source::Capacity).map_or(CapacityRead::Slots(8), |_| {
+                CapacityRead::Failed(relay_core::lane_registry::CapacityFailure::Unreadable)
+            }),
             &mut log,
         );
         c.set_refresh_redis(all(Source::Redis).is_none(), &mut log);
@@ -1310,11 +1355,11 @@ mod tests {
 
     #[trace("FR-070-AC-8")]
     #[test]
-    fn tc_070_08_unset_capacity_is_a_standing_failure_and_entered_capacity_is_exported() {
+    fn tc_070_08_unset_capacity_is_readable_and_entered_capacity_is_exported() {
         let (mut c, now) = healthy(Profile::default(), None);
         c.set_capacity(CapacityRead::NotEntered, &mut |_| {});
         let r = registry_of(&c, now);
-        assert_eq!(probe(&r, Source::Capacity), Some(0));
+        assert_eq!(probe(&r, Source::Capacity), Some(1));
         assert_eq!(int(&r, "ix.fleet.host.capacity_configured", &[]), Some(0));
         assert!(!has(&r, "ix.fleet.host.capacity_slots"));
         c.set_capacity(CapacityRead::Slots(8), &mut |_| {});
@@ -1322,6 +1367,42 @@ mod tests {
         assert_eq!(probe(&r, Source::Capacity), Some(1));
         assert_eq!(int(&r, "ix.fleet.host.capacity_configured", &[]), Some(1));
         assert_eq!(int(&r, "ix.fleet.host.capacity_slots", &[]), Some(8));
+    }
+
+    #[trace("FR-070-AC-2", "FR-070-AC-5", "FR-070-AC-8", "FR-045-AC-11")]
+    #[test]
+    fn capacity_failure_classes_clear_on_change_and_recovery() {
+        use relay_core::lane_registry::CapacityFailure;
+        let (mut collector, now) = healthy(Profile::default(), None);
+        for failure in CapacityFailure::ALL {
+            collector.set_capacity(CapacityRead::Failed(failure), &mut |_| {});
+            let registry = registry_of(&collector, now);
+            assert_eq!(probe(&registry, Source::Capacity), Some(0));
+            for class in CapacityFailure::ALL {
+                assert_eq!(
+                    int(
+                        &registry,
+                        "ix.fleet.probe_failure",
+                        &[("error_class", class.class())]
+                    ),
+                    Some(i64::from(class == failure))
+                );
+            }
+        }
+        collector.set_capacity(CapacityRead::NotEntered, &mut |_| {});
+        let registry = registry_of(&collector, now);
+        assert_eq!(probe(&registry, Source::Capacity), Some(1));
+        for class in CapacityFailure::ALL {
+            assert_eq!(
+                int(
+                    &registry,
+                    "ix.fleet.probe_failure",
+                    &[("error_class", class.class())]
+                ),
+                Some(0)
+            );
+        }
+        assert_eq!(collector.status().get().capacity_failure, None);
     }
 
     #[trace("FR-069-AC-9")]

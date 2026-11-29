@@ -1,8 +1,67 @@
 //! Shared operator-set lane metadata used by `agent-msg who`.
 
+use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
 use crate::{AgentName, MachineName};
+
+/// Safe, fixed diagnostics for a capacity-store failure. Raw Redis replies and
+/// stored JSON are never copied into telemetry or doctor output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityFailure {
+    /// The store did not answer within the read budget.
+    Timeout,
+    /// The capacity key is not a Redis hash.
+    WrongType,
+    /// A stored capacity record cannot be decoded.
+    Parse,
+    /// Another store read failure.
+    Unreadable,
+}
+
+impl CapacityFailure {
+    /// Every supported class, for fixed-cardinality diagnostic series.
+    pub const ALL: [Self; 4] = [
+        Self::Timeout,
+        Self::WrongType,
+        Self::Parse,
+        Self::Unreadable,
+    ];
+
+    /// Classifies the typed store error without inspecting its display text.
+    #[implements("FR-070-AC-5")]
+    pub fn from_error(error: &crate::Error) -> Self {
+        match error {
+            crate::Error::Decode { .. } => Self::Parse,
+            crate::Error::Redis(error) if error.is_timeout() => Self::Timeout,
+            crate::Error::Redis(error) if error.code() == Some("WRONGTYPE") => Self::WrongType,
+            _ => Self::Unreadable,
+        }
+    }
+
+    /// Stable diagnostic class, also used as a telemetry label.
+    #[implements("FR-070-AC-5")]
+    pub fn class(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::WrongType => "wrong_type",
+            Self::Parse => "parse",
+            Self::Unreadable => "unreadable",
+        }
+    }
+
+    /// Bounded explanation that contains no input, key, endpoint or credentials.
+    #[implements("FR-070-AC-5")]
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Timeout => "capacity store read exceeded its time budget",
+            Self::WrongType => "capacity store key must be a Redis hash",
+            Self::Parse => "capacity record does not match the stored JSON schema",
+            Self::Unreadable => "capacity store read failed",
+        }
+    }
+}
 
 /// A server capacity value violates a storage or display bound.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -119,6 +178,34 @@ pub fn focus_is_stale(now_ms: i64, set_at_ms: i64, max_age_ms: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ix_trace_rs::trace;
+
+    #[trace("FR-070-AC-5")]
+    #[test]
+    fn capacity_failure_classes_are_fixed_and_do_not_include_raw_errors() {
+        use std::io;
+        for (error, expected) in [
+            (io::ErrorKind::TimedOut, CapacityFailure::Timeout),
+            (
+                io::ErrorKind::ConnectionRefused,
+                CapacityFailure::Unreadable,
+            ),
+        ] {
+            let error = crate::Error::Redis(redis::RedisError::from(io::Error::new(
+                error,
+                "secret-token",
+            )));
+            let failure = CapacityFailure::from_error(&error);
+            assert_eq!(failure, expected);
+            assert!(failure.message().len() <= 80);
+            assert!(!failure.message().contains("secret-token"));
+            let json = serde_json::to_string(&failure).unwrap();
+            assert_eq!(
+                serde_json::from_str::<CapacityFailure>(&json).unwrap(),
+                failure
+            );
+        }
+    }
 
     /// Trace: FR-057-AC-4, FR-057-AC-5
     #[test]

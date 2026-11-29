@@ -10,6 +10,8 @@
 //! [`Liveness`] is the one value [`crate::WatcherState`] carries for all three, so
 //! the tick loop has a hook per concern and none of the logic.
 
+use ix_trace_rs::implements;
+
 use std::{
     collections::{BTreeSet, HashMap},
     time::{Duration, Instant},
@@ -282,7 +284,9 @@ impl Beat {
     }
 
     /// The record for a tick that just succeeded at `now_ms`.
+    #[implements("FR-070-AC-5")]
     fn snapshot(&self, now_ms: i64, leads: u32, herdr: &HerdrCheck) -> WatcherHeartbeat {
+        let fleet = self.config.fleet.get();
         WatcherHeartbeat {
             machine: self.config.machine.clone(),
             pid: self.config.pid,
@@ -304,8 +308,9 @@ impl Beat {
             redis_ok: !self.redis_flapped,
             leads_watched: leads,
             otlp: Some(self.config.otlp.get()),
-            fleet_failed_sources: self.config.fleet.get().0,
-            fleet_lanes_dropped: self.config.fleet.get().1,
+            fleet_failed_sources: fleet.failed_sources,
+            capacity_failure: fleet.capacity_failure,
+            fleet_lanes_dropped: fleet.dropped_lanes,
             last_error: self.last_error.clone(),
         }
     }
@@ -525,6 +530,7 @@ mod tests {
         let quiet = beat(config.clone()).snapshot(1, 0, &HerdrCheck::NotChecked);
         let json = serde_json::to_value(&quiet).unwrap();
         assert!(json.get("fleet_failed_sources").is_none());
+        assert!(json.get("capacity_failure").is_none());
         assert!(json.get("fleet_lanes_dropped").is_none());
         let mut collector = crate::fleet::Collector::new(
             "hub".parse().unwrap(),
@@ -540,6 +546,21 @@ mod tests {
         let hb = beat(config).snapshot(1, 0, &HerdrCheck::NotChecked);
         assert_eq!(hb.fleet_failed_sources, ["cpu", "hook_events"]);
         assert_eq!(hb.fleet_lanes_dropped, 0);
+        collector.set_capacity(
+            crate::fleet::CapacityRead::Failed(relay_core::lane_registry::CapacityFailure::Parse),
+            &mut |_| {},
+        );
+        let config = HeartbeatConfig {
+            fleet: collector.status(),
+            ..self::config(Duration::from_secs(60))
+        };
+        let hb = beat(config).snapshot(1, 0, &HerdrCheck::NotChecked);
+        let encoded = serde_json::to_vec(&hb).unwrap();
+        let decoded: WatcherHeartbeat = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            decoded.capacity_failure,
+            Some(relay_core::lane_registry::CapacityFailure::Parse)
+        );
     }
 
     #[test]

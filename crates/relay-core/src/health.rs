@@ -227,6 +227,9 @@ pub struct WatcherHeartbeat {
     /// record an older watcher wrote, and empty when none failed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fleet_failed_sources: Vec<String>,
+    /// Safe capacity read diagnostic; absent when readable or from an older watcher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_failure: Option<crate::lane_registry::CapacityFailure>,
     /// Registry lanes left out of the per-lane series past the cap of 50 (FR-045);
     /// absent or 0 when none.
     #[serde(default, skip_serializing_if = "is_zero_lanes")]
@@ -310,6 +313,7 @@ mod tests {
                 counters: OtlpCounters::default(),
             }),
             fleet_failed_sources: Vec::new(),
+            capacity_failure: None,
             fleet_lanes_dropped: 0,
             last_error: Some(HeartbeatError {
                 kind: HeartbeatErrorKind::RedisUnreachable,
