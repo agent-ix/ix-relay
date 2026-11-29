@@ -403,6 +403,9 @@ impl OrderListRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OrderState {
+    /// Latest transport receipt outcome, separate from the order lifecycle status.
+    #[serde(default)]
+    pub receipt_state: Option<String>,
     /// The original message identity.
     #[serde(rename = "order_id")]
     pub order_id: String,

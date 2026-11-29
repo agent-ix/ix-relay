@@ -115,7 +115,7 @@ and shall exit 0 unless a check failed.
 | registrations | `registration_stale` (over 24 h), `registration_no_place`, `registration_undecodable` | warn |
 | | `registration_pane_gone` (only once the stamp is an hour old) | warn |
 | | `panes_unchecked` | unknown |
-| dead letters | `dead_letters_present`, with the hint `agent-msg inbox --dead` | warn |
+| dead letters | `dead_letters_present`, with the hint `agent-msg inbox --dead` and automatic retention | warn for registered/unknown destinations; ok for a destination proven gone |
 | in-flight, in entries and batches | `inflight_overdue` (a lease over 2 min past its deadline) | warn |
 | | `backlog_scan_truncated` | warn |
 | inbox depth and oldest age | `inbox_stuck` (a message over 5 min old) | warn while the lead's machine's heartbeat is fresh (the lead may be busy in a long call); fail when that watcher is wedged, or missing where `watcher_heartbeat_missing` would fail |

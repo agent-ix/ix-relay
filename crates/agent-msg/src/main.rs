@@ -250,6 +250,9 @@ enum Cmd {
     DeliveryStatus {
         /// Verified server:workspace:tab address.
         address: relay_core::Address,
+        /// Original message identity, including when its old session has left.
+        #[arg(long)]
+        message_id: Option<String>,
         /// Emit a structured status report.
         #[arg(long)]
         json: bool,
@@ -629,8 +632,19 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
         }
     };
     match cli.cmd {
-        Cmd::DeliveryStatus { address, json } => {
-            send_state::query(&mut relay, &address, json, &mut out, now_ms())?;
+        Cmd::DeliveryStatus {
+            address,
+            message_id,
+            json,
+        } => {
+            send_state::query(
+                &mut relay,
+                &address,
+                message_id.as_deref(),
+                json,
+                &mut out,
+                now_ms(),
+            )?;
         }
         Cmd::Work(args) => work::run(args, &mut relay, settings, &mut out)?,
         Cmd::Assign(args) => assign::run(args, &mut relay, settings, &mut out)?,

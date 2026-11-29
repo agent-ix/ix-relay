@@ -9,6 +9,7 @@
     reason = "test code: a failed unwrap/expect is the failure signal"
 )]
 
+use ix_trace_rs::trace;
 use std::time::{Duration, Instant};
 
 use relay_core::{
@@ -406,4 +407,52 @@ fn a_recipient_probe_is_one_read_of_the_queue_and_the_machines_heartbeat() {
         .recipient_probe(&name("lead"), &"Hub.local".parse().unwrap())
         .unwrap();
     assert!(matches!(up.heartbeat, Some(HeartbeatRead::Live(_))));
+}
+
+#[test]
+#[trace("FR-008-AC-6")]
+fn prune_if_empty_checks_queued_mail_at_the_atomic_operation() {
+    let Some(mut bus) = Bus::connect("prune-empty-guard") else {
+        return;
+    };
+    let registration = reg("receiver", "host-a", 1);
+    bus.relay.register(&registration).unwrap();
+    // The caller observed an empty queue, then a concurrent sender committed mail.
+    assert_eq!(bus.relay.inbox_len(&name("receiver")).unwrap(), 0);
+    bus.relay.send(&msg("receiver", 2)).unwrap();
+    assert!(
+        bus.relay
+            .prune_if_empty(&name("receiver"), 1)
+            .unwrap()
+            .is_none()
+    );
+    assert!(bus.relay.agent(&name("receiver")).unwrap().is_some());
+    let batch = bus
+        .relay
+        .pop_inbox_budget(
+            &name("receiver"),
+            std::num::NonZeroUsize::new(10).unwrap(),
+            10_000,
+            relay_core::Claim::new(relay_core::Popper::Watcher),
+        )
+        .unwrap();
+    assert!(
+        bus.relay
+            .prune_if_empty(&name("receiver"), 1)
+            .unwrap()
+            .is_none()
+    );
+    bus.relay
+        .ack(
+            &name("receiver"),
+            batch.batch.unwrap(),
+            relay_core::Popper::Watcher,
+        )
+        .unwrap();
+    assert!(
+        bus.relay
+            .prune_if_empty(&name("receiver"), 1)
+            .unwrap()
+            .is_some()
+    );
 }

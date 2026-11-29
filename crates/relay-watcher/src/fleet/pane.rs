@@ -399,7 +399,19 @@ pub fn classify(tail: &str, harness: Harness) -> PaneClass {
             && !matches!(*line, "›" | "❯" | "? for shortcuts")
             && !(line.contains("% left") && line.contains(" · "))
     });
-    if harness == Harness::Codex
+    let mut fenced = false;
+    let mut current_fenced = false;
+    for line in tail.lines() {
+        let line = line.trim();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            fenced = !fenced;
+        }
+        if Some(line) == current {
+            current_fenced = fenced;
+        }
+    }
+    if !current_fenced
+        && harness == Harness::Codex
         && current.is_some_and(|line| {
             line.starts_with("• working (") && line.contains("esc to interrupt)")
         })

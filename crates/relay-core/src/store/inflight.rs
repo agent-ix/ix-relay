@@ -370,22 +370,32 @@ impl Relay {
     /// # Errors
     /// Fails when Redis cannot read the keyspace or apply an expiry.
     #[implements("FR-040-AC-4")]
-    pub fn retain_dead_letters(&mut self) -> Result<()> {
-        let scanned = self.scan_prefixed(&self.keys.dead_letter_stem(), BACKLOG_SCAN_BOUND)?;
-        if scanned.keys.is_empty() {
-            return Ok(());
+    pub fn retain_dead_letters(&mut self, cursor: u64) -> Result<u64> {
+        let pattern = format!(
+            "{}*",
+            super::scan::glob_escape(&self.keys.dead_letter_stem())
+        );
+        let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(pattern)
+            .arg("COUNT")
+            .arg(100)
+            .query(&mut self.conn)?;
+        if keys.is_empty() {
+            return Ok(next);
         }
         let body = script(
             include_str!("lua/common.lua"),
             "for _, key in ipairs(KEYS) do if redis.call('TYPE', key)['ok'] == 'list' and redis.call('TTL', key) == -1 then retain_dead_letters(key) end end return 1",
         );
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg(body).arg(scanned.keys.len());
-        for key in scanned.keys {
+        cmd.arg(body).arg(keys.len());
+        for key in keys {
             cmd.arg(key);
         }
         let _: i64 = cmd.query(&mut self.conn)?;
-        Ok(())
+        Ok(next)
     }
     /// Removes and returns pending messages for `agent`, oldest first, keeping
     /// the running total of their *rendered* size at or under `max_bytes` —

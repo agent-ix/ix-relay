@@ -29,12 +29,11 @@ machine, and how many messages are waiting.
 - If the last tick is later than the sender's clock by more than 5 s, then the sender shall print `unreadable`.
 - If the last tick is later than the sender's clock by up to 5 s, then the sender shall print an age of 0 s.
 - The sender shall never print a negative age.
-- The state clause shall contain only the fixed phrases above, the machine name, a waiting count and a duration in seconds.
+- The state clause shall contain only fixed health and availability phrases, the machine name, a waiting count, queue age and durations in seconds.
 - The sender shall read the state from the recipient's registration, which
   resolving the target already read for a bus name or alias, or the registry it
   already read for an address or pane id, and from one further request, with one
-  reply, that reads the recipient's inbox length and its machine's heartbeat and
-  writes nothing.
+  reply, that reads the recipient's inbox length, oldest timestamp, machine heartbeat, latest verified-lane hook and leased directory membership; it writes nothing.
 - The sender shall bound the whole of that request at 250 ms.
 - If that request fails or times out, then the sender shall print the plain
   `queued for <lead>` line, because the message is queued.
@@ -68,6 +67,4 @@ machine, and how many messages are waiting.
   shared with [FR-029](./FR-029-doctor-reports-relay-health.md).
 - Delivered by AGE-2033 in its own pull request, with the owner's approval
   (2026-09-26): the sender may be an agent, so its tool result shows the line and
-  that reaches the agent's context; the recipient's context does not. A
-  recipient's activity (idle or working) is not known to the sender and is not
-  printed.
+  that reaches the agent's context; the recipient's context does not. The sender may read the verified lane's latest hook kind in the same bounded request.

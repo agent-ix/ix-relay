@@ -3220,6 +3220,26 @@ mod tests {
         assert!(Report::new(checks, false).ok);
     }
 
+    #[test]
+    #[trace("FR-029-AC-9")]
+    fn dead_letter_history_is_informational_only_when_the_registry_proves_destination_gone() {
+        for (registrations, want) in [
+            (Ok((vec![], 0)), Status::Ok),
+            (Ok((vec![], 1)), Status::Warn),
+            (Err("registry unavailable".into()), Status::Warn),
+        ] {
+            let mut f = healthy();
+            up(&mut f).backlog = Ok(lead_backlog(0, 3));
+            up(&mut f).registrations = registrations;
+            let check = evaluate(&f)
+                .into_iter()
+                .find(|check| check.code == Code::DeadLettersPresent)
+                .unwrap();
+            assert_eq!(check.status, want);
+            assert!(check.cause.as_deref().unwrap().contains("seven days"));
+        }
+    }
+
     /// In-flight is counted in entries and, where the rows say, in batches; an
     /// overdue lease is named, and one within the grace is not.
     #[test]

@@ -168,6 +168,8 @@ fn per_lead(err: relay_core::Error, context: impl std::fmt::Display) -> relay_co
 /// keeps only leads it saw ([`Episodes::retain_present`]) and only records
 /// still reported.
 struct WatcherState {
+    /// Resumes bounded maintenance across the entire dead-letter keyspace.
+    dead_letter_cursor: u64,
     /// Whether a failed order-deadline scan is already reported for the current episode.
     order_scan_failed: bool,
     /// Ticks so far, for the fair rotation of the order leads are looked at in.
@@ -250,6 +252,7 @@ impl WatcherState {
     /// sweeps every `sweep_every`.
     fn new(retry_every: Duration, sweep_every: Duration) -> Self {
         Self {
+            dead_letter_cursor: 0,
             order_scan_failed: false,
             waits: Waits::default(),
             episodes: Episodes::default(),
@@ -1320,7 +1323,7 @@ fn tick<H: Herdr + Deliverer>(
     prune_unbound(relay, herdr, machine, &mut regs)?;
     state.registry = Some((read_at, regs));
     prune_refused(relay, herdr, machine, state)?;
-    relay.retain_dead_letters()?;
+    state.dead_letter_cursor = relay.retain_dead_letters(state.dead_letter_cursor)?;
     state
         .prune_checked
         .retain(|name, _| seen.contains(name) || state.refused.iter().any(|r| r.name == *name));
@@ -1605,7 +1608,7 @@ fn prune_unbound(
         {
             continue;
         }
-        if relay.prune(&reg.name, reg.last_seen_ms)?.is_some() {
+        if relay.prune_if_empty(&reg.name, reg.last_seen_ms)?.is_some() {
             removed.insert(reg.name.clone());
         }
     }
@@ -1673,7 +1676,7 @@ fn prune_stale(
     last_seen_ms: i64,
 ) -> relay_core::Result<()> {
     let age_ms = now_ms().saturating_sub(last_seen_ms);
-    match relay.prune(name, last_seen_ms) {
+    match relay.prune_if_empty(name, last_seen_ms) {
         Ok(None) => {
             eprintln!("relay-watcher: {name}: registration changed since the snapshot; not pruned")
         }
@@ -3565,25 +3568,43 @@ mod tests {
     }
 
     #[test]
-    #[ix_trace_rs::trace("FR-008-AC-6")]
+    #[trace("FR-008-AC-6")]
     fn stale_unbound_registrations_follow_ttl_but_young_remote_and_queued_survive() {
-        let Some(mut relay) = test_relay("prune-unbound") else { return; };
+        let Some(mut relay) = test_relay("prune-unbound") else {
+            return;
+        };
         let old = now_ms() - i64::try_from(PRUNE_AGE.as_millis()).unwrap() - 1;
         for (name, machine, at) in [
-            ("old", "node-a", old), ("young", "node-a", now_ms()),
-            ("remote", "node-b", old), ("queued", "node-a", old),
+            ("old", "node-a", old),
+            ("young", "node-a", now_ms()),
+            ("remote", "node-b", old),
+            ("queued", "node-a", old),
         ] {
             register_at(&mut relay, name, machine, None, None, at);
         }
-        relay.send(&relay_core::Message {
-            from: "sender".parse().unwrap(), to: "queued".parse().unwrap(),
-            text: "retained".into(), sent_at_ms: now_ms(), forwarded: false,
-        }).unwrap();
+        relay
+            .send(&relay_core::Message {
+                from: "sender".parse().unwrap(),
+                to: "queued".parse().unwrap(),
+                text: "retained".into(),
+                sent_at_ms: now_ms(),
+                forwarded: false,
+            })
+            .unwrap();
         let mut regs = relay.agents().unwrap().registrations;
-        prune_unbound(&mut relay, &PruneStubHerdr { answer: None }, &"node-a".parse().unwrap(), &mut regs).unwrap();
+        prune_unbound(
+            &mut relay,
+            &PruneStubHerdr { answer: None },
+            &"node-a".parse().unwrap(),
+            &mut regs,
+        )
+        .unwrap();
         assert!(relay.agent(&"old".parse().unwrap()).unwrap().is_none());
         for name in ["young", "remote", "queued"] {
-            assert!(relay.agent(&name.parse().unwrap()).unwrap().is_some(), "{name}");
+            assert!(
+                relay.agent(&name.parse().unwrap()).unwrap().is_some(),
+                "{name}"
+            );
         }
     }
 

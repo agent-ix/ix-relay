@@ -1238,11 +1238,11 @@ fn dead_letter_retention_expires_new_and_legacy_lists_without_refreshing_existin
         .arg(120)
         .query(&mut bus.raw)
         .unwrap();
-    bus.relay.retain_dead_letters().unwrap();
+    bus.relay.retain_dead_letters(0).unwrap();
     let ttl: i64 = redis::cmd("TTL").arg(&key).query(&mut bus.raw).unwrap();
     assert!((110..=120).contains(&ttl));
     let _: bool = redis::cmd("PERSIST").arg(&key).query(&mut bus.raw).unwrap();
-    bus.relay.retain_dead_letters().unwrap();
+    bus.relay.retain_dead_letters(0).unwrap();
     let ttl: i64 = redis::cmd("TTL").arg(&key).query(&mut bus.raw).unwrap();
     assert!((604790..=604800).contains(&ttl));
     let entries = bus
@@ -1250,4 +1250,37 @@ fn dead_letter_retention_expires_new_and_legacy_lists_without_refreshing_existin
         .dead_letters(&name("receiver"), NonZeroUsize::new(10).unwrap())
         .unwrap();
     assert_eq!(entries.messages.len(), 1);
+}
+
+#[test]
+#[trace("FR-040-AC-4")]
+fn resumed_dead_letter_maintenance_reaches_beyond_one_thousand_legacy_lists() {
+    let Some(mut bus) = bus() else {
+        return;
+    };
+    let mut pipe = redis::pipe();
+    for n in 0..1100 {
+        pipe.cmd("RPUSH")
+            .arg(format!("{}deadletter:fixture-{n}", bus.prefix))
+            .arg("retained")
+            .ignore();
+    }
+    pipe.query::<()>(&mut bus.raw).unwrap();
+    let mut cursor = 0;
+    let mut complete = false;
+    for _ in 0..128 {
+        cursor = bus.relay.retain_dead_letters(cursor).unwrap();
+        if cursor == 0 {
+            complete = true;
+            break;
+        }
+    }
+    assert!(complete);
+    for n in 0..1100 {
+        let ttl: i64 = redis::cmd("TTL")
+            .arg(format!("{}deadletter:fixture-{n}", bus.prefix))
+            .query(&mut bus.raw)
+            .unwrap();
+        assert!((604700..=604800).contains(&ttl), "list {n}: {ttl}");
+    }
 }

@@ -1623,14 +1623,20 @@ mod tests {
             Ok("Do you want to proceed?\n❯ 1. Yes\n  2. No\n".into())
         });
         let at = Instant::now();
-        c.set_lanes(at, vec![
-            lane("host-a:team:first", "w1:p1", Harness::Claude),
-            lane("host-a:team:second", "w1:p2", Harness::Claude),
-        ]);
+        c.set_lanes(
+            at,
+            vec![
+                lane("host-a:team:first", "w1:p1", Harness::Claude),
+                lane("host-a:team:second", "w1:p2", Harness::Claude),
+            ],
+        );
         c.scan_panes(at, &mut |_| {});
         release.send(()).unwrap();
         assert!(c.health.ok(Source::PaneTail));
-        assert_eq!(c.classes.get("host-a:team:first").map(|(class, _)| *class), Some(PaneClass::Dialog));
+        assert_eq!(
+            c.classes.get("host-a:team:first").map(|(class, _)| *class),
+            Some(PaneClass::Dialog)
+        );
         assert!(!c.classes.contains_key("host-a:team:second"));
     }
 

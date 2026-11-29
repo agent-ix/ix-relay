@@ -158,7 +158,9 @@ fn tc_041_01_send_prints_the_recipients_state_on_the_queued_line() {
     let mut bus = Bus::new(&url, "states", Some("w1:p1"));
     let down = bus.send(&url, "hub:EA:code");
     assert_eq!(down.status, 0, "{}", down.stderr);
-    assert!(down.stdout.starts_with("queued for hub:EA:code (no watcher heartbeat from hub, 1 waiting; oldest queued age="));
+    assert!(down.stdout.starts_with(
+        "queued for hub:EA:code (no watcher heartbeat from hub, 1 waiting; oldest queued age="
+    ));
     assert!(down.stdout.contains("reason=watcher_down_or_unavailable"));
 
     bus.heartbeat("hub", true);
@@ -227,9 +229,9 @@ fn tc_041_04_the_state_line_never_reaches_the_recipient_and_a_broadcast_has_none
 }
 
 fn is_recipient_probe(command: &[Vec<u8>], inbox: &[u8], heartbeat: &[u8]) -> bool {
-    command.len() == 5
+    command.len() >= 5
         && command[0].eq_ignore_ascii_case(b"EVAL")
-        && command[2] == b"2"
+        && matches!(command[2].as_slice(), b"2" | b"4")
         && command[3] == inbox
         && command[4] == heartbeat
 }
@@ -520,19 +522,31 @@ fn connection_failure_explains_that_nothing_was_queued() {
 #[test]
 #[trace("FR-041-AC-1")]
 fn sender_and_status_query_expose_mid_turn_age_and_transport_acknowledgement() {
-    let Some(url) = test_url() else { return; };
+    let Some(url) = test_url() else {
+        return;
+    };
     let mut bus = Bus::new(&url, "delivery-status", Some("w1:p1"));
     bus.heartbeat("hub", true);
     let event = relay_core::activity::ActivityEvent::new(
         relay_core::activity::ActivityKind::PreTool,
-        relay_core::activity::Harness::Codex, "s1", now_ms());
-    bus.relay.record_activity(&"hub:EA:code".parse().unwrap(), &event).unwrap();
+        relay_core::activity::Harness::Codex,
+        "s1",
+        now_ms(),
+    );
+    bus.relay
+        .record_activity(&"hub:EA:code".parse().unwrap(), &event)
+        .unwrap();
     let sent = bus.send(&url, "hub:EA:code");
     assert_eq!(sent.status, 0, "{}", sent.stderr);
-    assert!(sent.stdout.contains("recipient_mid_turn"), "{}", sent.stdout);
+    assert!(
+        sent.stdout.contains("recipient_mid_turn"),
+        "{}",
+        sent.stdout
+    );
     let query = || {
         let mut cmd = base_cmd(&["delivery-status", "hub:EA:code", "--json"], None);
-        cmd.env("IX_RELAY_URL", &url).env("IX_RELAY_PREFIX", &bus.prefix);
+        cmd.env("IX_RELAY_URL", &url)
+            .env("IX_RELAY_PREFIX", &bus.prefix);
         run(cmd, "")
     };
     let queued = query();
@@ -541,15 +555,64 @@ fn sender_and_status_query_expose_mid_turn_age_and_transport_acknowledgement() {
     assert_eq!(value["messages"][0]["state"], "queued");
     assert_eq!(value["queue_reason"], "recipient_mid_turn");
     assert!(value["messages"][0]["age_secs"].is_i64());
-    let receiver = relay_core::AgentName::for_session(&"hub".parse().unwrap(), &"s1".parse().unwrap());
-    let popped = bus.relay.pop_inbox_budget(&receiver,
-        std::num::NonZeroUsize::new(10).unwrap(), 10_000,
-        relay_core::Claim::new(relay_core::Popper::Watcher)).unwrap();
-    bus.relay.ack_with_evidence(&receiver, popped.batch.unwrap(), relay_core::Popper::Watcher,
-        relay_core::receipts::DeliveryEvidence::HerdrPrompt).unwrap();
+    let receiver =
+        relay_core::AgentName::for_session(&"hub".parse().unwrap(), &"s1".parse().unwrap());
+    let popped = bus
+        .relay
+        .pop_inbox_budget(
+            &receiver,
+            std::num::NonZeroUsize::new(10).unwrap(),
+            10_000,
+            relay_core::Claim::new(relay_core::Popper::Watcher),
+        )
+        .unwrap();
+    bus.relay
+        .ack_with_evidence(
+            &receiver,
+            popped.batch.unwrap(),
+            relay_core::Popper::Watcher,
+            relay_core::receipts::DeliveryEvidence::HerdrPrompt,
+        )
+        .unwrap();
     let acknowledged = query();
     assert_eq!(acknowledged.status, 0, "{}", acknowledged.stderr);
     let value: serde_json::Value = serde_json::from_str(&acknowledged.stdout).unwrap();
     assert_eq!(value["messages"][0]["state"], "acknowledged");
     assert_eq!(value["messages"][0]["reason"], "transport_acknowledged");
+    let message_id = value["messages"][0]["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let machine = "hub".parse().unwrap();
+    let revision = bus.relay.begin_directory_observation(&machine).unwrap();
+    bus.relay
+        .publish_directory(&machine, revision, &[])
+        .unwrap();
+    let gone = query();
+    let value: serde_json::Value = serde_json::from_str(&gone.stdout).unwrap();
+    assert_eq!(
+        value["queue_reason"], "pane_gone",
+        "closed pane with retained registration"
+    );
+    let registration = bus.relay.agent(&receiver).unwrap().unwrap();
+    bus.relay
+        .prune_if_empty(&receiver, registration.last_seen_ms)
+        .unwrap();
+    let mut cmd = base_cmd(
+        &[
+            "delivery-status",
+            "hub:EA:code",
+            "--message-id",
+            &message_id,
+            "--json",
+        ],
+        None,
+    );
+    cmd.env("IX_RELAY_URL", &url)
+        .env("IX_RELAY_PREFIX", &bus.prefix);
+    let historical = run(cmd, "");
+    assert_eq!(historical.status, 0, "{}", historical.stderr);
+    let value: serde_json::Value = serde_json::from_str(&historical.stdout).unwrap();
+    assert_eq!(value["messages"][0]["message_id"], message_id);
+    assert_eq!(value["messages"][0]["state"], "acknowledged");
 }

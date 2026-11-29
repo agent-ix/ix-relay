@@ -27,6 +27,7 @@ pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 /// What was read about a recipient.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Observed {
+    pub destination_present: Option<bool>,
     /// The recipient's machine, normalised.
     pub machine: String,
     /// Whether the recipient registered a herdr pane (the watcher wakes it
@@ -58,10 +59,12 @@ pub(crate) fn observe(relay: &mut Relay, name: &AgentName, reg: &Registration) -
     let oldest_sent_at_ms = probe.oldest_sent_at_ms;
     let mid_turn = probe
         .activity_kind
-        .is_some_and(|kind| matches!(kind.as_str(), "prompt" | "pre_tool" | "post_tool"));
+        .as_deref()
+        .is_some_and(|kind| matches!(kind, "prompt" | "pre_tool" | "post_tool"));
     Some(Observed {
+        destination_present: probe.destination_present,
         machine: reg.machine.to_string(),
-        has_pane: reg.herdr_pane.is_some(),
+        has_pane: reg.herdr_pane.is_some() && probe.activity_kind.as_deref() != Some("session_end"),
         waiting: probe.inbox_len,
         heartbeat: probe.heartbeat,
         oldest_sent_at_ms,
@@ -104,7 +107,7 @@ pub(crate) fn describe(seen: &Observed, now_ms: i64) -> String {
 
 #[implements("FR-041-AC-1")]
 pub(crate) fn reason(seen: &Observed, now_ms: i64) -> &'static str {
-    if !seen.has_pane {
+    if !seen.has_pane || seen.destination_present == Some(false) {
         return "pane_gone";
     }
     match &seen.heartbeat {
@@ -126,7 +129,11 @@ pub(crate) fn reason(seen: &Observed, now_ms: i64) -> &'static str {
     if seen.mid_turn {
         "recipient_mid_turn"
     } else {
-        "awaiting_delivery"
+        if seen.destination_present.is_none() {
+            "destination_unverified"
+        } else {
+            "awaiting_delivery"
+        }
     }
 }
 
@@ -200,6 +207,7 @@ mod tests {
 
     fn seen(has_pane: bool, heartbeat: Option<HeartbeatRead>) -> Observed {
         Observed {
+            destination_present: Some(true),
             machine: "hub".into(),
             has_pane,
             waiting: 1,
@@ -322,11 +330,14 @@ struct StatusReport {
 pub(crate) fn query(
     relay: &mut Relay,
     address: &relay_core::Address,
+    message_id: Option<&str>,
     json_output: bool,
     out: &mut impl std::io::Write,
     now: i64,
 ) -> Result<(), crate::BoxError> {
-    if address.tab().is_none() { return Err("delivery-status requires server:workspace:tab".into()); }
+    if address.tab().is_none() {
+        return Err("delivery-status requires server:workspace:tab".into());
+    }
     use relay_core::receipts::{RECEIPT_PAGE_CAP, RECEIPT_WINDOW_MS, ReceiptRequest};
     let registrations = relay.agents()?;
     let registration = registrations
@@ -335,7 +346,9 @@ pub(crate) fn query(
         .find(|reg| reg.full_address().as_ref() == Some(address));
     let seen = registration.and_then(|reg| observe(relay, &reg.name, reg));
     relay.set_timeout(Duration::from_secs(2))?;
-    let queue_reason = if registration.is_none() {
+    let queue_reason = if registration.is_none() && !registrations.skipped.is_empty() {
+        "destination_unverified"
+    } else if registration.is_none() {
         "pane_gone"
     } else {
         seen.as_ref()
@@ -348,7 +361,7 @@ pub(crate) fn query(
         page_size: RECEIPT_PAGE_CAP,
         after: None,
     };
-    let mut complete = true;
+    let mut complete = registration.is_some() || message_id.is_some();
     let mut messages =
         std::collections::BTreeMap::<String, (i64, relay_core::receipts::ReceiptEvent)>::new();
     let target = registration.map(|reg| reg.name.as_str());
@@ -357,7 +370,11 @@ pub(crate) fn query(
         complete &= page.complete;
         for row in page.events {
             let event = row.event;
-            if Some(event.target.as_str()) != target && event.target != address.to_string() {
+            if message_id.is_some_and(|id| id != event.original_id)
+                || (message_id.is_none()
+                    && Some(event.target.as_str()) != target
+                    && event.target != address.to_string())
+            {
                 continue;
             }
             let entry = messages
@@ -387,15 +404,20 @@ pub(crate) fn query(
                 reason: event.reason.unwrap_or_else(|| {
                     use relay_core::receipts::ReceiptOutcome;
                     match event.outcome {
-                        ReceiptOutcome::Queued | ReceiptOutcome::Requeued | ReceiptOutcome::TimedOut => queue_reason,
-                        ReceiptOutcome::AttemptStarted | ReceiptOutcome::Redelivered => "delivery_in_flight",
+                        ReceiptOutcome::Queued
+                        | ReceiptOutcome::Requeued
+                        | ReceiptOutcome::TimedOut => queue_reason,
+                        ReceiptOutcome::AttemptStarted | ReceiptOutcome::Redelivered => {
+                            "delivery_in_flight"
+                        }
                         ReceiptOutcome::Delivered => "transport_delivered",
                         ReceiptOutcome::Acknowledged => "transport_acknowledged",
                         ReceiptOutcome::Acted => "recipient_activity_recorded",
                         ReceiptOutcome::Removed => "inbox_removed",
                         ReceiptOutcome::DeadLettered => "dead_lettered",
                         ReceiptOutcome::AckExpired => "ack_deadline_expired",
-                    }.to_owned()
+                    }
+                    .to_owned()
                 }),
             })
             .collect(),
@@ -406,13 +428,18 @@ pub(crate) fn query(
         writeln!(
             out,
             "{} reason={} complete={}",
-            report.address, report.queue_reason, report.complete
+            relay_core::text::neutralise(&report.address),
+            report.queue_reason,
+            report.complete
         )?;
         for message in report.messages {
             writeln!(
                 out,
                 "{} {:?} age={}s reason={}",
-                message.message_id, message.state, message.age_secs, message.reason
+                relay_core::text::neutralise(&message.message_id),
+                message.state,
+                message.age_secs,
+                relay_core::text::neutralise(&message.reason)
             )?;
         }
     }
@@ -428,6 +455,7 @@ mod delivery_tests {
     #[trace("FR-041-AC-1")]
     fn reasons_preserve_watcher_and_destination_failures_and_show_queue_age() {
         let observed = Observed {
+            destination_present: Some(true),
             machine: "host-a".into(),
             has_pane: false,
             waiting: 1,
