@@ -278,6 +278,7 @@ fn current_usage_limit(tail: &str, harness: Harness) -> bool {
 }
 
 /// Only a current, unquoted harness prompt may match the catalogue.
+#[implements("FR-069-AC-23")]
 fn current_prompt(tail: &str, pattern: &Pattern) -> bool {
     let mut fenced = false;
     let lines: Vec<_> = tail
