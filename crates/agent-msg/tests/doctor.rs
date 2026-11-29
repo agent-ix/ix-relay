@@ -182,6 +182,64 @@ fn test_url() -> Option<String> {
     url
 }
 
+#[test]
+#[trace("FR-029-AC-14", "FR-029-AC-16")]
+fn newest_failure_is_not_hidden_behind_a_full_page_of_recovered_history() {
+    let Some(url) = test_url() else { return };
+    let world = World::new(&url, "newest-failure");
+    world.heartbeat(MACHINE, std::process::id());
+    world.watcher_file(std::process::id());
+    let mut raw = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let key = format!("{}health:hooks", world.prefix);
+    let now = now_ms();
+    let mut entries = redis::pipe();
+    for n in 0..=1000 {
+        let at = now - if n == 1000 { 1_000 } else { 3_600_000 };
+        let record = format!(
+            r#"{{"at_ms":{at},"machine":"hub","lead":null,"event":"PostToolUse","session_id":"s","stage":"connect","error_kind":"timeout"}}"#
+        );
+        entries
+            .cmd("XADD")
+            .arg(&key)
+            .arg("*")
+            .arg("id")
+            .arg(format!("failure-{n}"))
+            .arg("machine")
+            .arg(MACHINE)
+            .arg("rec")
+            .arg(record)
+            .ignore();
+    }
+    entries.query::<()>(&mut raw).unwrap();
+    let run = world.run(&["--json"]);
+    let report = json(&run);
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["code"] == "hook_failures_recorded")
+        .unwrap();
+    assert_eq!(check["status"], "warn");
+    assert!(
+        check["message"]
+            .as_str()
+            .unwrap()
+            .contains("1 delivery-affecting failure(s)")
+    );
+    assert!(
+        check["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d.as_str().unwrap().contains("PostToolUse: 1000"))
+    );
+    let count: usize = redis::cmd("XLEN").arg(&key).query(&mut raw).unwrap();
+    assert_eq!(count, 1001, "doctor must not trim retained hook data");
+}
+
 fn json(run: &support::Run) -> serde_json::Value {
     serde_json::from_str(run.stdout.trim()).unwrap_or_else(|e| panic!("{e}: {}", run.stdout))
 }
