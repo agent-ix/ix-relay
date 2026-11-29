@@ -179,7 +179,7 @@ mod tests {
             workspace_id: "w1".parse().unwrap(),
             status: "working".into(),
             session_name: None,
-            session_id: Some("session-one".parse().unwrap()),
+            session_id: None,
         };
         MachineView {
             machine: "hub".parse().unwrap(),
@@ -211,7 +211,7 @@ mod tests {
             name: name.parse().unwrap(),
             machine: machine.parse().unwrap(),
             kind: "claude".into(),
-            session_id: None,
+            session_id: Some("session-one".parse().unwrap()),
             cwd: None,
             herdr_pane: Some("w2:p1".parse().unwrap()),
             place: Some(relay_core::Place {
@@ -235,8 +235,8 @@ mod tests {
         let hub: MachineName = "hub".parse().unwrap();
         let regs = [
             reg("qsl-plan", "hub", "QSL", "plan"), // same address as a pane
-            reg("only-reg", "hub", "EA", "review"), // registration with no pane
-            reg("elsewhere", "other", "QSL", "x"), // another host
+            reg("only-reg", "hub", "EA", "review"), // verified registration outside the pane snapshot
+            reg("elsewhere", "other", "QSL", "x"),  // another host
         ];
         let lanes = lanes_of(&hub, &view(), &regs);
         let addresses: Vec<&str> = lanes.iter().map(|l| l.address.as_str()).collect();
