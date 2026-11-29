@@ -4,6 +4,7 @@
 
 use std::{collections::BTreeMap, time::Instant};
 
+use ix_trace_rs::implements;
 use relay_core::{Address, MachineName, PaneId, Registration};
 use relay_ops::find::{MachineView, join};
 
@@ -29,6 +30,7 @@ pub struct Lane {
 /// `view` and the registrations of `machine` that have a place. Sorted by
 /// address; a pane wins over a registration of the same address.
 #[must_use]
+#[implements("FR-069-AC-11")]
 pub fn lanes_of(machine: &MachineName, view: &MachineView, regs: &[Registration]) -> Vec<Lane> {
     let mut by_address: BTreeMap<String, Lane> = BTreeMap::new();
     let kinds: BTreeMap<&PaneId, &str> = view
@@ -53,7 +55,9 @@ pub fn lanes_of(machine: &MachineName, view: &MachineView, regs: &[Registration]
         });
     }
     for reg in regs.iter().filter(|r| r.machine == *machine) {
-        let Some(place) = &reg.place else { continue };
+        let Some(place) = reg.verified_place() else {
+            continue;
+        };
         let address = place.tab_address(machine).to_string();
         by_address.entry(address.clone()).or_insert(Lane {
             address,
@@ -175,7 +179,7 @@ mod tests {
             workspace_id: "w1".parse().unwrap(),
             status: "working".into(),
             session_name: None,
-            session_id: None,
+            session_id: Some("session-one".parse().unwrap()),
         };
         MachineView {
             machine: "hub".parse().unwrap(),
@@ -209,11 +213,17 @@ mod tests {
             kind: "claude".into(),
             session_id: None,
             cwd: None,
-            herdr_pane: None,
+            herdr_pane: Some("w2:p1".parse().unwrap()),
             place: Some(relay_core::Place {
                 workspace: workspace.into(),
                 tab: tab.into(),
-                herdr_ids: None,
+                herdr_ids: Some(relay_core::HerdrPlaceIds {
+                    workspace: "w2".parse().unwrap(),
+                    tab: "w2:t1".parse().unwrap(),
+                    pane: "w2:p1".parse().unwrap(),
+                    session_id: "session-one".parse().unwrap(),
+                    verified_at_ms: 1,
+                }),
             }),
             last_seen_ms: 0,
         }
@@ -235,7 +245,26 @@ mod tests {
         assert_eq!(code.harness, Harness::Codex);
         assert!(code.pane.is_some());
         let review = lanes.iter().find(|l| l.address == "hub:EA:review").unwrap();
-        assert!(review.pane.is_none() && review.herdr_status.is_none());
+        assert_eq!(review.pane.as_ref().unwrap().as_str(), "w2:p1");
+        assert!(review.herdr_status.is_none());
+    }
+
+    #[trace("FR-069-AC-11", "FR-074-AC-1")]
+    #[test]
+    fn fleet_registration_labels_without_a_verified_session_do_not_publish_a_lane() {
+        let machine = "hub".parse().unwrap();
+        let mut legacy = reg("legacy", "hub", "old", "code");
+        legacy.place.as_mut().unwrap().herdr_ids = None;
+        let mut mismatch = reg("mismatch", "hub", "other", "code");
+        mismatch.session_id = Some("different-session".parse().unwrap());
+        let lanes = lanes_of(&machine, &view(), &[legacy, mismatch]);
+        assert_eq!(
+            lanes
+                .iter()
+                .map(|lane| lane.address.as_str())
+                .collect::<Vec<_>>(),
+            ["hub:QSL:code", "hub:QSL:plan"]
+        );
     }
 
     #[trace("FR-069-AC-8")]

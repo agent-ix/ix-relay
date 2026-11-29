@@ -208,6 +208,9 @@ enum Cmd {
     },
     /// List registered leads.
     Who {
+        /// Emit stored registration evidence, including unverified locations, without mutation.
+        #[arg(long, conflicts_with_all = ["focus", "servers"])]
+        json: bool,
         /// Include each lead's explicitly reported focus and freshness.
         #[arg(long, conflicts_with = "servers")]
         focus: bool,
@@ -961,11 +964,17 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             }
         }
         Cmd::Who {
+            json,
             focus,
             servers,
             stale_after,
         } => {
-            if focus {
+            if json {
+                let registrations = relay.agents()?.into_registrations_reporting(|skipped| {
+                    eprintln!("agent-msg who: {skipped}");
+                });
+                json::write_line(&mut out, &registrations)?;
+            } else if focus {
                 status_request::focus_list(&mut relay, stale_after, &mut out)?;
             } else if servers {
                 status_request::server_list(&mut relay, &mut out)?;
