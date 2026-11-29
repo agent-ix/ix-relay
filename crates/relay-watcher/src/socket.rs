@@ -205,6 +205,10 @@ impl<H: Herdr> Herdr for Routed<H> {
 }
 
 impl<H: Deliverer> Deliverer for Routed<H> {
+    fn accepts_midturn_input(&self, kind: &str) -> bool {
+        self.herdr.accepts_midturn_input(kind)
+    }
+
     fn route(&self, lead: &str, kind: &str, session: Option<&SessionId>) -> Route {
         match &self.sockets {
             Sockets::Disabled => Route::Terminal,

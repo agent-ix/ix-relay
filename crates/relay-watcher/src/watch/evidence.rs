@@ -12,6 +12,7 @@
 
 use std::cell::RefCell;
 
+use ix_trace_rs::trace;
 use relay_core::Message;
 
 use super::*;
@@ -31,6 +32,7 @@ struct Scripted {
     prompt: Result<(), ProcessError>,
     prompts: RefCell<Vec<String>>,
     notifies: RefCell<u32>,
+    midturn: bool,
 }
 
 impl Herdr for Scripted {
@@ -50,6 +52,9 @@ impl Herdr for Scripted {
 }
 
 impl Deliverer for Scripted {
+    fn accepts_midturn_input(&self, _kind: &str) -> bool {
+        self.midturn
+    }
     fn deliver(&self, _pane: &PaneId, text: &str) -> Result<(), DeliverError> {
         self.prompts.borrow_mut().push(text.to_owned());
         self.prompt.clone().map_err(DeliverError::from)
@@ -120,12 +125,13 @@ fn reported(code: &str) -> ProcessError {
 ///
 /// For every combination of registered session id, live session id, status,
 /// both sequence numbers, the outcome of each of the two `get` calls, notice, pop outcome and prompt
-/// outcome (14,580 in all), the watcher prompts herdr only when both session
-/// ids are present and equal, the status is idle or done, and the two
+/// outcome and native-input capability, the watcher prompts herdr only when both session
+/// ids are present and equal, the status is idle, done, or working with native input, and the two
 /// sequence numbers are equal; it pops only under the same conditions; it
 /// pops exactly once and prompts exactly once when it does pop a batch; and it
 /// notifies only for a blocked lead or an ambiguous prompt failure.
 #[test]
+#[trace("FR-014-AC-1", "FR-014-AC-5", "FR-013-AC-2", "FR-013-AC-3")]
 fn tc_014_01_the_watcher_prompts_only_when_sessions_status_and_sequence_all_agree() {
     let sessions: [Option<&str>; 3] = [None, Some("a"), Some("b")];
     let registered_ids: [Option<&str>; 2] = [None, Some("a")];
@@ -143,18 +149,23 @@ fn tc_014_01_the_watcher_prompts_only_when_sessions_status_and_sequence_all_agre
                                         Err(reported("agent_blocked")),
                                         Err(reported("other")),
                                     ] {
-                                        combinations += 1;
-                                        run(Case {
-                                            registered,
-                                            live,
-                                            status,
-                                            first,
-                                            recheck_seq_same,
-                                            recheck,
-                                            notice,
-                                            pop,
-                                            prompt,
-                                        });
+                                        for midturn in [false, true] {
+                                            combinations += 1;
+                                            run(
+                                                Case {
+                                                    registered,
+                                                    live,
+                                                    status,
+                                                    first,
+                                                    recheck_seq_same,
+                                                    recheck,
+                                                    notice,
+                                                    pop,
+                                                    prompt: prompt.clone(),
+                                                },
+                                                midturn,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -165,7 +176,7 @@ fn tc_014_01_the_watcher_prompts_only_when_sessions_status_and_sequence_all_agre
         }
     }
     // 2 registered x 3 live x 5 statuses x 2 seq x 3 firsts x 3 rechecks x 3 notices x 3 pops x 3 prompts.
-    assert_eq!(combinations, 2 * 3 * 5 * 2 * 3 * 3 * 3 * 3 * 3);
+    assert_eq!(combinations, 2 * 3 * 5 * 2 * 3 * 3 * 3 * 3 * 3 * 2);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -195,7 +206,7 @@ struct Case<'a> {
     prompt: Result<(), ProcessError>,
 }
 
-fn run(case: Case<'_>) {
+fn run(case: Case<'_>, midturn: bool) {
     let Case {
         registered,
         live,
@@ -223,6 +234,7 @@ fn run(case: Case<'_>) {
         prompt: prompt.clone(),
         prompts: RefCell::default(),
         notifies: RefCell::default(),
+        midturn,
     };
     let popped = batch();
     let mut inbox = Counting {
@@ -251,7 +263,8 @@ fn run(case: Case<'_>) {
     );
 
     let sessions_agree = matches!((registered, live), (Some(r), Some(l)) if r == l);
-    let ready = matches!(status, AgentStatus::Idle | AgentStatus::Done);
+    let ready = matches!(status, AgentStatus::Idle | AgentStatus::Done)
+        || (midturn && status == AgentStatus::Working);
     let recheck_agrees = matches!(recheck, Recheck::Present) && recheck_seq_same;
     let may_pop = matches!(first, Recheck::Present) && sessions_agree && ready && recheck_agrees;
 
