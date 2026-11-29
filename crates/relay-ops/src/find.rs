@@ -336,6 +336,28 @@ pub struct AgentListEntry {
     pub agent_session: Option<ListedSession>,
 }
 
+/// Herdr's `agent get` payload, shared by delivery and read-only composer inspection.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentGetEntry {
+    /// Pane identity; older fixtures/producers may omit it and cannot verify a composer read.
+    #[serde(default)]
+    pub pane_id: Option<PaneId>,
+    /// Harness lifecycle status.
+    pub agent_status: String,
+    /// Monotonic state transition counter within this pane.
+    pub state_change_seq: u64,
+    /// Harness-owned session reference; only an ID can establish session identity.
+    #[serde(default)]
+    pub agent_session: Option<ListedSession>,
+}
+
+/// Herdr's complete agent-get result envelope.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentGetResult {
+    /// Current agent attached to the requested pane.
+    pub agent: AgentGetEntry,
+}
+
 /// herdr's `agent_session` member (in `agent list` and `agent get`): what the
 /// harness told herdr about its session. herdr 0.9.1's schema gives `kind` as
 /// `id` or `path`; only an `id` is a harness session id.

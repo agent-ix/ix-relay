@@ -724,7 +724,7 @@ fn try_run<B: Bus>(
 
 /// One hook call. `pending` holds the call's activity event from the moment it
 /// is known until it is written or counted.
-#[implements("FR-068-AC-17")]
+#[implements("FR-068-AC-17", "FR-041-AC-7")]
 fn try_call<B: Bus>(
     cx: &HookCtx<'_>,
     (clock, started): (&dyn Clock, Duration),
@@ -885,7 +885,9 @@ fn try_call<B: Bus>(
     if let Some(mut event) = pending.take() {
         // An event of the call that delivered mail never records Acted: it is what the
         // agent did before it saw the mail.
-        event.delivered_mail = delivered_mail;
+        // A Codex prompt can be submitted to the follow-up queue during an old
+        // turn. Only the watcher can check that queue before activity may act.
+        event.delivered_mail = delivered_mail || cx.harness == relay_core::Harness::Codex;
         emit_activity(
             &mut bus,
             (clock, &budget),

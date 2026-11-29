@@ -1095,7 +1095,7 @@ impl<H: Herdr + Deliverer> Bus for RedisBus<H> {
 /// reconnects. A data error reading or popping one lead's inbox is logged and
 /// that lead is skipped, so one bad lead never blocks the rest (AGE-2013's PR
 /// review, finding 8).
-#[implements("FR-068-AC-17")]
+#[implements("FR-068-AC-17", "FR-041-AC-7")]
 fn flush_activity_spool(
     relay: &mut Relay,
     spool: &relay_core::activity_spool::ActivitySpool,
@@ -1112,7 +1112,8 @@ fn flush_activity_spool(
             return Ok(());
         }
     };
-    for (path, record) in rows {
+    let mut codex_queued = HashMap::new();
+    for (path, mut record) in rows {
         let age = now
             .saturating_add(i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX))
             .saturating_sub(record.event.ts);
@@ -1137,10 +1138,29 @@ fn flush_activity_spool(
             let Some(lane) = registration.full_address() else {
                 continue;
             };
+            if registration.kind.eq_ignore_ascii_case("codex") {
+                let queued_or_unknown = *codex_queued
+                    .entry(record.event.session.clone())
+                    .or_insert_with(|| {
+                        let bound = Duration::from_secs(2)
+                            .saturating_sub(began.elapsed())
+                            .min(Duration::from_millis(200));
+                        relay_ops::composer::observe(
+                            &herdr_cli::RealProcessRunner,
+                            registration,
+                            machine,
+                            bound,
+                        ) != relay_ops::composer::RecipientInput::NoQueuedFollowup
+                    });
+                record.event.delivered_mail = queued_or_unknown;
+            }
             let id = path
                 .file_stem()
                 .and_then(|name| name.to_str())
                 .unwrap_or("");
+            let age = now
+                .saturating_add(i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX))
+                .saturating_sub(record.event.ts);
             if !relay.record_spooled_activity(
                 &lane,
                 &record.event,

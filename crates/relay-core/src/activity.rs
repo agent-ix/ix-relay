@@ -6,9 +6,22 @@
 //! names, classes and bounded strings. [`ActivityEvent::encode`] applies every
 //! bound, so a caller cannot write an oversized or control-character event.
 
+use ix_trace_rs::implements;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+
+/// Whether a captured Codex pane has the live queued-followup editor at its bottom.
+/// Working footers above it do not establish consumption of the queued input.
+#[implements("FR-041-AC-7")]
+pub fn codex_followup_queued(tail: &str) -> bool {
+    // Header/payload may be above the capture or contain unmatched Markdown
+    // fences. The terminal editor control at the bottom remains live evidence.
+    tail.trim_end()
+        .lines()
+        .next_back()
+        .is_some_and(|line| line.trim() == "⇧← edit last queued message")
+}
 
 /// Most events the activity stream keeps.
 pub const ACTIVITY_MAX_EVENTS: usize = 20_000;

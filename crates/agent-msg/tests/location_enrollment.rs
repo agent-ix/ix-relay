@@ -1,6 +1,7 @@
 //! SessionStart and cold-send regressions against real Redis and controlled Herdr topology.
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test fixtures")]
 mod support;
+use ix_trace_rs::trace;
 use relay_core::AgentName;
 
 use support::run;
@@ -140,6 +141,7 @@ fn all_excludes_the_canonical_sender_and_queues_one_copy_per_recipient() {
     assert_eq!(relay.inbox_len(&recipient).unwrap(), 2);
 }
 #[test]
+#[trace("FR-068-AC-17", "FR-018-AC-2")]
 fn post_tool_stop_and_subagent_hooks_preserve_delivery_semantics() {
     let Some(f) = Fixture::new("location-hook-delivery") else {
         return;
@@ -173,7 +175,10 @@ fn post_tool_stop_and_subagent_hooks_preserve_delivery_semantics() {
         f.cmd(&["hook", "codex"]),
         r#"{"hook_event_name":"PostToolUse","session_id":"recipient-session"}"#,
     );
-    assert!(second.stdout.contains("second"));
+    assert!(
+        second.stdout.is_empty(),
+        "PostToolUse leaves delivery to the watcher or Stop"
+    );
     assert_eq!(
         run(f.cmd(&["send", "host-a:misc:code", "third"]), "").status,
         0
@@ -184,6 +189,7 @@ fn post_tool_stop_and_subagent_hooks_preserve_delivery_semantics() {
     );
     let value: serde_json::Value = serde_json::from_str(&third.stdout).unwrap();
     assert_eq!(value["decision"], "block");
+    assert!(value["reason"].as_str().unwrap().contains("second"));
     assert!(value["reason"].as_str().unwrap().contains("third"));
     let id = AgentName::for_session(
         &"host-a".parse().unwrap(),

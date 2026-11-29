@@ -349,7 +349,7 @@ proptest! {
 /// Tracing: TC-017-01
 /// ACs: FR-017-AC-1
 ///
-/// The four events against a real bus with a queued message print one JSON
+/// The three mail events against a real bus with a queued message print one JSON
 /// object each (or nothing, for an event that does not deliver): the shapes
 /// the criterion allows, on the paths that do print.
 #[test]
@@ -358,7 +358,7 @@ fn tc_017_01_each_delivering_event_prints_one_json_object() {
         eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
         return;
     };
-    for event in ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"] {
+    for event in ["SessionStart", "UserPromptSubmit", "Stop"] {
         let prefix = seeded_bus(&url);
         let stdin = format!(r#"{{"hook_event_name":"{event}","session_id":"s1","cwd":"/work"}}"#);
         let ran = hook(stdin.as_bytes(), &url, &prefix);

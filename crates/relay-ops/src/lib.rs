@@ -9,6 +9,7 @@
 //! place. `agent-msg`-only concerns (`send`/`inbox`/`hook`/`who`/`log`, the
 //! hook handler, clap wiring) stay in `agent-msg` itself.
 
+pub mod composer;
 pub mod enrollment;
 pub mod errors;
 pub mod escalate;

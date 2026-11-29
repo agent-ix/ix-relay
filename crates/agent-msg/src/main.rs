@@ -647,6 +647,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 json,
                 &mut out,
                 now_ms(),
+                &settings.machine.value,
             )?;
         }
         Cmd::Work(args) => work::run(args, &mut relay, settings, &mut out)?,

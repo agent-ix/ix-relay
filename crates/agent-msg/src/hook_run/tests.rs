@@ -2648,6 +2648,21 @@ fn activity_only_hooks_spool_during_remote_outage_without_connect_or_derivation(
     }
 }
 
+#[test]
+#[trace("FR-041-AC-7")]
+fn codex_prompt_submission_never_claims_a_queued_message_was_consumed() {
+    let mut h = Harness::new();
+    h.kind = relay_core::Harness::Codex;
+    h.run(true, &mut payload("UserPromptSubmit", "").as_bytes(), false);
+    let world = h.world.borrow();
+    assert_eq!(world.activity.len(), 1);
+    assert_eq!(world.activity[0].1.kind, relay_core::ActivityKind::Prompt);
+    assert!(
+        world.activity[0].1.delivered_mail,
+        "submission to an old turn's queue is not consumption"
+    );
+}
+
 fn payload(event: &str, extra: &str) -> String {
     format!(r#"{{"hook_event_name":"{event}","session_id":"s1","cwd":"/work"{extra}}}"#)
 }
