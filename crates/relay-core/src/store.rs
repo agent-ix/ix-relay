@@ -410,13 +410,39 @@ impl Relay {
 
     /// Remove a registration only when its last-seen value still matches.
     /// Concurrent session refreshes are preserved.
+    #[implements("FR-008-AC-6")]
     pub fn prune(
         &mut self,
         name: &AgentName,
         seen_last_seen_ms: i64,
     ) -> Result<Option<Vec<AgentName>>> {
+        self.prune_observed(name, seen_last_seen_ms, false)
+    }
+
+    /// Prunes the observed registration only if queued and in-flight mail are
+    /// still empty in the same atomic operation. Concurrent sends are preserved.
+    ///
+    /// # Errors
+    /// Fails when Redis cannot inspect the registry or mail lists.
+    #[implements("FR-008-AC-6")]
+    pub fn prune_if_empty(
+        &mut self,
+        name: &AgentName,
+        seen_last_seen_ms: i64,
+    ) -> Result<Option<Vec<AgentName>>> {
+        self.prune_observed(name, seen_last_seen_ms, true)
+    }
+
+    #[implements("FR-008-AC-6")]
+    fn prune_observed(
+        &mut self,
+        name: &AgentName,
+        seen_last_seen_ms: i64,
+        require_empty: bool,
+    ) -> Result<Option<Vec<AgentName>>> {
         // Returns false on a changed record, otherwise an empty success payload.
         const SCRIPT: &str = r"
+            if #KEYS > 1 and (redis.call('LLEN', KEYS[2]) > 0 or redis.call('LLEN', KEYS[3]) > 0) then return false end
             local raw = redis.call('HGET', KEYS[1], ARGV[1])
             if not raw then return false end
             local ok, reg = pcall(cjson.decode, raw)
@@ -426,8 +452,15 @@ impl Relay {
             end
             redis.call('HDEL', KEYS[1], ARGV[1])
             return {}";
-        let removed: Option<Vec<String>> = redis::Script::new(SCRIPT)
-            .key(self.keys.agents_key())
+        let script = redis::Script::new(SCRIPT);
+        let mut invocation = script.prepare_invoke();
+        invocation.key(self.keys.agents_key());
+        if require_empty {
+            invocation
+                .key(self.keys.inbox_key(name))
+                .key(self.keys.inflight_key(name));
+        }
+        let removed: Option<Vec<String>> = invocation
             .arg(name.as_str())
             .arg(seen_last_seen_ms)
             .invoke(&mut self.conn)?;

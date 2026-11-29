@@ -130,7 +130,13 @@ impl Signals {
     /// with no hook event is `working` only through an attributed compiler and else
     /// `idle`; herdr's status is not evidence of working (FR-045).
     #[must_use]
+    #[implements("FR-069-AC-23")]
     pub fn resolve(&self, compiling: bool) -> (LaneState, Option<BlockedReason>) {
+        if let Some((PaneClass::Working, at)) = self.pane
+            && self.hook.is_none_or(|(_, hook_at)| at >= hook_at)
+        {
+            return (LaneState::Working, None);
+        }
         let pane = self
             .pane
             .and_then(|(class, at)| class.reason().map(|reason| (reason, at)));
@@ -293,5 +299,24 @@ mod tests {
         };
         assert_eq!(s.blocked_reason(), Some(BlockedReason::Permission));
         assert_eq!(Signals::default().state(false), LaneState::Idle);
+    }
+}
+
+#[cfg(test)]
+mod working_tests {
+    use super::*;
+    use ix_trace_rs::trace;
+
+    #[test]
+    #[trace("FR-069-AC-23")]
+    fn current_working_pane_outranks_every_blocked_hook() {
+        let at = Instant::now();
+        for reason in BlockedReason::ALL {
+            let signals = Signals {
+                pane: Some((PaneClass::Working, at)),
+                hook: Some((HookSignal::Blocked(reason), at)),
+            };
+            assert_eq!(signals.resolve(false), (LaneState::Working, None));
+        }
     }
 }

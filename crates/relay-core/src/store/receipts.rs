@@ -53,6 +53,7 @@ static ORDER_COVERAGE_SCRIPT: LazyLock<CachedScript> = LazyLock::new(|| {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawOrderState {
+    receipt_state: Option<String>,
     order_id: String,
     sender: String,
     recipient: String,
@@ -603,6 +604,7 @@ impl Relay {
                     .unwrap_or(order.enqueued_at)
                     .saturating_add(order.ack_ms);
                 OrderState {
+                    receipt_state: order.receipt_state,
                     order_id: order.order_id,
                     sender: order.sender,
                     recipient: order.recipient,

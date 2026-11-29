@@ -168,6 +168,8 @@ fn per_lead(err: relay_core::Error, context: impl std::fmt::Display) -> relay_co
 /// keeps only leads it saw ([`Episodes::retain_present`]) and only records
 /// still reported.
 struct WatcherState {
+    /// Resumes bounded maintenance across the entire dead-letter keyspace.
+    dead_letter_cursor: u64,
     /// Whether a failed order-deadline scan is already reported for the current episode.
     order_scan_failed: bool,
     /// Ticks so far, for the fair rotation of the order leads are looked at in.
@@ -250,6 +252,7 @@ impl WatcherState {
     /// sweeps every `sweep_every`.
     fn new(retry_every: Duration, sweep_every: Duration) -> Self {
         Self {
+            dead_letter_cursor: 0,
             order_scan_failed: false,
             waits: Waits::default(),
             episodes: Episodes::default(),
@@ -1317,8 +1320,10 @@ fn tick<H: Herdr + Deliverer>(
     state.last_len.retain(|name, _| seen.contains(name));
     state.last_examined.retain(|name, _| seen.contains(name));
     state.otlp.tick_took(started.elapsed());
+    prune_unbound(relay, herdr, machine, &mut regs)?;
     state.registry = Some((read_at, regs));
     prune_refused(relay, herdr, machine, state)?;
+    state.dead_letter_cursor = relay.retain_dead_letters(state.dead_letter_cursor)?;
     state
         .prune_checked
         .retain(|name, _| seen.contains(name) || state.refused.iter().any(|r| r.name == *name));
@@ -1579,6 +1584,38 @@ fn old_enough_to_prune(last_seen_ms: i64) -> bool {
     age_ms >= i64::try_from(PRUNE_AGE.as_millis()).unwrap_or(i64::MAX)
 }
 
+/// Unbound registrations cannot be visited by the pane delivery loop. Apply the
+/// same idle TTL here, preserving live socket sessions and any retained mail.
+#[implements("FR-008-AC-6")]
+fn prune_unbound(
+    relay: &mut Relay,
+    herdr: &impl Herdr,
+    machine: &MachineName,
+    regs: &mut Vec<relay_core::Registration>,
+) -> relay_core::Result<()> {
+    let mut removed = HashSet::new();
+    for reg in regs
+        .iter()
+        .filter(|reg| reg.machine == *machine && reg.herdr_pane.is_none())
+    {
+        if !old_enough_to_prune(reg.last_seen_ms)
+            || reg
+                .session_id
+                .as_ref()
+                .is_some_and(|session| herdr.session_alive(session))
+            || relay.inbox_len(&reg.name)? > 0
+            || relay.inflight_len(&reg.name)? > 0
+        {
+            continue;
+        }
+        if relay.prune_if_empty(&reg.name, reg.last_seen_ms)?.is_some() {
+            removed.insert(reg.name.clone());
+        }
+    }
+    regs.retain(|reg| !removed.contains(&reg.name));
+    Ok(())
+}
+
 /// Whether the session in a pane is provably not the registered one: both
 /// ids known and different.
 fn positively_replaced(registered: Option<&SessionId>, live: Option<&SessionId>) -> bool {
@@ -1639,7 +1676,7 @@ fn prune_stale(
     last_seen_ms: i64,
 ) -> relay_core::Result<()> {
     let age_ms = now_ms().saturating_sub(last_seen_ms);
-    match relay.prune(name, last_seen_ms) {
+    match relay.prune_if_empty(name, last_seen_ms) {
         Ok(None) => {
             eprintln!("relay-watcher: {name}: registration changed since the snapshot; not pruned")
         }
@@ -3528,6 +3565,47 @@ mod tests {
     /// play (no agent there at all, or a specific session id).
     struct PruneStubHerdr {
         answer: Option<&'static str>,
+    }
+
+    #[test]
+    #[trace("FR-008-AC-6")]
+    fn stale_unbound_registrations_follow_ttl_but_young_remote_and_queued_survive() {
+        let Some(mut relay) = test_relay("prune-unbound") else {
+            return;
+        };
+        let old = now_ms() - i64::try_from(PRUNE_AGE.as_millis()).unwrap() - 1;
+        for (name, machine, at) in [
+            ("old", "node-a", old),
+            ("young", "node-a", now_ms()),
+            ("remote", "node-b", old),
+            ("queued", "node-a", old),
+        ] {
+            register_at(&mut relay, name, machine, None, None, at);
+        }
+        relay
+            .send(&relay_core::Message {
+                from: "sender".parse().unwrap(),
+                to: "queued".parse().unwrap(),
+                text: "retained".into(),
+                sent_at_ms: now_ms(),
+                forwarded: false,
+            })
+            .unwrap();
+        let mut regs = relay.agents().unwrap().registrations;
+        prune_unbound(
+            &mut relay,
+            &PruneStubHerdr { answer: None },
+            &"node-a".parse().unwrap(),
+            &mut regs,
+        )
+        .unwrap();
+        assert!(relay.agent(&"old".parse().unwrap()).unwrap().is_none());
+        for name in ["young", "remote", "queued"] {
+            assert!(
+                relay.agent(&name.parse().unwrap()).unwrap().is_some(),
+                "{name}"
+            );
+        }
     }
 
     impl Herdr for PruneStubHerdr {

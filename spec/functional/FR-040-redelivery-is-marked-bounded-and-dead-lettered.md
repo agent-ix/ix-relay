@@ -29,7 +29,7 @@ instead of delivering it again.
   budgets hold whether or not a message is redelivered.
 - If an expired entry has already been redelivered 3 times, then the store shall
   move it to `deadletter:<lead>` byte for byte instead of returning it to the inbox.
-- The dead-letter list shall keep the newest 1,000 entries per lead.
+- The dead-letter list shall keep the newest 1,000 entries per lead and expire seven days after the last dead letter for that queue. The watcher shall assign that expiry once to legacy lists with no TTL, preserving an existing TTL. Read-only diagnostics never set or renew TTLs.
 - If a reap drops older dead letters to keep the list at that size, then it shall
   report how many, and the watcher shall log the number.
 - `agent-msg inbox --dead` shall print a lead's dead letters oldest first, with
@@ -45,7 +45,7 @@ instead of delivering it again.
 | FR-040-AC-1 | Given a message whose batch expired once, the next pop returns it and the hook output shows `(redelivered)` in its signature; a message never redelivered shows no marker. | Test |
 | FR-040-AC-2 | Given a message popped and never acknowledged, it is delivered at most 4 times in all, and afterwards it is in the dead-letter list, byte for byte, and not in the inbox or in flight. | Test |
 | FR-040-AC-3 | Given a message acknowledged after a redelivery, no key holds a count for it, and a later identical entry is delivered unmarked. | Test |
-| FR-040-AC-4 | Given dead letters, `agent-msg inbox --dead` prints them oldest first without ESC and leaves them in the list; the list never exceeds 1,000 entries. | Test |
+| FR-040-AC-4 | Given dead letters, `agent-msg inbox --dead` prints them oldest first without ESC and leaves them in the list; the list never exceeds 1,000 entries. New dead-letter lists expire after seven days without another dead letter; the watcher assigns that TTL once to legacy lists and preserves existing deadlines. | Test |
 | FR-040-AC-5 | The marker adds no more bytes to a rendered message than the weight of the pop allows for. | Test |
 | FR-040-AC-6 | Given a redelivered entry and a byte-identical entry sent afresh, the fresh one is not marked and is delivered four times before it is dead-lettered. | Test |
 

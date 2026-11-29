@@ -39,7 +39,7 @@ use super::{
         BusFailure, Facts, FileState, RedisFacts, RedisUp, ServiceState, SocketFacts, SocketState,
         SpoolState,
     },
-    report::{Check, Code, Family, wire_name},
+    report::{Check, Code, Family, Status, wire_name},
 };
 use crate::spool::{SpoolRecord, Stage};
 
@@ -1991,6 +1991,7 @@ fn registration_problems(
 }
 
 /// Dead letters and in-flight entries, by lead.
+#[implements("FR-029-AC-9")]
 fn backlog(up: &RedisUp, checks: &mut Vec<Check>) {
     let Ok(found) = &up.backlog else {
         return;
@@ -2011,17 +2012,30 @@ fn backlog(up: &RedisUp, checks: &mut Vec<Check>) {
             ));
         } else if lead.dead > 0 {
             any_dead = true;
-            checks.push(Check::warn(
+            let destination_gone = up.registrations.as_ref().is_ok_and(|(regs, skipped)| {
+                *skipped == 0 && !regs.iter().any(|reg| reg.name.as_str() == lead.lead)
+            });
+            let mut check = Check::warn(
                 Family::DeadLetter,
                 Code::DeadLettersPresent,
                 Some(&lead.lead),
                 format!(
-                    "{} dead letter(s) for {}: messages that could not be delivered",
-                    lead.dead, lead.lead
+                    "{} dead letter(s) for {}: destination={}",
+                    lead.dead,
+                    lead.lead,
+                    if destination_gone {
+                        "gone"
+                    } else {
+                        "registered_or_unknown"
+                    }
                 ),
-                "a message failed delivery repeatedly and was set aside instead of dropped; they stay until the list's cap drops the oldest",
-                "read them with `agent-msg inbox --dead` as that lead",
-            ));
+                "retained delivery history; the watcher applies seven days of retention after the last dead letter for a queue, and a 1000-entry cap",
+                "read with `agent-msg inbox --dead` as that lead; expiry is automatic; do not delete relay data",
+            );
+            if destination_gone {
+                check.status = Status::Ok;
+            }
+            checks.push(check);
         }
     }
     if !any_dead {
@@ -3204,6 +3218,26 @@ mod tests {
                 .contains("agent-msg inbox --dead")
         );
         assert!(Report::new(checks, false).ok);
+    }
+
+    #[test]
+    #[trace("FR-029-AC-9")]
+    fn dead_letter_history_is_informational_only_when_the_registry_proves_destination_gone() {
+        for (registrations, want) in [
+            (Ok((vec![], 0)), Status::Ok),
+            (Ok((vec![], 1)), Status::Warn),
+            (Err("registry unavailable".into()), Status::Warn),
+        ] {
+            let mut f = healthy();
+            up(&mut f).backlog = Ok(lead_backlog(0, 3));
+            up(&mut f).registrations = registrations;
+            let check = evaluate(&f)
+                .into_iter()
+                .find(|check| check.code == Code::DeadLettersPresent)
+                .unwrap();
+            assert_eq!(check.status, want);
+            assert!(check.cause.as_deref().unwrap().contains("seven days"));
+        }
     }
 
     /// In-flight is counted in entries and, where the rows say, in batches; an

@@ -29,12 +29,11 @@ machine, and how many messages are waiting.
 - If the last tick is later than the sender's clock by more than 5 s, then the sender shall print `unreadable`.
 - If the last tick is later than the sender's clock by up to 5 s, then the sender shall print an age of 0 s.
 - The sender shall never print a negative age.
-- The state clause shall contain only the fixed phrases above, the machine name, a waiting count and a duration in seconds.
+- The state clause shall contain only fixed health and availability phrases, the machine name, a waiting count, queue age and durations in seconds.
 - The sender shall read the state from the recipient's registration, which
   resolving the target already read for a bus name or alias, or the registry it
   already read for an address or pane id, and from one further request, with one
-  reply, that reads the recipient's inbox length and its machine's heartbeat and
-  writes nothing.
+  reply, that reads the recipient's inbox length, oldest timestamp, machine heartbeat, latest verified-lane hook and leased directory membership; it writes nothing.
 - The sender shall bound the whole of that request at 250 ms.
 - If that request fails or times out, then the sender shall print the plain
   `queued for <lead>` line, because the message is queued.
@@ -52,8 +51,8 @@ machine, and how many messages are waiting.
 
 | ID | Criteria | Verification |
 |----|----------|--------------|
-| FR-041-AC-1 | Given a recipient with a pane, `send` prints `watcher heartbeat from <machine> (last tick Ns ago)` when the machine's heartbeat is live, `no watcher heartbeat from <machine>` when there is none, and the herdr, stuck and unreadable variants, each with the number waiting; given no pane it prints that no pane is registered. No line contains `DOWN` or a phrase outside the fixed set. | Test |
-| FR-041-AC-2 | Given a send by bus name or alias, the requests the sender makes are the alias read, the recipient read, the send transaction and one read-only request for the state (a script of `LLEN` and `GET`), and never a read of the whole registry. | Test |
+| FR-041-AC-1 | Given a recipient with a pane, `send` prints `watcher heartbeat from <machine> (last tick Ns ago)` when the machine's heartbeat is live, `no watcher heartbeat from <machine>` when there is none, and the herdr, stuck and unreadable variants, each with the number waiting; given no pane it prints that no pane is registered. The line also gives oldest queued age and a fixed reason for a recipient mid-turn, a missing pane, an absent/stale watcher or an unreadable source. `delivery-status server:workspace:tab --json` reports retained message identities, lifecycle states, age, reasons and coverage; transport acknowledgement is distinct from recipient activity. | Test |
+| FR-041-AC-2 | Given a send by bus name or alias, the requests the sender makes are the alias read, the recipient read, the send transaction and one read-only request for the state (a script of `LLEN`, `GET`, `LINDEX` and a read of the verified lane's latest hook event), and never a read of the whole registry. | Test |
 | FR-041-AC-3 | Given a Redis that stops answering once the message is queued, `send` prints the plain `queued for <name>`, exits 0, takes no more than the same send against a healthy Redis plus 250 ms and a margin of 150 ms (so a bound of a second, or one per reply, fails), and the message is in the inbox. | Test |
 | FR-041-AC-4 | The message the recipient pops is the text as sent and its rendering carries no state; a broadcast prints `queued for <name>` with no state. | Test |
 | FR-041-AC-5 | Given a machine name that is longer than 32 characters or holds a character outside letters, digits, `.`, `-`, `_` (a space, a quote, a bracket, a comma, a forged `[ix-relay] from ...` line, a control character), `send` prints the plain `queued for <name>`. | Test |
@@ -68,6 +67,4 @@ machine, and how many messages are waiting.
   shared with [FR-029](./FR-029-doctor-reports-relay-health.md).
 - Delivered by AGE-2033 in its own pull request, with the owner's approval
   (2026-09-26): the sender may be an agent, so its tool result shows the line and
-  that reaches the agent's context; the recipient's context does not. A
-  recipient's activity (idle or working) is not known to the sender and is not
-  printed.
+  that reaches the agent's context; the recipient's context does not. The sender may read the verified lane's latest hook kind in the same bounded request.

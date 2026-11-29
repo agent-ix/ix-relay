@@ -115,7 +115,7 @@ and shall exit 0 unless a check failed.
 | registrations | `registration_stale` (over 24 h), `registration_no_place`, `registration_undecodable` | warn |
 | | `registration_pane_gone` (only once the stamp is an hour old) | warn |
 | | `panes_unchecked` | unknown |
-| dead letters | `dead_letters_present`, with the hint `agent-msg inbox --dead` | warn |
+| dead letters | `dead_letters_present`, with the hint `agent-msg inbox --dead` and automatic retention | warn for registered/unknown destinations; ok for a destination proven gone |
 | in-flight, in entries and batches | `inflight_overdue` (a lease over 2 min past its deadline) | warn |
 | | `backlog_scan_truncated` | warn |
 | inbox depth and oldest age | `inbox_stuck` (a message over 5 min old) | warn while the lead's machine's heartbeat is fresh (the lead may be busy in a long call); fail when that watcher is wedged, or missing where `watcher_heartbeat_missing` would fail |
@@ -135,7 +135,7 @@ and shall exit 0 unless a check failed.
 | FR-029-AC-6 | `agent-msg doctor --json` prints one JSON object with exactly the members `ok`, `strict` and `checks`, each check with exactly the documented members and a code from the pinned list. | Test |
 | FR-029-AC-7 | Each code fires on the facts that define it with the severity in the catalogue, carries a cause and a fix, and fails the exit status only as a `fail` (or, with `--strict`, a `warn`); an `unknown` never does. | Test |
 | FR-029-AC-8 | The key scan behind the in-flight and dead-letter lists matches only keys under the literal prefix even when it holds glob characters, returns at most its key bound, stops at its call bound, and says when it was cut; a machine named to the heartbeat read is found even when the scan is full. | Test |
-| FR-029-AC-9 | Given only a dead letter, `agent-msg doctor` exits 0 and reports `warn` with the `agent-msg inbox --dead` hint; with `--strict` it exits 1. | Test |
+| FR-029-AC-9 | Given a dead letter for a registered or unknown destination, `agent-msg doctor` reports `warn` with the `agent-msg inbox --dead` hint and strict mode exits 1. When a complete registry proves the destination is gone, it reports retained history as `ok`, naming automatic retention, without deleting data. | Test |
 | FR-029-AC-10 | Given a closed output pipe and a healthy relay, `agent-msg doctor` exits 0. | Test |
 | FR-029-AC-11 | Given a stuck inbox, the code is a `warn` under a fresh heartbeat and a `fail` under a wedged or missing one; given a spool with only undecodable lines, `hook_spool_pending` is a `fail` while the file is being written and a `warn` after 15 min. | Test |
 | FR-029-AC-12 | Given `node-a`'s watcher died and its leads' stamps stopped moving, `watcher_heartbeat_missing` for `node-a` is a `fail` half an hour, three hours and 23 hours after its last tick, and a `warn` after 25 hours. | Test |

@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use ix_trace_rs::implements;
 use redis::Commands;
 
 use super::scan::ScanCut;
@@ -20,12 +21,31 @@ use crate::health::{HeartbeatRead, MachineHeartbeat, WatcherHeartbeat};
 /// handful of machines; this only bounds a pathological keyspace.
 pub const MAX_HEARTBEAT_KEYS: usize = 256;
 
+/// The bounded recipient probe's one Redis reply.
+type RecipientProbeReply = (
+    usize,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<String>,
+    i64,
+    Option<String>,
+);
+
 /// The most in-flight rows of one lead [`Relay::overdue_leases`] reads.
 const MAX_LEASE_ROWS: usize = 200;
 
 /// What one recipient's queue and machine looked like right after a send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecipientProbe {
+    /// Session identity attached to the latest lane hook, if readable.
+    pub activity_session: Option<String>,
+    /// Whether a fresh complete directory still contains this exact session.
+    /// None means the directory is absent or cannot be decoded.
+    pub destination_present: Option<bool>,
+    /// Oldest queued message's sender timestamp, when decodable.
+    pub oldest_sent_at_ms: Option<i64>,
+    /// Latest hook kind of the verified destination lane.
+    pub activity_kind: Option<String>,
     /// Messages waiting in the recipient's inbox, the one just sent included.
     pub inbox_len: usize,
     /// The recipient's machine's heartbeat key: `None` when there is none.
@@ -276,20 +296,51 @@ impl Relay {
     /// # Errors
     ///
     /// [`crate::Error::Redis`] when Redis fails or times out.
+    #[implements("FR-041-AC-1")]
     pub fn recipient_probe(
         &mut self,
         agent: &AgentName,
         machine: &MachineName,
     ) -> Result<RecipientProbe> {
+        self.recipient_delivery_probe(agent, machine, None)
+    }
+
+    /// Queue age, watcher and current hook evidence in one read-only request.
+    ///
+    /// # Errors
+    /// Fails when Redis cannot read the queue or evidence keys.
+    #[implements("FR-041-AC-1")]
+    pub fn recipient_delivery_probe(
+        &mut self,
+        agent: &AgentName,
+        machine: &MachineName,
+        lane: Option<&crate::Address>,
+    ) -> Result<RecipientProbe> {
         /// Reads only: the length of the inbox and the heartbeat key.
-        const SCRIPT: &str = "return {redis.call('LLEN', KEYS[1]), redis.call('GET', KEYS[2])}";
-        let (inbox_len, heartbeat): (usize, Option<Vec<u8>>) = redis::cmd("EVAL")
-            .arg(SCRIPT)
-            .arg(2)
+        const SCRIPT: &str = "local raw = #KEYS > 2 and redis.call('HGET', KEYS[3], 'any') or false; local kind = false; local session = false; if raw then local ok, event = pcall(cjson.decode, raw); if ok and type(event) == 'table' then kind = event.kind or false; session = event.session or false end end; local present = -1; local directory = #KEYS > 2 and redis.call('GET', KEYS[4]) or false; if directory then local ok, snapshot = pcall(cjson.decode, directory); if ok and type(snapshot) == 'table' and type(snapshot.registrations) == 'table' then present = 0; for _, reg in ipairs(snapshot.registrations) do if reg.name == ARGV[1] then present = 1 end end end end; return {redis.call('LLEN', KEYS[1]), redis.call('GET', KEYS[2]), redis.call('LINDEX', KEYS[1], 0), kind, present, session}";
+        let mut cmd = redis::cmd("EVAL");
+        cmd.arg(SCRIPT)
+            .arg(if lane.is_some() { 4 } else { 2 })
             .arg(self.keys.inbox_key(agent))
-            .arg(self.keys.health_watcher_key(machine))
-            .query(&mut self.conn)?;
+            .arg(self.keys.health_watcher_key(machine));
+        if let Some(lane) = lane {
+            cmd.arg(self.keys.activity_last_key(lane));
+            cmd.arg(self.keys.directory_key(machine));
+        }
+        cmd.arg(agent.as_str());
+        let (inbox_len, heartbeat, oldest, activity_kind, present, activity_session): RecipientProbeReply =
+            cmd.query(&mut self.conn)?;
         Ok(RecipientProbe {
+            activity_session,
+            destination_present: match present {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            },
+            oldest_sent_at_ms: oldest
+                .and_then(|raw| super::receipts::decode_message(&raw).ok())
+                .map(|msg| msg.sent_at_ms),
+            activity_kind,
             inbox_len,
             heartbeat: heartbeat.map(|bytes| read_heartbeat(&bytes)),
         })

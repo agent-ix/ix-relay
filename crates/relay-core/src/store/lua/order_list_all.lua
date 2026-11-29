@@ -34,7 +34,7 @@ for _, member in ipairs(members) do
         if readable(okey, 'hash') then
             h = redis.call('HMGET', okey,
                 'from', 'to', 'recipient', 'expect', 'ack_ms', 'enqueued_at',
-                'delivered_at', 'acted_at', 'status')
+                'delivered_at', 'acted_at', 'status', 'state', 'last_state')
         end
         local ack_ms = h and tonumber(h[5])
         if h and h[1] and h[2] and h[3] and ack_ms and h[6] and h[9]
@@ -50,6 +50,7 @@ for _, member in ipairs(members) do
                 delivered_at = h[7] and tonumber(h[7]) or cjson.null,
                 acted_at = h[8] and tonumber(h[8]) or cjson.null,
                 state = h[9],
+                receipt_state = (h[10] == 'ack_expired' and h[11] or h[10]) or cjson.null,
                 expired = h[9] == 'expired',
             }
         else

@@ -55,6 +55,12 @@ local function readable(key, want)
     return kind == 'none' or kind == want
 end
 
+-- Dead letters expire after seven days without a new dead letter for this queue.
+-- This applies equally to orphaned and registered destinations.
+local function retain_dead_letters(key)
+    redis.call('EXPIRE', key, 604800)
+end
+
 -- Returns every due row of `inflight` to the inbox, each on its own lease: a
 -- redelivered message is marked, and may arrive after newer mail (a batch whose
 -- lease is longer is not waited for).
@@ -108,6 +114,7 @@ local function reap(inbox, inflight, dead, now, max_redeliveries, dead_cap)
     for _, row in ipairs(gone) do redis.call('LREM', inflight, 1, row) end
     local evicted = 0
     if #buried > 0 then
+        retain_dead_letters(dead)
         local over = redis.call('LLEN', dead) - dead_cap
         if over > 0 then
             evicted = over
