@@ -249,7 +249,7 @@ mod tests {
         assert!(review.herdr_status.is_none());
     }
 
-    #[trace("FR-069-AC-11", "FR-074-AC-1")]
+    #[trace("FR-069-AC-11", "FR-047-AC-2", "FR-047-AC-4")]
     #[test]
     fn fleet_registration_labels_without_a_verified_session_do_not_publish_a_lane() {
         let machine = "hub".parse().unwrap();
