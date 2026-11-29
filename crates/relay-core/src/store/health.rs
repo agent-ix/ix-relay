@@ -22,7 +22,14 @@ use crate::health::{HeartbeatRead, MachineHeartbeat, WatcherHeartbeat};
 pub const MAX_HEARTBEAT_KEYS: usize = 256;
 
 /// The bounded recipient probe's one Redis reply.
-type RecipientProbeReply = (usize, Option<Vec<u8>>, Option<Vec<u8>>, Option<String>, i64);
+type RecipientProbeReply = (
+    usize,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<String>,
+    i64,
+    Option<String>,
+);
 
 /// The most in-flight rows of one lead [`Relay::overdue_leases`] reads.
 const MAX_LEASE_ROWS: usize = 200;
@@ -30,6 +37,8 @@ const MAX_LEASE_ROWS: usize = 200;
 /// What one recipient's queue and machine looked like right after a send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecipientProbe {
+    /// Session identity attached to the latest lane hook, if readable.
+    pub activity_session: Option<String>,
     /// Whether a fresh complete directory still contains this exact session.
     /// None means the directory is absent or cannot be decoded.
     pub destination_present: Option<bool>,
@@ -308,7 +317,7 @@ impl Relay {
         lane: Option<&crate::Address>,
     ) -> Result<RecipientProbe> {
         /// Reads only: the length of the inbox and the heartbeat key.
-        const SCRIPT: &str = "local raw = #KEYS > 2 and redis.call('HGET', KEYS[3], 'any') or false; local kind = false; if raw then local ok, event = pcall(cjson.decode, raw); if ok and type(event) == 'table' then kind = event.kind or false end end; local present = -1; local directory = #KEYS > 2 and redis.call('GET', KEYS[4]) or false; if directory then local ok, snapshot = pcall(cjson.decode, directory); if ok and type(snapshot) == 'table' and type(snapshot.registrations) == 'table' then present = 0; for _, reg in ipairs(snapshot.registrations) do if reg.name == ARGV[1] then present = 1 end end end end; return {redis.call('LLEN', KEYS[1]), redis.call('GET', KEYS[2]), redis.call('LINDEX', KEYS[1], 0), kind, present}";
+        const SCRIPT: &str = "local raw = #KEYS > 2 and redis.call('HGET', KEYS[3], 'any') or false; local kind = false; local session = false; if raw then local ok, event = pcall(cjson.decode, raw); if ok and type(event) == 'table' then kind = event.kind or false; session = event.session or false end end; local present = -1; local directory = #KEYS > 2 and redis.call('GET', KEYS[4]) or false; if directory then local ok, snapshot = pcall(cjson.decode, directory); if ok and type(snapshot) == 'table' and type(snapshot.registrations) == 'table' then present = 0; for _, reg in ipairs(snapshot.registrations) do if reg.name == ARGV[1] then present = 1 end end end end; return {redis.call('LLEN', KEYS[1]), redis.call('GET', KEYS[2]), redis.call('LINDEX', KEYS[1], 0), kind, present, session}";
         let mut cmd = redis::cmd("EVAL");
         cmd.arg(SCRIPT)
             .arg(if lane.is_some() { 4 } else { 2 })
@@ -319,9 +328,10 @@ impl Relay {
             cmd.arg(self.keys.directory_key(machine));
         }
         cmd.arg(agent.as_str());
-        let (inbox_len, heartbeat, oldest, activity_kind, present): RecipientProbeReply =
+        let (inbox_len, heartbeat, oldest, activity_kind, present, activity_session): RecipientProbeReply =
             cmd.query(&mut self.conn)?;
         Ok(RecipientProbe {
+            activity_session,
             destination_present: match present {
                 0 => Some(false),
                 1 => Some(true),

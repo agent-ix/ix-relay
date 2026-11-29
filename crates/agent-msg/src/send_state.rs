@@ -57,14 +57,20 @@ pub(crate) fn observe(relay: &mut Relay, name: &AgentName, reg: &Registration) -
         .recipient_delivery_probe(name, &reg.machine, reg.full_address().as_ref())
         .ok()?;
     let oldest_sent_at_ms = probe.oldest_sent_at_ms;
-    let mid_turn = probe
-        .activity_kind
-        .as_deref()
-        .is_some_and(|kind| matches!(kind, "prompt" | "pre_tool" | "post_tool"));
+    let same_session = reg
+        .session_id
+        .as_ref()
+        .is_some_and(|session| probe.activity_session.as_deref() == Some(session.as_str()));
+    let mid_turn = same_session
+        && probe
+            .activity_kind
+            .as_deref()
+            .is_some_and(|kind| matches!(kind, "prompt" | "pre_tool" | "post_tool"));
     Some(Observed {
         destination_present: probe.destination_present,
         machine: reg.machine.to_string(),
-        has_pane: reg.herdr_pane.is_some() && probe.activity_kind.as_deref() != Some("session_end"),
+        has_pane: reg.herdr_pane.is_some()
+            && !(same_session && probe.activity_kind.as_deref() == Some("session_end")),
         waiting: probe.inbox_len,
         heartbeat: probe.heartbeat,
         oldest_sent_at_ms,

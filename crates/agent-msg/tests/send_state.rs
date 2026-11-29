@@ -527,6 +527,27 @@ fn sender_and_status_query_expose_mid_turn_age_and_transport_acknowledgement() {
     };
     let mut bus = Bus::new(&url, "delivery-status", Some("w1:p1"));
     bus.heartbeat("hub", true);
+    for kind in [
+        relay_core::activity::ActivityKind::SessionEnd,
+        relay_core::activity::ActivityKind::PreTool,
+    ] {
+        let previous = relay_core::activity::ActivityEvent::new(
+            kind,
+            relay_core::activity::Harness::Codex,
+            "previous-session",
+            now_ms(),
+        );
+        bus.relay
+            .record_activity(&"hub:EA:code".parse().unwrap(), &previous)
+            .unwrap();
+        let sent = bus.send(&url, "hub:EA:code");
+        assert_eq!(sent.status, 0, "{}", sent.stderr);
+        assert!(
+            sent.stdout.contains("reason=awaiting_delivery"),
+            "stale hook must not describe new session: {}",
+            sent.stdout
+        );
+    }
     let event = relay_core::activity::ActivityEvent::new(
         relay_core::activity::ActivityKind::PreTool,
         relay_core::activity::Harness::Codex,
