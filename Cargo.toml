@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.6.4"
+version = "0.6.5"
 edition = "2024"
 # ix-cli-kit's own rust-version is 1.98.1 (see relay-core's dependency below);
 # this compatibility floor is independent of the compiler pinned in
@@ -43,7 +43,7 @@ toml = "1.1.6"
 # malformed-file-with-line/column reporting (AGE-2017). Follow main; Cargo.lock
 # records the resolved commit (see agent-ix/ix-cli-kit README, "Consuming this crate").
 ix-cli-kit = { git = "https://github.com/agent-ix/ix-cli-kit", branch = "main" }
-ix-board = { git = "https://github.com/agent-ix/ix-board", rev = "ee2c07056259cd5e608fd0c488255bd3834a1fdb" }
+ix-board = { git = "https://github.com/agent-ix/ix-board", rev = "3348f275e13645521e204df0db6ebdd9d668b0b3" }
 
 [workspace.lints.rust]
 missing_docs = "deny"
