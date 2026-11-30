@@ -1641,30 +1641,32 @@ pub(crate) mod tests {
     #[test]
     fn agents_are_visible_without_scope_or_linear_and_details_follow_selection() {
         let mut app = app();
-        let report = app.report.value.as_mut().unwrap().as_mut().unwrap();
-        report.scope = None;
-        report.focus = Some(relay_core::work::WorkFocus {
-            summary: "Review credentials".into(),
-            tickets: vec!["SWM-12".parse().unwrap()],
-            ticket_freshness: FocusTicketFreshness::Unrefreshed,
-            reported_at_ms: 100,
-        });
-        report.agents = (0..12)
-            .map(|n| AgentWork {
-                agent_id: format!("native-{n}"),
-                name: format!("worker-{n:02}"),
-                ticket: "SWM-12".parse().unwrap(),
-                role: "coder".into(),
-                status: if n == 0 {
-                    WorkStatus::Done
-                } else {
-                    WorkStatus::Running
-                },
-                pane: None,
-                session: None,
+        {
+            let report = app.report.value.as_mut().unwrap().as_mut().unwrap();
+            report.scope = None;
+            report.focus = Some(relay_core::work::WorkFocus {
+                summary: "Review credentials".into(),
+                tickets: vec!["SWM-12".parse().unwrap()],
+                ticket_freshness: FocusTicketFreshness::Unrefreshed,
                 reported_at_ms: 100,
-            })
-            .collect();
+            });
+            report.agents = (0..12)
+                .map(|n| AgentWork {
+                    agent_id: format!("native-{n}"),
+                    name: format!("worker-{n:02}"),
+                    ticket: "SWM-12".parse().unwrap(),
+                    role: "coder".into(),
+                    status: if n == 0 {
+                        WorkStatus::Done
+                    } else {
+                        WorkStatus::Running
+                    },
+                    pane: None,
+                    session: None,
+                    reported_at_ms: 100,
+                })
+                .collect();
+        }
         app.tracker.value = None;
         crate::monitor::handle_key(
             &mut app,
@@ -1678,7 +1680,16 @@ pub(crate) mod tests {
         assert!(first.contains("Focus: Review credentials"));
         assert!(first.contains("Tickets: SWM-12"));
         assert!(first.contains("Ticket details: unrefreshed"));
-        report.focus.as_mut().unwrap().ticket_freshness = FocusTicketFreshness::Unknown;
+        app.report
+            .value
+            .as_mut()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .focus
+            .as_mut()
+            .unwrap()
+            .ticket_freshness = FocusTicketFreshness::Unknown;
         let legacy = screen(&mut app, 69, 15);
         assert!(
             legacy.contains("Ticket details: freshness unknown"),
