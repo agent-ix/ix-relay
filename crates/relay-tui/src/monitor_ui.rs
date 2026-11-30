@@ -8,6 +8,7 @@ use crate::{
     monitor_tracker::{DashboardView, TicketSummary},
 };
 use ix_board::{Clock, SystemClock};
+use ix_trace_rs::implements;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -15,7 +16,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Cell, Paragraph, Row, Table, Wrap},
 };
-use relay_core::work::{AgentWork, WorkStatus};
+use relay_core::work::{AgentWork, FocusTicketFreshness, WorkStatus};
 use std::time::Instant;
 
 pub(crate) const PRIMARY: Color = Color::Rgb(79, 141, 247);
@@ -26,6 +27,7 @@ pub(crate) const SELECTION: Color = Color::Rgb(31, 41, 55);
 const ERROR: Color = Color::Rgb(240, 163, 163);
 
 /// Renders one bound session, retaining visibly labeled snapshots on source failure.
+#[implements("FR-048-AC-11")]
 pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
     if matches!(app.view, View::Status | View::Health | View::Retro) {
         crate::monitor_department::render(frame, app, now);
@@ -237,6 +239,16 @@ pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
                             .collect::<Vec<_>>()
                             .join(", "),
                     ),
+                ]));
+                let freshness = match f.ticket_freshness {
+                    FocusTicketFreshness::Verified => "verified",
+                    FocusTicketFreshness::Unrefreshed => "unrefreshed",
+                    FocusTicketFreshness::Unknown => "freshness unknown",
+                    FocusTicketFreshness::NotRequested => "verification not requested",
+                };
+                lines.push(Line::from(vec![
+                    muted("Ticket details: "),
+                    Span::raw(freshness),
                 ]));
             }
             lines
@@ -1180,6 +1192,7 @@ pub(crate) mod tests {
             Some(relay_core::work::WorkFocus {
                 summary: "Review credentials".into(),
                 tickets: vec!["SWM-12".parse().unwrap()],
+                ticket_freshness: FocusTicketFreshness::Verified,
                 reported_at_ms: 100,
             });
         app.runtime.success(
@@ -1624,7 +1637,7 @@ pub(crate) mod tests {
         assert!(screen(&mut app, 90, 25).contains("Initiatives (scoped): Program 1/3"));
     }
 
-    /// Trace: FR-048-AC-6
+    #[trace("FR-048-AC-6", "FR-048-AC-11")]
     #[test]
     fn agents_are_visible_without_scope_or_linear_and_details_follow_selection() {
         let mut app = app();
@@ -1633,6 +1646,7 @@ pub(crate) mod tests {
         report.focus = Some(relay_core::work::WorkFocus {
             summary: "Review credentials".into(),
             tickets: vec!["SWM-12".parse().unwrap()],
+            ticket_freshness: FocusTicketFreshness::Unrefreshed,
             reported_at_ms: 100,
         });
         report.agents = (0..12)
@@ -1663,6 +1677,13 @@ pub(crate) mod tests {
         assert!(first.contains("11 active"));
         assert!(first.contains("Focus: Review credentials"));
         assert!(first.contains("Tickets: SWM-12"));
+        assert!(first.contains("Ticket details: unrefreshed"));
+        report.focus.as_mut().unwrap().ticket_freshness = FocusTicketFreshness::Unknown;
+        let legacy = screen(&mut app, 69, 15);
+        assert!(
+            legacy.contains("Ticket details: freshness unknown"),
+            "{legacy}"
+        );
         assert_eq!(app.row_count, 12);
         for _ in 0..11 {
             crate::monitor::handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));

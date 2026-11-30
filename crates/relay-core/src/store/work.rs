@@ -8,6 +8,7 @@ use crate::{
     work::{AgentWork, WorkBinding, WorkError, WorkFocus, WorkReport, WorkScope, validate_text},
     work_history::{WorkChange, WorkEvent, WorkEventPage},
 };
+use ix_trace_rs::implements;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -135,6 +136,7 @@ impl Relay {
     }
 
     /// Replaces only this session's focus; it does not change tracker state.
+    #[implements("FR-048-AC-11")]
     pub fn report_work_focus(&mut self, binding: &WorkBinding, focus: &WorkFocus) -> Result<()> {
         focus.validate()?;
         self.update_work(binding, "focus", Some(focus), None)
@@ -329,6 +331,7 @@ return {redis.call('GET', KEYS[2]) or '', first, rows,
     }
 
     /// Reads a bounded snapshot without registering anyone or consuming messages.
+    #[implements("FR-048-AC-11")]
     pub fn work_report(&mut self, binding: &WorkBinding) -> Result<Option<WorkReport>> {
         binding.validate()?;
         let key = self

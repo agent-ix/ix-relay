@@ -8,9 +8,10 @@ use ix_board::{
     Clock, LinearGraphQlSource, ReadPolicy, ReadService, ScopeSelection, WorkspaceSnapshot,
     WorkspaceSource,
 };
+use ix_trace_rs::implements;
 use relay_core::{
     Relay, SessionId, TicketId,
-    work::{AgentWork, WorkFocus, WorkScope, WorkStatus},
+    work::{AgentWork, FocusTicketFreshness, WorkFocus, WorkScope, WorkStatus},
 };
 use relay_ops::work::{resolve_work_scope, resolve_work_target};
 use std::{io::Write, time::Duration};
@@ -108,7 +109,7 @@ const SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(300);
 /// Bound on the whole read, from the moment the credentials are ready.
 const READ_DEADLINE: Duration = Duration::from_secs(120);
 
-fn source_snapshot() -> Result<WorkspaceSnapshot, BoxError> {
+fn source_snapshot() -> Result<WorkspaceSnapshot, ix_board::Error> {
     // The credentials are resolved before the deadline starts: obtaining them can wait for
     // the user's keychain.
     let source = LinearGraphQlSource::from_env()?;
@@ -143,6 +144,76 @@ fn verify_tickets(tickets: &[TicketId]) -> Result<(), BoxError> {
     Ok(())
 }
 
+/// A server-reserve refusal blocks tracker verification, but it does not invalidate the lead's
+/// locally known focus. Other read failures retain the existing fail-closed behavior.
+#[implements("FR-048-AC-11")]
+fn focus_ticket_freshness(
+    tickets: &[TicketId],
+    snapshot: Result<WorkspaceSnapshot, ix_board::Error>,
+) -> Result<(FocusTicketFreshness, Option<ix_board::quota::QuotaDecision>), ix_board::Error> {
+    if tickets.is_empty() {
+        return Ok((FocusTicketFreshness::NotRequested, None));
+    }
+    match snapshot {
+        Ok(snapshot) => {
+            ix_board::select_scope(
+                &snapshot,
+                &ScopeSelection {
+                    tickets: tickets
+                        .iter()
+                        .map(|ticket| ticket.as_str().to_owned())
+                        .collect(),
+                    ..Default::default()
+                },
+            )?;
+            Ok((FocusTicketFreshness::Verified, None))
+        }
+        Err(ix_board::Error::QuotaAdmissionRefused { decision })
+            if decision.state == ix_board::quota::QuotaState::ServerReserveHeld =>
+        {
+            Ok((FocusTicketFreshness::Unrefreshed, Some(*decision)))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Formats only the timing and ownership evidence actually present in the reserve decision.
+#[implements("FR-048-AC-11")]
+fn reserve_notice(decision: &ix_board::quota::QuotaDecision) -> String {
+    let held: Vec<_> = decision
+        .blockers
+        .iter()
+        .filter(|blocker| blocker.state == ix_board::quota::QuotaState::ServerReserveHeld)
+        .collect();
+    let dimensions = held
+        .iter()
+        .filter_map(|blocker| blocker.dimension)
+        .map(|dimension| match dimension {
+            ix_board::quota::QuotaDimension::Requests => "requests",
+            ix_board::quota::QuotaDimension::Complexity => "complexity units",
+            ix_board::quota::QuotaDimension::EndpointRequests => "endpoint requests",
+        })
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let dimensions = if dimensions.is_empty() {
+        "budget dimension unknown".to_owned()
+    } else {
+        dimensions.join(", ")
+    };
+    let deadline = held.iter().filter_map(|blocker| blocker.deadline).min();
+    let deadline = deadline
+        .map(relay_ops::clock)
+        .filter(|time| time != "?")
+        .map_or_else(
+            || "reevaluation time unknown".to_owned(),
+            |time| format!("reevaluate around {time} local"),
+        );
+    format!(
+        "ticket details unrefreshed: server reserve held ({dimensions}); {deadline}; budget consumer attribution unavailable"
+    )
+}
+
+#[implements("FR-048-AC-11")]
 pub(crate) fn run(
     args: WorkArgs,
     relay: &mut Relay,
@@ -187,15 +258,23 @@ pub(crate) fn run(
             relay.report_work_scope(&binding, &scope)?;
         }
         WorkCommand::Focus { summary, tickets } => {
-            verify_tickets(&tickets)?;
+            let (ticket_freshness, reserve_decision) = if tickets.is_empty() {
+                (FocusTicketFreshness::NotRequested, None)
+            } else {
+                focus_ticket_freshness(&tickets, source_snapshot())?
+            };
             relay.report_work_focus(
                 &binding,
                 &WorkFocus {
                     summary,
                     tickets,
+                    ticket_freshness,
                     reported_at_ms: now,
                 },
             )?;
+            if let Some(decision) = reserve_decision.as_ref() {
+                writeln!(out, "{}", reserve_notice(decision))?;
+            }
         }
         WorkCommand::Agent {
             id,
@@ -260,7 +339,10 @@ mod tests {
     use ix_board::{Clock, Deadline, Error, ReadService, WorkspaceSnapshot, WorkspaceSource};
     use ix_trace_rs::trace;
 
-    use super::{READ_DEADLINE, SNAPSHOT_MAX_AGE, fresh_snapshot};
+    use super::{
+        READ_DEADLINE, SNAPSHOT_MAX_AGE, focus_ticket_freshness, fresh_snapshot, reserve_notice,
+    };
+    use relay_core::work::FocusTicketFreshness;
 
     const START: i64 = 1_800_000_000;
 
@@ -380,6 +462,130 @@ mod tests {
         seeded.down.store(false, Ordering::SeqCst);
         fresh_snapshot(&mut seeded.service).expect("a healthy source refreshes it");
         assert_eq!(seeded.reads(), 3);
+    }
+
+    fn reserve_decision() -> ix_board::quota::QuotaDecision {
+        use ix_board::quota::{QuotaBlocker, QuotaDecision, QuotaDimension, QuotaState};
+
+        QuotaDecision {
+            state: QuotaState::ServerReserveHeld,
+            blockers: vec![QuotaBlocker {
+                state: QuotaState::ServerReserveHeld,
+                dimension: Some(QuotaDimension::Requests),
+                deadline: Some(1_800_000_060_000),
+                capacity: Some(100),
+                reserve: Some(10),
+                estimated_charge: Some(1),
+                local_usage: Some(0),
+                outstanding_charge: Some(1),
+                effective_remaining: Some(9),
+                observation_id: Some(7),
+                observed_at: Some(1_800_000_000_000),
+                paired_reset: true,
+            }],
+            evidence: vec![],
+            evaluated_at: 1_800_000_000_000,
+            next_reevaluation_at: Some(1_800_000_060_000),
+            estimated_complexity: 1,
+            endpoint: "graphql".into(),
+            legacy_pending_reservations: 0,
+            local_generation: 1,
+            local_window_reset_at: 1_800_000_060_000,
+        }
+    }
+
+    /// The typed server-reserve state permits only the local focus report; other holds remain
+    /// errors and the ticket details retain an explicit unrefreshed state.
+    #[trace("FR-048-AC-11")]
+    #[test]
+    fn focus_ticket_verification_falls_back_only_for_server_reserve_holds() {
+        let ticket = "SWM-12".parse().unwrap();
+        let decision = reserve_decision();
+        let (freshness, held) = focus_ticket_freshness(
+            std::slice::from_ref(&ticket),
+            Err(ix_board::Error::QuotaAdmissionRefused {
+                decision: Box::new(decision.clone()),
+            }),
+        )
+        .unwrap();
+        assert_eq!(freshness, FocusTicketFreshness::Unrefreshed);
+        assert_eq!(held, Some(decision));
+
+        let mut other = reserve_decision();
+        other.state = ix_board::quota::QuotaState::LocalWindowHeld;
+        other.blockers[0].state = ix_board::quota::QuotaState::LocalWindowHeld;
+        let refused = focus_ticket_freshness(
+            std::slice::from_ref(&ticket),
+            Err(ix_board::Error::QuotaAdmissionRefused {
+                decision: Box::new(other),
+            }),
+        )
+        .expect_err("local allocation remains protected");
+        assert!(matches!(
+            refused,
+            ix_board::Error::QuotaAdmissionRefused { .. }
+        ));
+
+        let mut rate_limited = reserve_decision();
+        rate_limited.state = ix_board::quota::QuotaState::ServerBackoff;
+        rate_limited.blockers[0].state = ix_board::quota::QuotaState::ServerBackoff;
+        let refused = focus_ticket_freshness(
+            std::slice::from_ref(&ticket),
+            Err(ix_board::Error::QuotaAdmissionRefused {
+                decision: Box::new(rate_limited),
+            }),
+        )
+        .expect_err("server backoff remains protected");
+        assert!(matches!(
+            refused,
+            ix_board::Error::QuotaAdmissionRefused { .. }
+        ));
+
+        let refused = focus_ticket_freshness(
+            std::slice::from_ref(&ticket),
+            Err(ix_board::Error::GraphQl {
+                messages: "unavailable".into(),
+            }),
+        )
+        .expect_err("source failures remain protected");
+        assert!(matches!(refused, ix_board::Error::GraphQl { .. }));
+    }
+
+    /// The notice uses the blocker deadline and does not invent budget-consumer identity.
+    #[trace("FR-048-AC-11")]
+    #[test]
+    fn reserve_notice_reports_readable_release_evidence_and_unknown_attribution() {
+        let notice = reserve_notice(&reserve_decision());
+        assert!(
+            notice.contains("server reserve held (requests)"),
+            "{notice}"
+        );
+        assert!(notice.contains("reevaluate around "), "{notice}");
+        assert!(notice.contains("local"), "{notice}");
+        assert!(
+            notice.contains("budget consumer attribution unavailable"),
+            "{notice}"
+        );
+
+        let mut unknown = reserve_decision();
+        unknown.blockers[0].deadline = None;
+        unknown.blockers[0].dimension = None;
+        let notice = reserve_notice(&unknown);
+        assert!(notice.contains("budget dimension unknown"), "{notice}");
+        assert!(notice.contains("reevaluation time unknown"), "{notice}");
+    }
+
+    /// Older Redis report shapes omit freshness evidence and must not imply verification.
+    #[trace("FR-048-AC-11")]
+    #[test]
+    fn legacy_focus_report_freshness_decodes_as_unknown() {
+        let focus: super::WorkFocus = serde_json::from_value(serde_json::json!({
+            "summary": "Review credentials",
+            "tickets": ["SWM-12"],
+            "reported_at_ms": 100
+        }))
+        .unwrap();
+        assert_eq!(focus.ticket_freshness, FocusTicketFreshness::Unknown);
     }
 
     /// Trace: FR-048-AC-9

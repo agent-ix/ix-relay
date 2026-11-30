@@ -46,8 +46,26 @@ pub struct WorkFocus {
     pub summary: String,
     /// Related ticket identifiers.
     pub tickets: Vec<TicketId>,
+    /// Whether related tracker ticket details were verified when this focus was reported.
+    #[serde(default)]
+    pub ticket_freshness: FocusTicketFreshness,
     /// Last report time in Unix milliseconds.
     pub reported_at_ms: i64,
+}
+
+/// Evidence state for ticket details attached to a reported focus.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusTicketFreshness {
+    /// This is a legacy report without freshness evidence, or its evidence is otherwise unknown.
+    #[default]
+    Unknown,
+    /// No ticket selectors were attached to this focus.
+    NotRequested,
+    /// The ticket selectors were checked against a fresh tracker snapshot.
+    Verified,
+    /// The focus was recorded, but tracker details could not be refreshed.
+    Unrefreshed,
 }
 
 /// Status reported by the lead, separate from observed runtime activity.
