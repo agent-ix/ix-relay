@@ -114,7 +114,7 @@ fn source_snapshot() -> Result<WorkspaceSnapshot, ix_board::Error> {
     // the user's keychain.
     let source = LinearGraphQlSource::from_env()?;
     let mut service = ReadService::open_default(source)?;
-    Ok(fresh_snapshot(&mut service)?)
+    fresh_snapshot(&mut service)
 }
 
 /// A snapshot read within [`READ_DEADLINE`] that is at most [`SNAPSHOT_MAX_AGE`] old. When
