@@ -230,6 +230,12 @@ pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
                 Span::raw(display_text(&f.summary, 512)),
             ])];
             if !f.tickets.is_empty() {
+                let freshness = match f.ticket_freshness {
+                    FocusTicketFreshness::Verified => "details verified",
+                    FocusTicketFreshness::Unrefreshed => "details unrefreshed",
+                    FocusTicketFreshness::Unknown => "details freshness unknown",
+                    FocusTicketFreshness::NotRequested => "verification not requested",
+                };
                 lines.push(Line::from(vec![
                     muted("Tickets: "),
                     Span::raw(
@@ -239,15 +245,7 @@ pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
                             .collect::<Vec<_>>()
                             .join(", "),
                     ),
-                ]));
-                let freshness = match f.ticket_freshness {
-                    FocusTicketFreshness::Verified => "verified",
-                    FocusTicketFreshness::Unrefreshed => "unrefreshed",
-                    FocusTicketFreshness::Unknown => "freshness unknown",
-                    FocusTicketFreshness::NotRequested => "verification not requested",
-                };
-                lines.push(Line::from(vec![
-                    muted("Ticket details: "),
+                    muted(" · "),
                     Span::raw(freshness),
                 ]));
             }
@@ -1679,7 +1677,7 @@ pub(crate) mod tests {
         assert!(first.contains("11 active"));
         assert!(first.contains("Focus: Review credentials"));
         assert!(first.contains("Tickets: SWM-12"));
-        assert!(first.contains("Ticket details: unrefreshed"));
+        assert!(first.contains("Tickets: SWM-12 · details unrefreshed"));
         app.report
             .value
             .as_mut()
@@ -1692,7 +1690,7 @@ pub(crate) mod tests {
             .ticket_freshness = FocusTicketFreshness::Unknown;
         let legacy = screen(&mut app, 69, 15);
         assert!(
-            legacy.contains("Ticket details: freshness unknown"),
+            legacy.contains("Tickets: SWM-12 · details freshness unknown"),
             "{legacy}"
         );
         assert_eq!(app.row_count, 12);
