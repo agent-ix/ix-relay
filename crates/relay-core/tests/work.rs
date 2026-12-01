@@ -6,7 +6,9 @@
 use ix_trace_rs::trace;
 use relay_core::{
     Error,
-    work::{AgentWork, WorkBinding, WorkError, WorkFocus, WorkScope, WorkStatus},
+    work::{
+        AgentWork, FocusTicketFreshness, WorkBinding, WorkError, WorkFocus, WorkScope, WorkStatus,
+    },
 };
 use relay_test_support::Bus;
 
@@ -67,6 +69,7 @@ fn scope_focus_and_concurrent_agents_survive_independent_updates_and_are_session
             &WorkFocus {
                 summary: "Review credentials".into(),
                 tickets: vec!["SWM-12".parse().unwrap()],
+                ticket_freshness: FocusTicketFreshness::Verified,
                 reported_at_ms: 101,
             },
         )
@@ -143,6 +146,25 @@ fn scope_focus_and_concurrent_agents_survive_independent_updates_and_are_session
     );
 }
 
+#[trace("FR-048-AC-11")]
+#[test]
+fn focus_with_unrefreshed_ticket_details_survives_the_redis_report_round_trip() {
+    let Some(mut bus) = Bus::connect("work-focus-unrefreshed") else {
+        return;
+    };
+    let owner = binding();
+    let focus = WorkFocus {
+        summary: "Trace the quota refusal".into(),
+        tickets: vec!["SWM-608".parse().unwrap()],
+        ticket_freshness: FocusTicketFreshness::Unrefreshed,
+        reported_at_ms: 101,
+    };
+
+    bus.relay.report_work_focus(&owner, &focus).unwrap();
+    let stored = bus.relay.work_report(&owner).unwrap().unwrap();
+    assert_eq!(stored.focus, Some(focus));
+}
+
 /// Trace: FR-048-AC-2
 #[test]
 fn report_validation_and_read_bounds_refuse_unsafe_or_oversized_data() {
@@ -185,6 +207,7 @@ fn report_validation_and_read_bounds_refuse_unsafe_or_oversized_data() {
             &WorkFocus {
                 summary: "Working".into(),
                 tickets: vec![],
+                ticket_freshness: FocusTicketFreshness::NotRequested,
                 reported_at_ms: 100,
             },
         )
@@ -271,6 +294,7 @@ fn work_history_is_ordered_read_only_private_and_session_qualified() {
             &WorkFocus {
                 summary: "private focus text".into(),
                 tickets: vec![],
+                ticket_freshness: FocusTicketFreshness::NotRequested,
                 reported_at_ms: 101,
             },
         )

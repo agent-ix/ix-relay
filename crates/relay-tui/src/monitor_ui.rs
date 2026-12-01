@@ -8,6 +8,7 @@ use crate::{
     monitor_tracker::{DashboardView, TicketSummary},
 };
 use ix_board::{Clock, SystemClock};
+use ix_trace_rs::implements;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -15,7 +16,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Cell, Paragraph, Row, Table, Wrap},
 };
-use relay_core::work::{AgentWork, WorkStatus};
+use relay_core::work::{AgentWork, FocusTicketFreshness, WorkStatus};
 use std::time::Instant;
 
 pub(crate) const PRIMARY: Color = Color::Rgb(79, 141, 247);
@@ -26,6 +27,7 @@ pub(crate) const SELECTION: Color = Color::Rgb(31, 41, 55);
 const ERROR: Color = Color::Rgb(240, 163, 163);
 
 /// Renders one bound session, retaining visibly labeled snapshots on source failure.
+#[implements("FR-048-AC-11")]
 pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
     if matches!(app.view, View::Status | View::Health | View::Retro) {
         crate::monitor_department::render(frame, app, now);
@@ -223,8 +225,16 @@ pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
     let focus_lines = report.and_then(|r| r.focus.as_ref()).map_or_else(
         || vec![Line::from(vec![muted("Focus: "), muted("not reported")])],
         |f| {
+            let freshness = match f.ticket_freshness {
+                FocusTicketFreshness::Verified => "ticket details verified",
+                FocusTicketFreshness::Unrefreshed => "ticket details unrefreshed",
+                FocusTicketFreshness::Unknown => "ticket details freshness unknown",
+                FocusTicketFreshness::NotRequested => "ticket verification not requested",
+            };
             let mut lines = vec![Line::from(vec![
                 muted("Focus: "),
+                muted(freshness),
+                muted(" · "),
                 Span::raw(display_text(&f.summary, 512)),
             ])];
             if !f.tickets.is_empty() {
@@ -1173,6 +1183,7 @@ pub(crate) mod tests {
     }
 
     /// Trace: FR-048-AC-4
+    #[trace("FR-048-AC-4", "FR-048-AC-11")]
     #[test]
     fn header_distinguishes_labels_values_tabs_and_input_activity() {
         let mut app = app();
@@ -1180,6 +1191,7 @@ pub(crate) mod tests {
             Some(relay_core::work::WorkFocus {
                 summary: "Review credentials".into(),
                 tickets: vec!["SWM-12".parse().unwrap()],
+                ticket_freshness: FocusTicketFreshness::Verified,
                 reported_at_ms: 100,
             });
         app.runtime.success(
@@ -1243,7 +1255,12 @@ pub(crate) mod tests {
                 ),
                 (
                     4,
-                    vec![("Focus: ", MUTED), ("Review credentials", FOREGROUND)],
+                    vec![
+                        ("Focus: ", MUTED),
+                        ("ticket details verified", MUTED),
+                        (" · ", MUTED),
+                        ("Review credentials", FOREGROUND),
+                    ],
                 ),
                 (5, vec![("Tickets: ", MUTED), ("SWM-12", FOREGROUND)]),
             ] {
@@ -1624,33 +1641,38 @@ pub(crate) mod tests {
         assert!(screen(&mut app, 90, 25).contains("Initiatives (scoped): Program 1/3"));
     }
 
-    /// Trace: FR-048-AC-6
+    #[trace("FR-048-AC-6", "FR-048-AC-11")]
     #[test]
     fn agents_are_visible_without_scope_or_linear_and_details_follow_selection() {
         let mut app = app();
-        let report = app.report.value.as_mut().unwrap().as_mut().unwrap();
-        report.scope = None;
-        report.focus = Some(relay_core::work::WorkFocus {
-            summary: "Review credentials".into(),
-            tickets: vec!["SWM-12".parse().unwrap()],
-            reported_at_ms: 100,
-        });
-        report.agents = (0..12)
-            .map(|n| AgentWork {
-                agent_id: format!("native-{n}"),
-                name: format!("worker-{n:02}"),
-                ticket: "SWM-12".parse().unwrap(),
-                role: "coder".into(),
-                status: if n == 0 {
-                    WorkStatus::Done
-                } else {
-                    WorkStatus::Running
-                },
-                pane: None,
-                session: None,
+        {
+            let report = app.report.value.as_mut().unwrap().as_mut().unwrap();
+            report.scope = None;
+            report.focus = Some(relay_core::work::WorkFocus {
+                summary: "Review credentials".into(),
+                tickets: (0..12)
+                    .map(|n| format!("SWM-{n}").parse().unwrap())
+                    .collect(),
+                ticket_freshness: FocusTicketFreshness::Unrefreshed,
                 reported_at_ms: 100,
-            })
-            .collect();
+            });
+            report.agents = (0..12)
+                .map(|n| AgentWork {
+                    agent_id: format!("native-{n}"),
+                    name: format!("worker-{n:02}"),
+                    ticket: "SWM-12".parse().unwrap(),
+                    role: "coder".into(),
+                    status: if n == 0 {
+                        WorkStatus::Done
+                    } else {
+                        WorkStatus::Running
+                    },
+                    pane: None,
+                    session: None,
+                    reported_at_ms: 100,
+                })
+                .collect();
+        }
         app.tracker.value = None;
         crate::monitor::handle_key(
             &mut app,
@@ -1661,8 +1683,23 @@ pub(crate) mod tests {
         assert!(first.contains("SWM-12"));
         assert!(first.contains("stage done"));
         assert!(first.contains("11 active"));
-        assert!(first.contains("Focus: Review credentials"));
-        assert!(first.contains("Tickets: SWM-12"));
+        assert!(first.contains("Focus: ticket details unrefreshed · Review credentials"));
+        assert!(first.contains("Tickets: SWM-0"));
+        app.report
+            .value
+            .as_mut()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .focus
+            .as_mut()
+            .unwrap()
+            .ticket_freshness = FocusTicketFreshness::Unknown;
+        let legacy = screen(&mut app, 69, 15);
+        assert!(
+            legacy.contains("Focus: ticket details freshness unknown · Review credentials"),
+            "{legacy}"
+        );
         assert_eq!(app.row_count, 12);
         for _ in 0..11 {
             crate::monitor::handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
