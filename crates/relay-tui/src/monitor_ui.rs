@@ -225,17 +225,19 @@ pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
     let focus_lines = report.and_then(|r| r.focus.as_ref()).map_or_else(
         || vec![Line::from(vec![muted("Focus: "), muted("not reported")])],
         |f| {
+            let freshness = match f.ticket_freshness {
+                FocusTicketFreshness::Verified => "ticket details verified",
+                FocusTicketFreshness::Unrefreshed => "ticket details unrefreshed",
+                FocusTicketFreshness::Unknown => "ticket details freshness unknown",
+                FocusTicketFreshness::NotRequested => "ticket verification not requested",
+            };
             let mut lines = vec![Line::from(vec![
                 muted("Focus: "),
+                muted(freshness),
+                muted(" · "),
                 Span::raw(display_text(&f.summary, 512)),
             ])];
             if !f.tickets.is_empty() {
-                let freshness = match f.ticket_freshness {
-                    FocusTicketFreshness::Verified => "details verified",
-                    FocusTicketFreshness::Unrefreshed => "details unrefreshed",
-                    FocusTicketFreshness::Unknown => "details freshness unknown",
-                    FocusTicketFreshness::NotRequested => "verification not requested",
-                };
                 lines.push(Line::from(vec![
                     muted("Tickets: "),
                     Span::raw(
@@ -245,8 +247,6 @@ pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
                             .collect::<Vec<_>>()
                             .join(", "),
                     ),
-                    muted(" · "),
-                    Span::raw(freshness),
                 ]));
             }
             lines
@@ -1183,6 +1183,7 @@ pub(crate) mod tests {
     }
 
     /// Trace: FR-048-AC-4
+    #[trace("FR-048-AC-4", "FR-048-AC-11")]
     #[test]
     fn header_distinguishes_labels_values_tabs_and_input_activity() {
         let mut app = app();
@@ -1254,7 +1255,12 @@ pub(crate) mod tests {
                 ),
                 (
                     4,
-                    vec![("Focus: ", MUTED), ("Review credentials", FOREGROUND)],
+                    vec![
+                        ("Focus: ", MUTED),
+                        ("ticket details verified", MUTED),
+                        (" · ", MUTED),
+                        ("Review credentials", FOREGROUND),
+                    ],
                 ),
                 (5, vec![("Tickets: ", MUTED), ("SWM-12", FOREGROUND)]),
             ] {
@@ -1644,7 +1650,9 @@ pub(crate) mod tests {
             report.scope = None;
             report.focus = Some(relay_core::work::WorkFocus {
                 summary: "Review credentials".into(),
-                tickets: vec!["SWM-12".parse().unwrap()],
+                tickets: (0..12)
+                    .map(|n| format!("SWM-{n}").parse().unwrap())
+                    .collect(),
                 ticket_freshness: FocusTicketFreshness::Unrefreshed,
                 reported_at_ms: 100,
             });
@@ -1675,9 +1683,8 @@ pub(crate) mod tests {
         assert!(first.contains("SWM-12"));
         assert!(first.contains("stage done"));
         assert!(first.contains("11 active"));
-        assert!(first.contains("Focus: Review credentials"));
-        assert!(first.contains("Tickets: SWM-12"));
-        assert!(first.contains("Tickets: SWM-12 · details unrefreshed"));
+        assert!(first.contains("Focus: ticket details unrefreshed · Review credentials"));
+        assert!(first.contains("Tickets: SWM-0"));
         app.report
             .value
             .as_mut()
@@ -1690,7 +1697,7 @@ pub(crate) mod tests {
             .ticket_freshness = FocusTicketFreshness::Unknown;
         let legacy = screen(&mut app, 69, 15);
         assert!(
-            legacy.contains("Tickets: SWM-12 · details freshness unknown"),
+            legacy.contains("Focus: ticket details freshness unknown · Review credentials"),
             "{legacy}"
         );
         assert_eq!(app.row_count, 12);
