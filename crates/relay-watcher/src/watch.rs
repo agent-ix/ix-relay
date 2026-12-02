@@ -889,6 +889,7 @@ mod tests {
     /// Tracing: TC-075-02
     /// ACs: FR-075-AC-2, FR-075-AC-5
     #[test]
+    #[trace("FR-075-AC-2", "FR-075-AC-5")]
     fn codex_route_uses_the_daemon_without_reading_or_typing_in_the_pane() {
         let mut herdr = FakeHerdr::with_gets(Vec::new());
         herdr.route = Route::Codex;
@@ -914,6 +915,7 @@ mod tests {
     /// Tracing: TC-075-04
     /// ACs: FR-075-AC-4
     #[test]
+    #[trace("FR-075-AC-4")]
     fn codex_definite_not_sent_falls_back_after_terminal_safety_checks() {
         let mut herdr = FakeHerdr::with_gets(vec![
             ready(AgentStatus::Idle, 10),
@@ -943,6 +945,7 @@ mod tests {
     /// Tracing: TC-075-04
     /// ACs: FR-075-AC-4
     #[test]
+    #[trace("FR-075-AC-4")]
     fn codex_ambiguous_submission_never_falls_back_to_terminal_input() {
         let mut herdr = FakeHerdr::with_gets(Vec::new());
         herdr.route = Route::Codex;
@@ -969,6 +972,7 @@ mod tests {
     /// Tracing: TC-075-03
     /// ACs: FR-075-AC-3
     #[test]
+    #[trace("FR-075-AC-3")]
     fn codex_reconciliation_hold_prevents_another_inbox_pop() {
         let mut herdr = FakeHerdr::with_gets(Vec::new());
         herdr.route = Route::Codex;

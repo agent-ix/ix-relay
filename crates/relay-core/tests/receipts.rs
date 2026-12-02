@@ -29,6 +29,7 @@ fn name(value: &str) -> AgentName {
 /// Tracing: TC-075-05
 /// ACs: FR-075-AC-2
 #[test]
+#[trace("FR-075-AC-2")]
 fn codex_queue_acceptance_receipt_has_a_stable_distinct_value() {
     assert_eq!(
         serde_json::to_string(&DeliveryEvidence::CodexQueued).unwrap(),

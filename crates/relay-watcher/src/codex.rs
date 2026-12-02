@@ -688,6 +688,7 @@ fn client_message_id(lead: &str, batch: BatchId) -> String {
 mod tests {
     use super::*;
     use crate::deliver::Deliverer;
+    use ix_trace_rs::trace;
     use std::{os::unix::net::UnixListener, thread};
 
     fn request(socket: &mut WebSocket<UnixStream>) -> Value {
@@ -714,6 +715,7 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-075-AC-3")]
     /// Tracing: TC-075-03
     /// ACs: FR-075-AC-3
     fn a_relay_batch_always_maps_to_one_codex_client_id() {
@@ -725,6 +727,7 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-075-AC-3")]
     /// Tracing: TC-075-03
     /// ACs: FR-075-AC-3
     fn reconciliation_finds_ids_in_queue_and_turn_item_shapes() {
@@ -738,6 +741,7 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-075-AC-2")]
     /// Tracing: TC-075-02
     /// ACs: FR-075-AC-2
     fn socket_path_uses_codex_home() {
@@ -749,6 +753,7 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-075-AC-2")]
     /// Tracing: TC-075-02
     /// ACs: FR-075-AC-2, FR-075-AC-5
     fn daemon_delivery_uses_queue_add_without_touching_terminal_input() {
@@ -840,6 +845,7 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-075-AC-3", "FR-075-AC-4")]
     /// Tracing: TC-075-03
     /// ACs: FR-075-AC-3, FR-075-AC-4
     fn a_restarted_watcher_keeps_an_unresolved_attempt_in_flight() {
