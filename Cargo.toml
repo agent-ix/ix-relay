@@ -39,6 +39,8 @@ tempfile = "3"
 rustix = { version = "1.1", features = ["fs"] }
 thiserror = "2"
 toml = "1.1.6"
+tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+uuid = { version = "1", features = ["v5"] }
 # Shared CLI foundation: the flag > env > file > default precedence chain and
 # malformed-file-with-line/column reporting (AGE-2017). Follow main; Cargo.lock
 # records the resolved commit (see agent-ix/ix-cli-kit README, "Consuming this crate").

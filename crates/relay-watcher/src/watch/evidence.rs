@@ -75,8 +75,13 @@ impl Inbox for Counting {
         self.pop.take().expect("try_deliver popped twice")
     }
 
-    fn ack(&mut self, batch: &PoppedBatch, _evidence: relay_core::receipts::DeliveryEvidence) {
+    fn ack(
+        &mut self,
+        batch: &PoppedBatch,
+        _evidence: relay_core::receipts::DeliveryEvidence,
+    ) -> bool {
         self.acked.push(batch.batch);
+        true
     }
 
     fn requeue(&mut self, batch: &PoppedBatch) {

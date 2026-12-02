@@ -25,6 +25,9 @@ pub enum Route {
     Terminal,
     /// The session has an inbox socket: posted to it, whatever the pane is doing.
     Socket,
+    /// A verified Codex session with the app-server adapter enabled; attempt its
+    /// queue before consulting terminal state.
+    Codex,
     /// A Claude Code session whose socket cannot take mail now, or whose lack of one
     /// cannot be shown: nothing is popped and nothing is typed. The text says why.
     Wait(String),
@@ -137,6 +140,8 @@ pub enum SettleAction {
     Ack,
     /// Socket reported delivery without structured transcript confirmation.
     AckUnconfirmed,
+    /// The Codex app-server confirmed queue acceptance.
+    AckQueued,
     /// It was certainly not delivered: put it back, unmarked.
     Requeue,
     /// The receiver process disappeared; transcript evidence may have been unavailable,
@@ -180,6 +185,28 @@ pub trait Deliverer {
         Err(DeliverError::NotSent("no socket transport".to_owned()))
     }
 
+    /// Posts through the Codex app-server adapter. The default has no adapter.
+    fn post_codex(
+        &self,
+        _target: &BatchTarget<'_>,
+        _text: &str,
+    ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
+        Err(DeliverError::NotSent(
+            "no Codex app-server transport".to_owned(),
+        ))
+    }
+
+    /// The native transport definitely refused this batch, so the watcher may
+    /// recheck the terminal route and use Herdr as its configured fallback.
+    fn fallback_to_herdr(
+        &self,
+        target: &BatchTarget<'_>,
+        pane: &PaneId,
+        text: &str,
+    ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
+        self.deliver_to(target, pane, text)
+    }
+
     /// Types one rendered batch into `pane` and submits it.
     ///
     /// # Errors
@@ -204,6 +231,9 @@ pub trait Deliverer {
         self.deliver(pane, text)
             .map(|()| relay_core::receipts::DeliveryEvidence::HerdrPrompt)
     }
+
+    /// Called after the watcher confirms that Redis acknowledged a delivered batch.
+    fn acknowledged(&self, _target: &BatchTarget<'_>, _confirmed: bool) {}
 
     /// Told at the start of every tick which leads the registry the tick read holds, so a
     /// transport that remembers leads can forget the ones that are gone (FR-055). The

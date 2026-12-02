@@ -26,6 +26,20 @@ fn name(value: &str) -> AgentName {
     value.parse().unwrap()
 }
 
+/// Tracing: TC-075-05
+/// ACs: FR-075-AC-2
+#[test]
+fn codex_queue_acceptance_receipt_has_a_stable_distinct_value() {
+    assert_eq!(
+        serde_json::to_string(&DeliveryEvidence::CodexQueued).unwrap(),
+        "\"codex_queued\""
+    );
+    assert_eq!(
+        serde_json::from_str::<DeliveryEvidence>("\"codex_queued\"").unwrap(),
+        DeliveryEvidence::CodexQueued
+    );
+}
+
 fn bus() -> Option<Bus> {
     let mut bus = Bus::connect("receipts")?;
     bus.relay

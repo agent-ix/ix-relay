@@ -40,7 +40,7 @@ After a refresh request the sender waits up to 3 seconds for a newer snapshot on
 
 ## Delivery by lead state
 
-A Claude Code session that has an inbox socket gets its mail from `relay-watcher` through that socket in every state, and mail is never typed into its terminal. See [delivery through the Claude Code inbox socket](#delivery-through-the-claude-code-inbox-socket). The figure and table below describe a lead with no socket: Codex, opencode, a Claude Code session without one, or any lead where an operator set `delivery = "herdr"`.
+A Claude Code session that has an inbox socket gets its mail from `relay-watcher` through that socket in every state, and mail is never typed into its terminal. See [delivery through the Claude Code inbox socket](#delivery-through-the-claude-code-inbox-socket). A Codex session with the app-server available receives through its thread queue; see [delivery through the Codex app-server](#delivery-through-the-codex-app-server). The figure and table below describe a lead with no usable native route: opencode, a Claude Code session without an inbox socket, Codex when its app-server is unavailable, or any lead where an operator set `delivery = "herdr"`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/delivery-dark.svg">
@@ -51,7 +51,7 @@ A Claude Code session that has an inbox socket gets its mail from `relay-watcher
 |---|---|
 | Working | `PostToolUse` hook mid-turn, or `Stop` hook, which blocks the turn from ending while mail is pending |
 | Starting | `SessionStart` hook delivers the backlog |
-| Idle or done | `relay-watcher` types the batch in with `herdr agent prompt` |
+| Idle or done | Codex uses the app-server queue; otherwise `relay-watcher` types the batch in with `herdr agent prompt` |
 | Blocked on an approval or question dialog | The message stays queued, and the watcher shows one Herdr notification per blocked episode |
 
 The `UserPromptSubmit` hook also delivers.
@@ -74,7 +74,7 @@ Each failure a hook swallows appends one typed record to `spool/hook.jsonl` besi
 
 `relay-watcher` runs one process per machine. It blocks on the message log stream, so a send wakes it at once. It then reads the local leads that have mail and picks a route for each: the inbox socket, the terminal, or waiting.
 
-A lead on the socket route gets its batch posted whatever its pane is doing, and the watcher reads no Herdr pane state for it. A waiting lead has nothing popped. For a lead on the terminal route the watcher asks Herdr for its state:
+A lead on a native route gets its batch submitted without reading or typing into its pane. A waiting lead has nothing popped. For a lead on the terminal route the watcher asks Herdr for its state:
 
 - Idle or done: it pops the inbox and types the batch with `herdr agent prompt`. It rechecks `state_change_seq` and the route just before typing, so a lead that has just started a turn is left for its own hook, and a session that has just published a socket is not typed into.
 - Working: it leaves the batch for the hook.
@@ -90,7 +90,7 @@ A lead left for a hook or a dialog is looked at again every `interval_secs` (def
   <img alt="A popped batch moves from the inbox to in flight under a lease of 20 s for a hook or 60 s for the watcher. An acknowledgement ends it. An expired lease returns the batch to the inbox, up to 3 times, and the next expiry moves it to the dead-letter list." src="images/lifecycle-light.svg">
 </picture>
 
-A pop moves a batch into the lead's in-flight record in the same Redis script, so a batch is never in two places. The hook acknowledges after its output is written and flushed. The watcher acknowledges a typed batch when `herdr agent prompt` reports success, and a socket batch when the transcript or a `delivered` receipt confirms it.
+A pop moves a batch into the lead's in-flight record in the same Redis script, so a batch is never in two places. The hook acknowledges after its output is written and flushed. The watcher acknowledges a typed batch when `herdr agent prompt` reports success, a Claude socket batch when the transcript or a `delivered` receipt confirms it, and a Codex batch when the app-server confirms it entered the thread queue.
 
 A batch that is not acknowledged returns to the front of the inbox, in order, when its lease expires on the Redis clock. The hook reaps its own lead's expired batches inside its pop. The watcher reaps every registered lead at start-up and on each sweep.
 
@@ -136,7 +136,7 @@ How the socket path behaves:
 
 - The watcher finds the socket by the lead's session ID in `~/.claude/sessions`, which it reads and never writes. It uses a record only when the process is alive with the recorded start time, reports `peerProtocol` 1 and runs Claude Code 2.1.224 or later.
 - The watcher binds its own reply socket at `$XDG_RUNTIME_DIR/cc-socks/<pid>.sock` on Linux and `/tmp/cc-socks/<pid>.sock` on macOS.
-- The socket belongs to the session. A lead of any kind whose session has one is posted to. A Codex or opencode lead, whose session no record names, goes straight to Herdr.
+- The Claude socket belongs to the session. A Codex session first tries the app-server queue described below; opencode goes straight to Herdr unless its own plugin receives the inbox.
 - A hook of a session with a socket (`CLAUDE_CODE_MESSAGING_SOCKET`, or a registry record naming one) registers the lead and records activity, and leaves its mail for the watcher. While the watcher is stopped that mail stays queued.
 - A refused connection, or a receipt of `refused` or `dropped`, puts the batch back to be posted again. If the receiver exits before the transcript confirms it, the batch is marked redelivered and returned to the inbox.
 - A batch is acknowledged when its message ID appears at the end of the lead's transcript (`~/.claude/projects/.../<session>.jsonl`, read only). The watcher waits up to 3 s and posts only when the tick's 8 s socket budget covers the worst case of 7 s. A batch not yet consumed stays in flight and is not posted again. After 30 minutes it is noted and one notification is shown; it is kept. If the process it was posted to exits and the transcript does not show the message, the batch goes back to the inbox. A restarted watcher adopts open posts and reads each transcript from where the message was posted.
@@ -149,6 +149,31 @@ How the socket path behaves:
 - Status files are in `~/.ix/relay/state/socket/`, created with mode 0700. Each file is created with mode 0600, and dead-letter reasons in it age out after 24 hours.
 
 A Claude Code session in bypass mode holds every message from another session behind a Deny or Deliver prompt unless `crossSessionInbound: "accept"` is set in its user settings, `--settings` or managed settings. Plugins and project settings cannot set it, and the watcher never writes Claude Code files. For such a lead, the batch stays in flight until the receiver answers or its process is verified gone; no more mail is popped for that lead while it is held. After 30 minutes the operator gets one notification for the held batch and `doctor` warns. Set `crossSessionInbound` to `accept` for that lead.
+
+## Delivery through the Codex app-server
+
+When socket-first delivery is enabled, the watcher submits a Codex batch to the
+app-server WebSocket at `$CODEX_HOME/app-server-control/app-server-control.sock`
+(or `~/.codex/app-server-control/app-server-control.sock`). It uses
+`thread/queue/add` with the session ID in the verified Herdr registration. The
+app-server queue wakes a loaded idle thread and queues input for a working thread;
+the watcher does not type into Codex's chat field. A loaded session can receive
+whether it was started with or without `--no-daemon`, as long as the shared daemon
+is running and can address that thread.
+
+The daemon must already be running. The watcher does not start, load, resume or
+restart Codex threads. `CODEX_HOME` selects the socket location; otherwise the
+watcher uses `~/.codex`.
+
+Before submission, the watcher writes a private attempt record containing the
+relay batch, verified session and stable Codex client message ID. The ID is checked
+against the thread queue and recent history. The record is removed after Redis
+confirms acknowledgement. If the result is ambiguous, the watcher keeps the batch
+in flight, renews its lease, holds newer batches for that lead and reconciles against
+the queue and history. It never types an ambiguous batch through Herdr. An absent
+socket or explicit refusal before queue acceptance can use the guarded Herdr
+fallback. An explicit `[watcher] delivery = "herdr"` disables both native socket
+routes.
 
 ### Wire formats
 

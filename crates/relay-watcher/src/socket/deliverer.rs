@@ -735,6 +735,7 @@ impl SocketDeliverer {
             let action = match o.action.as_str() {
                 "ack" => SettleAction::Ack,
                 "ack_unconfirmed" => SettleAction::AckUnconfirmed,
+                "ack_queued" => SettleAction::AckQueued,
                 "requeue" => SettleAction::Requeue,
                 "redeliver" => SettleAction::Redeliver,
                 "dead_letter" => SettleAction::DeadLetter,
@@ -994,6 +995,7 @@ impl SocketDeliverer {
             },
         };
         let changed = match &route {
+            Route::Codex => false,
             Route::Socket => false,
             Route::Terminal => {
                 state.leads.remove(lead).is_some() | state.notes.remove(lead).is_some()
@@ -2045,6 +2047,7 @@ impl SocketDeliverer {
                         action: match r.action {
                             SettleAction::Ack => "ack",
                             SettleAction::AckUnconfirmed => "ack_unconfirmed",
+                            SettleAction::AckQueued => "ack_queued",
                             SettleAction::Requeue => "requeue",
                             SettleAction::Redeliver => "redeliver",
                             SettleAction::DeadLetter => "dead_letter",

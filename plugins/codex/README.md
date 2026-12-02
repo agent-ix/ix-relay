@@ -6,6 +6,18 @@ The plugin is for team leads. `agent-msg hook codex` stays silent for subagents,
 
 Codex has no `--plugin-dir` auto-loading for hooks. It reads one `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`), so this plugin's `hooks.json` is merged into that file by hand.
 
+## Message delivery
+
+With the default socket-first watcher mode, ix-relay submits messages through the
+Codex daemon app-server queue for the exact verified session. The app-server wakes
+loaded idle threads and queues messages during a turn without typing into the chat
+input. The daemon must already be running; the watcher does not resume or load a
+thread. A session started with `--no-daemon` can receive when its thread is available
+through the shared daemon. If the app-server definitely refuses a message before
+accepting it, the watcher uses its guarded Herdr fallback. Ambiguous submissions stay
+in flight and are reconciled without sending a possible duplicate through Herdr.
+Set `[watcher] delivery = "herdr"` to disable native socket delivery.
+
 The manifest also emits local lane activity for `UserPromptSubmit`, `PostToolUse`,
 and `Stop`, the supported activity events in this hook set.
 Those entries run separately from the relay hooks and remain silent if `ix-board`

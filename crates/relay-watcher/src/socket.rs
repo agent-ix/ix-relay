@@ -43,6 +43,7 @@ use relay_core::{
     text::sanitise_line,
 };
 
+use crate::codex::CodexDeliverer;
 use crate::{
     deliver::{BatchTarget, DeliverError, Deliverer, RegisteredLead, Route, Settlement},
     herdr::{AgentGet, CheckJob, Herdr, Layout, ProcessError},
@@ -119,6 +120,7 @@ impl Drop for Unavailable {
 pub struct Routed<H> {
     herdr: H,
     sockets: Sockets,
+    codex: Option<Arc<CodexDeliverer>>,
 }
 
 impl<H> Routed<H> {
@@ -136,6 +138,7 @@ impl<H> Routed<H> {
         Self {
             herdr,
             sockets: Sockets::Disabled,
+            codex: None,
         }
     }
 
@@ -144,6 +147,7 @@ impl<H> Routed<H> {
         Self {
             herdr,
             sockets: Sockets::On(Arc::new(socket)),
+            codex: None,
         }
     }
 
@@ -164,7 +168,14 @@ impl<H> Routed<H> {
                 sessions_dir,
                 status_dir,
             ))),
+            codex: None,
         }
+    }
+
+    /// Adds the independent Codex daemon queue adapter to this socket-first route.
+    pub(crate) fn with_codex(mut self, codex: Option<CodexDeliverer>) -> Self {
+        self.codex = codex.map(Arc::new);
+        self
     }
 
     fn socket(&self) -> Option<&SocketDeliverer> {
@@ -211,8 +222,9 @@ impl<H: Deliverer> Deliverer for Routed<H> {
         self.herdr.accepts_midturn_input(kind)
     }
 
+    #[implements("FR-075-AC-1", "FR-075-AC-5")]
     fn route(&self, lead: &str, kind: &str, session: Option<&SessionId>) -> Route {
-        match &self.sockets {
+        let claude_route = match &self.sockets {
             Sockets::Disabled => Route::Terminal,
             // The socket belongs to the session, so the kind label alone never decides
             // that a lead may be typed into (FR-054).
@@ -226,14 +238,38 @@ impl<H: Deliverer> Deliverer for Routed<H> {
                 }
             }
             Sockets::On(socket) => socket.route(lead, kind, session),
+        };
+        if claude_route != Route::Terminal {
+            return claude_route;
+        }
+        if kind == "codex" && session.is_some() && self.codex.is_some() {
+            Route::Codex
+        } else {
+            claude_route
         }
     }
 
+    #[implements("FR-075-AC-2", "FR-075-AC-5")]
     fn post(&self, target: &BatchTarget<'_>, text: &str) -> Result<DeliveryEvidence, DeliverError> {
         let Some(socket) = self.socket() else {
             return Err(DeliverError::NotSent("no socket transport".to_owned()));
         };
         socket.deliver(target, text).map_err(DeliverError::from)
+    }
+
+    #[implements("FR-075-AC-2", "FR-075-AC-5")]
+    fn post_codex(
+        &self,
+        target: &BatchTarget<'_>,
+        text: &str,
+    ) -> Result<DeliveryEvidence, DeliverError> {
+        let Some(codex) = &self.codex else {
+            return Err(DeliverError::NotSent(
+                "no Codex app-server transport".to_owned(),
+            ));
+        };
+        codex.deliver(target, text)?;
+        Ok(DeliveryEvidence::CodexQueued)
     }
 
     /// A bare pane names no session, so it is typed into only with sockets switched off.
@@ -248,6 +284,7 @@ impl<H: Deliverer> Deliverer for Routed<H> {
 
     /// Types a batch, asking the route again immediately before: a socket that appeared
     /// since the caller's checks stops the typing.
+    #[implements("FR-075-AC-2", "FR-075-AC-4", "FR-075-AC-5")]
     fn deliver_to(
         &self,
         target: &BatchTarget<'_>,
@@ -256,6 +293,25 @@ impl<H: Deliverer> Deliverer for Routed<H> {
     ) -> Result<DeliveryEvidence, DeliverError> {
         match self.route(target.lead, target.kind, target.session) {
             Route::Terminal => self.herdr.deliver_to(target, pane, text),
+            Route::Codex => Err(DeliverError::Deferred(
+                "Codex delivery must use the app-server route; nothing typed".to_owned(),
+            )),
+            Route::Socket => Err(DeliverError::Deferred(
+                "the session has an inbox socket; nothing typed".to_owned(),
+            )),
+            Route::Wait(why) => Err(DeliverError::Deferred(why)),
+        }
+    }
+
+    #[implements("FR-075-AC-4")]
+    fn fallback_to_herdr(
+        &self,
+        target: &BatchTarget<'_>,
+        pane: &PaneId,
+        text: &str,
+    ) -> Result<DeliveryEvidence, DeliverError> {
+        match self.route(target.lead, target.kind, target.session) {
+            Route::Terminal | Route::Codex => self.herdr.deliver_to(target, pane, text),
             Route::Socket => Err(DeliverError::Deferred(
                 "the session has an inbox socket; nothing typed".to_owned(),
             )),
@@ -269,16 +325,25 @@ impl<H: Deliverer> Deliverer for Routed<H> {
         }
     }
 
+    #[implements("FR-075-AC-3")]
     fn holds(&self, lead: &str, session: Option<&SessionId>) -> bool {
         self.socket().is_some_and(|s| s.holds(lead, session))
+            || self
+                .codex
+                .as_ref()
+                .is_some_and(|codex| codex.holds(lead, session))
     }
 
     fn rotates(&self) -> bool {
-        self.socket().is_some()
+        self.socket().is_some() || self.codex.is_some()
     }
 
     fn open(&self, lead: &str) -> bool {
         self.socket().is_some_and(|s| s.open(lead))
+            || self
+                .codex
+                .as_ref()
+                .is_some_and(|codex| codex.holds(lead, None))
     }
 
     fn alerts(&self) -> Vec<(String, String)> {
@@ -291,11 +356,27 @@ impl<H: Deliverer> Deliverer for Routed<H> {
         if let Some(s) = self.socket() {
             s.applied(settlement, result);
         }
+        if let Some(codex) = &self.codex {
+            codex.applied(settlement, result);
+        }
+    }
+
+    fn acknowledged(&self, target: &BatchTarget<'_>, confirmed: bool) {
+        if target.kind == "codex"
+            && let Some(codex) = &self.codex
+        {
+            codex.acknowledged(target, confirmed);
+        }
     }
 
     fn settle(&self) -> Vec<Settlement> {
-        self.socket()
+        let mut settlements = self
+            .socket()
             .map(SocketDeliverer::settle)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(codex) = &self.codex {
+            settlements.extend(codex.settle());
+        }
+        settlements
     }
 }

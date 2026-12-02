@@ -5296,6 +5296,7 @@ fn route_as(
         senders: "s",
     };
     let got = match routed.route("ea", kind, Some(session)) {
+        Route::Codex => routed.post_codex(&target, text),
         Route::Socket => routed.post(&target, text),
         Route::Terminal => routed.deliver_to(&target, &pane, text),
         Route::Wait(why) => return Err(why),
