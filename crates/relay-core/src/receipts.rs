@@ -54,6 +54,8 @@ pub enum DeliveryEvidence {
     HookStdout,
     /// Herdr reported successful input submission.
     HerdrPrompt,
+    /// Codex app-server accepted the message into the verified thread queue.
+    CodexQueued,
     /// The socket receiver's transcript confirmed consumption.
     SocketConfirmed,
     /// The socket receiver reported delivery without transcript confirmation.
@@ -63,10 +65,12 @@ pub enum DeliveryEvidence {
 }
 
 impl DeliveryEvidence {
+    #[implements("FR-075-AC-2")]
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::HookStdout => "hook_stdout",
             Self::HerdrPrompt => "herdr_prompt",
+            Self::CodexQueued => "codex_queued",
             Self::SocketConfirmed => "socket_confirmed",
             Self::SocketUnconfirmed => "socket_unconfirmed",
             Self::InboxRead => "inbox_read",

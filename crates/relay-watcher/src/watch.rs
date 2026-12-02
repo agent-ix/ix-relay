@@ -57,7 +57,11 @@ pub trait Inbox {
     /// Acknowledges `batch`: the transport reported success, so its in-flight
     /// record is dropped. Never called for a failed or ambiguous delivery, whose
     /// batch stays in flight and is redelivered when its lease expires.
-    fn ack(&mut self, batch: &PoppedBatch, _evidence: relay_core::receipts::DeliveryEvidence);
+    fn ack(
+        &mut self,
+        batch: &PoppedBatch,
+        _evidence: relay_core::receipts::DeliveryEvidence,
+    ) -> bool;
     /// Puts `batch` back at the front of the inbox. Called only when the
     /// transport is certain no input was sent for it.
     fn requeue(&mut self, batch: &PoppedBatch);
@@ -102,9 +106,8 @@ pub enum Outcome {
         /// Whether a notification was shown this tick.
         notified: bool,
     },
-    /// The transport holds mail for this lead (Claude Code parks it behind an
-    /// approval prompt) and asked for none to be popped: the mail waits in the
-    /// inbox. Part of the held episode, so it is logged once.
+    /// A transport holds mail for this lead and asked for none to be popped: the
+    /// mail waits in the inbox. Part of the held episode, so it is logged once.
     SocketHeldQuiet,
     /// The lead has, or may have, an inbox socket that cannot take mail now (FR-044):
     /// nothing is popped and nothing is typed.
@@ -256,7 +259,7 @@ impl Outcome {
                 "{lead} ({pane}): the receiver's user denied the message; dead-lettered {dead} message(s)"
             ),
             Self::SocketHeldQuiet => format!(
-                "{lead} ({pane}): Claude Code holds relay mail for approval; new mail waits in the inbox"
+                "{lead} ({pane}): a delivery transport is reconciling an in-flight batch; new mail waits in the inbox"
             ),
             Self::SocketWaiting { why } => format!(
                 "{lead} ({pane}): mail waits for the inbox socket ({why}); nothing popped, \
@@ -335,6 +338,8 @@ pub(crate) fn session_matches(registered: Option<&SessionId>, live: Option<&Sess
 ///
 /// - [`Route::Socket`]: posted to the session's inbox socket whatever its pane is
 ///   doing, with no pane read, and never typed.
+/// - [`Route::Codex`]: submitted to the daemon queue without reading or typing in the pane;
+///   only a definite pre-acceptance failure proceeds to the guarded Herdr fallback.
 /// - [`Route::Terminal`]: nothing while `terminal_blocked` (herdr's output cannot be
 ///   read, FR-036); otherwise typed, in this order: get, check the session id and
 ///   readiness (including native mid-turn input support), recheck state and
@@ -346,7 +351,7 @@ pub(crate) fn session_matches(registered: Option<&SessionId>, live: Option<&Sess
 /// acknowledgement when the [`Deliverer`] reports success, and, if it is certain
 /// nothing was delivered ([`DeliverError::NotSent`]), the requeue. An ambiguous
 /// failure does neither: the batch stays in flight (FR-020).
-#[implements("FR-014-AC-1", "FR-014-AC-5")]
+#[implements("FR-014-AC-1", "FR-014-AC-5", "FR-075-AC-4")]
 pub fn try_deliver<H: Herdr + Deliverer>(
     herdr: &H,
     lead: &str,
@@ -357,14 +362,13 @@ pub fn try_deliver<H: Herdr + Deliverer>(
     terminal_blocked: bool,
     inbox: &mut impl Inbox,
 ) -> Outcome {
+    if herdr.holds(lead, registered_session_id) {
+        return Outcome::SocketHeldQuiet;
+    }
     let via = match herdr.route(lead, kind, registered_session_id) {
         Route::Wait(why) => return Outcome::SocketWaiting { why },
-        Route::Socket => {
-            if herdr.holds(lead, registered_session_id) {
-                return Outcome::SocketHeldQuiet;
-            }
-            Via::Socket
-        }
+        Route::Socket => Via::Socket,
+        Route::Codex => Via::Codex,
         Route::Terminal => {
             if terminal_blocked {
                 return Outcome::TerminalBlocked;
@@ -395,17 +399,44 @@ pub fn try_deliver<H: Herdr + Deliverer>(
         batch: batch.batch,
         senders: &batch.senders,
     };
-    let result = match via {
+    let mut via = via;
+    let mut result = match via {
         Via::Socket => herdr.post(&target, &batch.rendered),
+        Via::Codex => herdr.post_codex(&target, &batch.rendered),
         Via::Terminal => herdr.deliver_to(&target, pane, &batch.rendered),
     };
-    conclude(herdr, lead, (via, notice), inbox, &batch, result)
+    if via == Via::Codex
+        && let Err(DeliverError::NotSent(why)) = &result
+    {
+        eprintln!(
+            "relay-watcher: {lead}: Codex app-server did not accept the batch ({why}); checking terminal fallback"
+        );
+        if terminal_blocked {
+            inbox.requeue(&batch);
+            return Outcome::TerminalBlocked;
+        }
+        if let Some(skip) = pane_not_ready(
+            herdr,
+            lead,
+            pane,
+            registered_session_id,
+            notice,
+            herdr.accepts_midturn_input(kind),
+        ) {
+            inbox.requeue(&batch);
+            return skip;
+        }
+        via = Via::Terminal;
+        result = herdr.fallback_to_herdr(&target, pane, &batch.rendered);
+    }
+    conclude(herdr, lead, (via, notice), inbox, &target, &batch, result)
 }
 
 /// The transport a popped batch was handed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Via {
     Socket,
+    Codex,
     Terminal,
 }
 
@@ -459,18 +490,21 @@ fn pane_not_ready<H: Herdr>(
 }
 
 /// Settles a popped batch by what its transport reported.
-fn conclude<H: Herdr>(
+#[implements("FR-075-AC-2")]
+fn conclude<H: Herdr + Deliverer>(
     herdr: &H,
     lead: &str,
     (via, notice): (Via, Notice),
     inbox: &mut impl Inbox,
+    target: &BatchTarget<'_>,
     batch: &PoppedBatch,
     result: Result<relay_core::receipts::DeliveryEvidence, DeliverError>,
 ) -> Outcome {
     let messages = batch.messages.len();
     let error = match result {
         Ok(evidence) => {
-            inbox.ack(batch, evidence);
+            let confirmed = inbox.ack(batch, evidence);
+            herdr.acknowledged(target, confirmed);
             return Outcome::Delivered { messages };
         }
         Err(error) => error,
@@ -479,7 +513,7 @@ fn conclude<H: Herdr>(
         DeliverError::NotSent(_) => {
             inbox.requeue(batch);
             match via {
-                Via::Socket => Outcome::SocketNotSent {
+                Via::Socket | Via::Codex => Outcome::SocketNotSent {
                     requeued: messages,
                     why: error.to_string(),
                 },
@@ -522,6 +556,10 @@ fn conclude<H: Herdr>(
                      acknowledged when the transcript shows it, or dead-lettered if it never \
                      does (agent-msg inbox --dead)."
                 ),
+                Via::Codex => format!(
+                    "{error}. The batch stays in flight while Codex queue and history are \
+                     checked; a possible duplicate is never typed through Herdr."
+                ),
                 Via::Terminal => format!(
                     "{error}. The batch stays in flight and is redelivered, marked, if its \
                      lease expires; see `agent-msg inbox --dead` if it never is."
@@ -529,7 +567,7 @@ fn conclude<H: Herdr>(
             };
             let notified = herdr.notify(&title, &body).is_ok();
             match via {
-                Via::Socket => Outcome::SocketAmbiguous { error, notified },
+                Via::Socket | Via::Codex => Outcome::SocketAmbiguous { error, notified },
                 Via::Terminal => Outcome::PromptAmbiguous { error, notified },
             }
         }
@@ -647,6 +685,14 @@ mod tests {
                 Some(error) => Err(error.clone()),
                 None => Ok(relay_core::receipts::DeliveryEvidence::SocketConfirmed),
             }
+        }
+
+        fn post_codex(
+            &self,
+            target: &BatchTarget<'_>,
+            text: &str,
+        ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
+            self.post(target, text)
         }
 
         fn deliver(&self, pane: &PaneId, text: &str) -> Result<(), DeliverError> {
@@ -809,8 +855,13 @@ mod tests {
                 .expect("try_deliver popped more times than the test scripted")
         }
 
-        fn ack(&mut self, batch: &PoppedBatch, _evidence: relay_core::receipts::DeliveryEvidence) {
+        fn ack(
+            &mut self,
+            batch: &PoppedBatch,
+            _evidence: relay_core::receipts::DeliveryEvidence,
+        ) -> bool {
             self.acked.push(batch.batch);
+            true
         }
 
         fn requeue(&mut self, batch: &PoppedBatch) {
@@ -833,6 +884,115 @@ mod tests {
             false,
             inbox,
         )
+    }
+
+    /// Tracing: TC-075-02
+    /// ACs: FR-075-AC-2, FR-075-AC-5
+    #[test]
+    #[trace("FR-075-AC-2", "FR-075-AC-5")]
+    fn codex_route_uses_the_daemon_without_reading_or_typing_in_the_pane() {
+        let mut herdr = FakeHerdr::with_gets(Vec::new());
+        herdr.route = Route::Codex;
+        let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("wake this session")));
+
+        let outcome = try_deliver(
+            &herdr,
+            "tl-lead",
+            "codex",
+            &"w1:p1".parse().unwrap(),
+            Some(&SID.parse().unwrap()),
+            Notice::Needed,
+            false,
+            &mut inbox,
+        );
+
+        assert_eq!(outcome, Outcome::Delivered { messages: 1 });
+        assert_eq!(herdr.posts.borrow().len(), 1);
+        assert!(herdr.prompts.borrow().is_empty());
+        assert_eq!(inbox.acked, vec![relay_core::BatchId::new(7)]);
+    }
+
+    /// Tracing: TC-075-04
+    /// ACs: FR-075-AC-4
+    #[test]
+    #[trace("FR-075-AC-4")]
+    fn codex_definite_not_sent_falls_back_after_terminal_safety_checks() {
+        let mut herdr = FakeHerdr::with_gets(vec![
+            ready(AgentStatus::Idle, 10),
+            ready(AgentStatus::Idle, 10),
+        ]);
+        herdr.route = Route::Codex;
+        herdr.post_result = Some(DeliverError::NotSent("daemon is absent".into()));
+        let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("deliver safely")));
+
+        let outcome = try_deliver(
+            &herdr,
+            "tl-lead",
+            "codex",
+            &"w1:p1".parse().unwrap(),
+            Some(&SID.parse().unwrap()),
+            Notice::Needed,
+            false,
+            &mut inbox,
+        );
+
+        assert_eq!(outcome, Outcome::Delivered { messages: 1 });
+        assert_eq!(herdr.posts.borrow().len(), 1);
+        assert_eq!(herdr.prompts.borrow().len(), 1);
+        assert_eq!(inbox.acked, vec![relay_core::BatchId::new(7)]);
+    }
+
+    /// Tracing: TC-075-04
+    /// ACs: FR-075-AC-4
+    #[test]
+    #[trace("FR-075-AC-4")]
+    fn codex_ambiguous_submission_never_falls_back_to_terminal_input() {
+        let mut herdr = FakeHerdr::with_gets(Vec::new());
+        herdr.route = Route::Codex;
+        herdr.post_result = Some(DeliverError::Ambiguous("response was lost".into()));
+        let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("do not duplicate")));
+
+        let outcome = try_deliver(
+            &herdr,
+            "tl-lead",
+            "codex",
+            &"w1:p1".parse().unwrap(),
+            Some(&SID.parse().unwrap()),
+            Notice::Needed,
+            false,
+            &mut inbox,
+        );
+
+        assert!(matches!(outcome, Outcome::SocketAmbiguous { .. }));
+        assert_eq!(herdr.posts.borrow().len(), 1);
+        assert!(herdr.prompts.borrow().is_empty());
+        assert!(inbox.acked.is_empty() && inbox.requeued.is_empty());
+    }
+
+    /// Tracing: TC-075-03
+    /// ACs: FR-075-AC-3
+    #[test]
+    #[trace("FR-075-AC-3")]
+    fn codex_reconciliation_hold_prevents_another_inbox_pop() {
+        let mut herdr = FakeHerdr::with_gets(Vec::new());
+        herdr.route = Route::Codex;
+        herdr.holds = true;
+        let mut inbox = FakeInbox::none();
+
+        let outcome = try_deliver(
+            &herdr,
+            "tl-lead",
+            "codex",
+            &"w1:p1".parse().unwrap(),
+            Some(&SID.parse().unwrap()),
+            Notice::Needed,
+            false,
+            &mut inbox,
+        );
+
+        assert_eq!(outcome, Outcome::SocketHeldQuiet);
+        assert!(inbox.acked.is_empty() && inbox.requeued.is_empty());
+        assert!(herdr.posts.borrow().is_empty() && herdr.prompts.borrow().is_empty());
     }
 
     #[test]

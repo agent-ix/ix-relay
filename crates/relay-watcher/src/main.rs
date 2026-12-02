@@ -34,6 +34,7 @@ macro_rules! eprintln {
     }};
 }
 
+mod codex;
 mod deliver;
 mod episodes;
 mod fleet;
@@ -929,6 +930,7 @@ fn install_signal_handlers() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
 /// that have one and herdr for the rest (the default), or herdr alone when the
 /// operator set `delivery = "herdr"` (FR-044). A socket whose locations cannot be
 /// told is reported and leaves socket sessions waiting, never typed into.
+#[implements("FR-075-AC-1", "FR-075-AC-5")]
 fn delivery(mode: relay_core::config::DeliveryMode, report: bool) -> socket::Routed<RealHerdr> {
     use relay_core::config::DeliveryMode;
     let herdr = RealHerdr::default();
@@ -939,6 +941,13 @@ fn delivery(mode: relay_core::config::DeliveryMode, report: bool) -> socket::Rou
         );
         return socket::Routed::herdr_only(herdr);
     }
+    let codex = match codex::CodexDeliverer::from_env() {
+        Ok(codex) => Some(codex),
+        Err(why) => {
+            eprintln!("relay-watcher: Codex app-server delivery is unavailable ({why})");
+            None
+        }
+    };
     match socket::deliverer::SocketConfig::from_env() {
         Ok(config) => {
             let socket = socket::deliverer::SocketDeliverer::start(
@@ -956,7 +965,7 @@ fn delivery(mode: relay_core::config::DeliveryMode, report: bool) -> socket::Rou
                      Claude Code mail waits until it is (see agent-msg doctor)"
                 ),
             }
-            socket::Routed::socket_first(herdr, socket)
+            socket::Routed::socket_first(herdr, socket).with_codex(codex)
         }
         Err(why) => {
             eprintln!(
@@ -969,6 +978,7 @@ fn delivery(mode: relay_core::config::DeliveryMode, report: bool) -> socket::Rou
                 .filter(|_| report)
                 .map(|d| relay_core::socket_status::dir_in(&d));
             socket::Routed::socket_unavailable(herdr, &why, sessions, status.as_deref())
+                .with_codex(codex)
         }
     }
 }
@@ -1542,6 +1552,7 @@ fn show_waits<H: Herdr>(herdr: &H, waits: &mut Waits, log: &mut impl FnMut(Strin
 /// Applies what the transport settled since the last tick (a receipt that came
 /// late): acknowledges, puts back or dead-letters the batch it is about. A batch
 /// that has meanwhile been reaped or acknowledged is simply not found.
+#[implements("FR-075-AC-3")]
 fn apply_settlements<H: Herdr + Deliverer>(
     relay: &mut Relay,
     herdr: &H,
@@ -1555,9 +1566,11 @@ fn apply_settlements<H: Herdr + Deliverer>(
             continue;
         };
         let result = match s.action {
-            SettleAction::Ack | SettleAction::AckUnconfirmed => {
+            SettleAction::Ack | SettleAction::AckUnconfirmed | SettleAction::AckQueued => {
                 let evidence = if s.action == SettleAction::Ack {
                     relay_core::receipts::DeliveryEvidence::SocketConfirmed
+                } else if s.action == SettleAction::AckQueued {
+                    relay_core::receipts::DeliveryEvidence::CodexQueued
                 } else {
                     relay_core::receipts::DeliveryEvidence::SocketUnconfirmed
                 };
@@ -1603,7 +1616,9 @@ fn apply_settlements<H: Herdr + Deliverer>(
                         SettleAction::Requeue | SettleAction::Redeliver => {
                             waits.undelivered(&lead, &s.why, Instant::now())
                         }
-                        SettleAction::Ack | SettleAction::AckUnconfirmed => waits.delivered(&lead),
+                        SettleAction::Ack
+                        | SettleAction::AckUnconfirmed
+                        | SettleAction::AckQueued => waits.delivered(&lead),
                         SettleAction::DeadLetter | SettleAction::Renew(_) => {}
                     }
                 }
@@ -1982,7 +1997,11 @@ impl Inbox for RelayInbox<'_> {
         })
     }
 
-    fn ack(&mut self, batch: &PoppedBatch, evidence: relay_core::receipts::DeliveryEvidence) {
+    fn ack(
+        &mut self,
+        batch: &PoppedBatch,
+        evidence: relay_core::receipts::DeliveryEvidence,
+    ) -> bool {
         if let Err(error) = self.relay.observe_delivery(
             self.lead,
             batch.batch,
@@ -1995,9 +2014,9 @@ impl Inbox for RelayInbox<'_> {
                 "relay-watcher: {}: receipt observation failed: {text}; batch left in flight",
                 self.lead
             );
-            return;
+            return false;
         }
-        self.ack_batch(batch.batch);
+        self.ack_batch(batch.batch)
     }
 
     fn requeue(&mut self, batch: &PoppedBatch) {
@@ -2035,16 +2054,19 @@ impl RelayInbox<'_> {
     /// Acknowledges `batch`. A failure leaves it in flight, so it is delivered
     /// again, marked, when its lease expires: logged, because the lead may see
     /// it twice.
-    fn ack_batch(&mut self, batch: relay_core::BatchId) {
+    fn ack_batch(&mut self, batch: relay_core::BatchId) -> bool {
         match self
             .relay
             .ack(self.lead, batch, relay_core::Popper::Watcher)
         {
-            Ok(true) => {}
-            Ok(false) => eprintln!(
-                "relay-watcher: {}: batch {batch} was no longer in flight when acknowledged",
-                self.lead
-            ),
+            Ok(true) => true,
+            Ok(false) => {
+                eprintln!(
+                    "relay-watcher: {}: batch {batch} was no longer in flight when acknowledged",
+                    self.lead
+                );
+                false
+            }
             Err(e) => {
                 let text = self.record(e);
                 eprintln!(
@@ -2052,6 +2074,7 @@ impl RelayInbox<'_> {
                      it will be redelivered",
                     self.lead
                 );
+                false
             }
         }
     }

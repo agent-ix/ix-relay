@@ -5296,6 +5296,7 @@ fn route_as(
         senders: "s",
     };
     let got = match routed.route("ea", kind, Some(session)) {
+        Route::Codex => routed.post_codex(&target, text),
         Route::Socket => routed.post(&target, text),
         Route::Terminal => routed.deliver_to(&target, &pane, text),
         Route::Wait(why) => return Err(why),
@@ -5305,12 +5306,13 @@ fn route_as(
 }
 
 /// Tracing: TC-054-01
-/// ACs: FR-054-AC-1
+/// ACs: FR-054-AC-1, FR-075-AC-5
 ///
 /// A `codex` and an `opencode` lead each have a session id that no Claude Code record
 /// names: herdr types their batches, and the status file holds no note and no lead
 /// entry for them.
 #[test]
+#[trace("FR-054-AC-1", "FR-075-AC-5")]
 fn tc_054_01_codex_and_opencode_leads_without_a_record_go_straight_to_herdr() {
     let home = Home::new();
     let deliverer = SocketDeliverer::start(home.config(), Box::new(FakeProcs::with(&[])));
