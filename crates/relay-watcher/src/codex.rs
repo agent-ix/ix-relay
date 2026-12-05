@@ -98,6 +98,7 @@ impl CodexDeliverer {
         }
     }
 
+    #[implements("FR-075-AC-6")]
     fn health(&self) {
         let now = crate::now_ms();
         let next = self.next_health_ms.load(Ordering::Relaxed);
@@ -123,6 +124,7 @@ impl CodexDeliverer {
         }
     }
 
+    #[implements("FR-075-AC-6")]
     fn report(&self, code: CodexCode, session: Option<&SessionId>) {
         let mut observations = self
             .observations
@@ -158,6 +160,7 @@ impl CodexDeliverer {
         }
     }
 
+    #[implements("FR-075-AC-2", "FR-075-AC-3", "FR-075-AC-4", "FR-075-AC-6")]
     pub(crate) fn deliver(&self, target: &BatchTarget<'_>, text: &str) -> Result<(), DeliverError> {
         let result = self.submit(target, text);
         let code = match &result {
@@ -535,6 +538,7 @@ enum ProbeError {
     BeforeSend(String),
 }
 
+#[implements("FR-075-AC-7")]
 fn initialize(socket: &mut WebSocket<UnixStream>) -> Result<(), String> {
     let params = InitializeParams {
         client_info: ClientInfo {
@@ -556,6 +560,7 @@ fn initialize(socket: &mut WebSocket<UnixStream>) -> Result<(), String> {
         .map_err(|error| format!("Codex app-server initialize notification failed: {error}"))
 }
 
+#[implements("FR-075-AC-3")]
 fn find_existing(
     socket: &mut WebSocket<UnixStream>,
     session: &SessionId,
@@ -607,6 +612,7 @@ fn find_existing(
     ))
 }
 
+#[implements("FR-075-AC-3")]
 fn has_client_message_id(value: &Value, client_id: &str) -> bool {
     let queued = value.get("id").is_some_and(Value::is_string)
         && value.get("input").is_some_and(Value::is_array)

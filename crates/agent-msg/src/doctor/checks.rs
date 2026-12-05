@@ -163,6 +163,7 @@ pub(crate) fn evaluate(f: &Facts) -> Vec<Check> {
 }
 
 /// Codex queue acceptance is reported independently from Claude socket health.
+#[implements("FR-075-AC-6")]
 fn codex(f: &Facts, checks: &mut Vec<Check>) {
     use relay_core::codex_status::CodexCode;
     let SocketFacts::Socket(states) = &f.codex else {
