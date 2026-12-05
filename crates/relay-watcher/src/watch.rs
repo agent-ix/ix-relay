@@ -339,7 +339,7 @@ pub(crate) fn session_matches(registered: Option<&SessionId>, live: Option<&Sess
 /// - [`Route::Socket`]: posted to the session's inbox socket whatever its pane is
 ///   doing, with no pane read, and never typed.
 /// - [`Route::Codex`]: submitted to the daemon queue without reading or typing in the pane;
-///   only a definite pre-acceptance failure proceeds to the guarded Herdr fallback.
+///   a failure retains mail and never types into the composer.
 /// - [`Route::Terminal`]: nothing while `terminal_blocked` (herdr's output cannot be
 ///   read, FR-036); otherwise typed, in this order: get, check the session id and
 ///   readiness (including native mid-turn input support), recheck state and
@@ -399,36 +399,11 @@ pub fn try_deliver<H: Herdr + Deliverer>(
         batch: batch.batch,
         senders: &batch.senders,
     };
-    let mut via = via;
-    let mut result = match via {
+    let result = match via {
         Via::Socket => herdr.post(&target, &batch.rendered),
         Via::Codex => herdr.post_codex(&target, &batch.rendered),
         Via::Terminal => herdr.deliver_to(&target, pane, &batch.rendered),
     };
-    if via == Via::Codex
-        && let Err(DeliverError::NotSent(why)) = &result
-    {
-        eprintln!(
-            "relay-watcher: {lead}: Codex app-server did not accept the batch ({why}); checking terminal fallback"
-        );
-        if terminal_blocked {
-            inbox.requeue(&batch);
-            return Outcome::TerminalBlocked;
-        }
-        if let Some(skip) = pane_not_ready(
-            herdr,
-            lead,
-            pane,
-            registered_session_id,
-            notice,
-            herdr.accepts_midturn_input(kind),
-        ) {
-            inbox.requeue(&batch);
-            return skip;
-        }
-        via = Via::Terminal;
-        result = herdr.fallback_to_herdr(&target, pane, &batch.rendered);
-    }
     conclude(herdr, lead, (via, notice), inbox, &target, &batch, result)
 }
 
@@ -916,7 +891,7 @@ mod tests {
     /// ACs: FR-075-AC-4
     #[test]
     #[trace("FR-075-AC-4")]
-    fn codex_definite_not_sent_falls_back_after_terminal_safety_checks() {
+    fn codex_definite_not_sent_retains_mail_without_touching_the_composer() {
         let mut herdr = FakeHerdr::with_gets(vec![
             ready(AgentStatus::Idle, 10),
             ready(AgentStatus::Idle, 10),
@@ -936,10 +911,50 @@ mod tests {
             &mut inbox,
         );
 
-        assert_eq!(outcome, Outcome::Delivered { messages: 1 });
+        assert!(matches!(
+            outcome,
+            Outcome::SocketNotSent { requeued: 1, .. }
+        ));
         assert_eq!(herdr.posts.borrow().len(), 1);
-        assert_eq!(herdr.prompts.borrow().len(), 1);
-        assert_eq!(inbox.acked, vec![relay_core::BatchId::new(7)]);
+        assert!(herdr.prompts.borrow().is_empty());
+        assert!(inbox.acked.is_empty());
+        assert_eq!(inbox.requeued.len(), 1);
+        assert_eq!(inbox.requeued[0].len(), 1);
+    }
+
+    #[test]
+    #[trace("FR-075-AC-1", "FR-075-AC-4")]
+    fn native_failures_never_read_or_write_terminal_input_even_when_terminal_is_blocked() {
+        for blocked in [false, true] {
+            for reason in [
+                "socket absent",
+                "dangling symlink",
+                "protocol incompatible",
+                "request rejected",
+            ] {
+                let mut herdr = FakeHerdr::with_gets(Vec::new());
+                herdr.route = Route::Codex;
+                herdr.post_result = Some(DeliverError::NotSent(reason.into()));
+                let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("preserve the draft")));
+                let outcome = try_deliver(
+                    &herdr,
+                    "lead",
+                    "codex",
+                    &"w1:p1".parse().unwrap(),
+                    Some(&SID.parse().unwrap()),
+                    Notice::Needed,
+                    blocked,
+                    &mut inbox,
+                );
+                assert!(
+                    matches!(outcome, Outcome::SocketNotSent { requeued: 1, .. }),
+                    "{outcome:?}"
+                );
+                assert!(herdr.prompts.borrow().is_empty());
+                assert!(inbox.acked.is_empty());
+                assert_eq!(inbox.requeued.len(), 1);
+            }
+        }
     }
 
     /// Tracing: TC-075-04

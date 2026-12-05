@@ -295,3 +295,33 @@ completes (30-second readiness budget, 40-second systemd startup timeout).
 A running process alone is not readiness: Redis may still be opening its
 socket or loading AOF data. Re-run the staging installer after updating the
 unit or its readiness helper; it does not start or restart services.
+
+## Keep the Codex queue endpoint available
+
+Interactive Herdr sessions keep `--no-daemon` for genuine terminal context. Their
+embedded servers consume native messages from the same durable queue as the local
+shared daemon. The watcher never resumes another copy of a receiving thread.
+
+The queue endpoint must survive login and recover after failure. The deployment
+units run the supported idempotent `app-server daemon start` command every 30
+seconds. They never run `restart` or `bootstrap`. Codex 0.174 bootstrap on macOS
+can restart an existing daemon and returns PID-based management; it does not
+install these startup units.
+
+On macOS, replace `YOUR_USER` in `deploy/com.agent-ix.codex-queue.plist`, install it
+in `~/Library/LaunchAgents/`, validate it with `plutil -lint`, and load it with
+`launchctl bootstrap gui/$(id -u) <absolute-plist-path>`.
+
+On Linux, install `deploy/codex-queue.service` and `deploy/codex-queue.timer` in
+`~/.config/systemd/user/`, then run:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now codex-queue.timer
+```
+
+Both units use the native managed executable under
+`~/.codex/packages/app-server-daemon/current/bin/codex`. Install Codex first.
+Verify the service-manager job, native receipt in an original terminal, and
+`agent-msg doctor` separately. Enabling a startup unit does not constitute a
+completed reboot test.

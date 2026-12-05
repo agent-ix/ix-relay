@@ -1,0 +1,9 @@
+[Unit]
+Description=Ensure the local Codex durable queue endpoint is running
+
+[Service]
+Type=oneshot
+ExecStart=%h/.codex/packages/app-server-daemon/current/bin/codex app-server daemon start
+# Codex manages its detached daemon. The short-lived start command is not its supervisor.
+KillMode=process
+TimeoutStartSec=30

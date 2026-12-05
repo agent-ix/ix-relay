@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "agent-msg"
-version = "0.6.10"
+version = "0.6.11"
 dependencies = [
  "clap",
  "claude-wire",
@@ -25,7 +25,7 @@ dependencies = [
  "ix-trace-rs",
  "proptest",
  "redis",
- "relay-core 0.6.10",
+ "relay-core 0.6.11",
  "relay-ops",
  "relay-test-support",
  "rustix",
@@ -498,7 +498,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "claude-wire"
-version = "0.6.10"
+version = "0.6.11"
 dependencies = [
  "proptest",
  "serde",
@@ -1180,7 +1180,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "herdr-cli"
-version = "0.6.10"
+version = "0.6.11"
 dependencies = [
  "rustix",
  "serde",
@@ -1221,7 +1221,7 @@ dependencies = [
 
 [[package]]
 name = "host-probe"
-version = "0.6.10"
+version = "0.6.11"
 dependencies = [
  "ix-trace-rs",
  "libc",
@@ -2730,7 +2730,7 @@ dependencies = [
 
 [[package]]
 name = "relay-core"
-version = "0.6.10"
+version = "0.6.11"
 dependencies = [
  "gethostname",
  "ix-board",
@@ -2741,7 +2741,7 @@ dependencies = [
  "proptest",
  "redis",
  "relay-test-support",
- "relay-work-wire 0.6.10",
+ "relay-work-wire 0.6.11",
  "serde",
  "serde_json",
  "sha2",
@@ -2752,14 +2752,14 @@ dependencies = [
 
 [[package]]
 name = "relay-ops"
-version = "0.6.10"
+version = "0.6.11"
 dependencies = [
  "herdr-cli",
  "ix-board",
  "ix-trace-rs",
  "jiff",
  "redis",
- "relay-core 0.6.10",
+ "relay-core 0.6.11",
  "relay-test-support",
  "serde",
  "serde_json",
@@ -2769,21 +2769,21 @@ dependencies = [
 
 [[package]]
 name = "relay-test-support"
-version = "0.6.10"
+version = "0.6.11"
 dependencies = [
  "redis",
- "relay-core 0.6.10",
+ "relay-core 0.6.11",
 ]
 
 [[package]]
 name = "relay-tools"
-version = "0.6.10"
+version = "0.6.11"
 dependencies = [
  "base64 0.22.1",
  "ix-trace-rs",
  "nix 0.29.0",
  "redis",
- "relay-core 0.6.10",
+ "relay-core 0.6.11",
  "rustix",
  "serde",
  "serde_json",
@@ -2793,7 +2793,7 @@ dependencies = [
 
 [[package]]
 name = "relay-tui"
-version = "0.6.10"
+version = "0.6.11"
 dependencies = [
  "clap",
  "herdr-cli",
@@ -2802,7 +2802,7 @@ dependencies = [
  "ix-trace-rs",
  "ratatui",
  "redis",
- "relay-core 0.6.10",
+ "relay-core 0.6.11",
  "relay-ops",
  "serde",
  "serde_json",
@@ -2812,7 +2812,7 @@ dependencies = [
 
 [[package]]
 name = "relay-watcher"
-version = "0.6.10"
+version = "0.6.11"
 dependencies = [
  "clap",
  "claude-wire",
@@ -2825,13 +2825,14 @@ dependencies = [
  "nix 0.29.0",
  "proptest",
  "redis",
- "relay-core 0.6.10",
+ "relay-core 0.6.11",
  "relay-ops",
  "relay-test-support",
  "serde",
  "serde_json",
  "signal-hook",
  "tempfile",
+ "thiserror 2.0.21",
  "toml 1.1.6+spec-1.1.0",
  "tungstenite",
  "uuid",
@@ -2847,7 +2848,7 @@ dependencies = [
 
 [[package]]
 name = "relay-work-wire"
-version = "0.6.10"
+version = "0.6.11"
 dependencies = [
  "serde",
 ]

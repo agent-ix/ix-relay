@@ -158,7 +158,56 @@ pub(crate) fn evaluate(f: &Facts) -> Vec<Check> {
     }
     service(f, up, &mut checks);
     socket(f, &mut checks);
+    codex(f, &mut checks);
     checks
+}
+
+/// Codex queue acceptance is reported independently from Claude socket health.
+fn codex(f: &Facts, checks: &mut Vec<Check>) {
+    use relay_core::codex_status::CodexCode;
+    let SocketFacts::Socket(states) = &f.codex else {
+        return;
+    };
+    for state in states {
+        let SocketState::Read { status, pid_alive } = state else {
+            checks.push(Check::unknown(
+                Family::Socket,
+                Code::SocketStatusUnknown,
+                Some("Codex"),
+                "Codex native transport has not reported health",
+                "deploy a watcher with Codex health reporting",
+            ));
+            continue;
+        };
+        if *pid_alive == Some(false) {
+            continue;
+        }
+        let Some(codex) = &status.codex else {
+            continue;
+        };
+        let message = format!(
+            "Codex {:?}: endpoint={}, session={}, unresolved attempts={}; queue acceptance is not consumption",
+            codex.code,
+            codex.endpoint,
+            codex.session.as_deref().unwrap_or("none"),
+            codex.pending_attempts
+        );
+        for (session, code) in &codex.sessions {
+            if !matches!(code, CodexCode::Ready | CodexCode::Queued) {
+                checks.push(Check::warn(Family::Socket, Code::SocketUnavailable, Some("Codex session"),
+                    format!("{session}: {code:?}; native mail retained"), "the last native delivery to this session failed or remains unresolved",
+                    "verify the queue endpoint and original terminal server; do not load a duplicate or type a fallback"));
+            }
+        }
+        let stale = f.now_ms.saturating_sub(status.updated_at_ms) > 60_000;
+        if stale || !matches!(codex.code, CodexCode::Ready | CodexCode::Queued) {
+            checks.push(Check::warn(Family::Socket, Code::SocketUnavailable, Some("Codex"), message,
+                if stale { "Codex health observation is stale" } else { "native delivery cannot yet be confirmed" },
+                "check the managed Codex daemon and the receiving thread; socket mode retains mail without typing"));
+        } else {
+            checks.push(Check::ok(Family::Socket, Some("Codex"), message));
+        }
+    }
 }
 
 /// How old a posted, unconsumed batch is before `doctor` warns about it.
@@ -2512,6 +2561,7 @@ mod tests {
             },
             panes: Ok(HashSet::from(["w1:p1".parse().unwrap()])),
             service: ServiceState::Active,
+            codex: SocketFacts::Herdr,
             socket: SocketFacts::Socket(vec![SocketState::Read {
                 status: relay_core::socket_status::SocketStatus {
                     reply_socket: Some("/run/user/1/cc-socks/42.sock".to_owned()),
@@ -2519,6 +2569,44 @@ mod tests {
                 },
                 pid_alive: Some(true),
             }]),
+        }
+    }
+
+    #[test]
+    #[trace("FR-075-AC-6")]
+    fn codex_diagnostics_distinguish_transport_failure_staleness_and_acceptance() {
+        use relay_core::codex_status::{CodexCode, CodexStatus};
+        for (code, age, warning) in [
+            (CodexCode::EndpointMissing, 0, true),
+            (CodexCode::ProtocolIncompatible, 0, true),
+            (CodexCode::Queued, 0, false),
+            (CodexCode::Ready, 61_000, true),
+        ] {
+            let mut f = healthy();
+            f.codex = SocketFacts::Socket(vec![SocketState::Read {
+                status: relay_core::socket_status::SocketStatus {
+                    pid: 42,
+                    updated_at_ms: NOW - age,
+                    codex: Some(CodexStatus {
+                        endpoint: "/test/codex.sock".into(),
+                        code,
+                        session: None,
+                        pending_attempts: 0,
+                        sessions: Default::default(),
+                    }),
+                    ..Default::default()
+                },
+                pid_alive: Some(true),
+            }]);
+            let mut checks = Vec::new();
+            codex(&f, &mut checks);
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].status == Status::Warn, warning, "{code:?}");
+            assert!(
+                checks[0]
+                    .message
+                    .contains("queue acceptance is not consumption")
+            );
         }
     }
 

@@ -14,7 +14,7 @@ Enrollment is automatic:
 
 A session queue belongs to the session. Renaming or moving a tab changes the address, and the session keeps its queue. A new session in a reused pane does not inherit the previous session's mail.
 
-Interactive Codex leads in Herdr start with `codex --no-daemon`, installed through the `codex-herdr-launcher` binary of `relay-tools`. The shared Codex daemon would otherwise supply the environment of the terminal that started it. Herdr's `SessionStart` helper must run before the relay hook.
+Interactive Codex leads in Herdr use the Rust `codex-herdr-launcher` with `--no-daemon` to preserve their genuine terminal context. Native messages reach those embedded servers through the shared durable queue. Herdr's `SessionStart` helper must run before the relay hook.
 
 ## Directory and address resolution
 
@@ -157,10 +157,12 @@ app-server WebSocket at `$CODEX_HOME/app-server-control/app-server-control.sock`
 (or `~/.codex/app-server-control/app-server-control.sock`). It uses
 `thread/queue/add` with the session ID in the verified Herdr registration. The
 app-server queue wakes a loaded idle thread and queues input for a working thread;
-the watcher does not type into Codex's chat field. A loaded session can receive
-whether it was started with or without `--no-daemon`, as long as the shared daemon
-is running and can address that thread.
+the watcher does not type into Codex's chat field. Embedded `--no-daemon` servers consume the same durable queue without being
+loaded in the shared daemon. The watcher never loads a duplicate thread.
 
+Use shared host tooling for boot supervision. Codex 0.174 bootstrap on macOS
+returns PID-based management and can restart an existing daemon; it does not
+establish reboot recovery.
 The daemon must already be running. The watcher does not start, load, resume or
 restart Codex threads. `CODEX_HOME` selects the socket location; otherwise the
 watcher uses `~/.codex`.
@@ -170,9 +172,8 @@ relay batch, verified session and stable Codex client message ID. The ID is chec
 against the thread queue and recent history. The record is removed after Redis
 confirms acknowledgement. If the result is ambiguous, the watcher keeps the batch
 in flight, renews its lease, holds newer batches for that lead and reconciles against
-the queue and history. It never types an ambiguous batch through Herdr. An absent
-socket or explicit refusal before queue acceptance can use the guarded Herdr
-fallback. An explicit `[watcher] delivery = "herdr"` disables both native socket
+the queue and history. It never types an ambiguous batch through Herdr. An absent socket or explicit refusal before acceptance retains queued mail.
+Socket mode never falls back to Codex terminal input. An explicit `[watcher] delivery = "herdr"` disables both native socket
 routes.
 
 ### Wire formats

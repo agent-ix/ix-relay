@@ -242,8 +242,12 @@ impl<H: Deliverer> Deliverer for Routed<H> {
         if claude_route != Route::Terminal {
             return claude_route;
         }
-        if kind == "codex" && session.is_some() && self.codex.is_some() {
-            Route::Codex
+        if kind.eq_ignore_ascii_case("codex") && !matches!(self.sockets, Sockets::Disabled) {
+            match (session, &self.codex) {
+                (Some(_), Some(_)) => Route::Codex,
+                (None, _) => Route::Wait("Codex registration has no verified session id".into()),
+                (Some(_), None) => Route::Wait("Codex native adapter is unavailable".into()),
+            }
         } else {
             claude_route
         }
@@ -296,22 +300,6 @@ impl<H: Deliverer> Deliverer for Routed<H> {
             Route::Codex => Err(DeliverError::Deferred(
                 "Codex delivery must use the app-server route; nothing typed".to_owned(),
             )),
-            Route::Socket => Err(DeliverError::Deferred(
-                "the session has an inbox socket; nothing typed".to_owned(),
-            )),
-            Route::Wait(why) => Err(DeliverError::Deferred(why)),
-        }
-    }
-
-    #[implements("FR-075-AC-4")]
-    fn fallback_to_herdr(
-        &self,
-        target: &BatchTarget<'_>,
-        pane: &PaneId,
-        text: &str,
-    ) -> Result<DeliveryEvidence, DeliverError> {
-        match self.route(target.lead, target.kind, target.session) {
-            Route::Terminal | Route::Codex => self.herdr.deliver_to(target, pane, text),
             Route::Socket => Err(DeliverError::Deferred(
                 "the session has an inbox socket; nothing typed".to_owned(),
             )),
