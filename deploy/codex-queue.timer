@@ -1,0 +1,10 @@
+[Unit]
+Description=Restore the Codex queue endpoint at login and after failure
+
+[Timer]
+OnStartupSec=5s
+OnUnitInactiveSec=30s
+Unit=codex-queue.service
+
+[Install]
+WantedBy=timers.target

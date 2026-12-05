@@ -196,17 +196,6 @@ pub trait Deliverer {
         ))
     }
 
-    /// The native transport definitely refused this batch, so the watcher may
-    /// recheck the terminal route and use Herdr as its configured fallback.
-    fn fallback_to_herdr(
-        &self,
-        target: &BatchTarget<'_>,
-        pane: &PaneId,
-        text: &str,
-    ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
-        self.deliver_to(target, pane, text)
-    }
-
     /// Types one rendered batch into `pane` and submits it.
     ///
     /// # Errors

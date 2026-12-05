@@ -33,7 +33,7 @@ interval_secs = 2
 | `prefix` | Redis key prefix | `ixr:v3:` |
 | `human` | The human that `escalate` and `resolve` notify and sign as | `operator` |
 | `[watcher] interval_secs` | How soon the watcher retries a lead that has mail but was left for its hook or a dialog | `2` |
-| `[watcher] delivery` | `socket` uses Claude Code's inbox socket and Codex's app-server queue when available, with Herdr fallback only when the native transport definitely did not accept a batch. `herdr` disables native transports and types into every lead. See [how it works](how-it-works.md#delivery-through-the-codex-app-server). | `socket` |
+| `[watcher] delivery` | `socket` uses Claude Code's inbox socket and Codex's app-server queue when available. Codex failures retain mail without terminal fallback. `herdr` disables native transports and types into every lead. See [how it works](how-it-works.md#delivery-through-the-codex-app-server). | `socket` |
 | `[watcher] otlp_endpoint` | OTLP/HTTP collector base URL, `http://` only. Unset sends nothing. | unset |
 | `[watcher] otlp_headers` | Request headers, `name=value,name=value` | none |
 | `[watcher] otlp_interval_secs` | Seconds between pushes, 5 to 3600 | `30` |

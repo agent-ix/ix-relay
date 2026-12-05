@@ -12,10 +12,9 @@ With the default socket-first watcher mode, ix-relay submits messages through th
 Codex daemon app-server queue for the exact verified session. The app-server wakes
 loaded idle threads and queues messages during a turn without typing into the chat
 input. The daemon must already be running; the watcher does not resume or load a
-thread. A session started with `--no-daemon` can receive when its thread is available
-through the shared daemon. If the app-server definitely refuses a message before
-accepting it, the watcher uses its guarded Herdr fallback. Ambiguous submissions stay
-in flight and are reconciled without sending a possible duplicate through Herdr.
+thread. Embedded `--no-daemon` sessions consume the same durable queue; the daemon does not need to load another copy.
+Definite failures retain queued mail; ambiguous submissions remain in flight for
+reconciliation. Socket mode never falls back to terminal input.
 Set `[watcher] delivery = "herdr"` to disable native socket delivery.
 
 The manifest also emits local lane activity for `UserPromptSubmit`, `PostToolUse`,
@@ -71,7 +70,7 @@ Set the lane identity and configure one collector job per host as described in
 
    Once trust is granted, interactively or through the bypass for a headless run, each later invocation runs the hooks without prompting.
 
-5. Isolate the real terminal context. Interactive Herdr Codex leads must start with `codex --no-daemon`, so a shared daemon cannot supply another terminal's stale environment. Build it with `cargo build --release -p relay-tools` and install `target/release/codex-herdr-launcher` as `codex` in a `PATH` directory before the real executable, or use the flag directly for both starts and resumes. The launcher preserves environment variables and leaves noninteractive CLI commands unchanged.
+5. Use the installed Rust `codex-herdr-launcher` for interactive Herdr starts and resumes. It adds `--no-daemon` to preserve genuine terminal context while native relay messages use the shared durable queue. Build it with `cargo build --release -p relay-tools`. Keep the shared queue endpoint available using the daemon startup units in `deploy/`; bootstrap alone on macOS 0.174 does not establish reboot recovery.
 
    Herdr's SessionStart association hook must run before the relay hook. Enrollment uses the genuine payload session ID and live Herdr association. `AGENT_MSG_NAME` is preserved and does not affect identity or routing. The lead's public identity is `server:workspace:tab`. Run `agent-msg whoami` to see it.
 
@@ -99,7 +98,7 @@ If `agent-msg who` lists the leads you expect and `agent-msg log` shows your sen
 
 ## Diagnose stale caller context
 
-Install `plugins/codex/skills/doctor/` as `$CODEX_HOME/skills/doctor/` to expose `/doctor`. It diagnoses registration and delivery. It also includes an authorized temporary-helper-tab recovery scenario for existing shared-daemon sessions, including restarts from shells that still select the underlying npm/NVM Codex. The helper waits for idle, resumes the original pane with explicit `--no-daemon`, verifies genuine registration and hook receipt, and closes its own tab. A diagnostic-only invocation leaves agents running.
+Install `plugins/codex/skills/doctor/` as `$CODEX_HOME/skills/doctor/` to expose `/doctor`. It diagnoses registration and delivery. It also includes an authorized temporary-helper-tab recovery scenario for existing shared-daemon sessions, including restarts from shells that still select the underlying npm/NVM Codex. The helper waits for idle, resumes the original pane through the Rust launcher with explicit `--no-daemon`, verifies genuine registration and hook receipt, and closes its own tab. A diagnostic-only invocation leaves agents running.
 
 `agent-msg whoami --json` checks a registry identity against the pane's live Herdr session. If the inherited pane is missing or the session does not match, it refuses the stale identity and explains that manual registration cannot repair it. Preserve `AGENT_MSG_NAME` if set. A VS Code/API session is not necessarily a terminal lead, even when it inherits `HERDR_*` variables.
 

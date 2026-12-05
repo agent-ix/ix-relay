@@ -345,6 +345,8 @@ pub(crate) struct Facts {
     pub service: ServiceState,
     /// Claude Code socket delivery.
     pub socket: SocketFacts,
+    /// Independent Codex transport observations.
+    pub codex: SocketFacts,
 }
 
 /// `text` with the URL's credentials removed: every place the URL, or its
@@ -411,7 +413,7 @@ pub(crate) fn gather(
         } else {
             None
         },
-        config_error,
+        config_error: config_error.clone(),
         redis,
         watcher_file: read_watcher_file(env.state_file.as_deref()),
         spool: read_spool(env.spool_file.as_deref()),
@@ -422,6 +424,15 @@ pub(crate) fn gather(
         panes,
         service,
         socket,
+        codex: read_socket_facts(
+            &env.delivery,
+            config_error.as_deref(),
+            env.socket_status_dir
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(|p| p.join("codex-status"))
+                .as_deref(),
+        ),
     }
 }
 

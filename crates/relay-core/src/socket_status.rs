@@ -528,6 +528,9 @@ impl DriftBook {
 /// The socket delivery state of one watcher process.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SocketStatus {
+    /// Independent native Codex transport report.
+    #[serde(default)]
+    pub codex: Option<crate::codex_status::CodexStatus>,
     /// The watcher's process id; a status whose process is gone is stale.
     pub pid: u32,
     /// The watcher's start time ([`proc_start_time`]), so a pid that a later
@@ -642,6 +645,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = path_for(&dir.path().join("state"), 7);
         let status = SocketStatus {
+            codex: None,
             pid: 7,
             start_time: Some("123".into()),
             updated_at_ms: 9,

@@ -2029,6 +2029,7 @@ impl SocketDeliverer {
             })
             .collect();
         let status = SocketStatus {
+            codex: None,
             pid: std::process::id(),
             start_time: self.procs.start_time(std::process::id()),
             updated_at_ms: now,

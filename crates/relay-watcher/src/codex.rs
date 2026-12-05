@@ -17,14 +17,30 @@ use std::{
 };
 
 use ix_trace_rs::implements;
+use relay_core::codex_status::{CodexCode, CodexStatus};
+
+#[derive(Debug, thiserror::Error)]
+#[error("{code:?}: {source}")]
+struct CodexError {
+    code: CodexCode,
+    #[source]
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
 use relay_core::{BatchId, SessionId};
 use serde::{Deserialize, Serialize};
+
+mod wire;
 use serde_json::Value;
 use tungstenite::{
     Message, WebSocket, client::IntoClientRequest, client::client_with_config,
     protocol::WebSocketConfig,
 };
 use uuid::Uuid;
+use wire::{
+    ClientCapabilities, ClientInfo, InitializeParams, InitializeResult, QueueAddParams,
+    QueueAddResult, QueueInput, RowsResult, RpcRequest, RpcResponse, ThreadParams,
+};
 
 use crate::deliver::{BatchTarget, DeliverError, SettleAction, Settlement};
 
@@ -44,6 +60,8 @@ pub(crate) struct CodexDeliverer {
     socket_path: PathBuf,
     state_dir: PathBuf,
     next_reconcile: Arc<AtomicUsize>,
+    next_health_ms: Arc<std::sync::atomic::AtomicI64>,
+    observations: Arc<std::sync::Mutex<std::collections::BTreeMap<String, CodexCode>>>,
 }
 
 impl CodexDeliverer {
@@ -61,6 +79,8 @@ impl CodexDeliverer {
                 .join("app-server-control.sock"),
             state_dir,
             next_reconcile: Arc::new(AtomicUsize::new(0)),
+            next_health_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            observations: Arc::default(),
         })
     }
 
@@ -72,15 +92,91 @@ impl CodexDeliverer {
                 .join("app-server-control")
                 .join("app-server-control.sock"),
             state_dir: home.join("ix-relay-state"),
+            observations: Arc::default(),
+            next_health_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
             next_reconcile: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    #[implements("FR-075-AC-6")]
+    fn health(&self) {
+        let now = crate::now_ms();
+        let next = self.next_health_ms.load(Ordering::Relaxed);
+        if now < next
+            || self
+                .next_health_ms
+                .compare_exchange(
+                    next,
+                    now.saturating_add(30_000),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_err()
+        {
+            return;
+        }
+        match self.connect() {
+            Ok(mut socket) => match initialize(&mut socket) {
+                Ok(()) => self.report(CodexCode::Ready, None),
+                Err(_) => self.report(CodexCode::ProtocolIncompatible, None),
+            },
+            Err(error) => self.report(error.code, None),
+        }
+    }
+
+    #[implements("FR-075-AC-6")]
+    fn report(&self, code: CodexCode, session: Option<&SessionId>) {
+        let mut observations = self
+            .observations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = session {
+            if observations.len() >= MAX_PENDING_ATTEMPTS
+                && !observations.contains_key(session.as_str())
+            {
+                observations.pop_first();
+            }
+            observations.insert(session.to_string(), code);
+        }
+        let status = relay_core::socket_status::SocketStatus {
+            pid: std::process::id(),
+            start_time: relay_core::socket_status::proc_start_time(std::process::id()),
+            updated_at_ms: crate::now_ms(),
+            codex: Some(CodexStatus {
+                endpoint: self.socket_path.display().to_string(),
+                code,
+                session: session.map(ToString::to_string),
+                pending_attempts: self.pending_attempts().len(),
+                sessions: observations.clone(),
+            }),
+            ..Default::default()
+        };
+        let path = relay_core::socket_status::path_for(
+            &self.state_dir.join("codex-status"),
+            std::process::id(),
+        );
+        if let Err(error) = status.write(&path) {
+            eprintln!("relay-watcher: cannot write Codex health: {error}");
+        }
+    }
+
+    #[implements("FR-075-AC-2", "FR-075-AC-3", "FR-075-AC-4", "FR-075-AC-6")]
+    pub(crate) fn deliver(&self, target: &BatchTarget<'_>, text: &str) -> Result<(), DeliverError> {
+        let result = self.submit(target, text);
+        let code = match &result {
+            Ok(()) => CodexCode::Queued,
+            Err(DeliverError::Ambiguous(_)) => CodexCode::AcceptanceUnknown,
+            Err(_) => return result,
+        };
+        self.report(code, target.session);
+        result
     }
 
     /// Enqueues one rendered batch on the exact Codex thread. A stable client
     /// id derived from the relay batch lets the watcher recognize an accepted
     /// copy after it has left the queue and entered thread history.
     #[implements("FR-075-AC-2", "FR-075-AC-3", "FR-075-AC-4")]
-    pub(crate) fn deliver(&self, target: &BatchTarget<'_>, text: &str) -> Result<(), DeliverError> {
+    fn submit(&self, target: &BatchTarget<'_>, text: &str) -> Result<(), DeliverError> {
         let session = target.session.ok_or_else(|| {
             DeliverError::NotSent("Codex registration has no verified session id".to_owned())
         })?;
@@ -104,15 +200,17 @@ impl CodexDeliverer {
             ));
         }
         let mut socket = self.connect().map_err(|why| {
+            self.report(why.code, target.session);
             if prior_attempt {
                 DeliverError::Ambiguous(format!(
                     "Codex app-server unavailable after a prior attempt: {why}"
                 ))
             } else {
-                DeliverError::NotSent(why)
+                DeliverError::NotSent(why.to_string())
             }
         })?;
         initialize(&mut socket).map_err(|why| {
+            self.report(CodexCode::ProtocolIncompatible, target.session);
             if prior_attempt {
                 DeliverError::Ambiguous(format!(
                     "Codex app-server unavailable after a prior attempt: {why}"
@@ -135,7 +233,10 @@ impl CodexDeliverer {
                     "cannot reconcile a previous Codex queue attempt: {why}"
                 )));
             }
-            Err(ProbeError::BeforeSend(why)) => return Err(DeliverError::NotSent(why)),
+            Err(ProbeError::BeforeSend(why)) => {
+                self.report(CodexCode::Rejected, target.session);
+                return Err(DeliverError::NotSent(why));
+            }
         }
 
         if let Err(why) = write_attempt(&marker, target, session, &client_id) {
@@ -164,7 +265,10 @@ impl CodexDeliverer {
                 "Codex app-server accepted a queue item with an unexpected client id".into(),
             )),
             Err(RpcError::Rejected(why)) => match remove_attempt(&marker) {
-                Ok(()) => Err(DeliverError::NotSent(why)),
+                Ok(()) => {
+                    self.report(CodexCode::Rejected, target.session);
+                    Err(DeliverError::NotSent(why))
+                }
                 Err(error) => Err(DeliverError::Ambiguous(format!(
                     "Codex rejected the queue item but its attempt record could not be cleared: {error}"
                 ))),
@@ -183,6 +287,7 @@ impl CodexDeliverer {
                     target.lead, target.batch
                 );
             }
+            self.report(CodexCode::Queued, target.session);
         }
     }
 
@@ -196,6 +301,7 @@ impl CodexDeliverer {
     pub(crate) fn settle(&self) -> Vec<Settlement> {
         let attempts = self.pending_attempts();
         if attempts.is_empty() {
+            self.health();
             return Vec::new();
         }
         let start = self.next_reconcile.fetch_add(1, Ordering::Relaxed) % attempts.len();
@@ -227,6 +333,7 @@ impl CodexDeliverer {
                     Ok(true)
                 )
             {
+                self.report(CodexCode::Queued, Some(&session));
                 settlement.action = SettleAction::AckQueued;
                 settlement.why = "Codex queue/history confirms the batch was accepted".into();
             }
@@ -242,24 +349,46 @@ impl CodexDeliverer {
         }
     }
 
-    fn connect(&self) -> Result<WebSocket<UnixStream>, String> {
-        let stream = UnixStream::connect(&self.socket_path)
-            .map_err(|error| format!("cannot connect to Codex app-server socket: {error}"))?;
+    fn connect(&self) -> Result<WebSocket<UnixStream>, CodexError> {
+        let stream = UnixStream::connect(&self.socket_path).map_err(|error| {
+            let code = if error.kind() == std::io::ErrorKind::NotFound {
+                CodexCode::EndpointMissing
+            } else {
+                CodexCode::ConnectionFailed
+            };
+            self.report(code, None);
+            CodexError {
+                code,
+                source: Box::new(error),
+            }
+        })?;
         stream
             .set_read_timeout(Some(RPC_TIMEOUT))
-            .map_err(|error| format!("cannot bound app-server reads: {error}"))?;
+            .map_err(|error| CodexError {
+                code: CodexCode::ConnectionFailed,
+                source: Box::new(error),
+            })?;
         stream
             .set_write_timeout(Some(RPC_TIMEOUT))
-            .map_err(|error| format!("cannot bound app-server writes: {error}"))?;
+            .map_err(|error| CodexError {
+                code: CodexCode::ConnectionFailed,
+                source: Box::new(error),
+            })?;
         let request = "ws://localhost/"
             .into_client_request()
-            .map_err(|error| format!("invalid WebSocket request: {error}"))?;
+            .map_err(|error| CodexError {
+                code: CodexCode::ProtocolIncompatible,
+                source: Box::new(error),
+            })?;
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_FRAME_BYTES))
             .max_frame_size(Some(MAX_FRAME_BYTES));
         client_with_config(request, stream, Some(config))
             .map(|(socket, _response)| socket)
-            .map_err(|error| format!("Codex app-server WebSocket handshake failed: {error}"))
+            .map_err(|error| CodexError {
+                code: CodexCode::ProtocolIncompatible,
+                source: Box::new(error),
+            })
     }
 
     fn attempt_path(&self, lead: &str, batch: BatchId) -> PathBuf {
@@ -409,123 +538,7 @@ enum ProbeError {
     BeforeSend(String),
 }
 
-#[derive(Debug, Serialize)]
-#[serde(deny_unknown_fields)]
-struct RpcRequest<'a, P> {
-    id: u64,
-    method: &'a str,
-    params: P,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RpcResponse<T> {
-    #[serde(rename = "id")]
-    _id: u64,
-    result: Option<T>,
-    error: Option<RpcFailure>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RpcFailure {
-    #[serde(rename = "code")]
-    _code: Value,
-    message: String,
-    #[serde(default)]
-    _data: Option<Value>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InitializeResult {
-    #[serde(rename = "userAgent")]
-    _user_agent: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(deny_unknown_fields)]
-#[serde(rename_all = "camelCase")]
-struct InitializeParams {
-    client_info: ClientInfo,
-    capabilities: ClientCapabilities,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(deny_unknown_fields)]
-struct ClientInfo {
-    name: &'static str,
-    title: &'static str,
-    version: &'static str,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(deny_unknown_fields)]
-#[serde(rename_all = "camelCase")]
-struct ClientCapabilities {
-    experimental_api: bool,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(deny_unknown_fields)]
-#[serde(rename_all = "camelCase")]
-struct QueueAddParams<'a> {
-    thread_id: &'a str,
-    input: [QueueInput<'a>; 1],
-    client_user_message_id: &'a str,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-#[serde(rename_all_fields = "camelCase")]
-enum QueueInput<'a> {
-    Text {
-        text: &'a str,
-        text_elements: [&'static str; 0],
-    },
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[serde(rename_all = "camelCase")]
-struct QueueAddResult {
-    queued_submission: QueuedSubmission,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[serde(rename_all = "camelCase")]
-struct QueuedSubmission {
-    id: String,
-    client_user_message_id: String,
-    #[serde(rename = "input")]
-    _input: Vec<Value>,
-    #[serde(default)]
-    #[serde(rename = "responsesApiClientMetadata")]
-    _responses_api_client_metadata: Option<Value>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(deny_unknown_fields)]
-#[serde(rename_all = "camelCase")]
-struct ThreadParams<'a> {
-    thread_id: &'a str,
-    limit: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    items_view: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cursor: Option<&'a str>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[serde(rename_all = "camelCase")]
-struct RowsResult {
-    data: Vec<Value>,
-    #[serde(default)]
-    next_cursor: Option<String>,
-}
-
+#[implements("FR-075-AC-7")]
 fn initialize(socket: &mut WebSocket<UnixStream>) -> Result<(), String> {
     let params = InitializeParams {
         client_info: ClientInfo {
@@ -547,6 +560,7 @@ fn initialize(socket: &mut WebSocket<UnixStream>) -> Result<(), String> {
         .map_err(|error| format!("Codex app-server initialize notification failed: {error}"))
 }
 
+#[implements("FR-075-AC-3")]
 fn find_existing(
     socket: &mut WebSocket<UnixStream>,
     session: &SessionId,
@@ -598,20 +612,26 @@ fn find_existing(
     ))
 }
 
+#[implements("FR-075-AC-3")]
 fn has_client_message_id(value: &Value, client_id: &str) -> bool {
-    match value {
-        Value::Object(fields) => {
-            fields.get("clientUserMessageId").and_then(Value::as_str) == Some(client_id)
-                || fields.get("clientId").and_then(Value::as_str) == Some(client_id)
-                || fields
-                    .values()
-                    .any(|value| has_client_message_id(value, client_id))
-        }
-        Value::Array(values) => values
-            .iter()
-            .any(|value| has_client_message_id(value, client_id)),
-        _ => false,
-    }
+    let queued = value.get("id").is_some_and(Value::is_string)
+        && value.get("input").is_some_and(Value::is_array)
+        && value.get("clientUserMessageId").and_then(Value::as_str) == Some(client_id);
+    let consumed = value.get("type").and_then(Value::as_str) == Some("userMessage")
+        && value.get("clientId").and_then(Value::as_str) == Some(client_id);
+    queued
+        || consumed
+        || value
+            .get("queuedSubmission")
+            .is_some_and(|entry| has_client_message_id(entry, client_id))
+        || value
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| has_client_message_id(item, client_id))
+            })
 }
 
 fn rpc<P: Serialize, T: for<'de> Deserialize<'de>>(
@@ -628,7 +648,16 @@ fn rpc<P: Serialize, T: for<'de> Deserialize<'de>>(
     socket.send(Message::Text(body.into())).map_err(|error| {
         RpcError::Uncertain(format!("cannot write app-server request: {error}"))
     })?;
+    let deadline = std::time::Instant::now() + RPC_TIMEOUT;
     loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(RpcError::Uncertain("RPC deadline expired".into()));
+        }
+        socket
+            .get_mut()
+            .set_read_timeout(Some(remaining))
+            .map_err(|error| RpcError::Uncertain(error.to_string()))?;
         let message = socket.read().map_err(|error| {
             RpcError::Uncertain(format!("app-server response was interrupted: {error}"))
         })?;
@@ -663,17 +692,12 @@ fn rpc<P: Serialize, T: for<'de> Deserialize<'de>>(
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum RpcError {
+    #[error("app-server rejected request: {0}")]
     Rejected(String),
+    #[error("app-server acceptance unknown: {0}")]
     Uncertain(String),
-}
-
-impl std::fmt::Display for RpcError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::Rejected(message) | Self::Uncertain(message)) = self;
-        formatter.write_str(message)
-    }
 }
 
 fn client_message_id(lead: &str, batch: BatchId) -> String {
@@ -732,12 +756,16 @@ mod tests {
     /// ACs: FR-075-AC-3
     fn reconciliation_finds_ids_in_queue_and_turn_item_shapes() {
         let value = serde_json::json!({
-            "queuedSubmission": {"clientUserMessageId":"id-1"},
+            "queuedSubmission": {"id":"q1", "input":[], "clientUserMessageId":"id-1"},
             "items": [{"type":"userMessage", "clientId":"id-2"}]
         });
         assert!(has_client_message_id(&value, "id-1"));
         assert!(has_client_message_id(&value, "id-2"));
         assert!(!has_client_message_id(&value, "id-3"));
+        assert!(!has_client_message_id(
+            &serde_json::json!({"type":"toolCall", "output":{"clientId":"id-2"}}),
+            "id-2"
+        ));
     }
 
     #[test]
@@ -788,7 +816,7 @@ mod tests {
             respond(
                 &mut socket,
                 1,
-                serde_json::json!({"userAgent":"codex-test"}),
+                serde_json::json!({"userAgent":"codex-test", "codexHome":"/test", "platformFamily":"unix", "platformOs":"macos"}),
             );
 
             let initialized = request(&mut socket);
@@ -824,9 +852,9 @@ mod tests {
                 serde_json::json!({
                     "queuedSubmission": {
                         "id":"queue-1",
-                        "input":[{"type":"text", "text":body, "textElements":[]}],
+                        "input":[{"type":"text", "text":body, "text_elements":[]}],
                         "clientUserMessageId":server_client_id,
-                        "responsesApiClientMetadata":null
+                        "responsesapiClientMetadata":null
                     }
                 }),
             );
@@ -836,8 +864,14 @@ mod tests {
         let marker = delivery.attempt_path(target.lead, target.batch);
         let routed = crate::socket::Routed::herdr_only(crate::herdr::RealHerdr::default())
             .with_codex(Some(delivery));
-        assert!(routed.post_codex(&target, body).is_ok());
+        let result = routed.post_codex(&target, body);
+        assert!(result.is_ok(), "{result:?}");
         assert!(read_attempt(&marker, &target, &session, &expected_client_id).unwrap());
+        routed.acknowledged(&target, false);
+        assert!(
+            marker.exists(),
+            "Redis acknowledgement failure must retain the durable attempt"
+        );
         routed.acknowledged(&target, true);
         assert!(!marker.exists());
         assert!(!routed.holds(target.lead, target.session));
@@ -875,7 +909,7 @@ mod tests {
             respond(
                 &mut socket,
                 1,
-                serde_json::json!({"userAgent":"codex-test"}),
+                serde_json::json!({"userAgent":"codex-test", "codexHome":"/test", "platformFamily":"unix", "platformOs":"macos"}),
             );
             let _ = request(&mut socket);
             let queue = request(&mut socket);
@@ -916,5 +950,143 @@ mod tests {
                 ..
             }]
         ));
+    }
+    #[test]
+    #[trace("FR-075-AC-7")]
+    fn initialization_matches_the_installed_codex_schema() {
+        let response = include_str!("../tests/fixtures/codex-0.174-initialize.json");
+        let parsed: InitializeResult = serde_json::from_str(response).unwrap();
+        assert!(parsed._codex_home.is_absolute());
+        assert_eq!(parsed._platform_family, "unix");
+        let mut value: Value = serde_json::from_str(response).unwrap();
+        value["platformOs"] = Value::Bool(false);
+        assert!(serde_json::from_value::<InitializeResult>(value.clone()).is_err());
+        value["platformOs"] = Value::String("macos".into());
+        value["unexpected"] = Value::Null;
+        assert!(serde_json::from_value::<InitializeResult>(value).is_err());
+    }
+    /// Real queue submission to an explicitly selected disposable receiving session.
+    #[test]
+    #[ignore = "live acceptance: set RELAY_CODEX_TEST_SESSION to an owned disposable session"]
+    #[trace("FR-075-AC-2", "FR-075-AC-7", "FR-075-AC-8")]
+    fn installed_daemon_delivers_to_disposable_session() {
+        let session: SessionId = std::env::var("RELAY_CODEX_TEST_SESSION")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let delivery = CodexDeliverer::from_env().unwrap();
+        let batch = BatchId::new(u64::try_from(crate::now_ms()).unwrap());
+        let target = BatchTarget {
+            lead: "relay-101-live-acceptance",
+            kind: "codex",
+            session: Some(&session),
+            batch,
+            senders: "acceptance",
+        };
+        let message = std::env::var("RELAY_CODEX_TEST_MESSAGE").unwrap_or_else(|_| "Relay acceptance test: reply exactly RELAY101-NATIVE-RECEIVED. Do not use tools or change files.".into());
+        delivery.deliver(&target, &message).unwrap();
+        delivery.acknowledged(&target, true);
+        println!(
+            "native queue accepted for original session {session}; client_id={}",
+            client_message_id(target.lead, batch)
+        );
+    }
+    #[test]
+    #[trace("FR-075-AC-4", "FR-075-AC-6")]
+    fn missing_and_dangling_endpoints_are_reported_without_submission() {
+        for dangling in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let delivery = CodexDeliverer::at_home(directory.path().to_owned());
+            if dangling {
+                fs::create_dir_all(delivery.socket_path.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(directory.path().join("missing"), &delivery.socket_path)
+                    .unwrap();
+            }
+            let session = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+            let target = BatchTarget {
+                lead: "lead",
+                kind: "codex",
+                session: Some(&session),
+                batch: BatchId::new(1),
+                senders: "sender",
+            };
+            assert!(matches!(
+                delivery.deliver(&target, "keep queued"),
+                Err(DeliverError::NotSent(_))
+            ));
+            assert!(delivery.pending_attempts().is_empty());
+            let path = relay_core::socket_status::path_for(
+                &delivery.state_dir.join("codex-status"),
+                std::process::id(),
+            );
+            let status = relay_core::socket_status::SocketStatus::read(&path)
+                .unwrap()
+                .codex
+                .unwrap();
+            assert_eq!(status.code, CodexCode::EndpointMissing);
+            assert_eq!(status.session.as_deref(), Some(session.as_str()));
+        }
+    }
+    #[test]
+    #[trace("FR-075-AC-3", "FR-075-AC-6")]
+    fn restart_reconciles_consumed_input_without_resending_and_clears_unknown_health() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = CodexDeliverer::at_home(dir.path().to_owned());
+        fs::create_dir_all(original.socket_path.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&original.socket_path).unwrap();
+        let session = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+        let target = BatchTarget {
+            lead: "lead",
+            kind: "codex",
+            session: Some(&session),
+            batch: BatchId::new(1),
+            senders: "sender",
+        };
+        let client_id = client_message_id(target.lead, target.batch);
+        let marker = original.attempt_path(target.lead, target.batch);
+        write_attempt(&marker, &target, &session, &client_id).unwrap();
+        drop(original);
+        let restarted = CodexDeliverer::at_home(dir.path().to_owned());
+        restarted.report(CodexCode::AcceptanceUnknown, Some(&session));
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            assert_eq!(request(&mut socket)["method"], "initialize");
+            respond(
+                &mut socket,
+                1,
+                serde_json::from_str(include_str!(
+                    "../tests/fixtures/codex-0.174-initialize.json"
+                ))
+                .unwrap(),
+            );
+            assert_eq!(request(&mut socket)["method"], "initialized");
+            assert_eq!(request(&mut socket)["method"], "thread/queue/list");
+            respond(
+                &mut socket,
+                1,
+                serde_json::json!({"data":[],"nextCursor":null}),
+            );
+            assert_eq!(request(&mut socket)["method"], "thread/turns/list");
+            respond(
+                &mut socket,
+                1,
+                serde_json::json!({"data":[{"items":[{"type":"userMessage","clientId":client_id}]}],"nextCursor":null,"backwardsCursor":null}),
+            );
+        });
+        let settlements = restarted.settle();
+        assert_eq!(settlements.len(), 1);
+        assert!(matches!(settlements[0].action, SettleAction::AckQueued));
+        assert!(
+            marker.exists(),
+            "acceptance must retain the record until Redis acknowledges it"
+        );
+        restarted.applied(&settlements[0], &Ok(1));
+        assert!(!marker.exists());
+        assert_eq!(
+            restarted.observations.lock().unwrap().get(session.as_str()),
+            Some(&CodexCode::Queued)
+        );
+        server.join().unwrap();
     }
 }

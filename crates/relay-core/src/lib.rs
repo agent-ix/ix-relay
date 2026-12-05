@@ -71,3 +71,6 @@ pub use store::{
     PopResult, Popper, Reaped, RecipientProbe, Relay, ReplyOutcome, Salvage, Salvaged, ScanCut,
     SessionProbe, SkippedRegistration, Sweep, WATCHER_LEASE,
 };
+
+/// Native Codex delivery health shared with doctor.
+pub mod codex_status;
