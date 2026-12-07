@@ -10,9 +10,9 @@ relationships:
 
 ## Description
 
-When a harness hook fires for a registered lead, the hook handler SHALL record one
-compact activity event on the bus, so that lane activity is known from the lane's own
-reports. The contract covers `agent-msg hook claude` and `agent-msg hook codex`; it does
+When a harness hook fires, the hook handler SHALL capture one compact activity event in
+the host's local activity spool, and `relay-watcher` SHALL publish it on the bus for the
+lead's verified lane, so that lane activity is known from the lane's own reports. The contract covers `agent-msg hook claude` and `agent-msg hook codex`; it does
 not depend on how a harness plugin wires the handler to its events, except for the
 registration requirement below. The recording is telemetry: it never delays or fails the
 agent's turn, and it never changes a tool permission.
@@ -27,7 +27,8 @@ agent's turn, and it never changes a tool permission.
 
 ## Outputs
 
-- One event appended to the activity stream and the lead's last-activity record on the bus.
+- One event in the local activity spool, which the watcher appends to the activity stream
+  and the lead's last-activity record on the bus.
 - Nothing on stdout for `PreToolUse`, `Notification` and `SessionEnd`.
 
 ## Behavior
@@ -79,27 +80,26 @@ agent's turn, and it never changes a tool permission.
 - The last-activity record SHALL hold, per lead, the newest event of each kind and the
   newest event overall, with an expiry of 7 days, so last activity survives stream
   trimming.
-- Event writes SHALL be one pipelined request that adds at most one round trip to the
-  hook's existing request count. The write is sent by script SHA; the first write after a
-  Redis restart or script flush takes two round trips (`EVALSHA`, then `EVAL` with the body
-  when Redis answers `NOSCRIPT`), and every later write takes one.
+- Capturing an event SHALL make no network call. The watcher SHALL publish each event in
+  one request sent by script SHA; the first write after a Redis restart or script flush
+  takes two round trips (`EVALSHA`, then `EVAL` with the body when Redis answers
+  `NOSCRIPT`), and every later write takes one.
 
-### Failure behavior and backoff
+### Spooling and failure behavior
 
-- If the event cannot be written (Redis unreachable, a Redis error, or the time budget
-  spent), then the hook handler SHALL drop the event, record one hook failure under
-  [FR-030](./FR-030-hook-failures-are-spooled-and-reported.md) with stage `activity`, and
-  continue with its other work and exit 0. The handler SHALL NOT spool dropped events for
-  replay, because a replayed event would report stale activity as fresh.
-- After a recorded emit failure, the hook handler SHALL skip event writes for a backoff
-  period that starts at 5 seconds, doubles after each further failure and is capped at 5
-  minutes, so that an outage does not add the write's time to every tool call. A
-  successful write SHALL end the backoff. The backoff SHALL be kept per host in the hook's
-  local state and SHALL NOT affect mail delivery.
-- The hook handler SHALL count each skipped and each dropped event in that local state,
-  and `relay-watcher` SHALL export the counts as `ix.relay.hook.activity_skipped`
-  ([FR-045](./FR-045-watcher-pushes-metrics-over-otlp.md)), so an outage is a visible
-  defect.
+- The hook handler SHALL spool the event of every event kind, including `UserPromptSubmit`,
+  `Stop` and `SessionStart`, before any mail work of the call, so that a Redis outage, a
+  slow Redis or a spent mail budget never loses an event. The hook handler SHALL NOT write
+  events to Redis itself and SHALL NOT skip events after a failure: there is no backoff.
+- If the spool refuses the event (full, or its lock not free within 50 milliseconds, or
+  its directory cannot be written), then the hook handler SHALL drop the event, record one
+  hook failure under [FR-030](./FR-030-hook-failures-are-spooled-and-reported.md) with
+  stage `activity` when the call recorded no other failure, and continue with its other
+  work and exit 0.
+- The hook handler SHALL count each dropped event in its local state, and
+  `relay-watcher` SHALL export the count as `ix.relay.hook.activity_skipped` with reason
+  `failed` ([FR-045](./FR-045-watcher-pushes-metrics-over-otlp.md)), so a dropped event
+  is a visible defect.
 - Updates to that local state SHALL take a file lock and SHALL wait for it at most 50
   milliseconds. An update that cannot get the lock in that time SHALL be dropped, so that
   a held lock never delays the agent, and no update that was applied SHALL be lost.
@@ -125,41 +125,40 @@ agent's turn, and it never changes a tool permission.
   full sidecar stops growing and its age says nothing about recent drops, and a sidecar that cannot be read is a warning
   (`activity_skips_unreadable`). A dropped update is thus a visible defect, never silence,
   and a long-past one does not fail `--strict` for good.
-- The hook handler SHALL attempt the event write after mail delivery work, within the
-  event's budget in [NFR-001](../non-functional/NFR-001-hook-time-budget.md), so that
-  telemetry never consumes the window mail needs.
-- The hook handler SHALL NOT write events for a process that is not a registered or
-  derivable lead (no bus name and no herdr pane).
+- Spooling SHALL stay within the event's budget in
+  [NFR-001](../non-functional/NFR-001-hook-time-budget.md): it is a local file write
+  under a lock held only for small file operations.
+- The watcher SHALL publish a spooled event only for the one verified registration of
+  its machine and session; an event of a session with no such lane (no lead, or not yet
+  registered) SHALL be held at most 60 seconds and then dropped, never published under
+  another lane.
+- The watcher SHALL publish an event that waited longer (a stopped watcher, a Redis
+  outage) with its original capture time, up to the 24-hour age bound of the activity
+  stream, and SHALL drop an older one; a late event SHALL NOT replace newer evidence in
+  the last-activity record.
 
 ### Plugin registration
 
 - The Claude and Codex plugins SHALL register the hook handler for every event in the
   input list that the harness supports, with a harness timeout of at least the event's
-  budget plus 1 second. This is implemented by the plugin lane, coordinated with
-  host-a:ix-relay:dashboard, and this requirement states the contract, not the manifest
-  layout.
-
-- The plugin manifests SHALL also register separate local telemetry commands for
-  the events consumed by [ix-board lane events](ix://agent-ix/ix-board/FR-052):
-  `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `SubagentStop`, `Stop`, and
-  `Notification` on Claude; `UserPromptSubmit`, `PostToolUse`, and `Stop` on
-  Codex builds supporting this repository's hook manifest. Each command SHALL
-  pass the original JSON stdin to `ix-board lane-event emit`, suppress stdout
-  and stderr, exit zero when that executable is absent or returns nonzero, and
-  have a two-second harness timeout. Existing relay hooks SHALL remain registered.
+  budget plus 1 second. This requirement states the contract, not the manifest layout.
+- The plugin manifests SHALL register only the relay hook handler (`agent-msg hook
+  claude` or `agent-msg hook codex`): no other command, and no environment the lane must
+  set for its events to be collected.
 
 ## Acceptance Criteria
 
-SWM-579 supersedes the direct-network clauses for activity-only calls:
-`PreToolUse`, `PostToolUse`, `Notification` and `SessionEnd` persist a normalized
-bounded event locally and never connect to Redis or derive identity through Herdr.
+Every hook call persists a normalized bounded event locally; activity-only calls
+(`PreToolUse`, `PostToolUse`, `Notification` and `SessionEnd`) never connect to Redis
+or derive identity through Herdr.
 The watcher verifies the captured machine/session against a unique current verified
 registration and publishes on its reusable connection. Missing identity is retained
 until expiry, never assigned to another session. Mail remains with the watcher,
 SessionStart, UserPromptSubmit and Stop paths; PostToolUse no longer pops mail.
 The spool holds at most 4096 records, reads batches of at most 256 and refuses
-busy/full/unwritable storage explicitly without waiting on a lock. Events older
-than 60 seconds or with a future timestamp are discarded as expired, never fresh.
+busy/full/unwritable storage explicitly after a lock wait of at most 50 ms. Events
+matched to a lane are published with their capture time up to 24 hours old; older
+ones, and unmatched ones after 60 seconds, are discarded, never made fresh.
 The exact Redis URL and prefix select a SHA-256 spool subdirectory; credentials
 are not stored in records or directory names. Corrupt records are quarantined
 individually and expire after 60 seconds by file age. Temporary files left by a
@@ -170,9 +169,7 @@ capture timestamp. A Redis TIME anchor minus the complete measured round-trip
 and capture age provides a conservative timestamp before publication; later
 transport delay cannot advance it across a delivery.
 Retries use stable record IDs; they neither duplicate events nor replace newer
-last-activity evidence. Replayed activity cannot act on mail delivered after that
-activity was captured. This extends AC-1/2/8/9/11/12: direct-mail events keep their
-existing failure/backoff behavior, local-only calls keep spooling during outages.
+last-activity evidence.
 
 Watcher logs retain timestamped per-machine hub connection duration and timeout
 budget on reconnect, and request/response duration on each backup sweep. TCP
@@ -185,7 +182,7 @@ they do not infer a network root cause from the historical timeout counts alone.
 
 | ID | Criteria | Verification |
 |----|----------|--------------|
-| FR-068-AC-17 | Activity-only hooks, including PostToolUse, make zero network calls with Redis unavailable and durably queue bounded content-free events. The watcher publishes only uniquely verified local sessions, retains unacknowledged records across retries, deduplicates lost-reply replay, preserves original activity age and newer last evidence, and expires stale records without making them fresh. Busy/full spool failures are explicit and bounded. | Test |
+| FR-068-AC-17 | Every hook call, including PostToolUse, Stop, UserPromptSubmit and SessionStart, durably queues a bounded content-free event, and activity-only calls make zero network calls with Redis unavailable. The watcher publishes only uniquely verified local sessions, retains unacknowledged records across retries, deduplicates lost-reply replay, publishes a late record with its original capture time up to 24 hours old without replacing newer last evidence, drops older records and records with no verified lane after 60 seconds, and logs drops once per flush. Busy/full spool failures are explicit and bounded. | Test |
 | FR-068-AC-1 | Given a `PostToolUse` payload for a registered lead, the stream gains exactly one event with `addr`, `session`, `ts`, `kind=post_tool`, `cwd`, `branch`, `harness` and `tool` equal to the tool name, and no tool input or output text anywhere in the event. | Test |
 | FR-068-AC-2 | Given the same payloads for `claude` and `codex`, both harnesses produce events of the same schema, differing only in `harness`, and every event's `addr` is the lane address. | Test |
 | FR-068-AC-3 | Given `Notification` payloads of type permission prompt, idle prompt and another type, the events are `blocked/permission`, `idle`, and none. | Test |
@@ -193,15 +190,15 @@ they do not infer a network root cause from the historical timeout counts alone.
 | FR-068-AC-5 | Given a `SessionStart` with 20 skill versions and an overlong name, the event's `skill_versions` is an object of at most 16 name-to-version entries within the length bounds; a skill without a version is recorded `unknown`, and an empty set is `{}`, not omitted. | Test |
 | FR-068-AC-6 | Given a field of 10 KiB, a control character and a multi-byte character at the cut, the stored event is at most 4 KiB, holds no control character and is valid UTF-8. | Test |
 | FR-068-AC-7 | Given 20,001 appended events, and separately events aged 25 hours, the stream holds at most 20,000 and none older than 24 hours, while the lead's last-activity record still shows its newest event of each kind. | Test |
-| FR-068-AC-8 | With Redis accepting connections and never answering, every event kind exits 0 within its [NFR-001](../non-functional/NFR-001-hook-time-budget.md) budget, records one `activity` hook failure when Redis later answers, and replays no event. | Test |
-| FR-068-AC-9 | A subagent payload, and a process with no bus name outside a herdr pane, write no event. | Test |
+| FR-068-AC-8 | With Redis refusing connections, and separately accepting connections and never answering, every event kind exits 0 within its [NFR-001](../non-functional/NFR-001-hook-time-budget.md) budget and every call's event is in the spool, written before the call's mail work; an activity-only call opens no connection. | Test |
+| FR-068-AC-9 | A subagent payload writes no event; an event of a session with no verified lane on its machine is never published to the bus. | Test |
 | FR-068-AC-10 | A `cwd` outside a git work tree gives an empty `branch`, and a `cwd` whose branch read hangs gives an empty `branch` within budget. | Test |
-| FR-068-AC-11 | With Redis blackholed, after one failed write the next 5 seconds of tool-call hooks add no write time and are counted as skipped; the backoff doubles to the 5-minute cap on repeated failures; a successful write ends it; `ix.relay.hook.activity_skipped` reports the skips and drops. | Test |
+| FR-068-AC-11 | With Redis blackholed, every call still spools its event and no later call skips one (there is no backoff); an event the spool refuses is dropped, counted in the local state and exported by `ix.relay.hook.activity_skipped` with reason `failed`. | Test |
 | FR-068-AC-12 | A `PreToolUse`, `Notification` and `SessionEnd` call writes its event and prints nothing on stdout, including for a tool that the harness would otherwise ask about; no output contains an approve, deny, ask or block decision. | Test |
 | FR-068-AC-13 | The Claude and Codex plugin registrations are parsed by a test that fails unless every supported event of the input list maps to a registered hook with a timeout of at least its budget plus 1 second. | Test |
 | FR-068-AC-14 | Given several hooks updating the activity state file at once, and separately a hook that finds the file's lock held, the file holds exactly the updates that took the lock, none of them lost, and an update that finds the lock held is dropped and returns within the 50 millisecond lock bound plus a margin for scheduling, without waiting for the holder. | Test |
 | FR-068-AC-15 | Given hooks that cannot take the state file lock, and separately hooks that cannot write the state files, each dropped update is counted in the sidecar of its reason without the lock and without a wait, across separate hook processes; a count at the cap is exported with `ix.relay.hook.activity_skip_saturated` 1 and reads "at least" in doctor and warns whatever its age; `ix.relay.hook.activity_skipped` reports each reason, also when the state file is missing, and leaves out only a sidecar that cannot be read; and `agent-msg doctor` warns for a count that grew in the last 24 hours, reports an older one as information, and reports an unwritable spool directory. | Test |
-| FR-068-AC-16 | Parsed plugin manifests contain one local emitter command per supported lane-event kind (six Claude events and three Codex events), each with a two-second timeout; hand-written hook payloads reach the emitter unchanged on stdin, absent and failing emitters exit zero with no output, and existing relay registrations remain present. | Test |
+| FR-068-AC-16 | Parsed plugin manifests register only `agent-msg hook claude` (Claude) and `agent-msg hook codex` (Codex) commands, and no other command for any event. | Test |
 
 ## Dependencies
 
@@ -210,9 +207,6 @@ they do not infer a network root cause from the historical timeout counts alone.
   [FR-030](./FR-030-hook-failures-are-spooled-and-reported.md),
   [NFR-001](../non-functional/NFR-001-hook-time-budget.md),
   [NFR-002](../non-functional/NFR-002-bounded-resources.md).
-- Consumed by [FR-069](./FR-069-host-collector.md) (cwd to lane map) and
-  [FR-067](./FR-067-persistent-delivery-receipts.md) (`Acted`).
-- Implementation dependency: coordinate with the plugin lane (host-a:ix-relay:dashboard),
-  which owns the plugin manifests.
+- Consumed by [FR-069](./FR-069-host-collector.md) (cwd to lane map).
 - The matching `_lead-bin` shell activity probes are replaced by this contract and
   [FR-069](./FR-069-host-collector.md); no Python and no logic-bearing shell.

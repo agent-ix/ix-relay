@@ -56,20 +56,13 @@ This is recipient-level evidence: it does not guess which message ID occupies
 that editor. A missing source or changed session yields `unknown`. A disappeared
 editor is `no_queued_followup`, never proof of consumption. Only a retained
 `SocketConfirmed` transcript observation gives a message `consumption=confirmed_in_transcript`;
-transport acknowledgement, `Acted` and a working footer remain `unconfirmed`.
+transport acknowledgement, recipient activity and a working footer remain `unconfirmed`.
 Senders must not treat a successful send, transport acknowledgment or ongoing
 recipient activity as a read receipt.
 
-Codex prompt submission may itself enter that editor during an old turn, so its
-synchronous hook event cannot record Acted. The watcher checks the uniquely
-verified current session before allowing spooled Codex activity to act; queued
-or unreadable composer evidence prevents Acted without dropping telemetry.
-Fleet status retains its existing configurable `[fleet].unread_order_age_secs`
-reporting for unacted orders (default 1800 seconds), regardless of transport ACK.
-
 | ID | Criteria | Verification |
 |----|----------|--------------|
-| FR-041-AC-7 | A 13-hour Codex working pane with Queued follow-up inputs and its live edit footer reports queued_followup independently of transport acknowledgments. Two session checks enclose the bounded read; changed/missing sessions and unreadable sources are unknown. Fenced historical examples do not count. Only transcript-confirmed consumption gives a message confirmed_in_transcript; transport ACK/activity and editor disappearance do not. Queued or unreadable Codex input cannot manufacture Acted from hook activity. | Test |
+| FR-041-AC-7 | A 13-hour Codex working pane with Queued follow-up inputs and its live edit footer reports queued_followup independently of transport acknowledgments. Two session checks enclose the bounded read; changed/missing sessions and unreadable sources are unknown. Fenced historical examples do not count. Only transcript-confirmed consumption gives a message confirmed_in_transcript; transport ACK/activity and editor disappearance do not. | Test |
 | FR-041-AC-1 | Given a recipient with a pane, `send` prints `watcher heartbeat from <machine> (last tick Ns ago)` when the machine's heartbeat is live, `no watcher heartbeat from <machine>` when there is none, and the herdr, stuck and unreadable variants, each with the number waiting; given no pane it prints that no pane is registered. The line also gives oldest queued age and a fixed reason for a recipient mid-turn, a missing pane, an absent/stale watcher or an unreadable source. `delivery-status server:workspace:tab --json` reports retained message identities, lifecycle states, age, reasons and coverage; transport acknowledgement is distinct from recipient activity. | Test |
 | FR-041-AC-2 | Given a send by bus name or alias, the requests the sender makes are the alias read, the recipient read, the send transaction and one read-only request for the state (a script of `LLEN`, `GET`, `LINDEX` and a read of the verified lane's latest hook event), and never a read of the whole registry. | Test |
 | FR-041-AC-3 | Given a Redis that stops answering once the message is queued, `send` prints the plain `queued for <name>`, exits 0, takes no more than the same send against a healthy Redis plus 250 ms and a margin of 150 ms (so a bound of a second, or one per reply, fails), and the message is in the inbox. | Test |
