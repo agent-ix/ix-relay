@@ -3,18 +3,17 @@
 -- ARGV[1] lane address (verified by the caller), ARGV[2] kind, ARGV[3] event
 -- object (JSON, at least one field), ARGV[4] last-activity key stem,
 -- ARGV[5] max events, ARGV[6] max age ms, ARGV[7] last-activity TTL seconds,
--- ARGV[8] hex of the lane's machine and of the event's session joined by a colon
--- (empty: none), ARGV[9] the session, ARGV[10] 1 when this event may record Acted,
--- then the receipt stream and metadata keys.
+-- ARGV[8] capture time ms of a spooled event (empty: now), ARGV[9] spool progress key
+-- (empty: not spooled).
 local written_ms = now_ms('')
-local ms = ARGV[11] ~= '' and tonumber(ARGV[11]) or written_ms
+local ms = ARGV[8] ~= '' and tonumber(ARGV[8]) or written_ms
 local last = ARGV[4] .. ARGV[1]
 if not readable(KEYS[1], 'stream') or not readable(last, 'hash') then
     return redis.error_reply('WRONGTYPE activity stream or last record')
 end
 local appended = false
-if ARGV[12] ~= '' then
-    local progress = redis.call('GET', ARGV[12])
+if ARGV[9] ~= '' then
+    local progress = redis.call('GET', ARGV[9])
     if progress == 'complete' then return 1 end
     if progress then
         local captured = string.match(progress, '^appended:(%-?%d+)$')
@@ -27,10 +26,10 @@ local event = '{"addr":' .. cjson.encode(ARGV[1]) .. ',"server_ms":' .. string.f
   .. ',' .. string.sub(ARGV[3], 2)
 if not appended then
     redis.call('XADD', KEYS[1], 'MAXLEN', '=', ARGV[5], '*', 'event', event)
-    -- Resume after this append if later last/receipt work fails. Redis scripts
+    -- Resume after this append if the later last-record work fails. Redis scripts
     -- do not roll back their earlier writes on a runtime error.
-    if ARGV[12] ~= '' then
-        redis.call('SET', ARGV[12], 'appended:' .. string.format('%d', ms), 'EX', ARGV[7])
+    if ARGV[9] ~= '' then
+        redis.call('SET', ARGV[9], 'appended:' .. string.format('%d', ms), 'EX', ARGV[7])
     end
 end
 local floor = math.max(0, written_ms - tonumber(ARGV[6]))
@@ -44,12 +43,6 @@ for _, field in ipairs({'kind:' .. ARGV[2], 'any'}) do
     end
 end
 redis.call('EXPIRE', last, ARGV[7])
--- A prompt or tool event of the session that follows a Delivered receipt records
--- Acted (FR-067), in the same request as the event.
-local acts = ARGV[2] == 'prompt' or ARGV[2] == 'pre_tool' or ARGV[2] == 'post_tool'
-if acts and ARGV[10] == '1' and ARGV[8] ~= '' and receipt_ready() then
-    receipt_acted(ARGV[8], ARGV[9], ms, 50)
-end
--- Mark completion only after the event, last evidence and receipts succeeded.
-if ARGV[12] ~= '' then redis.call('SET', ARGV[12], 'complete', 'EX', ARGV[7]) end
+-- Mark completion only after the event and the last record succeeded.
+if ARGV[9] ~= '' then redis.call('SET', ARGV[9], 'complete', 'EX', ARGV[7]) end
 return 1

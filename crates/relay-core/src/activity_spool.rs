@@ -7,19 +7,27 @@ use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Maximum pending records per configuration directory.
 pub const MAX_PENDING: usize = 4096;
-/// Maximum age accepted for activity telemetry (one minute).
-pub const MAX_REPLAY_AGE_MS: i64 = 60_000;
+/// The oldest record the watcher publishes, with its original capture time: the activity
+/// stream's age bound, [`crate::activity::ACTIVITY_MAX_AGE_MS`]. Older records are dropped.
+pub const MAX_REPLAY_AGE_MS: i64 = 24 * 60 * 60 * 1_000;
+const _: () = assert!(MAX_REPLAY_AGE_MS.unsigned_abs() == crate::activity::ACTIVITY_MAX_AGE_MS);
+/// How long a record waits for its session to have one verified lane on its machine (one
+/// minute); after that it is dropped, so records no lane will claim cannot fill the spool.
+/// Also how long a quarantined record is kept.
+pub const UNMATCHED_HOLD_MS: i64 = 60_000;
 const MAX_RECORD_BYTES: u64 = 8192;
+/// The longest a push or a listing waits for the spool lock.
+const LOCK_WAIT: Duration = Duration::from_millis(50);
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// One normalized event, carrying its original observation time and machine.
@@ -69,10 +77,21 @@ impl ActivitySpool {
             .write(true)
             .mode(0o600)
             .open(self.path.join("lock"))?;
-        file.try_lock().map_err(io::Error::other)?;
-        Ok(file)
+        // The other side holds the lock only to write or list small files: wait briefly
+        // rather than lose the event.
+        let started = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        }
     }
-    /// Persist without network I/O or lock waits. Full/busy spools refuse explicitly.
+    /// Persist without network I/O, waiting at most 50 ms for the lock. Full or busy
+    /// spools refuse explicitly.
     #[implements("FR-068-AC-17")]
     pub fn push(&self, machine: &MachineName, event: &ActivityEvent) -> io::Result<()> {
         let _lock = self.lock()?;
@@ -131,7 +150,7 @@ impl ActivitySpool {
             }
             if extension == Some("invalid") {
                 if entry.metadata()?.modified()?.elapsed().is_ok_and(|age| {
-                    age.as_millis() > u128::try_from(MAX_REPLAY_AGE_MS).unwrap_or(u128::MAX)
+                    age.as_millis() > u128::try_from(UNMATCHED_HOLD_MS).unwrap_or(u128::MAX)
                 }) {
                     fs::remove_file(&path)?;
                     eprintln!("activity_spool: expired quarantined record");

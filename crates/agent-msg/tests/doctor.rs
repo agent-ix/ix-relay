@@ -199,7 +199,7 @@ fn newest_failure_is_not_hidden_behind_a_full_page_of_recovered_history() {
     for n in 0..=1000 {
         let at = now - if n == 1000 { 1_000 } else { 3_600_000 };
         let record = format!(
-            r#"{{"at_ms":{at},"machine":"hub","lead":null,"event":"PostToolUse","session_id":"s","stage":"connect","error_kind":"timeout"}}"#
+            r#"{{"at_ms":{at},"machine":"hub","lead":null,"event":"UserPromptSubmit","session_id":"s","stage":"connect","error_kind":"timeout"}}"#
         );
         entries
             .cmd("XADD")
@@ -234,7 +234,7 @@ fn newest_failure_is_not_hidden_behind_a_full_page_of_recovered_history() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|d| d.as_str().unwrap().contains("PostToolUse: 1000"))
+            .any(|d| d.as_str().unwrap().contains("UserPromptSubmit: 1000"))
     );
     let count: usize = redis::cmd("XLEN").arg(&key).query(&mut raw).unwrap();
     assert_eq!(count, 1001, "doctor must not trim retained hook data");

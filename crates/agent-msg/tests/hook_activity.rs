@@ -1,7 +1,7 @@
-//! The activity backoff against a real refusing Redis and a real hung one
-//! (FR-068, NFR-001): the first call fails on the network and starts the
-//! backoff; the next call of an activity-only event never touches the network.
-//! The wall-clock thresholds live in `hook_budget.rs`.
+//! Activity events against a real refusing Redis and a real hung one (FR-068, NFR-001):
+//! every event kind goes to the local spool, so none is lost to an outage, and an
+//! activity-only event never touches the network. The wall-clock thresholds live in
+//! `hook_budget.rs`.
 #![expect(
     clippy::unwrap_used,
     reason = "test code: a failed unwrap is the failure signal"
@@ -52,7 +52,9 @@ fn blackhole() -> Blackhole {
 /// Nothing listens on this port: a refused connection.
 const REFUSED: &str = "redis://127.0.0.1:1";
 
-const EVENTS: [(&str, &str); 3] = [
+const EVENTS: [(&str, &str); 5] = [
+    ("UserPromptSubmit", r#","prompt":"hello""#),
+    ("Stop", ""),
     ("PreToolUse", r#","tool_name":"Bash""#),
     (
         "Notification",
@@ -86,64 +88,61 @@ fn counts(config_dir: &Path) -> serde_json::Value {
     serde_json::from_str(&text).unwrap()
 }
 
-fn spool_records(config_dir: &Path) -> usize {
-    std::fs::read_to_string(config_dir.join("spool/hook.jsonl"))
-        .map_or(0, |text| text.lines().count())
+/// The records waiting in the activity spool of every route under `config_dir`.
+fn spooled(config_dir: &Path) -> usize {
+    let Ok(routes) = std::fs::read_dir(config_dir.join("spool/events")) else {
+        return 0;
+    };
+    routes
+        .flatten()
+        .filter_map(|route| std::fs::read_dir(route.path()).ok())
+        .flatten()
+        .flatten()
+        .filter(|f| f.path().extension().is_some_and(|e| e == "json"))
+        .count()
 }
 
-#[trace("FR-068-AC-11")]
-#[test]
-fn a_refusing_redis_starts_the_backoff_and_the_next_call_skips_the_network() {
-    for (event, extra) in EVENTS {
-        let dir = Scratch::new("ix-relay-activity-refused-");
-        let first = call(REFUSED, dir.path(), event, extra);
-        let c = counts(dir.path());
-        assert_eq!(
-            (c["dropped"].as_u64(), c["backoff_ms"].as_u64()),
-            (Some(1), Some(5000))
-        );
-        assert_eq!(spool_records(dir.path()), 1, "one connect record");
-        let second = call(REFUSED, dir.path(), event, extra);
-        let c = counts(dir.path());
-        assert_eq!(
-            (c["skipped"].as_u64(), c["dropped"].as_u64()),
-            (Some(1), Some(1))
-        );
-        assert_eq!(spool_records(dir.path()), 1, "{event}: no second record");
-        eprintln!("refused {event}: first {first:?}, second {second:?}");
-    }
-}
-
+/// A Redis that refuses connections and one that never answers: every kind of event is
+/// spooled once per call, none is lost, and an activity-only call opens no connection.
 #[trace("FR-068-AC-8", "FR-068-AC-11")]
 #[test]
-fn a_hung_redis_starts_the_backoff_and_the_next_call_opens_no_connection() {
+fn every_event_kind_is_spooled_through_a_refusing_or_hung_redis() {
     for (event, extra) in EVENTS {
         let hole = blackhole();
-        let dir = Scratch::new("ix-relay-activity-hung-");
-        let first = call(&hole.url, dir.path(), event, extra);
-        let c = counts(dir.path());
-        assert_eq!(
-            (c["dropped"].as_u64(), c["backoff_ms"].as_u64()),
-            (Some(1), Some(5000))
-        );
-        let records = spool_records(dir.path());
-        assert_eq!(records, 1, "one record for the failed call");
-        let connections = hole.accepted.load(Ordering::SeqCst);
-        assert!(connections >= 1);
-        let second = call(&hole.url, dir.path(), event, extra);
-        assert_eq!(
-            hole.accepted.load(Ordering::SeqCst),
-            connections,
-            "{event}: no network"
-        );
-        let c = counts(dir.path());
-        assert_eq!(
-            (c["skipped"].as_u64(), c["dropped"].as_u64()),
-            (Some(1), Some(1))
-        );
-        assert_eq!(spool_records(dir.path()), records);
-        eprintln!("hung {event}: first {first:?}, second {second:?}");
+        for url in [REFUSED, hole.url.as_str()] {
+            let dir = Scratch::new("ix-relay-activity-outage-");
+            let before = hole.accepted.load(Ordering::SeqCst);
+            let first = call(url, dir.path(), event, extra);
+            let second = call(url, dir.path(), event, extra);
+            assert_eq!(
+                spooled(dir.path()),
+                2,
+                "{event} via {url}: both events kept"
+            );
+            if !matches!(event, "UserPromptSubmit" | "Stop") {
+                assert_eq!(
+                    hole.accepted.load(Ordering::SeqCst),
+                    before,
+                    "{event}: an activity-only call opens no connection"
+                );
+            }
+            eprintln!("{event} via {url}: first {first:?}, second {second:?}");
+        }
     }
+}
+
+/// A spool that cannot take the event counts it as `failed`, and the hook still exits 0.
+#[trace("FR-068-AC-11")]
+#[test]
+fn an_event_the_spool_refuses_is_counted_as_dropped() {
+    let dir = Scratch::new("ix-relay-activity-refused-spool-");
+    std::fs::create_dir_all(dir.path().join("spool")).unwrap();
+    // A file where the spool's directory belongs: every push fails.
+    std::fs::write(dir.path().join("spool/events"), "").unwrap();
+    for _ in 0..2 {
+        call(REFUSED, dir.path(), "PreToolUse", r#","tool_name":"Bash""#);
+    }
+    assert_eq!(counts(dir.path())["dropped"].as_u64(), Some(2));
 }
 
 /// Real hook processes that find the state lock held drop their update and each counts it in
@@ -156,8 +155,13 @@ fn separate_hook_processes_count_lock_skips_and_write_failures_apart() {
         std::fs::metadata(dir.join("spool").join(name)).map_or(0, |m| m.len())
     };
 
+    // A file where the spool's directory belongs: every event is dropped and counted.
+    let refusing = |dir: &Path| {
+        std::fs::create_dir_all(dir.join("spool")).unwrap();
+        std::fs::write(dir.join("spool/events"), "").unwrap();
+    };
     let dir = Scratch::new("ix-relay-activity-locked-");
-    std::fs::create_dir_all(dir.path().join("spool")).unwrap();
+    refusing(dir.path());
     let holder = std::fs::File::create(dir.path().join("spool/activity.lock")).unwrap();
     holder.lock().unwrap();
     for _ in 0..3 {
@@ -176,7 +180,7 @@ fn separate_hook_processes_count_lock_skips_and_write_failures_apart() {
     drop(holder);
 
     let dir = Scratch::new("ix-relay-activity-unwritable-");
-    std::fs::create_dir_all(dir.path().join("spool")).unwrap();
+    refusing(dir.path());
     let elsewhere = dir.path().join("elsewhere.json");
     std::fs::write(&elsewhere, "{}").unwrap();
     std::os::unix::fs::symlink(&elsewhere, dir.path().join("spool/activity.json")).unwrap();
