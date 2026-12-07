@@ -35,8 +35,8 @@ time, so that one record says the lane is out. A session can still pause itself.
 
 ## Behavior
 
-- The relay SHALL key an operator pause by the full lane address and SHALL NOT need the
-  lane's session or pane: the lane may be gone.
+- The relay SHALL key an operator pause by the full lane address, without the lane's
+  session or pane: the lane may be gone.
 - The relay library SHALL refuse an operator pause or resume from a writer without the
   orchestrator role, naming `not_orchestrator`, and an operator pause of the writer's own
   lane, naming `own_lane`, and write nothing. The guard lives in the library, as for
@@ -60,7 +60,8 @@ time, so that one record says the lane is out. A session can still pause itself.
   by <by> at <time>: <reason>`.
 - `agent-msg who --json` SHALL print `{registrations, pauses}`: the stored registrations,
   and every operator pause in force as `{lane, until_ms, reason, by, at_ms}`, sorted by
-  lane, including lanes that have no registration or live binding.- The `paused` field of the work snapshot SHALL be the lane's operator pause in force at
+  lane, including lanes that have no registration or live binding.
+- The `paused` field of the work snapshot SHALL be the lane's operator pause in force at
   the snapshot's observation time, else the session's own pause, else `null`, with the
   stable field names `until_ms`, `reason`, `by` and `at_ms`.
 

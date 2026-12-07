@@ -174,10 +174,6 @@ fn resolve_tracker(
     })
 }
 
-/// Resolves a tracker selector. A typed server-reserve hold does not block the focus: the
-/// target is stored by its syntax, with the selector as id and no label, and the decision is
-/// returned so the caller can say so. Every other read failure refuses the focus.
-#[implements("FR-057-AC-11")]
 /// Whether a selector is already the stable id the tracker would resolve it to: a ticket
 /// identifier, or a project or initiative UUID. Only such a target may be stored unresolved;
 /// a name could not be matched by the monitor later, so it is refused (fail closed).
@@ -190,6 +186,8 @@ fn stable_by_syntax(selector: &Selector) -> bool {
     }
 }
 
+/// Whether `text` is a UUID in its hyphenated form, as Linear gives project and initiative ids.
+#[implements("FR-057-AC-11")]
 fn is_uuid(text: &str) -> bool {
     text.len() == 36
         && text.char_indices().all(|(at, c)| match at {
@@ -198,6 +196,10 @@ fn is_uuid(text: &str) -> bool {
         })
 }
 
+/// Resolves a tracker selector. A typed server-reserve hold does not block the focus: the
+/// target is stored by its syntax, with the selector as id and no label, and the decision is
+/// returned so the caller can say so. Every other read failure refuses the focus.
+#[implements("FR-057-AC-11")]
 fn tracker_target(
     selector: &Selector,
     snapshot: Result<WorkspaceSnapshot, ix_board::Error>,
