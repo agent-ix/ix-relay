@@ -51,8 +51,8 @@ pub use escalation::{
 };
 pub use ids::{MAX_ID_BYTES, MachineName, PaneId, PaneRef, SessionId, TabId, WorkspaceId};
 pub use lane_registry::{
-    FocusTarget, FocusTargetKind, LaneError, LaneFocus, LanePause, ServerCapacity,
-    ServerCapacityError, focus_is_stale,
+    FocusTarget, FocusTargetKind, LaneError, LaneFocus, LanePause, PauseEnd, ServerCapacity,
+    ServerCapacityError, focus_is_current, focus_is_stale,
 };
 pub use message::{
     CLAUDE_KIND, CLAUDE_OPERATOR_CLAIM_KIND, CLAUDE_OPERATOR_DISPLACED_KIND, Message, Registration,

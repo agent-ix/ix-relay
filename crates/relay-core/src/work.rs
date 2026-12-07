@@ -24,7 +24,7 @@ pub struct WorkBinding {
 }
 
 /// Tracker selectors the monitor narrows its view to, derived from the lane focus
-/// ([`crate::LaneFocus::scope`]) or an explicit department selection; never stored.
+/// ([`crate::lane_registry::focus_scope`]) or an explicit department selection; never stored.
 /// Empty selectors select the monitor-bound whole team.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -156,6 +156,8 @@ impl WorkReport {
     /// The tracker selection named by the lane focus; `None` means the whole team.
     #[must_use]
     pub fn scope(&self) -> Option<WorkScope> {
-        self.focus.as_ref().and_then(crate::LaneFocus::scope)
+        self.focus
+            .as_ref()
+            .and_then(crate::lane_registry::focus_scope)
     }
 }

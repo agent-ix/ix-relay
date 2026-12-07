@@ -154,6 +154,8 @@ fn redis_now_ms(conn: &mut Connection) -> Result<u64, StatusError> {
 mod tests {
     use std::{num::NonZeroUsize, time::Duration};
 
+    use ix_trace_rs::trace;
+
     use super::*;
     use crate::{LaneState, Message, Registration, Relay, StatusItem, Target};
 
@@ -266,6 +268,7 @@ mod tests {
         assert_eq!(nonresponders, vec![second]);
     }
 
+    #[trace("FR-057-AC-1", "FR-057-AC-2", "FR-058-AC-1")]
     #[test]
     fn focus_can_be_cleared_and_server_capacity_is_explicit() {
         let Some(mut relay) = relay("lane-registry-focus-capacity") else {

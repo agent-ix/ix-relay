@@ -29,6 +29,7 @@ dependencies = [
  "relay-core 0.6.11",
  "relay-ops",
  "relay-test-support",
+ "relay-work-wire 0.6.11",
  "rustix",
  "serde",
  "serde_json",

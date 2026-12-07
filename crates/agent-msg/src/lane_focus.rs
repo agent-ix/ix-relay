@@ -178,6 +178,26 @@ fn resolve_tracker(
 /// target is stored by its syntax, with the selector as id and no label, and the decision is
 /// returned so the caller can say so. Every other read failure refuses the focus.
 #[implements("FR-057-AC-11")]
+/// Whether a selector is already the stable id the tracker would resolve it to: a ticket
+/// identifier, or a project or initiative UUID. Only such a target may be stored unresolved;
+/// a name could not be matched by the monitor later, so it is refused (fail closed).
+#[implements("FR-057-AC-11")]
+fn stable_by_syntax(selector: &Selector) -> bool {
+    match selector.kind {
+        FocusTargetKind::Ticket => true,
+        FocusTargetKind::Project | FocusTargetKind::Initiative => is_uuid(&selector.text),
+        FocusTargetKind::Named => false,
+    }
+}
+
+fn is_uuid(text: &str) -> bool {
+    text.len() == 36
+        && text.char_indices().all(|(at, c)| match at {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
 fn tracker_target(
     selector: &Selector,
     snapshot: Result<WorkspaceSnapshot, ix_board::Error>,
@@ -185,7 +205,8 @@ fn tracker_target(
     match snapshot {
         Ok(snapshot) => Ok((resolve_tracker(selector, &snapshot)?, None)),
         Err(ix_board::Error::QuotaAdmissionRefused { decision })
-            if decision.state == ix_board::quota::QuotaState::ServerReserveHeld =>
+            if decision.state == ix_board::quota::QuotaState::ServerReserveHeld
+                && stable_by_syntax(selector) =>
         {
             Ok((
                 FocusTarget {
@@ -274,7 +295,30 @@ pub(crate) fn describe(focus: &LaneFocus) -> String {
 struct Shown<'a> {
     lane: &'a str,
     focus: Option<&'a LaneFocus>,
+    /// Whether the focus was set by the session registered at the lane now; false when unset.
+    current: bool,
 }
+
+/// The session registered at `lane` now: the most recently seen registration there.
+pub(crate) fn registered_session(
+    relay: &mut Relay,
+    lane: &str,
+) -> Result<Option<SessionId>, BoxError> {
+    let registrations = relay.agents()?.into_registrations_reporting(|skipped| {
+        eprintln!("agent-msg focus: skipped {skipped}");
+    });
+    Ok(registrations
+        .into_iter()
+        .filter(|r| {
+            r.full_address()
+                .is_some_and(|address| address.to_string().eq_ignore_ascii_case(lane))
+        })
+        .max_by_key(|r| r.last_seen_ms)
+        .and_then(|r| r.session_id))
+}
+
+/// The marker a focus set by an earlier session of its lane carries wherever it is shown.
+pub(crate) const PREVIOUS_SESSION: &str = "stale (previous session)";
 
 #[implements("FR-057-AC-1")]
 pub(crate) fn run(
@@ -284,31 +328,7 @@ pub(crate) fn run(
     out: &mut impl Write,
 ) -> Result<(), BoxError> {
     if args.show {
-        let lane = match args.lane {
-            Some(lane) => canonical_lane(&lane)?,
-            None => caller_lane(relay, settings)?.0,
-        };
-        let focus = relay.lane_focus(&lane)?;
-        if args.json {
-            crate::json::write_line(
-                out,
-                &Shown {
-                    lane: &lane,
-                    focus: focus.as_ref(),
-                },
-            )?;
-        } else if let Some(focus) = focus {
-            writeln!(
-                out,
-                "{lane}  {}  set {}  session {}",
-                describe(&focus),
-                crate::clock(focus.set_at_ms),
-                focus.session
-            )?;
-        } else {
-            writeln!(out, "{lane}  focus unset")?;
-        }
-        return Ok(());
+        return show(args, relay, settings, out);
     }
     let (lane, session) = caller_lane(relay, settings)?;
     if args.clear {
@@ -338,6 +358,57 @@ pub(crate) fn run(
     writeln!(out, "focus set for {lane}: {}", describe(&focus))?;
     if let Some(decision) = held.as_ref() {
         writeln!(out, "{}", reserve_notice(decision))?;
+    }
+    Ok(())
+}
+
+/// `focus --show`: one lane's focus, marked when an earlier session of the lane set it.
+#[implements("FR-057-AC-9", "FR-057-AC-12")]
+fn show(
+    args: FocusArgs,
+    relay: &mut Relay,
+    settings: &relay_core::config::CoreSettings,
+    out: &mut impl Write,
+) -> Result<(), BoxError> {
+    let (lane, session) = match args.lane {
+        Some(lane) => {
+            let lane = canonical_lane(&lane)?;
+            let session = registered_session(relay, &lane)?;
+            (lane, session)
+        }
+        None => {
+            let (lane, session) = caller_lane(relay, settings)?;
+            (lane, Some(session))
+        }
+    };
+    let focus = relay.lane_focus(&lane)?;
+    let current = focus
+        .as_ref()
+        .is_some_and(|focus| relay_core::focus_is_current(focus, session.as_ref()));
+    if args.json {
+        crate::json::write_line(
+            out,
+            &Shown {
+                lane: &lane,
+                focus: focus.as_ref(),
+                current,
+            },
+        )?;
+    } else if let Some(focus) = focus {
+        writeln!(
+            out,
+            "{lane}  {}  set {}  session {}{}",
+            describe(&focus),
+            crate::clock(focus.set_at_ms),
+            focus.session,
+            if current {
+                String::new()
+            } else {
+                format!("  {PREVIOUS_SESSION}")
+            }
+        )?;
+    } else {
+        writeln!(out, "{lane}  focus unset")?;
     }
     Ok(())
 }
@@ -540,6 +611,29 @@ mod tests {
             }
         );
         assert_eq!(held, Some(decision));
+        let held_error = || {
+            Err(ix_board::Error::QuotaAdmissionRefused {
+                decision: Box::new(reserve_decision()),
+            })
+        };
+        let uuid = "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d";
+        for kind in [FocusTargetKind::Project, FocusTargetKind::Initiative] {
+            let (target, _) = tracker_target(&sel(kind, uuid), held_error()).unwrap();
+            assert_eq!(target.id, uuid);
+            for name in [
+                "Program",
+                "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5",
+                "0a1b2c3d_4e5f-6a7b-8c9d-0e1f2a3b4c5d",
+            ] {
+                assert!(
+                    matches!(
+                        tracker_target(&sel(kind, name), held_error()),
+                        Err(ix_board::Error::QuotaAdmissionRefused { .. })
+                    ),
+                    "a {kind:?} named {name:?} is refused rather than stored by name"
+                );
+            }
+        }
 
         for state in [
             ix_board::quota::QuotaState::LocalWindowHeld,

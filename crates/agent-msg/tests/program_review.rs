@@ -85,7 +85,11 @@ fn who_json_preserves_unplaced_registration_evidence_without_mutation() {
     let result = run(&args, "hub:EA:code", &url, &prefix);
     assert_success(&result, &args);
     assert!(result.stderr.contains("corrupt"));
-    let listed: Vec<Registration> = serde_json::from_str(&result.stdout).unwrap();
+    let document: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_json_keys(&document, &["registrations", "pauses"]);
+    assert_eq!(document["pauses"], serde_json::json!([]));
+    let listed: Vec<Registration> =
+        serde_json::from_value(document["registrations"].clone()).unwrap();
     assert_eq!(listed, before);
     assert_eq!(listed[0].place, None);
     assert_eq!(
@@ -479,7 +483,8 @@ fn tc_056_status_commands_parse_arguments_and_report_the_collection_contract() {
     "FR-057-AC-7",
     "FR-057-AC-8",
     "FR-057-AC-9",
-    "FR-057-AC-10"
+    "FR-057-AC-10",
+    "FR-057-AC-12"
 )]
 fn tc_057_focus_commands_set_show_clear_and_render_stale_focus() {
     let Some(url) = test_url() else { return };
@@ -554,7 +559,8 @@ fn tc_057_focus_commands_set_show_clear_and_render_stale_focus() {
     let shown = run(&shown_args, "hub:EA:code", &url, &prefix);
     assert_success(&shown, &shown_args);
     let shown: serde_json::Value = serde_json::from_str(&shown.stdout).unwrap();
-    assert_json_keys(&shown, &["lane", "focus"]);
+    assert_json_keys(&shown, &["lane", "focus", "current"]);
+    assert_eq!(shown["current"], true);
     assert_json_keys(
         &shown["focus"],
         &["lane", "session", "target", "summary", "set_at_ms"],
@@ -617,6 +623,45 @@ fn tc_057_focus_commands_set_show_clear_and_render_stale_focus() {
         )
         .unwrap();
     let other_args = ["focus", "--show", "--lane", "hub:EA:other"];
+    // A focus left on a lane by an earlier session is shown, marked, by every reader; the
+    // session registered at hub:EA:code now is s1.
+    let own_json = ["focus", "--show", "--json"];
+    let earlier = relay
+        .set_lane_focus(
+            "hub:EA:code",
+            &"earlier-session".parse().unwrap(),
+            &FocusTarget {
+                kind: FocusTargetKind::Ticket,
+                id: "SWM-108".into(),
+                label: None,
+            },
+            None,
+        )
+        .unwrap();
+    let shown = run(&own_json, "hub:EA:code", &url, &prefix);
+    let shown: serde_json::Value = serde_json::from_str(&shown.stdout).unwrap();
+    assert_eq!(shown["current"], false);
+    assert_eq!(shown["focus"]["session"], "earlier-session");
+    let previous = run(&["focus", "--show"], "hub:EA:code", &url, &prefix);
+    assert!(
+        previous
+            .stdout
+            .trim_end()
+            .ends_with("session earlier-session  stale (previous session)"),
+        "{}",
+        previous.stdout
+    );
+    let listed = run(&["who", "--focus"], "hub:EA:code", &url, &prefix);
+    let own_line = listed
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("hub:EA:code  "))
+        .unwrap_or_else(|| panic!("{}", listed.stdout));
+    assert!(
+        own_line.contains("  stale (previous session)"),
+        "{own_line}"
+    );
+    assert_eq!(earlier.session, "earlier-session");
     let clear_args = ["focus", "--clear"];
     let cleared = run(&clear_args, "hub:EA:code", &url, &prefix);
     assert_success(&cleared, &clear_args);
@@ -644,7 +689,7 @@ fn tc_057_focus_commands_set_show_clear_and_render_stale_focus() {
 /// An operator pause of another lane needs the orchestrator role, shows in `who`, and ends
 /// early on resume.
 #[test]
-#[trace("FR-076-AC-1", "FR-076-AC-3", "FR-076-AC-4")]
+#[trace("FR-076-AC-1", "FR-076-AC-3", "FR-076-AC-4", "FR-076-AC-6")]
 fn tc_076_operator_pause_needs_the_role_shows_in_who_and_resumes() {
     let Some(url) = test_url() else { return };
     let prefix = format!("test:{}:program-review-pause:", std::process::id());
@@ -707,6 +752,36 @@ fn tc_076_operator_pause_needs_the_role_shows_in_who_and_resumes() {
         "x",
     ]);
     assert_ne!(too_long.status, 0);
+
+    // `who --json` lists every pause in force by lane, also for a lane with no binding.
+    let gone_args = [
+        "work",
+        "pause",
+        "--lane",
+        "hub:gone:lane",
+        "--until",
+        "1d",
+        "--reason",
+        "host down",
+    ];
+    assert_success(&as_operator(&gone_args), &gone_args);
+    let who_json = run(&["who", "--json"], "hub:EA:code", &url, &prefix);
+    assert_success(&who_json, &["who", "--json"]);
+    let who_json: serde_json::Value = serde_json::from_str(&who_json.stdout).unwrap();
+    let pauses = who_json["pauses"].as_array().unwrap();
+    assert_eq!(pauses.len(), 2, "{who_json}");
+    for pause in pauses {
+        assert_json_keys(pause, &["lane", "until_ms", "reason", "by", "at_ms"]);
+        assert_eq!(pause["by"], "orchestrator@hub");
+    }
+    assert_eq!(pauses[0]["lane"], "hub:EA:code");
+    assert_eq!(pauses[1]["lane"], "hub:gone:lane");
+    assert_eq!(pauses[1]["reason"], "host down");
+    assert_eq!(
+        pauses[1]["until_ms"].as_i64().unwrap() - pauses[1]["at_ms"].as_i64().unwrap(),
+        86_400_000,
+        "the end is counted from the relay clock at the write"
+    );
 
     let resume_args = ["work", "resume", "--lane", "hub:EA:code"];
     let resumed = as_operator(&resume_args);

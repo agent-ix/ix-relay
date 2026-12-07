@@ -206,7 +206,7 @@ Leads can publish what they are working on. Every value is reported explicitly, 
 | Command | Effect |
 |---|---|
 | `agent-msg focus <TARGET> [--summary "<text>"]` | Set what this lane is on now: a typed target and a summary. `TARGET` is a ticket id (`SWM-753`), `project:<id\|name>`, `initiative:<id\|name>` or `focus:<id\|name>` (a named focus). Tickets, projects and initiatives resolve against Linear; anything else is refused. |
-| `agent-msg focus --clear` and `agent-msg focus --show [--lane <address>] [--json]` | Clear the calling lane's focus, or show one lane's focus or its unset state. |
+| `agent-msg focus --clear` and `agent-msg focus --show [--lane <address>] [--json]` | Clear the calling lane's focus, or show one lane's focus or its unset state. A focus set by an earlier session of the lane is shown marked `stale (previous session)` (`"current": false` in JSON), here and in `who --focus`, and the dashboard ignores it. |
 | `agent-msg who --focus [--stale-after 12h]` | Show every lane's focus, its set time or an unset state. A focus older than the threshold (default `7d`) is marked stale and stays visible. The threshold is an integer with one suffix: `s`, `m`, `h` or `d`. |
 | `agent-msg server-capacity set <server> --cores N --ram-gib N [--max-agents N] [--owner-rule <text>]` | Record operator-entered capacity for a server. RAM is stored in MiB, and `--owner-rule` can repeat. |
 | `agent-msg server-capacity clear <server>` | Remove that server's capacity record. |
@@ -223,14 +223,14 @@ agent-msg work pause
 agent-msg work resume
 ```
 
-An orchestrator (`[assign] orchestrator = true`) pauses a lane that cannot pause itself, quota-exhausted or gone, and can end the pause early. `--until` is an RFC 3339 time or a duration such as `6h`, at most 14 days away. The pause ends by itself at that time. `agent-msg who` and the `paused` field of `agent-msg work snapshot` show it with who set it and when.
+An orchestrator (`[assign] orchestrator = true`) pauses a lane that cannot pause itself, quota-exhausted or gone, and can end the pause early. `--until` is an RFC 3339 time or a duration such as `6h`, at most 14 days away. The pause ends by itself at that time. The relay clock sets the end and the time it was set, and refuses a writer without the role or a pause of the writer's own lane. `agent-msg who`, the `pauses` list of `agent-msg who --json` (`{lane, until_ms, reason, by, at_ms}`, also for gone lanes) and the `paused` field of `agent-msg work snapshot` show it with who set it and when.
 
 ```bash
 agent-msg work pause --lane <server:workspace:tab> --until 6h --reason "quota exhausted"
 agent-msg work resume --lane <server:workspace:tab>
 ```
 
-`agent-msg focus` and `work agent` read Linear before they write. The 120 seconds start once the credentials are ready. A wait for the keychain is not counted. The read finishes within that time. It uses a snapshot at most five minutes old. If a refresh fails or times out, the command exits with that error. It writes no report and does not fall back to an older snapshot. One exception: when a server-reserve hold refuses the read, `agent-msg focus` stores the target as typed and says its details are unrefreshed.
+`agent-msg focus` and `work agent` read Linear before they write. The 120 seconds start once the credentials are ready. A wait for the keychain is not counted. The read finishes within that time. It uses a snapshot at most five minutes old. If a refresh fails or times out, the command exits with that error. It writes no report and does not fall back to an older snapshot. One exception: when a server-reserve hold refuses the read, `agent-msg focus` stores a ticket id or a project or initiative UUID as typed and says its details are unrefreshed; a project or initiative given by name is refused.
 
 `team-leader-dashboard --lead <address>` monitors one lead session. It reads Herdr, Linear and the lead's work reports. Linear accepts an approved saved credential or the `LINEAR_API_KEY` override. `--session <native-session-id>` refuses an unexpected occupant at startup. The monitor keeps the original session and process binding, so restart it to follow a replacement.
 

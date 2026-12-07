@@ -9,8 +9,9 @@ use redis::Commands;
 
 use super::{decode_bytes, encode};
 use crate::{
-    FocusTarget, LaneFocus, LanePause, Relay, Result, SessionId,
-    lane_registry::{canonical_lane, validate_operator_pause},
+    FocusTarget, LaneError, LaneFocus, LanePause, Relay, Result, SessionId,
+    assignment::{AssignWriter, lane_address},
+    lane_registry::{PauseEnd, canonical_lane, validate_lane_focus, validate_operator_pause},
 };
 
 impl Relay {
@@ -29,12 +30,12 @@ impl Relay {
     ) -> Result<LaneFocus> {
         let focus = LaneFocus {
             lane: canonical_lane(lane)?,
-            session: session.clone(),
+            session: session.to_string(),
             target: target.clone(),
             summary: summary.map(str::to_owned),
             set_at_ms: self.relay_time_ms()?,
         };
-        focus.validate()?;
+        validate_lane_focus(&focus)?;
         let (): () = self
             .conn
             .hset(self.keys.lane_focus_key(), &focus.lane, encode(&focus))?;
@@ -81,27 +82,69 @@ impl Relay {
         Ok(records)
     }
 
-    /// Records an operator pause of `lane`, replacing any earlier one.
+    /// The relay clock, in Unix milliseconds: the one clock every writer and reader of lane
+    /// focus and pause records uses.
     ///
     /// # Errors
-    /// [`crate::LaneError`] for a lane that is not a full address, a pause that is not valid at
-    /// `now_ms` (see [`validate_operator_pause`]), and Redis failures.
-    #[implements("FR-076-AC-1")]
-    pub fn pause_lane(&mut self, lane: &str, pause: &LanePause, now_ms: i64) -> Result<()> {
-        let lane = canonical_lane(lane)?;
-        validate_operator_pause(pause, now_ms)?;
-        let (): () = self
-            .conn
-            .hset(self.keys.lane_pause_key(), lane, encode(pause))?;
-        Ok(())
+    /// Redis failures.
+    pub fn relay_now_ms(&mut self) -> Result<i64> {
+        self.relay_time_ms()
     }
 
-    /// Ends an operator pause of `lane` early; returns whether one was stored.
+    /// Records an operator pause of another lane, replacing any earlier one. The end, the
+    /// 14-day cap and `at_ms` all come from the relay clock. Refused, with nothing written,
+    /// unless `writer` holds the orchestrator role (the guard lives here, as for
+    /// [`Relay::assign`]) and `lane` is not the writer's own lane.
     ///
     /// # Errors
-    /// [`crate::LaneError::InvalidLane`] and Redis failures.
+    /// [`crate::LaneError`] for a writer without the role, the writer's own lane, a lane that
+    /// is not a full address, or a pause that is not valid (see [`validate_operator_pause`]);
+    /// Redis failures.
+    #[implements("FR-076-AC-1", "FR-076-AC-2")]
+    pub fn pause_lane(
+        &mut self,
+        writer: &AssignWriter,
+        lane: &str,
+        end: PauseEnd,
+        reason: &str,
+    ) -> Result<LanePause> {
+        let address = lane_address(lane).map_err(|_| LaneError::InvalidLane)?;
+        if !writer.orchestrator {
+            return Err(LaneError::NotOrchestrator.into());
+        }
+        if writer
+            .caller_lane
+            .as_ref()
+            .is_some_and(|own| own.to_string().eq_ignore_ascii_case(&address.to_string()))
+        {
+            return Err(LaneError::OwnLane.into());
+        }
+        let lane = canonical_lane(lane)?;
+        let now_ms = self.relay_time_ms()?;
+        let pause = LanePause {
+            until_ms: Some(end.at(now_ms)),
+            reason: Some(reason.to_owned()),
+            by: writer.name.clone(),
+            at_ms: now_ms,
+        };
+        validate_operator_pause(&pause, now_ms)?;
+        let (): () = self
+            .conn
+            .hset(self.keys.lane_pause_key(), lane, encode(&pause))?;
+        Ok(pause)
+    }
+
+    /// Ends an operator pause of `lane` early; returns whether one was stored. Refused unless
+    /// `writer` holds the orchestrator role.
+    ///
+    /// # Errors
+    /// [`crate::LaneError::NotOrchestrator`], [`crate::LaneError::InvalidLane`] and Redis
+    /// failures.
     #[implements("FR-076-AC-3")]
-    pub fn resume_lane(&mut self, lane: &str) -> Result<bool> {
+    pub fn resume_lane(&mut self, writer: &AssignWriter, lane: &str) -> Result<bool> {
+        if !writer.orchestrator {
+            return Err(LaneError::NotOrchestrator.into());
+        }
         let lane = canonical_lane(lane)?;
         let removed: usize = self.conn.hdel(self.keys.lane_pause_key(), lane)?;
         Ok(removed > 0)

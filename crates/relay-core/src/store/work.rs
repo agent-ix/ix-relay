@@ -285,9 +285,9 @@ return {redis.call('GET', KEYS[2]) or '', first, rows,
     }
 
     /// Reads current verified reporting state without inventing transition timestamps. The
-    /// pause is an operator pause of the binding's lane in force at `observed_at_ms`, else
+    /// focus is the lane focus this session set, if any. The pause is an operator pause of the binding's lane in force at `observed_at_ms`, else
     /// the session's own pause.
-    #[implements("FR-076-AC-4")]
+    #[implements("FR-076-AC-4", "FR-057-AC-9")]
     pub fn work_snapshot(
         &mut self,
         binding: &WorkBinding,
@@ -313,19 +313,27 @@ return {redis.call('GET', KEYS[2]) or '', first, rows,
             Err(_) => None,
         };
         Ok(relay_work_wire::Snapshot {
-            version: 1,
+            version: relay_work_wire::SNAPSHOT_VERSION,
             observed_at_ms,
             binding: binding.into(),
             assignments: report
                 .as_ref()
                 .map_or_else(Vec::new, |r| r.agents.iter().map(Into::into).collect()),
+            // The summary is private text (FR-066): the snapshot carries the target only.
+            focus: report
+                .as_ref()
+                .and_then(|r| r.focus.clone())
+                .map(|focus| crate::LaneFocus {
+                    summary: None,
+                    ..focus
+                }),
             paused: operator.or(own),
         })
     }
 
     /// Reads a bounded snapshot without registering anyone or consuming messages. The lane
     /// focus is included only when this session set it.
-    #[implements("FR-057-AC-9")]
+    #[implements("FR-057-AC-9", "FR-057-AC-12")]
     pub fn work_report(&mut self, binding: &WorkBinding) -> Result<Option<WorkReport>> {
         binding.validate()?;
         let key = self
@@ -339,7 +347,7 @@ return {redis.call('GET', KEYS[2]) or '', first, rows,
         let focus = match crate::lane_registry::canonical_lane(&binding.address) {
             Ok(lane) => self
                 .lane_focus(&lane)?
-                .filter(|focus| focus.session == binding.session),
+                .filter(|focus| crate::focus_is_current(focus, Some(&binding.session))),
             Err(_) => None,
         };
         if fields.is_empty() {

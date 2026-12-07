@@ -997,7 +997,8 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 let registrations = relay.agents()?.into_registrations_reporting(|skipped| {
                     eprintln!("agent-msg who: {skipped}");
                 });
-                json::write_line(&mut out, &registrations)?;
+                let document = status_request::who_json(&mut relay, registrations)?;
+                json::write_line(&mut out, &document)?;
             } else if focus {
                 status_request::focus_list(&mut relay, stale_after, &mut out)?;
             } else if servers {
@@ -1034,10 +1035,13 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 let book = AddressBook::from_registrations(&registrations);
                 // An operator pause is extra: a failed read of it is said, and the listing
                 // is still printed.
-                let pauses = relay.lane_pauses(now_ms()).unwrap_or_else(|e| {
-                    eprintln!("agent-msg who: could not read lane pauses: {e}");
-                    std::collections::BTreeMap::new()
-                });
+                let pauses = relay
+                    .relay_now_ms()
+                    .and_then(|now| relay.lane_pauses(now))
+                    .unwrap_or_else(|e| {
+                        eprintln!("agent-msg who: could not read lane pauses: {e}");
+                        std::collections::BTreeMap::new()
+                    });
                 for r in registrations {
                     let address = book
                         .place_address(&r.name)

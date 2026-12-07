@@ -10,7 +10,7 @@ use ix_board::{
 };
 use ix_trace_rs::implements;
 use relay_core::{
-    LaneError, LanePause, Relay, SessionId, TicketId,
+    LanePause, PauseEnd, Relay, SessionId, TicketId,
     work::{AgentWork, WorkStatus},
 };
 use relay_ops::work::resolve_work_target;
@@ -139,23 +139,23 @@ fn verify_tickets(tickets: &[TicketId]) -> Result<(), BoxError> {
     Ok(())
 }
 
-/// The end of an operator pause as Unix milliseconds: an RFC 3339 time, or a duration such as
-/// `6h` or `3d` counted from `now_ms`.
+/// The end of an operator pause: an RFC 3339 time, or a duration such as `6h` or `3d`
+/// counted by the relay from the time of the write.
 #[implements("FR-076-AC-2")]
-fn parse_until(text: &str, now_ms: i64) -> Result<i64, String> {
+fn parse_until(text: &str) -> Result<PauseEnd, String> {
     if let Ok(at) = text.parse::<jiff::Timestamp>() {
-        return Ok(at.as_millisecond());
+        return Ok(PauseEnd::At(at.as_millisecond()));
     }
     let span = text.parse::<crate::Since>().map_err(|_| {
         format!("--until {text:?}: expected an RFC 3339 time or a duration such as 6h or 3d")
     })?;
     i64::try_from(span.0.as_millis())
-        .ok()
-        .and_then(|ms| now_ms.checked_add(ms))
-        .ok_or_else(|| format!("--until {text:?}: too far away"))
+        .map(PauseEnd::After)
+        .map_err(|_| format!("--until {text:?}: too far away"))
 }
 
 /// Operator pause and resume of another lane: no Herdr binding, since the lane may be gone.
+/// The role, own-lane and clock checks are the relay library's.
 #[implements("FR-076-AC-1")]
 fn operator_pause(
     command: WorkCommand,
@@ -164,32 +164,24 @@ fn operator_pause(
     out: &mut impl Write,
 ) -> Result<(), BoxError> {
     let writer = crate::assign::writer(relay, settings)?;
-    if !writer.orchestrator {
-        return Err(LaneError::NotOrchestrator.into());
-    }
-    let now = crate::now_ms();
     match command {
         WorkCommand::Pause {
             lane: Some(lane),
             until: Some(until),
             reason,
         } => {
-            let pause = LanePause {
-                until_ms: Some(parse_until(&until, now)?),
-                reason,
-                by: writer.name,
-                at_ms: now,
-            };
-            relay.pause_lane(&lane, &pause, now)?;
+            let end = parse_until(&until)?;
+            let pause =
+                relay.pause_lane(&writer, &lane, end, reason.as_deref().unwrap_or_default())?;
             let lane = relay_core::lane_registry::canonical_lane(&lane)?;
             writeln!(
                 out,
                 "paused {lane} until {}",
-                relay_ops::clock(pause.until_ms.unwrap_or(now))
+                relay_ops::clock(pause.until_ms.unwrap_or(pause.at_ms))
             )?;
         }
         WorkCommand::Resume { lane: Some(lane) } => {
-            let ended = relay.resume_lane(&lane)?;
+            let ended = relay.resume_lane(&writer, &lane)?;
             let lane = relay_core::lane_registry::canonical_lane(&lane)?;
             if ended {
                 writeln!(out, "resumed {lane}")?;
@@ -262,19 +254,22 @@ pub(crate) fn run(
             relay.report_work_agent(&binding, &agent)?;
         }
         WorkCommand::Remove { id } => relay.remove_work_agent(&binding, &id)?,
-        WorkCommand::Pause { .. } => relay.report_work_activity(
-            &binding,
-            Some(&LanePause {
+        WorkCommand::Pause { .. } => {
+            let pause = LanePause {
                 until_ms: None,
                 reason: None,
                 by: binding.address.clone(),
-                at_ms: now,
-            }),
-        )?,
+                at_ms: relay.relay_now_ms()?,
+            };
+            relay.report_work_activity(&binding, Some(&pause))?;
+        }
         WorkCommand::Resume { .. } => relay.report_work_activity(&binding, None)?,
         WorkCommand::Events { .. } => unreachable!("history returned before binding"),
         WorkCommand::Snapshot => {
-            crate::json::write_line(out, &relay.work_snapshot(&binding, crate::now_ms())?)?;
+            crate::json::write_line(out, &{
+                let observed_at_ms = relay.relay_now_ms()?;
+                relay.work_snapshot(&binding, observed_at_ms)?
+            })?;
             return Ok(());
         }
         WorkCommand::Show => {
@@ -428,14 +423,15 @@ mod tests {
     #[trace("FR-076-AC-2")]
     #[test]
     fn pause_until_reads_a_time_or_a_duration() {
-        let now = 1_800_000_000_000;
-        assert_eq!(super::parse_until("6h", now), Ok(now + 6 * 3_600_000));
+        use relay_core::PauseEnd;
+        assert_eq!(super::parse_until("6h"), Ok(PauseEnd::After(6 * 3_600_000)));
         assert_eq!(
-            super::parse_until("2027-01-01T00:00:00Z", now),
-            Ok(1_798_761_600_000)
+            super::parse_until("2027-01-01T00:00:00Z"),
+            Ok(PauseEnd::At(1_798_761_600_000))
         );
+        assert_eq!(PauseEnd::After(5).at(10), 15);
         for bad in ["", "soon", "1w", "2027-13-01T00:00:00Z"] {
-            assert!(super::parse_until(bad, now).is_err(), "{bad:?}");
+            assert!(super::parse_until(bad).is_err(), "{bad:?}");
         }
     }
 

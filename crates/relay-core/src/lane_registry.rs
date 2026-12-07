@@ -95,62 +95,8 @@ pub const MAX_FOCUS_TARGET_BYTES: usize = 256;
 /// A lane pause, shared with the work snapshot contract.
 pub use relay_work_wire::Pause as LanePause;
 
-/// What kind of thing a lane focus names.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "snake_case")]
-pub enum FocusTargetKind {
-    /// A tracker ticket, such as `SWM-753`.
-    Ticket,
-    /// A tracker project.
-    Project,
-    /// A tracker initiative.
-    Initiative,
-    /// A named focus definition of `agent-msg focuses`.
-    Named,
-}
-
-impl FocusTargetKind {
-    /// The stable lowercase name used in JSON and text output.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ticket => "ticket",
-            Self::Project => "project",
-            Self::Initiative => "initiative",
-            Self::Named => "named",
-        }
-    }
-}
-
-/// The typed thing a lane focus names.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct FocusTarget {
-    /// Which kind of thing `id` names.
-    pub kind: FocusTargetKind,
-    /// Stable id: the ticket identifier, the project or initiative UUID, or the named focus
-    /// ID. When the tracker could not be read, the selector as given.
-    pub id: String,
-    /// Display name from the tracker or the named focus definition; absent when it could not
-    /// be read.
-    pub label: Option<String>,
-}
-
-/// What one lane is on now, set by `agent-msg focus`.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct LaneFocus {
-    /// The lane, as a full `server:workspace:tab` address.
-    pub lane: String,
-    /// The native session that set the focus.
-    pub session: SessionId,
-    /// What the lane is on.
-    pub target: FocusTarget,
-    /// Optional plain-language summary of the work on the target.
-    pub summary: Option<String>,
-    /// Relay time when the focus was set, in Unix milliseconds.
-    pub set_at_ms: i64,
-}
+/// The lane focus types, shared with the work snapshot contract.
+pub use relay_work_wire::{FocusTarget, FocusTargetKind, LaneFocus};
 
 /// A lane focus or lane pause value violates its bounds or the caller's role.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -175,6 +121,9 @@ pub enum LaneError {
     /// An operator pause may last at most 14 days.
     #[error("pause end is more than 14 days away")]
     PauseTooLong,
+    /// An operator pauses another lane, never its own.
+    #[error("own_lane: an operator pause names another lane, not the caller's own")]
+    OwnLane,
 }
 
 fn bounded_text(value: &str, field: &'static str, max: usize) -> Result<(), LaneError> {
@@ -194,54 +143,80 @@ pub fn canonical_lane(lane: &str) -> Result<String, LaneError> {
         .map_err(|_| LaneError::InvalidLane)
 }
 
-impl FocusTarget {
-    /// Checks the id and label bounds.
-    ///
-    /// # Errors
-    /// [`LaneError::InvalidField`] for an empty, unsafe or oversized id or label.
-    pub fn validate(&self) -> Result<(), LaneError> {
-        bounded_text(&self.id, "focus target id", MAX_FOCUS_TARGET_BYTES)?;
-        if let Some(label) = &self.label {
-            bounded_text(label, "focus target label", MAX_FOCUS_TARGET_BYTES)?;
-        }
-        Ok(())
+/// Checks a focus target's id and label bounds.
+///
+/// # Errors
+/// [`LaneError::InvalidField`] for an empty, unsafe or oversized id or label.
+pub fn validate_focus_target(target: &FocusTarget) -> Result<(), LaneError> {
+    bounded_text(&target.id, "focus target id", MAX_FOCUS_TARGET_BYTES)?;
+    if let Some(label) = &target.label {
+        bounded_text(label, "focus target label", MAX_FOCUS_TARGET_BYTES)?;
     }
+    Ok(())
 }
 
-impl LaneFocus {
-    /// Checks the lane, target and summary bounds.
-    ///
-    /// # Errors
-    /// [`LaneError`] for a lane that is not canonical or a field out of bounds.
-    #[implements("FR-057-AC-1")]
-    pub fn validate(&self) -> Result<(), LaneError> {
-        if canonical_lane(&self.lane)? != self.lane {
-            return Err(LaneError::InvalidLane);
-        }
-        self.target.validate()?;
-        if let Some(summary) = &self.summary {
-            bounded_text(summary, "focus summary", MAX_FOCUS_SUMMARY_BYTES)?;
-        }
-        Ok(())
+/// Checks a lane focus: a canonical lane, a session, and the target and summary bounds.
+///
+/// # Errors
+/// [`LaneError`] for a lane that is not canonical or a field out of bounds.
+#[implements("FR-057-AC-1")]
+pub fn validate_lane_focus(focus: &LaneFocus) -> Result<(), LaneError> {
+    if canonical_lane(&focus.lane)? != focus.lane {
+        return Err(LaneError::InvalidLane);
     }
+    bounded_text(&focus.session, "focus session", 256)?;
+    validate_focus_target(&focus.target)?;
+    if let Some(summary) = &focus.summary {
+        bounded_text(summary, "focus summary", MAX_FOCUS_SUMMARY_BYTES)?;
+    }
+    Ok(())
+}
 
-    /// The tracker selection a ticket, project or initiative focus names, for the monitor's
-    /// scope. A named focus has none here: its definition carries its own selection.
+/// Whether `focus` belongs to `session`, the session registered at its lane now. Every
+/// reader uses this one rule: the work report, `who --focus` and `focus --show`.
+#[must_use]
+#[implements("FR-057-AC-12")]
+pub fn focus_is_current(focus: &LaneFocus, session: Option<&SessionId>) -> bool {
+    focus.is_current(session.map(SessionId::as_str))
+}
+
+/// The tracker selection a ticket, project or initiative focus names, for the monitor's
+/// scope. A named focus has none here: its definition carries its own selection.
+#[must_use]
+#[implements("FR-048-AC-9")]
+pub fn focus_scope(focus: &LaneFocus) -> Option<crate::work::WorkScope> {
+    let id = vec![focus.target.id.clone()];
+    let mut scope = crate::work::WorkScope {
+        reported_at_ms: focus.set_at_ms,
+        ..Default::default()
+    };
+    match focus.target.kind {
+        FocusTargetKind::Ticket => scope.tickets = id,
+        FocusTargetKind::Project => scope.projects = id,
+        FocusTargetKind::Initiative => scope.initiatives = id,
+        FocusTargetKind::Named => return None,
+    }
+    Some(scope)
+}
+
+/// When an operator pause ends: a relay time, or a span counted from the relay time at the
+/// write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseEnd {
+    /// At this Unix millisecond.
+    At(i64),
+    /// This many milliseconds after the write.
+    After(i64),
+}
+
+impl PauseEnd {
+    /// The end in Unix milliseconds for a write at `now_ms`.
     #[must_use]
-    #[implements("FR-048-AC-9")]
-    pub fn scope(&self) -> Option<crate::work::WorkScope> {
-        let id = vec![self.target.id.clone()];
-        let mut scope = crate::work::WorkScope {
-            reported_at_ms: self.set_at_ms,
-            ..Default::default()
-        };
-        match self.target.kind {
-            FocusTargetKind::Ticket => scope.tickets = id,
-            FocusTargetKind::Project => scope.projects = id,
-            FocusTargetKind::Initiative => scope.initiatives = id,
-            FocusTargetKind::Named => return None,
+    pub fn at(self, now_ms: i64) -> i64 {
+        match self {
+            Self::At(at) => at,
+            Self::After(span) => now_ms.saturating_add(span),
         }
-        Some(scope)
     }
 }
 
