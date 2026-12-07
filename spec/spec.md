@@ -62,7 +62,8 @@ This specification governs:
 - Escalations: identifiers, status transitions and text safety.
 - Configuration: precedence and malformed-file behaviour.
 - Repeatable program review: fixed-form lane status requests and replies,
-  explicitly reported lane focus, and operator-entered server capacity grouped
+  explicitly set lane focus as one typed target (FR-057), operator lane pauses with an
+  end time (FR-076), and operator-entered server capacity grouped
   with registered lanes.
 - Push-based lane ground truth (SWM-201): lane activity events from the hooks, the native host collector and its self-health, the `Acted` and `AckExpired` order states, the orchestrator-written lane assignment list and the `ix_fleet_*` series.
 - Failure visibility and self-healing (AGE-2033): watcher liveness, `agent-msg

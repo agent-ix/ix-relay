@@ -25,8 +25,8 @@ is shown as pending until the session adopts it. A session does not follow its
 owner's active set or any other session's.
 
 The session commands live in the `agent-msg work named` group. The group name is
-not a prefix of, and not one letter from, the existing `agent-msg work focus
-<summary>` (free text), so a mistyped verb cannot store a focus ID as free text.
+not a prefix of any other `agent-msg work` command, so a mistyped verb is refused rather
+than stored.
 
 ## Inputs
 
@@ -210,7 +210,7 @@ Every command accepts `--json`, encoded as in FR-061.
 | FR-062-AC-17 | With 64 active records on the relay, a 65th incarnation's first change succeeds only after records of absent or replaced sessions are removed, and is refused with `limit` naming the record limit if every other record belongs to a live or unknown session. | Test |
 | FR-062-AC-18 | Two sessions that each activate a different focus owned by one lead each see only their own focus; the owner's own active set, activation or exit changes neither. | Test |
 | FR-062-AC-19 | Dashboard navigation, scope selection and view changes leave every relay record byte-identical. | Test |
-| FR-062-AC-20 | Every refusal of a `work named` command carries a code from the stable list of FR-061, and `agent-msg work focus "activate foc-…@2"` still stores that text as free text, exactly as before, while the named verbs are accepted only under `work named`. | Test |
+| FR-062-AC-20 | Every refusal of a `work named` command carries a code from the stable list of FR-061, and the named verbs are accepted only under `work named`; there is no `agent-msg work focus` to store such text. | Test |
 
 ## Dependencies
 
