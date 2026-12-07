@@ -9,12 +9,11 @@ end
 
 -- Appends one transition to the stream, keeps its count and age bounds and renews its
 -- inactivity expiry, as the work history does (FR-066).
-local function assign_log(events, start, tickets, op, lane, writer, order, from, reason, version, ms,
+local function assign_log(events, start, tickets, op, lane, writer, from, reason, version, ms,
         maxlen, max_age, ttl)
     local record = '{"op":' .. cjson.encode(op) .. ',"lane":' .. cjson.encode(lane)
         .. ',"writer":' .. cjson.encode(writer) .. ',"version":' .. string.format('%d', version)
         .. ',"tickets":' .. tickets
-    if order ~= '' then record = record .. ',"order_id":' .. cjson.encode(order) end
     if from ~= '' then record = record .. ',"from":' .. cjson.encode(from) end
     if reason ~= '' then record = record .. ',"reason":' .. cjson.encode(reason) end
     record = record .. ',"at_ms":' .. string.format('%d', ms) .. '}'
@@ -37,10 +36,10 @@ end
 
 -- A move that could not happen: a transition naming both addresses and the reason, and a
 -- defect that stands until a write to the lane at `to` or a successful move of that pair.
-local function assign_move_failed(keys, from, to, writer, order, reason, ms, maxlen, max_age, ttl)
+local function assign_move_failed(keys, from, to, writer, reason, ms, maxlen, max_age, ttl)
     local version = tonumber(redis.call('HGET', keys.meta, 'version')) or 0
     assign_log(keys.events, keys.start, assign_ids(redis.call('LRANGE', keys.list, 0, -1)),
-        'move_failed', to, writer, order, from, reason, version, ms, maxlen, max_age, ttl)
+        'move_failed', to, writer, from, reason, version, ms, maxlen, max_age, ttl)
     local defect = '{"from":' .. cjson.encode(from) .. ',"to":' .. cjson.encode(to)
         .. ',"reason":' .. cjson.encode(reason) .. ',"at_ms":' .. string.format('%d', ms) .. '}'
     redis.call('HSET', keys.defects, from .. '>' .. to, defect)

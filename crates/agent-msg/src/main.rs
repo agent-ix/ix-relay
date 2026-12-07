@@ -92,34 +92,6 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
-enum OrdersCommand {
-    /// List the orders whose ack deadline passed without `Acted`, newest first, in one
-    /// request (at most 500; `truncated` says more exist).
-    Expired {
-        /// Print `{"orders": [...], "truncated": bool, "skipped": N, "indexed_since_ms": ms|null}`
-        /// instead of plain text. `skipped` counts rows that could not be decoded and
-        /// `indexed_since_ms` is when the relay began indexing expiries.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Confirm, clear, or inspect the operator's all-order coverage boundary.
-    Coverage {
-        #[command(subcommand)]
-        command: OrderCoverageCommand,
-    },
-}
-
-#[derive(Subcommand)]
-enum OrderCoverageCommand {
-    /// Assert that every order-sending host has an index-writing agent-msg installed.
-    Confirm,
-    /// Clear the assertion, including before rolling a sender back.
-    Clear,
-    /// Show the current relay-time coverage boundary, if confirmed.
-    Show,
-}
-
-#[derive(Subcommand)]
 enum Cmd {
     /// Write and read the ordered per-lane assignment list: set, append, remove, reorder,
     /// show and history. Writes need `[assign] orchestrator = true` in config.toml.
@@ -141,38 +113,6 @@ enum Cmd {
         /// For stdin use a quoted heredoc delimiter to prevent shell expansion.
         #[arg(long, value_name = "PATH", conflicts_with = "text")]
         file: Option<PathBuf>,
-        /// Send as an order: it has an ack deadline, and the relay records `AckExpired` and
-        /// raises one escalation when the recipient shows no activity before it passes.
-        #[arg(long)]
-        order: bool,
-        /// How long the recipient has to act, e.g. 90s or 5m (10 seconds to 24 hours).
-        /// Defaults to `[send] ack_deadline` in config.toml, else 5m.
-        #[arg(long, value_name = "AGE", requires = "order")]
-        ack_deadline: Option<Since>,
-        /// The ticket the order expects its recipient to take up (at most 64 bytes),
-        /// returned in the receipt export.
-        #[arg(long, value_name = "ID", requires = "order")]
-        expect_ticket: Option<String>,
-    },
-    /// Read all retained order outcomes in a bounded enqueue-time window.
-    Orders {
-        #[command(subcommand)]
-        command: Option<OrdersCommand>,
-        /// Inclusive lower enqueue time in Unix milliseconds (required without `expired`).
-        #[arg(long, requires = "until")]
-        since: Option<i64>,
-        /// Inclusive upper enqueue time in Unix milliseconds (required without `expired`).
-        #[arg(long, requires = "since")]
-        until: Option<i64>,
-        /// Maximum rows to return (1 to 500).
-        #[arg(long)]
-        limit: Option<usize>,
-        /// JSON object cursor from the previous page.
-        #[arg(long)]
-        cursor: Option<String>,
-        /// Print the structured page as JSON.
-        #[arg(long)]
-        json: bool,
     },
     /// Read pending messages; without `--peek`, remove them from the inbox.
     Inbox {
@@ -578,7 +518,6 @@ fn core_flags(cli: &Cli) -> relay_core::config::CoreFlags {
 
 pub(crate) type BoxError = Box<dyn std::error::Error>;
 
-#[implements("FR-071-AC-12")]
 #[implements("FR-012-AC-6")]
 #[implements("FR-012-AC-7")]
 #[implements("FR-010-AC-8")]
@@ -647,152 +586,11 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
         }
         Cmd::Work(args) => work::run(args, &mut relay, settings, &mut out)?,
         Cmd::Assign(args) => assign::run(args, &mut relay, settings, &mut out)?,
-        Cmd::Orders {
-            command: Some(OrdersCommand::Expired { json }),
-            since,
-            until,
-            limit,
-            cursor,
-            json: parent_json,
-        } => {
-            if since.is_some()
-                || until.is_some()
-                || limit.is_some()
-                || cursor.is_some()
-                || parent_json
-            {
-                return Err("agent-msg orders expired does not accept listing options (--since, --until, --limit, --cursor, or parent --json)".into());
-            }
-            let report = retry::read(&mut relay, &redial, |r| Ok(r.expired_orders()?))?;
-            if json {
-                json::write_line(&mut out, &report)?;
-            } else {
-                for o in &report.orders {
-                    writeln!(
-                        out,
-                        "{} {} ticket={} last={} escalation={}",
-                        o.original_id,
-                        o.recipient,
-                        o.expect_ticket.as_deref().unwrap_or("-"),
-                        o.last_state,
-                        o.escalation.as_str()
-                    )?;
-                }
-                if report.skipped > 0 {
-                    writeln!(out, "skipped: {} undecodable rows", report.skipped)?;
-                }
-                if report.truncated {
-                    writeln!(out, "truncated: more expired orders exist")?;
-                }
-            }
-        }
-        Cmd::Orders {
-            command: Some(OrdersCommand::Coverage { command }),
-            since,
-            until,
-            limit,
-            cursor,
-            json,
-        } => {
-            if since.is_some() || until.is_some() || limit.is_some() || cursor.is_some() || json {
-                return Err("agent-msg orders coverage does not accept listing options (--since, --until, --limit, --cursor, or --json)".into());
-            }
-            match command {
-                OrderCoverageCommand::Confirm => {
-                    let since = relay.confirm_orders_complete_since()?;
-                    writeln!(out, "order coverage confirmed since {since} (relay time)")?;
-                }
-                OrderCoverageCommand::Clear => {
-                    let cleared = relay.clear_orders_complete_since()?;
-                    if cleared {
-                        writeln!(out, "order coverage confirmation cleared")?;
-                    } else {
-                        writeln!(out, "order coverage was not confirmed")?;
-                    }
-                }
-                OrderCoverageCommand::Show => {
-                    let since = relay.orders_complete_since()?;
-                    match since {
-                        Some(since) => writeln!(out, "orders_all_complete_since_ms: {since}")?,
-                        None => writeln!(out, "orders_all_complete_since_ms: null")?,
-                    }
-                }
-            }
-        }
-        Cmd::Orders {
-            command: None,
-            since,
-            until,
-            limit,
-            cursor,
-            json,
-        } => {
-            let (Some(since), Some(until)) = (since, until) else {
-                return Err("agent-msg orders requires --since and --until".into());
-            };
-            let cursor = cursor
-                .map(|value| {
-                    serde_json::from_str::<relay_core::receipts::OrderCursor>(&value).map_err(
-                        |_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "invalid order cursor JSON; expected enqueued_at and order_id",
-                            )
-                        },
-                    )
-                })
-                .transpose()?;
-            let request = relay_core::receipts::OrderListRequest::new(
-                since,
-                until,
-                limit.unwrap_or(500),
-                cursor,
-            )
-            .map_err(io::Error::other)?;
-            let page = retry::read(&mut relay, &redial, |r| Ok(r.orders(&request)?))?;
-            if json {
-                json::write_line(&mut out, &page)?;
-            } else {
-                for order in &page.orders {
-                    writeln!(
-                        out,
-                        "{} {} state={} expired={} deadline_at={}",
-                        order.order_id,
-                        order.recipient,
-                        order.state,
-                        order.expired,
-                        order.deadline_at
-                    )?;
-                }
-                writeln!(out, "oldest_available_at: {:?}", page.oldest_available_at)?;
-                writeln!(out, "complete: {}", page.complete)?;
-                if let Some(reason) = &page.incomplete_reason {
-                    writeln!(out, "incomplete_reason: {reason}")?;
-                }
-                if page.skipped > 0 {
-                    writeln!(out, "skipped: {} unreadable indexed rows", page.skipped)?;
-                }
-                if let Some(cursor) = &page.next_cursor {
-                    writeln!(
-                        out,
-                        "truncated: next_cursor={}",
-                        serde_json::to_string(cursor)?
-                    )?;
-                }
-            }
-        }
         Cmd::Send {
             to,
             text: _,
             file: _,
-            order,
-            ack_deadline,
-            expect_ticket,
         } => {
-            let order = order
-                .then(|| order_spec(ack_deadline, expect_ticket))
-                .transpose()
-                .map_err(|error| send_result::failure(send_result::Stage::Body, error))?;
             let mut resolved = resolve_send_target(&mut relay, &settings.machine.value, &to)
                 .map_err(|error| send_result::failure(send_result::Stage::Resolve, error))?;
             let broadcast = matches!(resolved.target, relay_core::Target::All);
@@ -812,21 +610,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 sent_at_ms: now_ms(),
                 forwarded: false,
             };
-            if order.is_some() && broadcast {
-                return Err(send_result::failure(
-                    send_result::Stage::Body,
-                    "an order goes to one lane, not to all".into(),
-                ));
-            }
-            // The order's deadline, unacted count and Acted are kept per lane address: a
-            // recipient that is not a verified server:workspace:tab lane cannot take one.
-            if order.is_some() && resolved.directory.is_none() {
-                return Err(send_result::failure(
-                    send_result::Stage::Body,
-                    "an order goes to a lane address server:workspace:tab".into(),
-                ));
-            }
-            let recipients = enqueue_resolved(&mut relay, &mut resolved, &mut msg, order.as_ref())
+            let recipients = enqueue_resolved(&mut relay, &mut resolved, &mut msg)
                 .map_err(|error| send_result::failure(send_result::Stage::Enqueue, error.into()))?;
             let recipient = recipient_registration(
                 resolved.recipient,
@@ -1442,7 +1226,6 @@ fn enqueue_resolved(
     relay: &mut Relay,
     resolved: &mut SendTarget,
     msg: &mut Message,
-    order: Option<&relay_core::receipts::OrderSpec>,
 ) -> relay_core::Result<Vec<AgentName>> {
     if matches!(msg.to, relay_core::Target::All) {
         return relay.send_directory_broadcast(msg);
@@ -1450,9 +1233,9 @@ fn enqueue_resolved(
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         let Some(proof) = &resolved.directory else {
-            return relay.send_as(msg, order);
+            return relay.send(msg);
         };
-        match relay.send_directory_as(msg, proof, order) {
+        match relay.send_directory(msg, proof) {
             Err(relay_core::Error::DirectoryChanged) if std::time::Instant::now() < deadline => {
                 let address = proof
                     .registration
@@ -1575,31 +1358,6 @@ fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-}
-
-/// The order an `--order` send makes: the deadline from `--ack-deadline`, else
-/// `[send] ack_deadline` of the config file, else five minutes.
-fn order_spec(
-    ack_deadline: Option<Since>,
-    expect_ticket: Option<String>,
-) -> Result<relay_core::receipts::OrderSpec, BoxError> {
-    let age = match ack_deadline {
-        Some(since) => since,
-        None => {
-            let file = relay_core::config::load_file()?
-                .unwrap_or(relay_core::config::FileConfig::default());
-            match file.send.ack_deadline_text()? {
-                Some(text) => text
-                    .parse::<Since>()
-                    .map_err(|e| format!("[send] ack_deadline: {e}"))?,
-                None => Since(Duration::from_millis(
-                    relay_core::receipts::ORDER_ACK_DEFAULT_MS.unsigned_abs(),
-                )),
-            }
-        }
-    };
-    let ms = i64::try_from(age.0.as_millis()).unwrap_or(i64::MAX);
-    Ok(relay_core::receipts::OrderSpec::new(ms, expect_ticket)?)
 }
 
 #[cfg(test)]

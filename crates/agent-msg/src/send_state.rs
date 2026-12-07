@@ -446,10 +446,8 @@ pub(crate) fn query(
                         }
                         ReceiptOutcome::Delivered => "transport_delivered",
                         ReceiptOutcome::Acknowledged => "transport_acknowledged",
-                        ReceiptOutcome::Acted => "recipient_activity_recorded",
                         ReceiptOutcome::Removed => "inbox_removed",
                         ReceiptOutcome::DeadLettered => "dead_lettered",
-                        ReceiptOutcome::AckExpired => "ack_deadline_expired",
                     }
                     .to_owned()
                 }),

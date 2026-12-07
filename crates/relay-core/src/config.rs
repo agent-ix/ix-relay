@@ -140,29 +140,6 @@ pub struct FleetFile {
     pub ticket_prefixes: Option<toml::Value>,
 }
 
-/// The `[send]` table in `config.toml` (FR-071). Raw like the watcher keys, so a typo
-/// never stops a hook; `agent-msg send --order` validates it when it needs it.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SendFile {
-    /// The default order ack deadline, a duration such as `5m` (10 seconds to 24 hours).
-    pub ack_deadline: Option<toml::Value>,
-}
-
-impl SendFile {
-    /// The configured default ack deadline text, if one is set.
-    ///
-    /// # Errors
-    /// Fails when the value is not a string.
-    pub fn ack_deadline_text(&self) -> Result<Option<&str>, String> {
-        match &self.ack_deadline {
-            None => Ok(None),
-            Some(toml::Value::String(text)) => Ok(Some(text)),
-            Some(_) => Err("[send] ack_deadline: expected a duration like 5m".into()),
-        }
-    }
-}
-
 /// The `[assign]` table in `config.toml` (FR-072): whether this machine's callers hold the
 /// orchestrator role. A guard against accidental writes, not authentication.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -208,9 +185,6 @@ pub struct FileConfig {
     /// Collector host profile.
     #[serde(default)]
     pub fleet: FleetFile,
-    /// Send settings.
-    #[serde(default)]
-    pub send: SendFile,
     /// Assignment-list role.
     #[serde(default)]
     pub assign: AssignFile,

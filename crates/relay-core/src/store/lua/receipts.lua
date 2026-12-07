@@ -104,7 +104,7 @@ receipt_append = function(entry, outcome, now, evidence, reason)
         original = meta.original, attempt = meta.attempt,
         idpart = meta.attempt or 'enqueue', outcome = outcome,
         sender = message.from, target = meta.recipient or message.to,
-        now = now, evidence = evidence, reason = reason, expect = meta.expect,
+        now = now, evidence = evidence, reason = reason,
     })
 end
 
@@ -134,67 +134,11 @@ receipt_observe = function(entry, now, evidence)
     if not metadata or metadata.delivered then return entry, false end
     receipt_append(entry, 'delivered', now, evidence)
     metadata.delivered = evidence
-    local message = receipt_message(entry)
-    local machine, session = nil, nil
-    if type(metadata.recipient) == 'string' then
-        machine, session = string.match(metadata.recipient, '^session/(%x+)/(%x+)$')
-    end
-    if session and message then
-        local ukey = receipt_meta .. ':unacted:' .. machine .. ':' .. session
-        redis.call('ZADD', ukey, now, cjson.encode({
-            o = metadata.original, a = metadata.attempt, s = message.from,
-            t = metadata.recipient, e = metadata.expect, d = now,
-            ord = metadata.order and true or nil,
-        }))
-        redis.call('ZREMRANGEBYRANK', ukey, 0, -1001)
-        redis.call('EXPIRE', ukey, 604800)
-    end
-    if metadata.order then
-        local okey = order_key(metadata.original)
-        -- The deadline runs from the first Delivered; a redelivery or a lease
-        -- timeout does not move it.
-        if redis.call('HGET', okey, 'status') == 'open'
-            and redis.call('HSETNX', okey, 'delivered_at', now) == 1 then
-            redis.call('ZADD', receipt_meta .. ':orders-due', now + metadata.order,
-                metadata.original)
-        end
-    end
     return receipt_entry(entry, metadata), true
 end
 
--- Implements FR-071-AC-12: index each order by its stable enqueue-time cursor tuple.
--- `order_ms` is the ack deadline of an order, or nil for a plain message.
-receipt_enqueue = function(entry, original, now, recipient, order_ms, expect, retention_ms)
-    local meta = {original = original, recipient = recipient}
-    if order_ms then
-        meta.order = order_ms
-        if expect and expect ~= '' then meta.expect = expect end
-    end
-    local marked = receipt_entry(entry, meta)
+receipt_enqueue = function(entry, original, now, recipient)
+    local marked = receipt_entry(entry, {original = original, recipient = recipient})
     receipt_append(marked, 'queued', now)
-    if order_ms then
-        local message = receipt_message(entry)
-        local okey = order_key(original)
-        redis.call('HSET', okey, 'from', message.from, 'to', message.to,
-            'recipient', recipient, 'ack_ms', order_ms, 'enqueued_at', now,
-            'state', 'queued', 'status', 'open', 'expect', meta.expect or '')
-        redis.call('EXPIRE', okey, math.floor(retention_ms / 1000))
-        local all = receipt_meta .. ':orders-all'
-        local member = string.format('%013d|%s', now, original)
-        redis.call('HSETNX', receipt_meta, 'orders_all_since_ms', now)
-        redis.call('ZADD', all, 0, member)
-        redis.call('ZREMRANGEBYLEX', all, '-', '(' .. string.format('%013d|',
-            now - retention_ms))
-        redis.call('EXPIRE', all, math.floor(retention_ms / 1000))
-        local due = receipt_meta .. ':orders-due'
-        redis.call('ZADD', due, now + order_ms, original)
-        redis.call('HINCRBY', receipt_meta .. ':orders-unacted', message.to, 1)
-        local over = redis.call('ZCARD', due) - 10000
-        if over > 0 then
-            for _, old in ipairs(redis.call('ZRANGE', due, 0, over - 1)) do
-                order_close(old, 'evicted')
-            end
-        end
-    end
     return marked
 end

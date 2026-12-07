@@ -9,12 +9,10 @@ use crate::Address;
 
 /// Most tickets one lane's list holds.
 pub const MAX_ASSIGNED_TICKETS: usize = 50;
-/// Longest ticket id, in bytes.
+/// Longest ticket , in bytes.
 pub const MAX_TICKET_ID_BYTES: usize = 64;
 /// Longest text reference, in bytes.
 pub const MAX_TICKET_REF_BYTES: usize = 512;
-/// Longest order id, in bytes.
-pub const MAX_ORDER_ID_BYTES: usize = 64;
 /// Longest writer name, in bytes.
 pub const MAX_WRITER_BYTES: usize = 128;
 /// Most lanes that hold a list at once.
@@ -89,9 +87,6 @@ pub struct AssignTransition {
     pub version: u64,
     /// The ticket ids after the write, in order.
     pub tickets: Vec<String>,
-    /// The order that carried the write, when it named one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub order_id: Option<String>,
     /// For a move, the address the list had before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
@@ -297,8 +292,4 @@ pub fn lane_address(lane: &str) -> Result<Address, AssignError> {
         return Err(AssignError::InvalidLane);
     }
     Ok(address)
-}
-
-pub(crate) fn validate_order_id(order_id: Option<&str>) -> Result<(), AssignError> {
-    order_id.map_or(Ok(()), |id| text(id, "order id", MAX_ORDER_ID_BYTES))
 }

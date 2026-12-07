@@ -46,9 +46,6 @@ enum AssignCommand {
         /// A ticket as ID=REF, in order; repeatable. None clears the list.
         #[arg(long = "ticket", value_name = "ID=REF")]
         tickets: Vec<TicketArg>,
-        /// The order that carries this write, stored in the transition.
-        #[arg(long, value_name = "ID")]
-        order_id: Option<String>,
     },
     /// Add tickets after the last one (orchestrator only).
     Append {
@@ -57,9 +54,6 @@ enum AssignCommand {
         /// A ticket as ID=REF; repeatable.
         #[arg(long = "ticket", value_name = "ID=REF", required = true)]
         tickets: Vec<TicketArg>,
-        /// The order that carries this write, stored in the transition.
-        #[arg(long, value_name = "ID")]
-        order_id: Option<String>,
     },
     /// Remove one ticket (orchestrator only).
     Remove {
@@ -67,9 +61,6 @@ enum AssignCommand {
         lane: String,
         /// The ticket id.
         id: String,
-        /// The order that carries this write, stored in the transition.
-        #[arg(long, value_name = "ID")]
-        order_id: Option<String>,
     },
     /// Put the tickets in a new order: every id of the list, once (orchestrator only).
     Reorder {
@@ -78,9 +69,6 @@ enum AssignCommand {
         /// The ticket ids in the new order.
         #[arg(required = true, num_args = 1..)]
         ids: Vec<String>,
-        /// The order that carries this write, stored in the transition.
-        #[arg(long, value_name = "ID")]
-        order_id: Option<String>,
     },
     /// Print one lane's list, or every lane's, as JSON. Changes nothing.
     Show {
@@ -104,7 +92,7 @@ pub(crate) fn run(
     settings: &relay_core::config::CoreSettings,
     out: &mut impl Write,
 ) -> Result<(), BoxError> {
-    let (lane, write, order_id) = match args.command {
+    let (lane, write) = match args.command {
         AssignCommand::Show { lane } => {
             match lane {
                 Some(lane) => crate::json::write_line(out, &relay.assignment(&lane)?)?,
@@ -116,33 +104,19 @@ pub(crate) fn run(
             crate::json::write_line(out, &relay.assignment_events(&after, limit)?)?;
             return Ok(());
         }
-        AssignCommand::Set {
-            lane,
-            tickets,
-            order_id,
-        } => (
+        AssignCommand::Set { lane, tickets } => (
             lane,
             AssignWrite::Set(tickets.into_iter().map(|t| t.0).collect()),
-            order_id,
         ),
-        AssignCommand::Append {
-            lane,
-            tickets,
-            order_id,
-        } => (
+        AssignCommand::Append { lane, tickets } => (
             lane,
             AssignWrite::Append(tickets.into_iter().map(|t| t.0).collect()),
-            order_id,
         ),
-        AssignCommand::Remove { lane, id, order_id } => (lane, AssignWrite::Remove(id), order_id),
-        AssignCommand::Reorder {
-            lane,
-            ids,
-            order_id,
-        } => (lane, AssignWrite::Reorder(ids), order_id),
+        AssignCommand::Remove { lane, id } => (lane, AssignWrite::Remove(id)),
+        AssignCommand::Reorder { lane, ids } => (lane, AssignWrite::Reorder(ids)),
     };
     let writer = writer(relay, settings)?;
-    let list = relay.assign(&writer, &lane, &write, order_id.as_deref())?;
+    let list = relay.assign(&writer, &lane, &write)?;
     crate::json::write_line(out, &list)?;
     Ok(())
 }

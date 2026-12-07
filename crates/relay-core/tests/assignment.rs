@@ -62,7 +62,7 @@ fn a_set_is_read_back_in_order_with_refs_version_time_and_one_transition() {
     assert_eq!(bus.relay.assignment(LANE).unwrap(), None);
     let written = bus
         .relay
-        .assign(&orchestrator(), LANE, &set(&["A-1", "B-2", "C-3"]), None)
+        .assign(&orchestrator(), LANE, &set(&["A-1", "B-2", "C-3"]))
         .unwrap();
     let read = bus.relay.assignment(LANE).unwrap().unwrap();
     assert_eq!(read, written);
@@ -82,20 +82,19 @@ fn append_remove_and_reorder_follow_in_order_one_transition_each() {
         return;
     };
     let w = orchestrator();
-    bus.relay.assign(&w, LANE, &set(&["A-1"]), None).unwrap();
+    bus.relay.assign(&w, LANE, &set(&["A-1"])).unwrap();
     let l = bus
         .relay
         .assign(
             &w,
             LANE,
             &AssignWrite::Append(vec![ticket("B-2"), ticket("C-3")]),
-            None,
         )
         .unwrap();
     assert_eq!((ids(&l), l.version), (vec!["A-1", "B-2", "C-3"], 2));
     let l = bus
         .relay
-        .assign(&w, LANE, &AssignWrite::Remove("B-2".into()), None)
+        .assign(&w, LANE, &AssignWrite::Remove("B-2".into()))
         .unwrap();
     assert_eq!((ids(&l), l.version), (vec!["A-1", "C-3"], 3));
     let l = bus
@@ -104,7 +103,6 @@ fn append_remove_and_reorder_follow_in_order_one_transition_each() {
             &w,
             LANE,
             &AssignWrite::Reorder(vec!["C-3".into(), "A-1".into()]),
-            None,
         )
         .unwrap();
     assert_eq!((ids(&l), l.version), (vec!["C-3", "A-1"], 4));
@@ -127,14 +125,14 @@ fn append_remove_and_reorder_follow_in_order_one_transition_each() {
     assert_eq!(
         refused(
             bus.relay
-                .assign(&w, LANE, &AssignWrite::Remove("Z-9".into()), None)
+                .assign(&w, LANE, &AssignWrite::Remove("Z-9".into()))
         ),
         AssignError::NoSuchTicket("Z-9".into())
     );
     assert_eq!(
         refused(
             bus.relay
-                .assign(&w, LANE, &AssignWrite::Reorder(vec!["C-3".into()]), None)
+                .assign(&w, LANE, &AssignWrite::Reorder(vec!["C-3".into()]))
         ),
         AssignError::ReorderMismatch
     );
@@ -148,7 +146,7 @@ fn a_lane_or_a_caller_without_the_role_is_refused_and_nothing_changes() {
         return;
     };
     bus.relay
-        .assign(&orchestrator(), LANE, &set(&["A-1"]), None)
+        .assign(&orchestrator(), LANE, &set(&["A-1"]))
         .unwrap();
     let before = bus.relay.assignment(LANE).unwrap();
     let plain = AssignWriter {
@@ -156,7 +154,7 @@ fn a_lane_or_a_caller_without_the_role_is_refused_and_nothing_changes() {
         ..orchestrator()
     };
     assert_eq!(
-        refused(bus.relay.assign(&plain, LANE, &set(&["X-1"]), None)),
+        refused(bus.relay.assign(&plain, LANE, &set(&["X-1"]))),
         AssignError::NotOrchestrator
     );
     let own = AssignWriter {
@@ -164,7 +162,7 @@ fn a_lane_or_a_caller_without_the_role_is_refused_and_nothing_changes() {
         ..orchestrator()
     };
     assert_eq!(
-        refused(bus.relay.assign(&own, LANE, &set(&["X-1"]), None)),
+        refused(bus.relay.assign(&own, LANE, &set(&["X-1"]))),
         AssignError::OwnLane
     );
     assert_eq!(bus.relay.assignment(LANE).unwrap(), before);
@@ -178,31 +176,29 @@ fn bounds_and_an_unknown_lane_are_refused_and_the_list_is_unchanged() {
         return;
     };
     let w = orchestrator();
-    bus.relay.assign(&w, LANE, &set(&["A-1"]), None).unwrap();
+    bus.relay.assign(&w, LANE, &set(&["A-1"])).unwrap();
     let many: Vec<String> = (0..51).map(|n| format!("T-{n}")).collect();
     let many: Vec<&str> = many.iter().map(String::as_str).collect();
     assert_eq!(
-        refused(bus.relay.assign(&w, LANE, &set(&many), None)),
+        refused(bus.relay.assign(&w, LANE, &set(&many))),
         AssignError::TooManyTickets
     );
     let fifty = &many[..50];
+    bus.relay.assign(&w, LANE, &set(&fifty[..49])).unwrap();
     bus.relay
-        .assign(&w, LANE, &set(&fifty[..49]), None)
-        .unwrap();
-    bus.relay
-        .assign(&w, LANE, &AssignWrite::Append(vec![ticket("T-49")]), None)
+        .assign(&w, LANE, &AssignWrite::Append(vec![ticket("T-49")]))
         .unwrap();
     assert_eq!(
         refused(
             bus.relay
-                .assign(&w, LANE, &AssignWrite::Append(vec![ticket("T-50")]), None)
+                .assign(&w, LANE, &AssignWrite::Append(vec![ticket("T-50")]))
         ),
         AssignError::TooManyTickets
     );
-    bus.relay.assign(&w, LANE, &set(&["A-1"]), None).unwrap();
+    bus.relay.assign(&w, LANE, &set(&["A-1"])).unwrap();
     let long_id = "x".repeat(65);
     assert!(matches!(
-        refused(bus.relay.assign(&w, LANE, &set(&[&long_id]), None)),
+        refused(bus.relay.assign(&w, LANE, &set(&[&long_id]))),
         AssignError::InvalidField("ticket id")
     ));
     let mut long_ref = ticket("A-2");
@@ -210,30 +206,27 @@ fn bounds_and_an_unknown_lane_are_refused_and_the_list_is_unchanged() {
     assert!(matches!(
         refused(
             bus.relay
-                .assign(&w, LANE, &AssignWrite::Set(vec![long_ref]), None)
+                .assign(&w, LANE, &AssignWrite::Set(vec![long_ref]))
         ),
         AssignError::InvalidField("ticket ref")
     ));
     assert_eq!(
-        refused(bus.relay.assign(&w, LANE, &set(&["A-1", "A-1"]), None)),
+        refused(bus.relay.assign(&w, LANE, &set(&["A-1", "A-1"]))),
         AssignError::DuplicateTicket("A-1".into())
     );
     assert_eq!(
         refused(
             bus.relay
-                .assign(&w, LANE, &AssignWrite::Append(vec![ticket("A-1")]), None)
+                .assign(&w, LANE, &AssignWrite::Append(vec![ticket("A-1")]))
         ),
         AssignError::DuplicateTicket("A-1".into())
     );
     assert_eq!(
-        refused(
-            bus.relay
-                .assign(&w, "nowhere:SWM:code", &set(&["A-1"]), None)
-        ),
+        refused(bus.relay.assign(&w, "nowhere:SWM:code", &set(&["A-1"]))),
         AssignError::UnknownLane("nowhere:SWM:code".into())
     );
     assert_eq!(
-        refused(bus.relay.assign(&w, "host-a:SWM", &set(&["A-1"]), None)),
+        refused(bus.relay.assign(&w, "host-a:SWM", &set(&["A-1"]))),
         AssignError::InvalidLane
     );
     let read = bus.relay.assignment(LANE).unwrap().unwrap();
@@ -258,7 +251,7 @@ fn history_keeps_its_count_and_age_bounds_and_reports_truncation() {
     let w = orchestrator();
     for n in 0..4_100 {
         let id = format!("T-{}", n % 3);
-        bus.relay.assign(&w, LANE, &set(&[&id]), None).unwrap();
+        bus.relay.assign(&w, LANE, &set(&[&id])).unwrap();
     }
     let count: usize = redis::cmd("XLEN")
         .arg(bus.key("assign-events"))
@@ -282,11 +275,9 @@ fn reads_change_nothing_and_pop_no_inbox() {
         return;
     };
     let w = orchestrator();
+    bus.relay.assign(&w, LANE, &set(&["A-1", "B-2"])).unwrap();
     bus.relay
-        .assign(&w, LANE, &set(&["A-1", "B-2"]), None)
-        .unwrap();
-    bus.relay
-        .assign(&w, "host-a:SWM:review", &set(&["C-3"]), None)
+        .assign(&w, "host-a:SWM:review", &set(&["C-3"]))
         .unwrap();
     bus.rpush_raw("inbox:some-lead", b"queued");
     let snapshot = |bus: &mut Bus| -> Vec<(String, Vec<u8>)> {
@@ -320,9 +311,7 @@ fn a_list_follows_a_lane_to_its_new_address_with_one_move_transition() {
         return;
     };
     let w = orchestrator();
-    bus.relay
-        .assign(&w, LANE, &set(&["A-1", "B-2"]), None)
-        .unwrap();
+    bus.relay.assign(&w, LANE, &set(&["A-1", "B-2"])).unwrap();
     assert_eq!(
         bus.relay
             .assignment_follow(LANE, "host-a:SWM:review")
@@ -375,7 +364,7 @@ fn a_renamed_registration_carries_its_list_to_the_new_tab() {
     };
     bus.relay.register(&reg).unwrap();
     bus.relay
-        .assign(&orchestrator(), "host-c:SWM:code", &set(&["A-1"]), None)
+        .assign(&orchestrator(), "host-c:SWM:code", &set(&["A-1"]))
         .unwrap();
     bus.relay
         .refresh_place(&reg.name, &place("review"), 5, true)
@@ -397,7 +386,7 @@ fn an_assignment_alone_is_no_activity_focus_or_work() {
         return;
     };
     bus.relay
-        .assign(&orchestrator(), LANE, &set(&["A-1"]), None)
+        .assign(&orchestrator(), LANE, &set(&["A-1"]))
         .unwrap();
     let lane: Address = LANE.parse().unwrap();
     assert_eq!(bus.relay.activity_len().unwrap(), 0);
@@ -428,10 +417,7 @@ fn a_stale_host_refuses_raises_the_defect_and_a_refresh_restores_the_write() {
     );
     let w = orchestrator();
     assert_eq!(
-        refused(
-            bus.relay
-                .assign(&w, "oldhost:SWM:code", &set(&["A-1"]), None)
-        ),
+        refused(bus.relay.assign(&w, "oldhost:SWM:code", &set(&["A-1"]))),
         AssignError::HostRegistryStale("oldhost:SWM:code".into())
     );
     assert_eq!(bus.relay.assignment("oldhost:SWM:code").unwrap(), None);
@@ -444,7 +430,7 @@ fn a_stale_host_refuses_raises_the_defect_and_a_refresh_restores_the_write() {
     );
     assert!(defects[0].last_ms > 0);
     // A live host's lane is unaffected.
-    bus.relay.assign(&w, LANE, &set(&["A-1"]), None).unwrap();
+    bus.relay.assign(&w, LANE, &set(&["A-1"])).unwrap();
     bus.relay
         .publish_lane_list(
             &"oldhost".parse().unwrap(),
@@ -454,37 +440,9 @@ fn a_stale_host_refuses_raises_the_defect_and_a_refresh_restores_the_write() {
     assert!(bus.relay.assignment_probe_defects().unwrap().is_empty());
     let list = bus
         .relay
-        .assign(&w, "oldhost:SWM:code", &set(&["A-1"]), None)
+        .assign(&w, "oldhost:SWM:code", &set(&["A-1"]))
         .unwrap();
     assert_eq!(ids(&list), ["A-1"]);
-}
-
-#[trace("FR-072-AC-10")]
-#[test]
-fn each_transition_stores_the_order_id_its_write_carried() {
-    let Some(mut bus) = bus("assign-order-id") else {
-        return;
-    };
-    let w = orchestrator();
-    bus.relay
-        .assign(&w, LANE, &set(&["A-1"]), Some("ord-1"))
-        .unwrap();
-    bus.relay
-        .assign(&w, LANE, &AssignWrite::Append(vec![ticket("B-2")]), None)
-        .unwrap();
-    bus.relay
-        .assign(&w, LANE, &AssignWrite::Remove("A-1".into()), Some("ord-3"))
-        .unwrap();
-    let seen: Vec<_> = history(&mut bus).into_iter().map(|e| e.order_id).collect();
-    assert_eq!(seen, [Some("ord-1".into()), None, Some("ord-3".into())]);
-    for bad in ["x".repeat(65), "bad\nid".to_owned(), " ".to_owned()] {
-        assert!(matches!(
-            refused(bus.relay.assign(&w, LANE, &set(&["Z-1"]), Some(&bad))),
-            AssignError::InvalidField("order id")
-        ));
-    }
-    assert_eq!(history(&mut bus).len(), 3);
-    assert_eq!(ids(&bus.relay.assignment(LANE).unwrap().unwrap()), ["B-2"]);
 }
 
 fn lead(bus: &mut Bus, session: &str, pane: &str, tab: &str) -> Registration {
@@ -525,7 +483,7 @@ fn any_spelling_of_an_address_reads_and_writes_the_one_list() {
         return;
     };
     bus.relay
-        .assign(&orchestrator(), "HOST-A:swm:CODE", &set(&["A-1"]), None)
+        .assign(&orchestrator(), "HOST-A:swm:CODE", &set(&["A-1"]))
         .unwrap();
     assert_eq!(bus.relay.assignments().unwrap()[0].lane, LANE);
     for spelling in [LANE, "HOST-A:swm:CODE", "host-a:SWM:Code"] {
@@ -548,12 +506,7 @@ fn addresses_fold_case_beyond_ascii_as_address_equality_does() {
         .unwrap();
     let list = bus
         .relay
-        .assign(
-            &orchestrator(),
-            "host-a:SWM:CAF\u{c9}",
-            &set(&["A-1"]),
-            None,
-        )
+        .assign(&orchestrator(), "host-a:SWM:CAF\u{c9}", &set(&["A-1"]))
         .unwrap();
     assert_eq!(list.lane, "host-a:SWM:Caf\u{e9}");
     assert!(
@@ -572,7 +525,7 @@ fn a_case_only_rename_moves_the_list() {
     };
     let reg = lead(&mut bus, "s-1", "w1:p1", "code");
     bus.relay
-        .assign(&orchestrator(), "host-c:SWM:code", &set(&["A-1"]), None)
+        .assign(&orchestrator(), "host-c:SWM:code", &set(&["A-1"]))
         .unwrap();
     let session = reg.session_id.clone().unwrap();
     bus.relay
@@ -596,9 +549,9 @@ fn a_move_onto_an_address_that_holds_a_list_is_recorded_and_changes_no_list() {
         return;
     };
     let w = orchestrator();
-    bus.relay.assign(&w, LANE, &set(&["A-1"]), None).unwrap();
+    bus.relay.assign(&w, LANE, &set(&["A-1"])).unwrap();
     bus.relay
-        .assign(&w, "host-a:SWM:review", &set(&["B-2"]), None)
+        .assign(&w, "host-a:SWM:review", &set(&["B-2"]))
         .unwrap();
     let outcome = bus
         .relay
@@ -638,7 +591,7 @@ fn a_move_onto_an_address_that_holds_a_list_is_recorded_and_changes_no_list() {
     );
     // A write to either lane settles it.
     bus.relay
-        .assign(&w, "host-a:SWM:review", &set(&["B-2"]), None)
+        .assign(&w, "host-a:SWM:review", &set(&["B-2"]))
         .unwrap();
     assert!(bus.relay.assignment_move_defects().unwrap().is_empty());
 }
@@ -650,7 +603,7 @@ fn a_move_the_store_cannot_take_is_recorded_as_failed() {
         return;
     };
     bus.relay
-        .assign(&orchestrator(), LANE, &set(&["A-1"]), None)
+        .assign(&orchestrator(), LANE, &set(&["A-1"]))
         .unwrap();
     // The new address's list key holds the wrong type: the move script writes nothing.
     redis::cmd("SET")
@@ -682,10 +635,10 @@ fn two_lanes_that_swap_tab_names_keep_their_lists_and_raise_the_defect() {
     let b = lead(&mut bus, "s-b", "w1:p2", "review");
     let w = orchestrator();
     bus.relay
-        .assign(&w, "host-c:SWM:code", &set(&["A-1"]), None)
+        .assign(&w, "host-c:SWM:code", &set(&["A-1"]))
         .unwrap();
     bus.relay
-        .assign(&w, "host-c:SWM:review", &set(&["B-2"]), None)
+        .assign(&w, "host-c:SWM:review", &set(&["B-2"]))
         .unwrap();
     let (sa, sb) = (a.session_id.clone().unwrap(), b.session_id.clone().unwrap());
     bus.relay
@@ -712,7 +665,7 @@ fn two_lanes_that_swap_tab_names_keep_their_lists_and_raise_the_defect() {
     // Correcting lane A (now at `review`) settles only the defect that ends at `review`: lane
     // B still reads the wrong list at `code`, and its defect stands.
     bus.relay
-        .assign(&w, "host-c:SWM:review", &set(&["A-1"]), None)
+        .assign(&w, "host-c:SWM:review", &set(&["A-1"]))
         .unwrap();
     let left = bus.relay.assignment_move_defects().unwrap();
     assert_eq!(left.len(), 1);
@@ -734,8 +687,8 @@ fn an_emptied_list_leaves_the_lane_set_and_the_lane_limit_drops_lists_of_lanes_l
         return;
     };
     let w = orchestrator();
-    bus.relay.assign(&w, LANE, &set(&["A-1"]), None).unwrap();
-    let cleared = bus.relay.assign(&w, LANE, &set(&[]), None).unwrap();
+    bus.relay.assign(&w, LANE, &set(&["A-1"])).unwrap();
+    let cleared = bus.relay.assign(&w, LANE, &set(&[])).unwrap();
     assert_eq!((cleared.tickets.len(), cleared.version), (0, 2));
     assert!(bus.relay.assignments().unwrap().is_empty());
     let members: usize = redis::cmd("SCARD")
@@ -753,7 +706,7 @@ fn an_emptied_list_leaves_the_lane_set_and_the_lane_limit_drops_lists_of_lanes_l
             .query::<()>(&mut bus.raw)
             .unwrap();
     }
-    let list = bus.relay.assign(&w, LANE, &set(&["A-2"]), None).unwrap();
+    let list = bus.relay.assign(&w, LANE, &set(&["A-2"])).unwrap();
     assert_eq!(ids(&list), ["A-2"]);
     let members: usize = redis::cmd("SCARD")
         .arg(bus.key("assign-lanes"))
@@ -777,18 +730,16 @@ fn the_writer_is_built_from_the_config_role_and_the_guard_lives_in_assign() {
         (writer.name.as_str(), writer.orchestrator),
         ("orchestrator@host-a", true)
     );
-    bus.relay
-        .assign(&writer, LANE, &set(&["A-1"]), None)
-        .unwrap();
+    bus.relay.assign(&writer, LANE, &set(&["A-1"])).unwrap();
     let plain = AssignWriter::from_config(&off, &machine, None).unwrap();
     assert_eq!(
-        refused(bus.relay.assign(&plain, LANE, &set(&["X-1"]), None)),
+        refused(bus.relay.assign(&plain, LANE, &set(&["X-1"]))),
         AssignError::NotOrchestrator
     );
     let lane_writer = AssignWriter::from_config(&on, &machine, Some(own)).unwrap();
     assert_eq!(lane_writer.name, "host-a:SWM:code");
     assert_eq!(
-        refused(bus.relay.assign(&lane_writer, LANE, &set(&["X-1"]), None)),
+        refused(bus.relay.assign(&lane_writer, LANE, &set(&["X-1"]))),
         AssignError::OwnLane
     );
     let bad: relay_core::config::AssignFile = toml::from_str("orchestrator = \"yes\"").unwrap();
@@ -802,9 +753,9 @@ fn a_move_defect_never_expires_while_the_list_is_still_under_the_old_address() {
         return;
     };
     let w = orchestrator();
-    bus.relay.assign(&w, LANE, &set(&["A-1"]), None).unwrap();
+    bus.relay.assign(&w, LANE, &set(&["A-1"])).unwrap();
     bus.relay
-        .assign(&w, "host-a:SWM:review", &set(&["B-2"]), None)
+        .assign(&w, "host-a:SWM:review", &set(&["B-2"]))
         .unwrap();
     bus.relay
         .assignment_follow(LANE, "host-a:SWM:review")

@@ -35,7 +35,7 @@ pub enum LinearError {
     /// `LINEAR_TIMEOUT`).
     #[error(transparent)]
     Process(#[from] ProcessError),
-    /// The escalation has no ticket to comment on (an order escalation).
+    /// The stored escalation has no ticket to comment on.
     #[error("the escalation has no ticket to comment on")]
     NoTicket,
     /// `linear` exited nonzero.

@@ -210,8 +210,8 @@ pub struct Escalation {
 /// stored [`Escalation`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscalationFiling {
-    /// The Linear ticket this decision belongs to. Absent only for an escalation of kind
-    /// `order`, which belongs to an order, not to a ticket.
+    /// The Linear ticket this decision belongs to. [`EscalationFiling::validate`] refuses a
+    /// new filing without one; the stored shape keeps the field optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<TicketId>,
     /// The lead filing it.
@@ -248,10 +248,10 @@ impl EscalationFiling {
     /// Checks what [`crate::Relay::escalate`] checks before it writes anything.
     ///
     /// # Errors
-    /// [`Error::InvalidTicket`] for a missing ticket unless the kind is `order`,
+    /// [`Error::InvalidTicket`] for a missing ticket,
     /// [`Error::InvalidSessionId`] and [`Error::UnsafeEscalationText`] as `escalate`.
     pub fn validate(&self) -> Result<(), Error> {
-        if self.ticket.is_none() && self.kind != "order" {
+        if self.ticket.is_none() {
             return Err(Error::InvalidTicket {
                 ticket: String::new(),
             });
