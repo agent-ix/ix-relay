@@ -48,13 +48,20 @@ lane's lead explicitly sets it.
   SHALL store the target by its syntax (the selector as given for `id`, no `label`) and
   say that target details are unrefreshed, with the reserve reevaluation time in readable
   local time when the decision provides it and budget consumer attribution only when it
-  provides it. Every other read failure SHALL refuse the focus.
+  provides it. This applies only to a target whose syntax is already its stable id: a
+  ticket identifier, or a project or initiative UUID. A project or initiative given by name
+  SHALL be refused during the hold. Every other read failure SHALL refuse the focus.
 - `agent-msg focus --clear` SHALL remove the caller's focus only.
 - `agent-msg focus --show [--lane <addr>] [--json]` SHALL print one lane's focus (the
-  caller's by default) or its unset state; `--json` prints `{lane, focus}` with `focus`
-  the record or `null`.
+  caller's by default) or its unset state; `--json` prints `{lane, focus, current}` with
+  `focus` the record or `null`.
 - `agent-msg who --focus` SHALL show every registered lane, its focus or an explicit
   unset state, and the time the focus was set.
+- A focus is current only when the session that set it is the session registered at its
+  lane now (for `focus --show` without `--lane`, the caller's session). The work report,
+  `who --focus` and `focus --show` SHALL use this one rule: the work report omits a focus
+  that is not current, and `who --focus` and `focus --show` show it marked
+  `stale (previous session)`, with `current: false` in JSON.
 - `agent-msg who --focus --stale-after <age>` SHALL use the supplied age as its
   stale threshold. `<age>` SHALL be a nonnegative integer followed immediately
   by one suffix: `s` (seconds), `m` (minutes), `h` (hours), or `d` (days), as in
@@ -68,6 +75,9 @@ lane's lead explicitly sets it.
 - The session work report of [FR-048](./FR-048-session-work-monitor.md) SHALL include the
   lane focus only when the reporting session set it; a ticket, project or initiative focus
   names the monitor's scope, and no focus or a named focus leaves the whole team.
+- The work snapshot (`agent-msg work snapshot`, version 2) SHALL carry the same current
+  focus as the work report, using the shared record of `relay-work-wire`, without its
+  summary, which is private text ([FR-066](./FR-066-bounded-work-history.md)).
 - There SHALL be no other focus-setting command: free-text `agent-msg focus <text>`,
   `agent-msg work focus` and per-lane `agent-msg work scope` do not exist. Stored records
   of the earlier shapes are not read; an operator resets them by hand.
@@ -84,9 +94,10 @@ lane's lead explicitly sets it.
 | FR-057-AC-6 | `--stale-after` accepts integer durations using only `s`, `m`, `h`, or `d` (for example `30s`); fractional, signed, unitless, unknown-unit, whitespace, and overflowing values are refused. | Test |
 | FR-057-AC-7 | A registered lane with no explicit focus remains unset even when its open tickets or observed activity could suggest a focus. | Test |
 | FR-057-AC-8 | A target is typed by prefix or ticket-id pattern; tickets resolve to identifier and title, projects and initiatives to UUID and name, named focuses to focus ID and name; an untyped, unknown or ambiguous target is refused and nothing is written. | Test |
-| FR-057-AC-9 | `focus --show [--lane] [--json]` prints the record or its unset state with the stable field names; the session work report and the dashboard carry the focus only for the session that set it, and a ticket, project or initiative focus names the monitor's scope. | Test |
+| FR-057-AC-9 | `focus --show [--lane] [--json]` prints the record or its unset state with the stable field names; the session work report, the work snapshot (without the summary) and the dashboard carry the focus only for the session that set it, and a ticket, project or initiative focus names the monitor's scope. | Test |
 | FR-057-AC-10 | Free-text `agent-msg focus <text>`, `agent-msg work focus` and `agent-msg work scope` are refused by the CLI. | Test |
-| FR-057-AC-11 | A Linear read refused by a typed server-reserve hold stores the target by its syntax and reports target details unrefreshed, with the reevaluation time in readable local time and consumer attribution only when the decision provides them; other read failures refuse the focus. | Test |
+| FR-057-AC-11 | A Linear read refused by a typed server-reserve hold stores the target by its syntax when that syntax is its stable id (ticket identifier, project or initiative UUID) and reports target details unrefreshed, with the reevaluation time in readable local time and consumer attribution only when the decision provides them; a project or initiative given by name, and every other read failure, refuses the focus. | Test |
+| FR-057-AC-12 | A focus set by a session other than the one registered at its lane now is omitted from the work report and shown marked `stale (previous session)` by `who --focus` and `focus --show` (`current: false` in JSON); the registered session's focus is shown unmarked (`current: true`). | Test |
 
 ## Dependencies
 

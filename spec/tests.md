@@ -386,17 +386,19 @@ to fail until the named ticket lands; the ticket is given on each such row.
 | FR-057 | FR-057-AC-9 | TC-057-09 | ✅ written (`lane_focus_joins_the_report_of_the_session_that_set_it`; `tc_057_focus_commands_set_show_clear_and_render_stale_focus` checks `focus --show --json` field names and another lane's `--show`). |
 | FR-057 | FR-057-AC-10 | TC-057-10 | ✅ written (`focus_takes_a_target_clear_or_show`, `work_scope_and_work_focus_are_not_commands`). |
 | FR-057 | FR-057-AC-11 | TC-057-11 | ✅ written (`a_server_reserve_hold_stores_the_target_by_syntax_only`, `reserve_notice_reports_readable_release_evidence_and_unknown_attribution`). |
+| FR-057 | FR-057-AC-12 | TC-057-12 | ✅ written (`tc_057_focus_commands_set_show_clear_and_render_stale_focus` marks an earlier session's focus in `who --focus` and `focus --show` with `current: false`; `lane_focus_joins_the_report_of_the_session_that_set_it` omits it from the report and snapshot). |
 | FR-058 | FR-058-AC-1 | TC-058-01 | ✅ written (`tc_058_capacity_commands_record_clear_and_group_server_lanes` checks explicit cores/RAM conversion/max agents/owner rule and an omitted-rule server displaying `rules=none`). |
 | FR-058 | FR-058-AC-2 | TC-058-02 | ✅ written (`tc_058_capacity_commands_record_clear_and_group_server_lanes` clears node-a and confirms the separate capacity-only server retains its values). |
 | FR-058 | FR-058-AC-3 | TC-058-03 | ✅ written (`tc_058_capacity_commands_record_clear_and_group_server_lanes` groups registered lanes on two servers and shows configured capacity). |
 | FR-058 | FR-058-AC-4 | TC-058-04 | ✅ written (`tc_058_capacity_commands_record_clear_and_group_server_lanes` shows a registered server with unset capacity). |
 | FR-058 | FR-058-AC-5 | TC-058-05 | ✅ written (`tc_058_capacity_commands_record_clear_and_group_server_lanes` lists the recorded `capacity-only` server with `[none]` lanes). |
 | FR-058 | FR-058-AC-6 | TC-058-06 | ✅ written (`tc_058_capacity_commands_record_clear_and_group_server_lanes` confirms the unconfigured hub has no capacity fields). |
-| FR-076 | FR-076-AC-1 | TC-076-01 | ✅ written (`tc_076_operator_pause_needs_the_role_shows_in_who_and_resumes`, `operator_pause_needs_lane_until_and_reason_together`). |
+| FR-076 | FR-076-AC-1 | TC-076-01 | ✅ written (`tc_076_operator_pause_needs_the_role_shows_in_who_and_resumes`, `operator_pause_needs_lane_until_and_reason_together`, `operator_pause_needs_the_role_and_another_lane`). |
 | FR-076 | FR-076-AC-2 | TC-076-02 | ✅ written (`pause_until_reads_a_time_or_a_duration`, `operator_pause_is_bounded_expires_and_wins_in_the_snapshot`). |
 | FR-076 | FR-076-AC-3 | TC-076-03 | ✅ written (`tc_076_operator_pause_needs_the_role_shows_in_who_and_resumes`, `operator_pause_is_bounded_expires_and_wins_in_the_snapshot`). |
 | FR-076 | FR-076-AC-4 | TC-076-04 | ✅ written (`operator_pause_is_bounded_expires_and_wins_in_the_snapshot`, `tc_076_operator_pause_needs_the_role_shows_in_who_and_resumes`, `work_show_prints_the_existing_compact_report_and_one_newline`). |
-| FR-076 | FR-076-AC-5 | TC-076-05 | ✅ written (`operator_pause_is_bounded_expires_and_wins_in_the_snapshot`, `work_show_prints_the_existing_compact_report_and_one_newline`). |
+| FR-076 | FR-076-AC-5 | TC-076-05 | ✅ written (`a_sessions_own_resume_leaves_an_operator_pause_in_force`, `operator_pause_is_bounded_expires_and_wins_in_the_snapshot`, `work_show_prints_the_existing_compact_report_and_one_newline`). |
+| FR-076 | FR-076-AC-6 | TC-076-06 | ✅ written (`tc_076_operator_pause_needs_the_role_shows_in_who_and_resumes` lists the pauses of a registered and a gone lane in `who --json`). |
 
 ### Non-Functional Requirement Coverage
 
@@ -511,6 +513,7 @@ to fail until the named ticket lands; the ticket is given on each such row.
 | TC-057-09 | `focus --show` prints the record or unset state with stable fields; the work report carries the focus only for the session that set it and derives the monitor scope. | Integration | FR-057-AC-9 | ✅ written (`lane_focus_joins_the_report_of_the_session_that_set_it`, `tc_057_focus_commands_set_show_clear_and_render_stale_focus`). |
 | TC-057-10 | Free-text `focus`, `work focus` and `work scope` are refused by the CLI parser. | Unit | FR-057-AC-10 | ✅ written (`focus_takes_a_target_clear_or_show`, `work_scope_and_work_focus_are_not_commands`). |
 | TC-057-11 | A server-reserve hold stores the target by syntax with the unrefreshed notice; other read failures refuse. | Unit | FR-057-AC-11 | ✅ written (`a_server_reserve_hold_stores_the_target_by_syntax_only`, `reserve_notice_reports_readable_release_evidence_and_unknown_attribution`). |
+| TC-057-12 | Given a lane focus set by an earlier session, the work report and snapshot omit it and `who --focus` and `focus --show` show it marked `stale (previous session)` with `current: false`. | Integration | FR-057-AC-12 | ✅ written (`tc_057_focus_commands_set_show_clear_and_render_stale_focus`, `lane_focus_joins_the_report_of_the_session_that_set_it`). |
 | TC-058-01 | Given `agent-msg server-capacity set <server>` with an explicit server name, the stored cores, RAM in MiB, optional agent limit, and zero or more supplied owner rules match the supplied values; omitted owner rules are stored as an empty list and RAM in MiB equals the input GiB converted to MiB. | Integration | FR-058-AC-1 | ✅ written (`tc_058_capacity_commands_record_clear_and_group_server_lanes` checks explicit cores/RAM conversion/max agents/owner rule and an omitted-rule server displaying `rules=none`). |
 | TC-058-02 | Given capacities for two servers, clearing one leaves the other server's capacity unchanged. | Integration | FR-058-AC-2 | ✅ written (`tc_058_capacity_commands_record_clear_and_group_server_lanes` clears node-a and confirms the separate capacity-only server retains its values). |
 | TC-058-03 | Given registered lanes on multiple servers, `who --servers` groups each lane under its registered server and displays configured capacity. | Integration | FR-058-AC-3 | ✅ written (`tc_058_capacity_commands_record_clear_and_group_server_lanes` groups registered lanes on two servers and shows configured capacity). |
@@ -522,6 +525,7 @@ to fail until the named ticket lands; the ticket is given on each such row.
 | TC-076-03 | `work resume --lane` ends an operator pause; a second resume finds none. | Integration | FR-076-AC-3 | ✅ written (`tc_076_operator_pause_needs_the_role_shows_in_who_and_resumes`, `operator_pause_is_bounded_expires_and_wins_in_the_snapshot`). |
 | TC-076-04 | `who` and the snapshot show the operator pause in force with who and when; an expired pause reads as ended. | Integration | FR-076-AC-4 | ✅ written (`operator_pause_is_bounded_expires_and_wins_in_the_snapshot`, `tc_076_operator_pause_needs_the_role_shows_in_who_and_resumes`). |
 | TC-076-05 | A session's own pause and resume still work and show in the snapshot when no operator pause is in force. | Integration | FR-076-AC-5 | ✅ written (`operator_pause_is_bounded_expires_and_wins_in_the_snapshot`, `work_show_prints_the_existing_compact_report_and_one_newline`). |
+| TC-076-06 | `who --json` lists every operator pause in force by lane, with a lane that has no registration. | Integration | FR-076-AC-6 | ✅ written (`tc_076_operator_pause_needs_the_role_shows_in_who_and_resumes`). |
 | TC-010-01 | Every send from any registered sender to any registered lead X increases X's inbox length by exactly one … | Property | FR-010-AC-1 | ✅ written |
 | TC-010-02 | Given alias `old` pointing at registered `new`, sending to `old` queues the message in `new`'s inbox and … | Unit | FR-010-AC-2 | ✅ written |
 | TC-010-03 | Given an unregistered target name, the send returns an unknown-agent error and no inbox or log entry is added. | Unit | FR-010-AC-3 | ✅ written |
@@ -849,7 +853,7 @@ to fail until the named ticket lands; the ticket is given on each such row.
 
 | Gap ID | Description | Risk Level | Mitigation |
 |--------|-------------|------------|------------|
-| GAP-001 | 300 of 398 rows have a written test; changed 0.3.0 obligations have replacement evidence above. Retired alias tests are not evidence for the new contract. Remaining pending/partial rows require their stated evidence. | High | Complete remaining evidence without claiming full coverage. |
+| GAP-001 | 302 of 400 rows have a written test; changed 0.3.0 obligations have replacement evidence above. Retired alias tests are not evidence for the new contract. Remaining pending/partial rows require their stated evidence. | High | Complete remaining evidence without claiming full coverage. |
 | GAP-002 | 15 rows still say `red on main`: obligations of requirements `main` does not yet meet, red when written (FR-031, FR-033-AC-2, FR-034-AC-4, FR-035, FR-037). The rest of FR-032..FR-034 are written or partial since the relink work (FR-043). | High | AGE-2033 (AGE-2032 landed; the NFR-001 stdin row landed under AGE-2033). |
 | GAP-003 | No `herdr` stub or blackholed-Redis harness exists yet for the fault-injection and benchmark rows. | Medium | Build with the NFR-001..003 suites. |
 
@@ -860,7 +864,7 @@ to fail until the named ticket lands; the ticket is given on each such row.
 | Benchmark | 8 | 5 | 0 | 0 | 0 | 0 | 62% |
 | Fuzz | 3 | 0 | 3 | 0 | 0 | 0 | 0% |
 | Inspection | 3 | 0 | 0 | 0 | 0 | 0 | 0% |
-| Integration | 220 | 160 | 0 | 12 | 0 | 0 | 73% |
+| Integration | 222 | 162 | 0 | 12 | 0 | 0 | 73% |
 | Property | 38 | 29 | 0 | 5 | 0 | 0 | 76% |
 | Static | 2 | 0 | 2 | 0 | 0 | 0 | 0% |
 | Unit | 124 | 96 | 0 | 3 | 0 | 0 | 77% |
