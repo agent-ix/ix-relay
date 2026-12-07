@@ -210,10 +210,8 @@ pub struct Escalation {
 /// stored [`Escalation`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscalationFiling {
-    /// The Linear ticket this decision belongs to. [`EscalationFiling::validate`] refuses a
-    /// new filing without one; the stored shape keeps the field optional.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ticket: Option<TicketId>,
+    /// The Linear ticket this decision belongs to.
+    pub ticket: TicketId,
     /// The lead filing it.
     pub lead: AgentName,
     /// The lead's machine, from its registration.
@@ -237,25 +235,17 @@ pub struct EscalationFiling {
 }
 
 impl EscalationFiling {
-    /// The ticket as text, `-` for an escalation that has none.
+    /// The ticket as text.
     #[must_use]
     pub fn ticket_text(&self) -> String {
-        self.ticket
-            .as_ref()
-            .map_or_else(|| "-".to_owned(), ToString::to_string)
+        self.ticket.to_string()
     }
 
     /// Checks what [`crate::Relay::escalate`] checks before it writes anything.
     ///
     /// # Errors
-    /// [`Error::InvalidTicket`] for a missing ticket,
     /// [`Error::InvalidSessionId`] and [`Error::UnsafeEscalationText`] as `escalate`.
     pub fn validate(&self) -> Result<(), Error> {
-        if self.ticket.is_none() {
-            return Err(Error::InvalidTicket {
-                ticket: String::new(),
-            });
-        }
         validate_session_id(self.session_id.as_str())?;
         validate_safe_text("context", &self.context)?;
         for option in &self.options {

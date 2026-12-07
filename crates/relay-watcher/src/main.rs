@@ -2747,8 +2747,8 @@ mod tests {
     }
 
     /// The layout refresh reads each lane's `activity-last` record from the store: a
-    /// lane whose hook wrote a recent prompt is working with its ticket, and the
-    /// `hook_events` source reads ok. Redis lane.
+    /// lane whose hook wrote a recent prompt has its last activity and ticket published, no
+    /// lane class, and the `hook_events` source reads ok. Redis lane.
     #[trace("FR-070-AC-9", "FR-045-AC-29")]
     #[test]
     fn tc_070_09_the_layout_refresh_feeds_the_collector_from_the_activity_records() {
@@ -2806,7 +2806,14 @@ mod tests {
                         .any(|(k, v)| *k == attr.0 && v == attr.1)
             })
         };
-        assert!(has("ix.fleet.lane.state", ("state", "working")));
+        assert!(has("ix.fleet.lane.last_activity", ("lane", "here:EA:code")));
+        assert!(
+            registry
+                .points()
+                .iter()
+                .all(|p| p.instrument.name != "ix.fleet.lane.state"),
+            "the watcher publishes no lane class"
+        );
         assert!(has("ix.fleet.lane.focus_info", ("ticket", "SWM-205")));
         assert!(has("ix.fleet.probe_ok", ("source", "hook_events")));
         assert!(

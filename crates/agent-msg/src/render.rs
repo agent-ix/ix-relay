@@ -141,7 +141,7 @@ mod tests {
         Escalation {
             id: id.parse().unwrap(),
             filing: EscalationFiling {
-                ticket: Some("AGE-2015".parse::<TicketId>().unwrap()),
+                ticket: "AGE-2015".parse::<TicketId>().unwrap(),
                 lead: "qsl-lead".parse::<AgentName>().unwrap(),
                 machine: "node-a".parse().unwrap(),
                 session_id: "sid-1".parse().unwrap(),
