@@ -14,7 +14,6 @@ use crate::{
         ASSIGN_EVENTS_MAX, ASSIGN_EVENTS_MAX_AGE_MS, AssignError, AssignEventPage,
         AssignTransition, AssignWrite, AssignWriter, AssignedTicket, AssignmentList, FollowOutcome,
         MAX_ASSIGNED_LANES, MAX_ASSIGNED_TICKETS, MoveDefect, ProbeDefect, lane_address,
-        validate_order_id,
     },
     fleet::fleet_registry,
 };
@@ -57,8 +56,7 @@ fn refusal(reply: &WriteReply, lane: &Address) -> Error {
 
 impl Relay {
     /// Applies `write` to `lane`'s list and records the transition, atomically.
-    /// `order_id` names the order that carried the write and is stored in the
-    /// transition. Refused, with nothing changed, unless `writer` holds the
+    /// Refused, with nothing changed, unless `writer` holds the
     /// orchestrator role and is not the lane itself (the guard lives here, so every
     /// caller has it); for a lane that no registry lists; for a lane of a host whose
     /// lease has expired (the refusal raises the host's probe defect, see
@@ -72,22 +70,20 @@ impl Relay {
         writer: &AssignWriter,
         lane: &str,
         write: &AssignWrite,
-        order_id: Option<&str>,
     ) -> Result<AssignmentList> {
         let lane = lane_address(lane)?;
         writer.validate(&lane)?;
         write.validate()?;
-        validate_order_id(order_id)?;
         // The registry's spelling of the address names the list, so case never splits one.
         let (lane, stale) = self
             .registry_lane(&lane)?
             .ok_or_else(|| AssignError::UnknownLane(lane.to_string()))?;
-        let mut reply = self.write_once(writer, &lane, write, order_id, stale)?;
+        let mut reply = self.write_once(writer, &lane, write, stale)?;
         if reply.0 == -6 {
             // The lane limit counts lists of lanes that left the registry: drop the
             // ones past retention and try once more.
             self.prune_assignments()?;
-            reply = self.write_once(writer, &lane, write, order_id, stale)?;
+            reply = self.write_once(writer, &lane, write, stale)?;
         }
         if reply.0 != 1 {
             return Err(refusal(&reply, &lane));
@@ -110,7 +106,6 @@ impl Relay {
         writer: &AssignWriter,
         lane: &Address,
         write: &AssignWrite,
-        order_id: Option<&str>,
         stale: bool,
     ) -> Result<WriteReply> {
         let (op, payload): (&str, Vec<String>) = match (stale, write) {
@@ -134,7 +129,6 @@ impl Relay {
                 .arg(op)
                 .arg(&name)
                 .arg(&writer.name)
-                .arg(order_id.unwrap_or_default())
                 .arg(MAX_ASSIGNED_TICKETS)
                 .arg(MAX_ASSIGNED_LANES)
                 .arg(ASSIGN_EVENTS_MAX)
@@ -261,7 +255,6 @@ impl Relay {
                 .arg(from)
                 .arg(to)
                 .arg("relay")
-                .arg("")
                 .arg(ASSIGN_EVENTS_MAX)
                 .arg(ASSIGN_EVENTS_MAX_AGE_MS)
                 .arg(EVENTS_TTL_SECS)

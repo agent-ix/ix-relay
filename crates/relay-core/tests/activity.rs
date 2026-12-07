@@ -68,7 +68,12 @@ fn spooled_retry_is_idempotent_and_old_event_does_not_replace_new_last_activity(
     assert_eq!(bus.relay.activity_last(&lane).unwrap(), before);
     assert!(
         !bus.relay
-            .record_spooled_activity(&lane, &event(ActivityKind::PostTool), 60_001, "record-old")
+            .record_spooled_activity(
+                &lane,
+                &event(ActivityKind::PostTool),
+                relay_core::activity_spool::MAX_REPLAY_AGE_MS.unsigned_abs() + 1,
+                "record-old"
+            )
             .unwrap()
     );
     assert_eq!(bus.relay.activity_len().unwrap(), 2);
@@ -121,27 +126,25 @@ fn partial_spooled_publication_resumes_without_duplicate_append_or_freshened_tim
         .raw
         .hset(&last, "kind:post_tool", r#"{"server_ms":{}}"#)
         .unwrap();
-    let unacted = bus.key("receipt-meta:unacted:686f73742d63:732d31");
-    let _: () = bus.raw.set(&unacted, "wrong-type").unwrap();
-    for age in [20_000, 30_000] {
-        assert!(
-            bus.relay
-                .record_spooled_activity(&lane, &event(ActivityKind::PostTool), age, "partial-id")
-                .is_err()
-        );
-        assert_eq!(bus.relay.activity_len().unwrap(), 1);
-    }
-    let before = bus.relay.activity_events(10).unwrap();
-    let _: () = bus.raw.del(&unacted).unwrap();
+    // A first attempt appended the event and stopped before the last record: its progress
+    // key holds the capture time it used.
+    let captured = 1_700_000_000_000_i64;
+    let progress = bus.key("activity:spooled:partial-id");
+    let _: () = bus
+        .raw
+        .set(&progress, format!("appended:{captured}"))
+        .unwrap();
     assert!(
         bus.relay
             .record_spooled_activity(&lane, &event(ActivityKind::PostTool), 40_000, "partial-id")
             .unwrap()
     );
-    assert_eq!(bus.relay.activity_events(10).unwrap(), before);
+    assert_eq!(bus.relay.activity_len().unwrap(), 0, "no second append");
     let last = bus.relay.activity_last(&lane).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&last["any"]).unwrap();
-    assert!(value["server_ms"].is_i64());
+    for field in ["any", "kind:post_tool"] {
+        let value: serde_json::Value = serde_json::from_str(&last[field]).unwrap();
+        assert_eq!(value["server_ms"].as_i64(), Some(captured), "{field}");
+    }
 }
 
 #[trace("FR-068-AC-1", "FR-068-AC-2")]

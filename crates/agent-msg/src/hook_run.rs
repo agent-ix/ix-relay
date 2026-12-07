@@ -79,8 +79,8 @@ use ix_trace_rs::implements;
 use serde::Deserialize;
 
 use relay_core::{
-    ActivityEvent, AddressBook, AgentName, BatchId, BudgetPopResult, Claim, CommitOutcome,
-    HookHealthEntry, IdentityCommit, MachineName, Message, Popper, Relay, SessionId, SessionProbe,
+    AddressBook, AgentName, BatchId, BudgetPopResult, Claim, CommitOutcome, HookHealthEntry,
+    IdentityCommit, MachineName, Message, Popper, Relay, SessionId, SessionProbe,
 };
 
 use crate::{
@@ -226,13 +226,6 @@ pub(crate) trait Bus {
     fn address_book(&mut self) -> AddressBook;
     /// Appends spool records to the `health:hooks` stream.
     fn push_hook_health(&mut self, entries: &[HookHealthEntry]) -> relay_core::Result<()>;
-    /// Writes one activity event for the lane at `lane` in one request. `false`
-    /// when the bus refused the address and nothing was written.
-    fn record_activity(
-        &mut self,
-        lane: &relay_core::Address,
-        event: &ActivityEvent,
-    ) -> relay_core::Result<bool>;
 }
 
 /// The real [`Bus`]: a [`Relay`] connection and this machine's name.
@@ -312,14 +305,6 @@ impl Bus for RelayBus {
 
     fn push_hook_health(&mut self, entries: &[HookHealthEntry]) -> relay_core::Result<()> {
         self.relay.push_hook_health(entries).map(drop)
-    }
-
-    fn record_activity(
-        &mut self,
-        lane: &relay_core::Address,
-        event: &ActivityEvent,
-    ) -> relay_core::Result<bool> {
-        self.relay.record_activity(lane, event)
     }
 }
 
@@ -434,15 +419,9 @@ pub(crate) enum HookError {
         /// How many rows.
         stuck: usize,
     },
-    /// Writing the activity event failed. The event was dropped.
-    #[error("could not write the activity event: {0}")]
-    Activity(#[source] relay_core::Error),
     /// The local activity handoff could not be persisted.
     #[error("could not spool activity: {0}")]
     ActivitySpool(#[source] io::Error),
-    /// The budget was spent before the activity event could be written.
-    #[error("hook time budget exhausted before writing the activity event")]
-    ActivityBudget,
     /// The hook panicked.
     #[error("the hook panicked")]
     Panicked,
@@ -464,7 +443,7 @@ impl HookError {
             Self::RequeueFailed { .. } => Stage::RequeueFailed,
             Self::AckFailed { .. } | Self::AckStale => Stage::Ack,
             Self::InflightFull { .. } | Self::DeadLetterUnusable { .. } => Stage::Pop,
-            Self::Activity(_) | Self::ActivitySpool(_) | Self::ActivityBudget => Stage::Activity,
+            Self::ActivitySpool(_) => Stage::Activity,
             Self::Panicked => Stage::Panic,
         }
     }
@@ -477,8 +456,6 @@ impl HookError {
             Self::InputTooLarge => ErrorKind::TooLarge,
             Self::InputTimeout => ErrorKind::StdinTimeout,
             Self::BudgetExhausted { .. } => ErrorKind::BudgetExhausted,
-            Self::Activity(e) => ErrorKind::of(e),
-            Self::ActivityBudget => ErrorKind::BudgetExhausted,
             Self::Connect(e) | Self::Derive(e) | Self::Register(e) | Self::Pop(e) => {
                 ErrorKind::of(e)
             }
@@ -512,9 +489,7 @@ impl HookError {
             | Self::AckStale
             | Self::InflightFull { .. }
             | Self::DeadLetterUnusable { .. }
-            | Self::Activity(_)
             | Self::ActivitySpool(_)
-            | Self::ActivityBudget
             | Self::Panicked => None,
         }
     }
@@ -538,20 +513,9 @@ impl HookError {
             | Self::AckStale
             | Self::InflightFull { .. }
             | Self::DeadLetterUnusable { .. }
-            | Self::Activity(_)
             | Self::ActivitySpool(_)
-            | Self::ActivityBudget
             | Self::Panicked => &[],
         }
-    }
-
-    /// Whether this failure says the bus is unreachable or too slow: the
-    /// activity write that was dropped with it starts the backoff.
-    fn is_bus_fault(&self) -> bool {
-        matches!(
-            self,
-            Self::Connect(_) | Self::Derive(_) | Self::Register(_) | Self::Pop(_)
-        )
     }
 
     /// Whether this fault repeats on every call and happens before the hook
@@ -667,7 +631,7 @@ pub(crate) fn run<B: Bus>(
     // The deadline of the whole call starts here, before stdin is read.
     let started = clock.elapsed();
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        try_run(
+        try_call(
             cx,
             (clock, started),
             &mut recorder,
@@ -699,32 +663,9 @@ pub(crate) fn decode_input(raw: &[u8]) -> Result<HookInput, serde_json::Error> {
     HookInput::deserialize(&mut serde_json::Deserializer::from_slice(raw))
 }
 
-fn try_run<B: Bus>(
-    cx: &HookCtx<'_>,
-    (clock, started): (&dyn Clock, Duration),
-    rec: &mut Recorder<'_>,
-    stdin: &mut dyn InputSource,
-    out: &mut dyn Write,
-    connect: &mut dyn FnMut(Duration) -> relay_core::Result<B>,
-) -> Result<(), HookError> {
-    let mut pending = None;
-    let result = try_call(cx, (clock, started), rec, stdin, out, connect, &mut pending);
-    // An event the call never wrote or counted is a dropped one. A call that
-    // fails on the bus (connect, derive, register, pop, budget) also starts the
-    // backoff, so the next call spends no time on the network (FR-068).
-    if let (Err(error), Some(state), true) = (&result, cx.activity, pending.is_some()) {
-        if error.is_bus_fault() {
-            state.failed(clock.now_ms());
-        } else {
-            state.dropped();
-        }
-    }
-    result
-}
-
-/// One hook call. `pending` holds the call's activity event from the moment it
-/// is known until it is written or counted.
-#[implements("FR-068-AC-17", "FR-041-AC-7")]
+/// One hook call. Its activity event goes to the local spool first, whatever the event,
+/// so neither the mail work nor a bus outage can lose it; the watcher publishes it.
+#[implements("FR-068-AC-17")]
 fn try_call<B: Bus>(
     cx: &HookCtx<'_>,
     (clock, started): (&dyn Clock, Duration),
@@ -732,7 +673,6 @@ fn try_call<B: Bus>(
     stdin: &mut dyn InputSource,
     out: &mut dyn Write,
     connect: &mut dyn FnMut(Duration) -> relay_core::Result<B>,
-    pending: &mut Option<ActivityEvent>,
 ) -> Result<(), HookError> {
     // The deadline started before stdin was read (NFR-001-M-5). The event is not
     // known until the payload is, so the read is bounded by 300 ms without
@@ -758,30 +698,9 @@ fn try_call<B: Bus>(
     if input.agent_id.is_some() {
         return Ok(());
     }
-    *pending = activity::from_input(event, &input, cx.harness, clock.now_ms());
+    let spool_failure = spool_activity(cx, event, &input, clock).err();
     if !event.delivers_mail() {
-        if let Some(mut activity) = pending.take() {
-            activity.branch = activity::branch_within(&activity.cwd, BRANCH_READ_LIMIT);
-            let queued = cx
-                .activity
-                .ok_or_else(|| std::io::Error::other("activity spool location unavailable"))
-                .and_then(|state| state.spool().push(cx.machine, &activity));
-            if let Err(error) = queued {
-                if let Some(state) = cx.activity {
-                    state.dropped();
-                }
-                return Err(HookError::ActivitySpool(error));
-            }
-        }
-        return Ok(());
-    }
-    // During a backoff the event is skipped and counted before anything touches
-    // the network; an activity-only call then has nothing left to do.
-    if pending.is_some() && cx.activity.is_some_and(|state| state.skip(clock.now_ms())) {
-        *pending = None;
-    }
-    if pending.is_none() && !event.delivers_mail() {
-        return Ok(());
+        return spool_failure.map_or(Ok(()), Err);
     }
 
     // One budget for this *entire* hook call — connect, an optional identity
@@ -801,7 +720,7 @@ fn try_call<B: Bus>(
     // only the connect, which through a tunnel measures nothing.
     let mut sampled = false;
 
-    let (identity, probe_registration) = {
+    let identity = {
         arm(&mut bus, &budget, "reading the session", HookError::Derive)?;
         // One request for every independent read about the session (suppressed,
         // cached queue). It is also the round trip the pop window
@@ -827,7 +746,7 @@ fn try_call<B: Bus>(
             event,
         };
         match bus.derive(&request, &probe, &budget) {
-            Ok(identity) => (identity, probe.registration),
+            Ok(identity) => identity,
             Err(IdentityError::Relay(e)) => return Err(HookError::Derive(e)),
         }
     };
@@ -852,14 +771,6 @@ fn try_call<B: Bus>(
         }
     };
     rec.subject.lead = Some(name.as_str().to_owned());
-    // The lane address the event is filed under: the lead's own verified place,
-    // from the registration this call just derived or the one the session probe
-    // read in its single request.
-    let lane = [commit.registration.as_ref(), probe_registration.as_ref()]
-        .into_iter()
-        .flatten()
-        .find_map(|r| r.verified_place().map(|place| place.address(&r.machine)));
-
     // Every identity write — registration, alias demotions, session cache — is
     // this one step, made only after everything that reads and waits is done,
     // so a call that ran out of time before here has written nothing.
@@ -877,25 +788,17 @@ fn try_call<B: Bus>(
     } else {
         Ok(false)
     };
-    let delivered_mail = mail?;
+    mail?;
     // Shipping the spool comes before telemetry, so an activity write that
     // stalls never takes the window FR-030 needs. Telemetry then gets only the
     // time left (NFR-001), and its failure never reaches the turn.
     flush_health(&mut bus, &budget, rec);
-    if let Some(mut event) = pending.take() {
-        // An event of the call that delivered mail never records Acted: it is what the
-        // agent did before it saw the mail.
-        // A Codex prompt can be submitted to the follow-up queue during an old
-        // turn. Only the watcher can check that queue before activity may act.
-        event.delivered_mail = delivered_mail || cx.harness == relay_core::Harness::Codex;
-        emit_activity(
-            &mut bus,
-            (clock, &budget),
-            cx.activity,
-            lane.as_ref(),
-            &mut event,
-            rec,
-        );
+    // A spool failure of a mail call is recorded only when the call recorded nothing
+    // else, so a failing call still leaves exactly one record (FR-030).
+    if let Some(error) = spool_failure
+        && rec.recorded == 0
+    {
+        rec.record(&error);
     }
     Ok(())
 }
@@ -1014,64 +917,31 @@ fn deliver_mail<B: Bus>(
     Ok(delivered)
 }
 
-/// Writes the activity event of this call after the mail work and the spool
-/// flush, with whatever budget is left, and never fails the hook: a write that
-/// cannot happen is one dropped event (FR-068). Dropped events are not spooled
-/// for replay, because a replay would report stale activity as fresh. A failure
-/// is recorded under stage `activity` only when the call has recorded nothing
-/// else, so a failing call still leaves exactly one record (FR-030); either way
-/// the state file counts the drop and starts the backoff that skips later
-/// writes, so an outage does not cost every tool call the write's time.
-fn emit_activity<B: Bus>(
-    bus: &mut B,
-    (clock, budget): (&dyn Clock, &Budget<'_>),
-    state: Option<&ActivityState>,
-    lane: Option<&relay_core::Address>,
-    event: &mut ActivityEvent,
-    rec: &mut Recorder<'_>,
-) {
-    let Some(lane) = lane else {
-        if let Some(state) = state {
-            state.unregistered();
-        }
-        return;
+/// Puts the activity event of this call, if it has one, in the local spool, before any
+/// network work and whatever the event: tool, prompt, stop and session events alike. The
+/// watcher publishes it with its capture time (FR-068). A refused push is counted as a
+/// dropped event and returned.
+#[implements("FR-068-AC-17")]
+fn spool_activity(
+    cx: &HookCtx<'_>,
+    event: Event,
+    input: &HookInput,
+    clock: &dyn Clock,
+) -> Result<(), HookError> {
+    let Some(mut activity) = activity::from_input(event, input, cx.harness, clock.now_ms()) else {
+        return Ok(());
     };
-    let failed = |rec: &mut Recorder<'_>, error: HookError| {
-        if rec.recorded == 0 {
-            rec.record(&error);
+    activity.branch = activity::branch_within(&activity.cwd, BRANCH_READ_LIMIT);
+    let queued = cx
+        .activity
+        .ok_or_else(|| std::io::Error::other("activity spool location unavailable"))
+        .and_then(|state| state.spool().push(cx.machine, &activity));
+    queued.map_err(|error| {
+        if let Some(state) = cx.activity {
+            state.dropped();
         }
-        if let Some(state) = state {
-            state.failed(clock.now_ms());
-        }
-    };
-    let Some(left) = budget.remaining() else {
-        failed(rec, HookError::ActivityBudget);
-        return;
-    };
-    // The branch read is part of the write's time and ends when the budget does.
-    event.branch = activity::branch_within(&event.cwd, BRANCH_READ_LIMIT.min(left));
-    let Some(left) = budget.remaining() else {
-        failed(rec, HookError::ActivityBudget);
-        return;
-    };
-    match bus
-        .set_timeout(left)
-        .and_then(|()| bus.record_activity(lane, event))
-    {
-        Ok(true) => {
-            if let Some(state) = state {
-                state.succeeded();
-            }
-        }
-        // The bus refused the address (longer than it prints): nothing was
-        // attempted against it, so the backoff is untouched.
-        Ok(false) => {
-            if let Some(state) = state {
-                state.unregistered();
-            }
-        }
-        Err(e) => failed(rec, HookError::Activity(e)),
-    }
+        HookError::ActivitySpool(error)
+    })
 }
 
 /// herdr could not name the session. The first failure of a session in a window

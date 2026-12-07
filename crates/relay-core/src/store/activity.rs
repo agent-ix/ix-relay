@@ -54,8 +54,8 @@ impl Relay {
             return Ok(false);
         }
         // Anchor to Redis before publishing. Subtract the entire TIME request
-        // duration, including its return trip, so later network/queue delay can
-        // never move capture time forward across a Delivered receipt.
+        // duration, including its return trip, so later network or queue delay can
+        // never move the capture time forward.
         let started = Instant::now();
         let server_ms = self.relay_time_ms()?;
         let elapsed = u64::try_from(started.elapsed().as_millis())
@@ -74,7 +74,6 @@ impl Relay {
         captured_at_ms: Option<i64>,
         id: &str,
     ) -> Result<bool> {
-        let machine = lane.server().to_owned();
         let lane = lane.to_string();
         if lane.len() > MAX_LABEL_BYTES {
             return Ok(false);
@@ -82,10 +81,7 @@ impl Relay {
         // By SHA: the body goes only to a server that does not know it yet, so the
         // write is one small request, and two only on the first call after a server start.
         let (activity, last_stem) = (self.keys.activity_key(), self.keys.activity_last_stem());
-        let (stream, meta) = (self.keys.receipt_stream_key(), self.keys.receipt_meta_key());
         let encoded = event.encode();
-        let queue = queue_hex(&machine, &event.session);
-        let acts = if event.delivered_mail { "0" } else { "1" };
         let reply: i64 = WRITE.run(&mut self.conn, |cmd| {
             cmd.arg(1)
                 .arg(&activity)
@@ -96,17 +92,12 @@ impl Relay {
                 .arg(ACTIVITY_MAX_EVENTS)
                 .arg(ACTIVITY_MAX_AGE_MS)
                 .arg(ACTIVITY_LAST_TTL_SECS)
-                .arg(&queue)
-                .arg(&event.session)
-                .arg(acts)
                 .arg(captured_at_ms.map_or_else(String::new, |at| at.to_string()))
                 .arg(if id.is_empty() {
                     String::new()
                 } else {
                     format!("{activity}:spooled:{id}")
-                })
-                .arg(&stream)
-                .arg(&meta);
+                });
         })?;
         Ok(reply == 1)
     }
@@ -188,15 +179,4 @@ impl Relay {
         restored?;
         Ok(records)
     }
-}
-
-/// The machine and the session as the hex a session queue's name is made of
-/// ([`crate::AgentName::for_session`]), joined by a colon; empty for a session id too
-/// long to be one.
-fn queue_hex(machine: &str, session: &str) -> String {
-    if session.len() > crate::activity::ACTIVITY_MAX_FIELD_BYTES {
-        return String::new();
-    }
-    let hex = |text: &str| text.bytes().map(|b| format!("{b:02x}")).collect::<String>();
-    format!("{}:{}", hex(machine), hex(session))
 }

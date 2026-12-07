@@ -171,8 +171,6 @@ fn per_lead(err: relay_core::Error, context: impl std::fmt::Display) -> relay_co
 struct WatcherState {
     /// Resumes bounded maintenance across the entire dead-letter keyspace.
     dead_letter_cursor: u64,
-    /// Whether a failed order-deadline scan is already reported for the current episode.
-    order_scan_failed: bool,
     /// Ticks so far, for the fair rotation of the order leads are looked at in.
     rotation: usize,
     /// The condition each local lead is currently in, if any.
@@ -256,7 +254,6 @@ impl WatcherState {
     fn new(retry_every: Duration, sweep_every: Duration) -> Self {
         Self {
             dead_letter_cursor: 0,
-            order_scan_failed: false,
             waits: Waits::default(),
             episodes: Episodes::default(),
             skipped_reported: HashSet::new(),
@@ -1105,7 +1102,7 @@ impl<H: Herdr + Deliverer> Bus for RedisBus<H> {
 /// reconnects. A data error reading or popping one lead's inbox is logged and
 /// that lead is skipped, so one bad lead never blocks the rest (AGE-2013's PR
 /// review, finding 8).
-#[implements("FR-068-AC-17", "FR-041-AC-7")]
+#[implements("FR-068-AC-17")]
 fn flush_activity_spool(
     relay: &mut Relay,
     spool: &relay_core::activity_spool::ActivitySpool,
@@ -1114,6 +1111,7 @@ fn flush_activity_spool(
     now: i64,
     log: &mut impl FnMut(String),
 ) -> relay_core::Result<()> {
+    use relay_core::activity_spool::{MAX_REPLAY_AGE_MS, UNMATCHED_HOLD_MS};
     let began = Instant::now();
     let rows = match spool.pending() {
         Ok(rows) => rows,
@@ -1122,55 +1120,38 @@ fn flush_activity_spool(
             return Ok(());
         }
     };
-    let mut codex_queued = HashMap::new();
-    for (path, mut record) in rows {
-        let age = now
-            .saturating_add(i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX))
-            .saturating_sub(record.event.ts);
+    let mut dropped = 0_usize;
+    for (path, record) in rows {
         if record.machine != *machine {
             continue;
         }
-        let expired = !(0..=relay_core::activity_spool::MAX_REPLAY_AGE_MS).contains(&age);
-        if !expired {
-            let mut matching = registrations.iter().filter(|registration| {
-                registration.machine == *machine
-                    && registration
-                        .session_id
-                        .as_ref()
-                        .is_some_and(|session| session.as_str() == record.event.session)
-            });
-            let Some(registration) = matching.next() else {
-                continue;
-            };
-            if matching.next().is_some() {
-                continue;
-            }
-            let Some(lane) = registration.full_address() else {
-                continue;
-            };
-            if registration.kind.eq_ignore_ascii_case("codex") {
-                let queued_or_unknown = *codex_queued
-                    .entry(record.event.session.clone())
-                    .or_insert_with(|| {
-                        let bound = Duration::from_secs(2)
-                            .saturating_sub(began.elapsed())
-                            .min(Duration::from_millis(200));
-                        relay_ops::composer::observe(
-                            &herdr_cli::RealProcessRunner,
-                            registration,
-                            machine,
-                            bound,
-                        ) != relay_ops::composer::RecipientInput::NoQueuedFollowup
-                    });
-                record.event.delivered_mail = queued_or_unknown;
-            }
+        let age = now
+            .saturating_add(i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX))
+            .saturating_sub(record.event.ts)
+            .max(0);
+        let mut matching = registrations.iter().filter(|registration| {
+            registration.machine == *machine
+                && registration
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|session| session.as_str() == record.event.session)
+        });
+        let lane = match (matching.next(), matching.next()) {
+            (Some(registration), None) => registration.full_address(),
+            _ => None,
+        };
+        // A late record is published with its capture time, up to the stream's age bound;
+        // one whose session has no single verified lane here is held only briefly.
+        let publish = match lane {
+            Some(lane) if age <= MAX_REPLAY_AGE_MS => Some(lane),
+            None if age <= UNMATCHED_HOLD_MS => continue,
+            _ => None,
+        };
+        if let Some(lane) = publish {
             let id = path
                 .file_stem()
                 .and_then(|name| name.to_str())
                 .unwrap_or("");
-            let age = now
-                .saturating_add(i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX))
-                .saturating_sub(record.event.ts);
             if !relay.record_spooled_activity(
                 &lane,
                 &record.event,
@@ -1180,10 +1161,18 @@ fn flush_activity_spool(
                 log("activity_spool: publication refused; record retained".into());
                 continue;
             }
+        } else {
+            dropped += 1;
         }
         if let Err(error) = spool.acknowledge(&path) {
             log(format!("activity_spool: acknowledgment failed: {error}"));
         }
+    }
+    if dropped > 0 {
+        // One line per flush: sessions no lead registered would otherwise log every event.
+        log(format!(
+            "activity_spool: dropped {dropped} event(s) with no publishable lane"
+        ));
     }
     Ok(())
 }
@@ -1461,7 +1450,6 @@ fn tick<H: Herdr + Deliverer>(
     state.live.retain_touched(&seen);
     state.waits.retain(&seen);
     show_waits(herdr, &mut state.waits, log);
-    scan_orders(relay, state, log)?;
     for (name, kind) in state.episodes.retain_present(&seen) {
         log(format!(
             "{name}: no longer watched here; {} ended",
@@ -1479,51 +1467,6 @@ fn tick<H: Herdr + Deliverer>(
             state.fleet.as_mut(),
             log,
         );
-    }
-    Ok(())
-}
-
-/// Attempts to file an expired order's escalation before it is given up.
-const ORDER_ESCALATION_ATTEMPTS: u32 = 3;
-
-/// Records `AckExpired` for orders past their ack deadline and files each one's escalation
-/// (FR-071): one request when nothing is due. Only a lost connection ends the tick.
-fn scan_orders(
-    relay: &mut Relay,
-    state: &mut WatcherState,
-    log: &mut impl FnMut(String),
-) -> relay_core::Result<()> {
-    let due = match relay.expire_orders(Now::Server) {
-        Ok(due) => due,
-        Err(e) if e.is_connection() => return Err(e),
-        Err(e) => {
-            if !std::mem::replace(&mut state.order_scan_failed, true) {
-                log(format!("scanning order deadlines failed: {e}"));
-            }
-            return Ok(());
-        }
-    };
-    state.order_scan_failed = false;
-    for order in &due {
-        match relay.escalate_expired_order(order, now_ms()) {
-            Ok(true) => log(format!(
-                "order {} to {} from {} reached its ack deadline without Acted; escalated",
-                order.original_id, order.recipient, order.sender
-            )),
-            Ok(false) => {}
-            Err(e) if e.is_connection() => return Err(e),
-            Err(e) => {
-                // Counted in the store; after ORDER_ESCALATION_ATTEMPTS the order is given up
-                // and no longer blocks the orders behind it.
-                let attempts = relay
-                    .order_escalation_failed(order, ORDER_ESCALATION_ATTEMPTS)
-                    .unwrap_or(0);
-                log(format!(
-                    "escalating order {} failed (attempt {attempts} of {ORDER_ESCALATION_ATTEMPTS}): {e}",
-                    order.original_id
-                ));
-            }
-        }
     }
     Ok(())
 }
@@ -2804,8 +2747,8 @@ mod tests {
     }
 
     /// The layout refresh reads each lane's `activity-last` record from the store: a
-    /// lane whose hook wrote a recent prompt is working with its ticket, and the
-    /// `hook_events` source reads ok. Redis lane.
+    /// lane whose hook wrote a recent prompt has its last activity and ticket published, no
+    /// lane class, and the `hook_events` source reads ok. Redis lane.
     #[trace("FR-070-AC-9", "FR-045-AC-29")]
     #[test]
     fn tc_070_09_the_layout_refresh_feeds_the_collector_from_the_activity_records() {
@@ -2863,7 +2806,14 @@ mod tests {
                         .any(|(k, v)| *k == attr.0 && v == attr.1)
             })
         };
-        assert!(has("ix.fleet.lane.state", ("state", "working")));
+        assert!(has("ix.fleet.lane.last_activity", ("lane", "here:EA:code")));
+        assert!(
+            registry
+                .points()
+                .iter()
+                .all(|p| p.instrument.name != "ix.fleet.lane.state"),
+            "the watcher publishes no lane class"
+        );
         assert!(has("ix.fleet.lane.focus_info", ("ticket", "SWM-205")));
         assert!(has("ix.fleet.probe_ok", ("source", "hook_events")));
         assert!(
@@ -2911,11 +2861,7 @@ mod tests {
             id: "A-1".into(),
             reference: "https://linear.app/t/A-1".into(),
         }]);
-        assert!(
-            relay
-                .assign(&writer, "oldhost:SWM:code", &write, None)
-                .is_err()
-        );
+        assert!(relay.assign(&writer, "oldhost:SWM:code", &write).is_err());
         let here: MachineName = "here".parse().unwrap();
         let view = relay_ops::find::MachineView {
             machine: here.clone(),
@@ -3482,27 +3428,7 @@ mod tests {
             return;
         };
         let machine: MachineName = "host-a".parse().unwrap();
-        let session: SessionId = "session-a".parse().unwrap();
-        let reg = relay_core::Registration {
-            name: AgentName::for_session(&machine, &session),
-            machine: machine.clone(),
-            kind: "codex".into(),
-            session_id: Some(session.clone()),
-            cwd: None,
-            herdr_pane: Some("pane-a".parse().unwrap()),
-            place: Some(relay_core::Place {
-                workspace: "workspace-a".into(),
-                tab: "code".into(),
-                herdr_ids: Some(relay_core::HerdrPlaceIds {
-                    workspace: "workspace-a".parse().unwrap(),
-                    tab: "tab-a".parse().unwrap(),
-                    pane: "pane-a".parse().unwrap(),
-                    session_id: session,
-                    verified_at_ms: 1,
-                }),
-            }),
-            last_seen_ms: 1,
-        };
+        let reg = spool_lane(&machine);
         let dir = tempfile::tempdir().unwrap();
         let spool = relay_core::activity_spool::ActivitySpool::at(dir.path().join("events"));
         let event = relay_core::ActivityEvent::new(
@@ -3522,6 +3448,92 @@ mod tests {
         flush_activity_spool(&mut relay, &spool, &machine, &[], 160_001, &mut |_| {}).unwrap();
         assert!(spool.pending().unwrap().is_empty());
         assert_eq!(relay.activity_len().unwrap(), 1);
+    }
+
+    /// A lane registration on `machine` for session `session-a`.
+    fn spool_lane(machine: &MachineName) -> relay_core::Registration {
+        let session: SessionId = "session-a".parse().unwrap();
+        relay_core::Registration {
+            name: AgentName::for_session(machine, &session),
+            machine: machine.clone(),
+            kind: "codex".into(),
+            session_id: Some(session.clone()),
+            cwd: None,
+            herdr_pane: Some("pane-a".parse().unwrap()),
+            place: Some(relay_core::Place {
+                workspace: "workspace-a".into(),
+                tab: "code".into(),
+                herdr_ids: Some(relay_core::HerdrPlaceIds {
+                    workspace: "workspace-a".parse().unwrap(),
+                    tab: "tab-a".parse().unwrap(),
+                    pane: "pane-a".parse().unwrap(),
+                    session_id: session,
+                    verified_at_ms: 1,
+                }),
+            }),
+            last_seen_ms: 1,
+        }
+    }
+
+    /// A record the watcher could not publish for hours (a stopped watcher, an outage) is
+    /// still published with its capture time, so the lane's last activity is not lost and
+    /// does not look new; one past the stream's age bound is dropped.
+    #[test]
+    #[trace("FR-068-AC-17")]
+    fn a_late_spooled_event_is_published_with_its_capture_time_within_the_age_bound() {
+        let Some(mut relay) = test_relay("watcher-activity-spool-late") else {
+            return;
+        };
+        let machine: MachineName = "host-a".parse().unwrap();
+        let reg = spool_lane(&machine);
+        let lane = reg.full_address().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let spool = relay_core::activity_spool::ActivitySpool::at(dir.path().join("events"));
+        let wall = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let two_hours = 2 * 60 * 60 * 1_000;
+        let stop = relay_core::ActivityEvent::new(
+            relay_core::ActivityKind::Stop,
+            relay_core::Harness::Codex,
+            "session-a",
+            wall - two_hours,
+        );
+        let too_old = relay_core::ActivityEvent::new(
+            relay_core::ActivityKind::Prompt,
+            relay_core::Harness::Codex,
+            "session-a",
+            wall - relay_core::activity_spool::MAX_REPLAY_AGE_MS - 60_000,
+        );
+        spool.push(&machine, &stop).unwrap();
+        spool.push(&machine, &too_old).unwrap();
+        let mut lines = Vec::new();
+        flush_activity_spool(&mut relay, &spool, &machine, &[reg], wall, &mut |l| {
+            lines.push(l);
+        })
+        .unwrap();
+        assert!(spool.pending().unwrap().is_empty());
+        assert_eq!(
+            relay.activity_len().unwrap(),
+            1,
+            "only the event within the bound"
+        );
+        let last = relay.activity_last(&lane).unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&last["kind:stop"]).unwrap();
+        let server_ms = stored["server_ms"].as_i64().unwrap();
+        assert!(
+            (server_ms - (wall - two_hours)).abs() < 5_000,
+            "the capture time, not the publication time: {server_ms} vs {wall}"
+        );
+        assert!(!last.contains_key("kind:prompt"));
+        assert_eq!(
+            lines,
+            ["activity_spool: dropped 1 event(s) with no publishable lane"]
+        );
     }
 
     fn tick_once(relay: &mut Relay, herdr: &ResultHerdr) {
@@ -5106,12 +5118,12 @@ mod tests {
     /// Tracing: TC-038-05
     /// ACs: FR-038-AC-5
     ///
-    /// A tick with every inbox empty costs three requests however many leads are
-    /// local, and no herdr call: one registry read, one pipelined length check and the
-    /// order-deadline scan (FR-071-AC-9), none of them a key scan.
-    #[trace("FR-038-AC-5", "FR-071-AC-9")]
+    /// A sweep tick with every inbox empty costs four requests however many leads are
+    /// local, and no herdr call: a hub ping, one registry read, one pipelined reap and
+    /// length check, and one bounded step of the dead-letter expiry scan.
+    #[trace("FR-038-AC-5")]
     #[test]
-    fn an_idle_tick_is_three_requests_and_no_herdr_call() {
+    fn an_idle_sweep_tick_is_four_requests_and_no_herdr_call() {
         let Some(url) = test_url() else {
             eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
             return;
@@ -5142,162 +5154,25 @@ mod tests {
         assert_eq!(
             request_groups(&requests),
             [
+                // A sweep (a tick's default wake) times one round trip to the hub.
+                vec!["PING"],
                 vec!["HGETALL"],
-                // A sweep (a tick's default wake) returns every lead's expired
-                // in-flight batches first (one EVAL), in the same request as the
-                // lengths.
+                // It returns every lead's expired in-flight batches first (one EVAL), in
+                // the same request as the lengths.
                 vec!["EVAL", "LLEN", "LLEN", "LLEN"],
-                // The order-deadline scan (FR-071): one EVAL, no key scan.
-                vec!["EVAL"],
+                // One bounded step of the dead-letter expiry pass.
+                vec!["SCAN"],
             ],
         );
         assert_eq!(herdr.gets.get(), 0);
-    }
-
-    /// Tracing: TC-071-03
-    /// ACs: FR-071-AC-3, FR-071-AC-4, FR-071-AC-7
-    ///
-    /// An order to a pane that never acts and is never delivered to expires on a tick after
-    /// its deadline: one `AckExpired` receipt and one escalation, and a second tick (a
-    /// restarted watcher scans the same state) adds neither.
-    #[test]
-    fn tc_071_03_a_tick_expires_an_order_to_a_dead_pane_once_and_escalates_it_once() {
-        let Some(url) = test_url() else {
-            eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
-            return;
-        };
-        let mut relay = test_relay("order-tick").unwrap();
-        let machine: MachineName = "node-a".parse().unwrap();
-        let session: relay_core::SessionId = "s1".parse().unwrap();
-        let elsewhere: MachineName = "node-b".parse().unwrap();
-        let dead = AgentName::for_session(&elsewhere, &session);
-        relay
-            .register(&relay_core::Registration {
-                name: dead.clone(),
-                machine: elsewhere.clone(),
-                kind: "claude".into(),
-                session_id: Some(session.clone()),
-                cwd: None,
-                herdr_pane: Some("w1:p1".parse().unwrap()),
-                place: Some(relay_core::Place {
-                    workspace: "SWM".into(),
-                    tab: "dead".into(),
-                    herdr_ids: Some(relay_core::HerdrPlaceIds {
-                        workspace: "w1".parse().unwrap(),
-                        tab: "w1:t1".parse().unwrap(),
-                        pane: "w1:p1".parse().unwrap(),
-                        session_id: session,
-                        verified_at_ms: 1,
-                    }),
-                }),
-                last_seen_ms: now_ms(),
-            })
-            .unwrap();
-        let order = relay_core::receipts::OrderSpec::new(10_000, Some("SWM-207".into())).unwrap();
-        relay
-            .send_as(
-                &Message {
-                    from: "sender".parse().unwrap(),
-                    to: Target::Agent(dead),
-                    text: "SECRET".into(),
-                    sent_at_ms: 0,
-                    forwarded: false,
-                },
-                Some(&order),
-            )
-            .unwrap();
-        let herdr = idle_herdr("s1");
-        let mut state = WatcherState::default();
-        tick(&mut relay, &herdr, &machine, &mut state, &mut |_| {}).unwrap();
-        let expired = |relay: &mut Relay| {
-            let now = now_ms() + 3_600_000;
-            relay
-                .receipt_export(&relay_core::receipts::ReceiptRequest {
-                    since_ms: now - 7_200_000,
-                    until_ms: now,
-                    now_ms: now,
-                    page_size: 1_000,
-                    after: None,
-                })
-                .unwrap()
-                .events
-                .iter()
-                .filter(|e| e.event.outcome == relay_core::receipts::ReceiptOutcome::AckExpired)
-                .count()
-        };
-        assert_eq!(expired(&mut relay), 0, "inside the deadline");
-        // The deadline passes: move the order's due time into the past.
-        let mut raw = redis::Client::open(url.as_str())
-            .unwrap()
-            .get_connection()
-            .unwrap();
-        redis::cmd("ZADD")
-            .arg(format!(
-                "{}receipt-meta:orders-due",
-                test_prefix("order-tick")
-            ))
-            .arg(1)
-            .arg(
-                relay
-                    .receipt_export(&relay_core::receipts::ReceiptRequest {
-                        since_ms: now_ms() - 60_000,
-                        until_ms: now_ms(),
-                        now_ms: now_ms(),
-                        page_size: 10,
-                        after: None,
-                    })
-                    .unwrap()
-                    .events[0]
-                    .event
-                    .original_id
-                    .clone(),
-            )
-            .exec(&mut raw)
-            .unwrap();
-        let mut lines = Vec::new();
-        tick(&mut relay, &herdr, &machine, &mut state, &mut |l| {
-            lines.push(l)
-        })
-        .unwrap();
-        tick(
-            &mut relay,
-            &herdr,
-            &machine,
-            &mut WatcherState::default(),
-            &mut |l| lines.push(l),
-        )
-        .unwrap();
-        assert_eq!(expired(&mut relay), 1);
-        let escalations = relay.list(None).unwrap().escalations;
-        assert_eq!(escalations.len(), 1);
-        assert_eq!(escalations[0].filing.ticket_text(), "-");
-        assert_eq!(escalations[0].filing.kind, "order");
-        assert!(escalations[0].filing.context.contains("SWM-207"));
-        assert!(!escalations[0].filing.context.contains("SECRET"));
-        assert_eq!(
-            lines.iter().filter(|l| l.contains("ack deadline")).count(),
-            1
-        );
-        redis::cmd("DEL")
-            .arg(raw_keys(&mut raw, &test_prefix("order-tick")))
-            .exec(&mut raw)
-            .unwrap();
-    }
-
-    fn raw_keys(raw: &mut redis::Connection, prefix: &str) -> Vec<String> {
-        redis::cmd("KEYS")
-            .arg(format!("{prefix}*"))
-            .query(raw)
-            .unwrap()
     }
 
     /// Tracing: TC-045-22
     /// ACs: FR-045-AC-22, FR-038-AC-5
     ///
     /// With OTLP on, the tick that pushes adds exactly the two pipelined requests
-    /// FR-045 pins (the local leads' queues, the newest hook failures with the order metrics)
-    /// and no key scan; the next tick, inside the interval, is the three requests of an idle
-    /// tick again. The tick with OTLP off stays at three (the test above).
+    /// FR-045 pins (the local leads' queues, the newest hook failures) and no key scan; the
+    /// next tick, inside the interval, adds none. The tick with OTLP off is the test above.
     #[test]
     fn tc_045_22_a_push_tick_adds_two_pipelined_requests_and_the_next_tick_none() {
         let Some(url) = test_url() else {
@@ -5330,27 +5205,29 @@ mod tests {
         assert_eq!(
             first,
             [
+                vec!["PING"],
                 vec!["HGETALL"],
                 vec!["EVAL", "LLEN", "LLEN", "LLEN"],
-                vec!["EVAL"],
+                vec!["SCAN"],
                 // One pipeline over the three local leads: inbox length, oldest
                 // message, in-flight length and dead-letter length each.
                 ["LLEN", "LINDEX", "LLEN", "LLEN"].repeat(3),
-                // The newest hook failures with the order metrics of this machine.
-                vec!["XREVRANGE", "HGETALL", "HGETALL", "ZCARD"],
+                // The newest hook failures.
+                vec!["XREVRANGE"],
             ],
-            "3 + otlp::PUSH_REQUESTS requests, and no SCAN"
+            "the idle sweep's four requests + otlp::PUSH_REQUESTS"
         );
-        assert_eq!(first.len(), 3 + otlp::PUSH_REQUESTS);
+        assert_eq!(first.len(), 4 + otlp::PUSH_REQUESTS);
         assert!(
             bodies.recv().is_ok(),
             "and the push was handed to the exporter"
         );
         requests.clear();
         tick(&mut via, &herdr, &node_a, &mut state, &mut |_| {}).unwrap();
-        assert_eq!(
-            request_groups(&requests).len(),
-            3,
+        assert!(
+            !request_groups(&requests)
+                .iter()
+                .any(|group| group == &["XREVRANGE"]),
             "inside the interval: no push"
         );
     }

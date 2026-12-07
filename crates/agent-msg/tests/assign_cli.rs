@@ -92,8 +92,6 @@ fn writes_need_the_orchestrator_role_and_reads_need_none() {
         "A-1=ref-1",
         "--ticket",
         "B-2=ref-2",
-        "--order-id",
-        "ord-7",
     ]);
     assert_eq!(list["lane"], LANE);
     assert_eq!(list["version"], 1);
@@ -106,7 +104,7 @@ fn writes_need_the_orchestrator_role_and_reads_need_none() {
     assert_eq!(list["tickets"].as_array().unwrap().len(), 3);
     let list = case.json(&["reorder", LANE, "C-3", "A-1", "B-2"]);
     assert_eq!(list["tickets"][0]["id"], "C-3");
-    let list = case.json(&["remove", LANE, "A-1", "--order-id", "ord-9"]);
+    let list = case.json(&["remove", LANE, "A-1"]);
     assert_eq!(list["version"], 4);
 
     // Reads again need no role.
@@ -118,15 +116,7 @@ fn writes_need_the_orchestrator_role_and_reads_need_none() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|e| (e["op"].as_str().unwrap(), e["order_id"].as_str()))
+        .map(|e| e["op"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        ops,
-        [
-            ("set", Some("ord-7")),
-            ("append", None),
-            ("reorder", None),
-            ("remove", Some("ord-9"))
-        ]
-    );
+    assert_eq!(ops, ["set", "append", "reorder", "remove"]);
 }

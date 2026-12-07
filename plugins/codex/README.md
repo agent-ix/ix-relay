@@ -1,6 +1,6 @@
 # ix-relay Codex plugin
 
-The ix-relay Codex plugin is the hook set that connects a team lead's Codex session to the ix-relay bus. Messages from other leads appear in the session's context, and a pending message blocks the turn from ending until it is seen. The plugin has the same four hooks and the same lead guidance as the Claude Code plugin in `plugins/claude`.
+The ix-relay Codex plugin is the hook set that connects a team lead's Codex session to the ix-relay bus. Messages from other leads appear in the session's context, and a pending message blocks the turn from ending until it is seen. The plugin has the same lead guidance as the Claude Code plugin in `plugins/claude`.
 
 The plugin is for team leads. `agent-msg hook codex` stays silent for subagents, which Codex marks with a top-level `agent_id`, and for any session without a verified live Herdr session association. A subagent session gains nothing from installing it.
 
@@ -17,14 +17,9 @@ Definite failures retain queued mail; ambiguous submissions remain in flight for
 reconciliation. Socket mode never falls back to terminal input.
 Set `[watcher] delivery = "herdr"` to disable native socket delivery.
 
-The manifest also emits local lane activity for `UserPromptSubmit`, `PostToolUse`,
-and `Stop`, the supported activity events in this hook set.
-Those entries run separately from the relay hooks and remain silent if `ix-board`
-is unavailable or fails, with a two-second timeout.
-The collector reads additional turn, tool, and token events from Codex rollout files
-after a hook binds the rollout's session ID to a lane.
-Set the lane identity and configure one collector job per host as described in
-[lane activity collection](../claude/README.md#lane-activity-collection).
+Every hook call also writes one activity event to a local spool, which the machine's
+watcher publishes for the lead's verified lane. No environment variable or other command
+is needed for it.
 
 ## Install
 
@@ -51,7 +46,7 @@ Set the lane identity and configure one collector job per host as described in
    hooks = true
    ```
 
-3. Merge [`hooks.json`](./hooks.json) into `$CODEX_HOME/hooks.json`, preserving existing entries. Include every command in the four event groups (`SessionStart`, `PostToolUse`, `UserPromptSubmit`, `Stop`): both `agent-msg hook codex` and the separate lane-event commands. If the destination does not exist, copy this plugin's file in directly.
+3. Merge [`hooks.json`](./hooks.json) into `$CODEX_HOME/hooks.json`, the one hooks file Codex reads, preserving unrelated entries. Each of its event groups (`SessionStart`, `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`) holds one `agent-msg hook codex` entry, and the merged file should hold exactly those relay entries and no other relay or lane-event command. If the destination does not exist, copy this plugin's file in directly.
 
 4. Approve the new hook config. The first time Codex sees a hook configuration, it requires one-time trust approval before running it, recorded as a `trusted_hash` against the hook config. A lead runs an interactive `codex` session in the TUI, so the lead accepts a trust prompt the first time the session would run these hooks. This interactive prompt has not been verified live. This section is inferred from Codex's own error strings (`"plugin hook trust update was cancelled"`, `"failed to write hook trust"`) and `codex --help`, and the prompt was not observed in a real TUI session. If the prompt differs, report what Codex shows.
 

@@ -2688,7 +2688,7 @@ mod tests {
             up(&mut f).heartbeats = beats(vec![b, beat("node-a", 7, 1_000)]);
             f
         };
-        let failed = with(&["cpu", "pane_tail"], 0);
+        let failed = with(&["cpu", "hook_events"], 0);
         assert_eq!(
             status_of(&failed, Code::CollectorSourceFailed),
             Status::Warn
@@ -2699,7 +2699,7 @@ mod tests {
             .unwrap()
             .message;
         assert!(
-            message.contains("cpu") && message.contains("pane_tail"),
+            message.contains("cpu") && message.contains("hook_events"),
             "{message}"
         );
         let dropped = with(&[], 1);

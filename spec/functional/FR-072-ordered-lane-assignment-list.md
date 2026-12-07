@@ -47,9 +47,6 @@ lane.
 - The relay SHALL refuse with the error `host_registry_stale` a write naming a lane of a host whose registry lease has expired (a `stale` lane, [FR-069](./FR-069-host-collector.md)).
 - When the relay refuses a write as `host_registry_stale`, it SHALL raise the collector probe defect of [FR-070](./FR-070-collector-source-health.md). The relay stores the defect, `relay-watcher` exports it as `ix_fleet_probe_ok{host,source="host_registry_stale"}` 0 for the stale host until that host publishes its lane list again and 1 after, and `agent-msg doctor` warns `assignment_host_registry_stale` meanwhile. Every watcher exports it, so for this source the `host` attribute names the stale host and not the reporting watcher, and consumers aggregate with `min by (host, source)`. After the host recovers the watcher exports 1 for one hour, then drops the series. When the watcher cannot read the stored defects it SHALL keep the last known ones and read `ix_fleet_probe_ok{source="redis"}` as 0.
 - The relay SHALL NOT accept a write to a stale lane silently.
-- A write MAY carry an `order_id` (at most 64 bytes, printable text): the identity of the order
-  of [FR-071](./FR-071-order-ack-deadline-and-timeout.md) that carried the change. Each
-  transition record of that write SHALL store it, and a write without one stores none.
 - Each transition record SHALL hold the operation, the lane address, the writer, the list
   version after the write and the ticket ids, with the relay server's time. The history SHALL
   be retained and read under the bounds of FR-066 (4,096 entries, seven days, bounded
@@ -79,14 +76,12 @@ lane.
 | FR-072-AC-7 | Given a lane moved or renamed (including a case-only rename) to a new address, the list is readable under the new address and the history records a transition naming both addresses; given a new address that already holds a list, a store failure, or two lanes that swap tab names, no list is overwritten, a `move_failed` transition and a doctor-reported defect are recorded. | Test |
 | FR-072-AC-8 | Given a lane holding an assignment and no hook events, no series or read presents the assigned ticket as worked or focused. | Test |
 | FR-072-AC-9 | Given a write naming a lane of a host whose registry lease has expired, the write is refused with `host_registry_stale`, the list is unchanged and the probe defect is raised and `relay-watcher` exports `ix_fleet_probe_ok` 0 for that host with source `host_registry_stale`; after the host refreshes its lease the same write succeeds and the export reads 1. Given a failed read of the stored defects, the export keeps its last value and `ix_fleet_probe_ok{source="redis"}` reads 0; one hour after the host recovers the series is gone. | Test |
-| FR-072-AC-10 | Given writes with and without an `order_id`, and one with an overlong or control-character `order_id`, each transition record holds exactly the id its write carried, and the invalid write is refused with the list unchanged. | Test |
 | FR-072-AC-11 | Given `agent-msg assign` `set`, `append`, `remove`, `reorder`, `show` and `history`, the writes need the orchestrator role of the configuration and the reads need none, and each prints the list or the transitions as JSON. | Test |
 
 ## Dependencies
 
 - **Upstream**: [US-009](../usecase/US-009-know-what-each-lane-is-doing-from-its-own-reports.md)
 - **Related**: [FR-066](./FR-066-bounded-work-history.md),
-  [FR-071](./FR-071-order-ack-deadline-and-timeout.md),
   [FR-043](./FR-043-moves-and-renames-are-followed-and-recorded.md).
 - Consumed by ix-board `fleet assign`, `fleet plan-coverage` and `fleet tick`, outside
   this repository.

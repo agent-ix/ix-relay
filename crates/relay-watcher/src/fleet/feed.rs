@@ -1,5 +1,5 @@
 //! The hook activity feed as the collector reads it (FR-068, FR-069, FR-070): each
-//! lane's newest event of every kind, the windows that turn those into a lane state,
+//! lane's newest event of every kind, the windows of `[fleet]`,
 //! compiler attribution by hook-reported `cwd`, the ticket in a branch or `cwd`, and
 //! the hook's local skip and drop counts.
 
@@ -13,14 +13,13 @@ use serde::Deserialize;
 
 use host_probe::ErrorClass;
 
-use super::{lanes::HookSignal, pane::BlockedReason};
-
 /// How long a lane's `cwd` and `branch` mapping lives without an event (FR-069).
 pub const MAPPING_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 
 const MAX_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 
-/// The configured windows of the lane state rules (FR-045 `ix.fleet.config`).
+/// The configured fleet windows (FR-045 `ix.fleet.config`): `no_events_after` drives
+/// `lane.no_events`, and consumers that classify lanes read all three from the series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Windows {
     /// How long a `prompt` or `post_tool` keeps a lane working.
@@ -124,8 +123,6 @@ struct Stored {
     cwd: String,
     #[serde(default)]
     branch: String,
-    #[serde(default)]
-    last_class: Option<String>,
 }
 
 /// What the store holds about one lane: how long before the read each kind of
@@ -134,7 +131,6 @@ struct Stored {
 pub struct LaneActivity {
     read_at: Instant,
     ages_ms: [Option<u64>; 8],
-    question: bool,
     cwd: String,
     branch: String,
 }
@@ -161,11 +157,10 @@ impl LaneActivity {
                 newest = Some((age, stored, *kind));
             }
         }
-        let (_, stored, kind) = newest?;
+        let (_, stored, _) = newest?;
         Some(Self {
             read_at,
             ages_ms,
-            question: kind == Kind::Stop && stored.last_class.as_deref() == Some("question"),
             cwd: stored.cwd,
             branch: stored.branch,
         })
@@ -188,30 +183,6 @@ impl LaneActivity {
             }
         }
         best
-    }
-
-    /// The lane's newest hook evidence at `now` as a state verdict, and when it
-    /// happened (`floor` when too long ago to represent).
-    #[must_use]
-    pub fn signal(
-        &self,
-        now: Instant,
-        windows: &Windows,
-        floor: Instant,
-    ) -> Option<(HookSignal, Instant)> {
-        let (kind, age) = self.newest(now)?;
-        let at = now.checked_sub(age).unwrap_or(floor);
-        let signal = match kind {
-            Kind::SessionEnd => HookSignal::Ended,
-            Kind::Blocked => HookSignal::Blocked(BlockedReason::Permission),
-            Kind::Stop if self.question => HookSignal::Blocked(BlockedReason::Question),
-            Kind::Stop | Kind::Idle | Kind::SessionStart => HookSignal::Idle,
-            Kind::PreTool if age > windows.max_tool_runtime => HookSignal::Stuck,
-            Kind::PreTool => HookSignal::Working,
-            Kind::Prompt | Kind::PostTool if age <= windows.working_window => HookSignal::Working,
-            Kind::Prompt | Kind::PostTool => HookSignal::Idle,
-        };
-        Some((signal, at))
     }
 
     /// The `cwd` of the newest event while its mapping lives (FR-069), else `None`.
@@ -342,17 +313,10 @@ impl Tickets {
 /// beside it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 pub struct HookCounts {
-    /// Events skipped by the backoff.
-    #[serde(default)]
-    pub skipped: u64,
-    /// Events dropped because a write failed.
+    /// Events dropped because the hook's spool refused them.
     #[serde(default)]
     pub dropped: u64,
-    /// Events not written for want of a verified lane.
-    #[serde(default)]
-    pub unregistered: u64,
-    /// Whether the three counts above come from a state file. Without one they are unknown, not
-    /// zero.
+    /// Whether the count above comes from a state file. Without one it is unknown, not zero.
     #[serde(skip)]
     pub has_state: bool,
     /// Updates dropped because the state file lock was held, from `activity.lockskips`; `None`
@@ -479,17 +443,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("activity.json");
         assert_eq!(read_hook_counts(&path), Ok(None));
-        fs::write(
-            &path,
-            r#"{"skipped":3,"dropped":2,"unregistered":1,"backoff_ms":5}"#,
-        )
-        .unwrap();
+        fs::write(&path, r#"{"dropped":2}"#).unwrap();
         assert_eq!(
             read_hook_counts(&path),
             Ok(Some(HookCounts {
-                skipped: 3,
                 dropped: 2,
-                unregistered: 1,
                 has_state: true,
                 lock_skipped: Some(0),
                 write_failed: Some(0),
@@ -512,16 +470,11 @@ mod tests {
             (Some(3), Some(2), false),
             "every update was dropped: still reported, state counts unknown"
         );
-        fs::write(&path, r#"{"skipped":3,"dropped":2}"#).unwrap();
+        fs::write(&path, r#"{"dropped":2}"#).unwrap();
         let both = read_hook_counts(&path).unwrap().unwrap();
         assert_eq!(
-            (
-                both.skipped,
-                both.dropped,
-                both.lock_skipped,
-                both.has_state
-            ),
-            (3, 2, Some(3), true)
+            (both.dropped, both.lock_skipped, both.has_state),
+            (2, Some(3), true)
         );
     }
 
@@ -531,14 +484,14 @@ mod tests {
     fn an_unreadable_sidecar_leaves_out_only_its_own_count() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("activity.json");
-        fs::write(&path, r#"{"skipped":3}"#).unwrap();
+        fs::write(&path, r#"{"dropped":3}"#).unwrap();
         fs::write(dir.path().join("activity.writefails"), "1").unwrap();
         let target = dir.path().join("elsewhere");
         fs::write(&target, "xxxxx").unwrap();
         std::os::unix::fs::symlink(&target, dir.path().join("activity.lockskips")).unwrap();
         let c = read_hook_counts(&path).unwrap().unwrap();
         assert_eq!(
-            (c.skipped, c.lock_skipped, c.write_failed),
+            (c.dropped, c.lock_skipped, c.write_failed),
             (3, None, Some(1))
         );
     }

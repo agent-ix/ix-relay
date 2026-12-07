@@ -118,7 +118,7 @@ pub fn run_escalate(
     args: EscalateArgs,
     now_ms: i64,
 ) -> Result<EscalateOutcome> {
-    let ticket = Some(args.ticket.parse()?);
+    let ticket = args.ticket.parse()?;
     let reg = match relay.agent_slot(me)? {
         relay_core::AgentSlot::Registered(reg) => reg,
         relay_core::AgentSlot::Absent => {
@@ -290,7 +290,7 @@ pub fn run_escalation_post_linear(
         });
     };
     let body = render_linear_comment(&esc, decision);
-    let ticket = esc.filing.ticket.as_ref().ok_or(LinearError::NoTicket)?;
+    let ticket = &esc.filing.ticket;
     linear.comment(ticket.as_str(), &body)?;
     Ok(esc)
 }
@@ -512,13 +512,7 @@ pub fn run_resolve(
     let lead_notified = relay.send(&notify).is_ok();
 
     let body = render_linear_comment(&esc, decision);
-    let linear = match esc
-        .filing
-        .ticket
-        .as_ref()
-        .ok_or(LinearError::NoTicket)
-        .and_then(|ticket| linear.comment(ticket.as_str(), &body))
-    {
+    let linear = match linear.comment(esc.filing.ticket.as_str(), &body) {
         Ok(()) => LinearOutcome::Posted,
         Err(e) => LinearOutcome::Failed(e),
     };
@@ -939,7 +933,7 @@ mod tests {
         })
         .unwrap();
         r.escalate(EscalationFiling {
-            ticket: Some("AGE-2014".parse().unwrap()),
+            ticket: "AGE-2014".parse().unwrap(),
             lead: name(lead),
             machine: machine.parse().unwrap(),
             session_id: "sid-fork".parse().unwrap(),
@@ -1148,7 +1142,7 @@ mod tests {
         };
         let esc = r
             .escalate(EscalationFiling {
-                ticket: Some("AGE-2014".parse().unwrap()),
+                ticket: "AGE-2014".parse().unwrap(),
                 lead: name("qsl-lead"),
                 machine: "node-a".parse().unwrap(),
                 session_id: "sid-fork".parse().unwrap(),
@@ -1233,7 +1227,7 @@ mod tests {
     fn escalate_for_resolve(r: &mut Relay) -> Escalation {
         register(r, "qsl-lead", "node-a", Some("sid-1"), Some("/work"));
         r.escalate(EscalationFiling {
-            ticket: Some("AGE-2014".parse().unwrap()),
+            ticket: "AGE-2014".parse().unwrap(),
             lead: name("qsl-lead"),
             machine: "node-a".parse().unwrap(),
             session_id: "sid-1".parse().unwrap(),
@@ -1312,7 +1306,7 @@ mod tests {
         let Some(mut r) = relay("resolve-notify-fails") else {
             return;
         };
-        let ticket = Some("AGE-2014".parse().unwrap());
+        let ticket = "AGE-2014".parse().unwrap();
         // File the escalation the normal way, then remove the lead's own
         // registration before resolving — `Relay::send` refuses an unknown
         // target, exactly what a deregistered lead would look like.
@@ -1453,7 +1447,7 @@ mod tests {
         Escalation {
             id: "e1".parse().unwrap(),
             filing: EscalationFiling {
-                ticket: Some("AGE-1".parse().unwrap()),
+                ticket: "AGE-1".parse().unwrap(),
                 lead: name("qsl-lead"),
                 machine: "node-a".parse().unwrap(),
                 session_id: "sid-1".parse().unwrap(),

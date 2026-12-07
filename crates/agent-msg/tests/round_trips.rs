@@ -359,8 +359,8 @@ fn tc_018_06_a_derived_name_user_prompt_submit_reaches_the_pop_in_three_requests
     assert!(stdout.contains("message 0"), "stdout: {stdout}");
     assert_eq!(before, 1, "cached genuine session lookup before the pop");
     assert_eq!(
-        total, 5,
-        "requests in all: the pop, the address book, (AGE-2032) the acknowledgement and (FR-068) the one activity write follow"
+        total, 4,
+        "requests in all: the pop, the address book and (AGE-2032) the acknowledgement follow; the activity event is spooled (FR-068), not written"
     );
 }
 
@@ -377,8 +377,8 @@ fn tc_018_06_an_explicit_name_user_prompt_submit_reaches_the_pop_in_two_requests
     assert!(stdout.contains("message 0"), "stdout: {stdout}");
     assert_eq!(before, 1, "cached genuine session lookup before the pop");
     assert_eq!(
-        total, 5,
-        "requests in all: the pop, the address book, (AGE-2032) the acknowledgement and (FR-068) the one activity write follow"
+        total, 4,
+        "requests in all: the pop, the address book and (AGE-2032) the acknowledgement follow; the activity event is spooled (FR-068), not written"
     );
 }
 

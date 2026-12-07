@@ -604,15 +604,6 @@ return added
     /// [`crate::text::is_unsafe_char`] rejects, also checked before anything
     /// is queued.
     pub fn send(&mut self, msg: &Message) -> Result<Vec<AgentName>> {
-        self.send_as(msg, None)
-    }
-
-    /// [`Relay::send`], as an order (FR-071) when `order` is given.
-    pub fn send_as(
-        &mut self,
-        msg: &Message,
-        order: Option<&crate::receipts::OrderSpec>,
-    ) -> Result<Vec<AgentName>> {
         if msg.text.len() > MAX_MESSAGE_BYTES {
             return Err(Error::MessageTooLarge {
                 len: msg.text.len(),
@@ -665,15 +656,7 @@ return added
         {
             stored.to = Target::Agent(address.to_string().parse()?);
         }
-        // An order's unacted count and exporting host are kept by lane address.
-        if order.is_some()
-            && !matches!(&stored.to, Target::Agent(to) if to.as_str().parse::<crate::Address>().is_ok())
-        {
-            return Err(Error::InvalidName {
-                name: "an order goes to a lane address server:workspace:tab".into(),
-            });
-        }
-        self.enqueue_receipted(&stored, &recipients, &[], order)?;
+        self.enqueue_receipted(&stored, &recipients, &[])?;
         Ok(recipients)
     }
 

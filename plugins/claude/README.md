@@ -50,7 +50,7 @@ A lead's address is its Herdr `server:workspace:tab`. Run `agent-msg whoami` to 
 
 ## Contents
 
-- Hooks in `hooks/hooks.json`. `SessionStart`, `PostToolUse`, `UserPromptSubmit` and `Stop` each run `agent-msg hook claude`. `SessionStart` registers the lead from its verified Herdr location and delivers any backlog, with a 5 s timeout. `PostToolUse` and `UserPromptSubmit` deliver mid-turn messages from a cached session lookup, with a timeout of about 2 s. `Stop` blocks the turn from ending while a message is pending.
+- Hooks in `hooks/hooks.json`. `SessionStart`, `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Notification`, `Stop` and `SessionEnd` each run `agent-msg hook claude`, and nothing else. Every call writes one activity event to a local spool, which the machine's watcher publishes for the lead's verified lane; no environment variable is needed. `SessionStart` registers the lead from its verified Herdr location and delivers any backlog, with a 5 s timeout. `PostToolUse` and `UserPromptSubmit` deliver mid-turn messages from a cached session lookup, with a timeout of about 2 s. `Stop` blocks the turn from ending while a message is pending.
 - `/msg` (`skills/msg/SKILL.md`) tells the lead what the bus is, how incoming `[ix-relay]` lines identify the sender, when to send, and the `agent-msg` commands.
 - `/setup` (`skills/setup/SKILL.md`) walks through the WireGuard hub, joining a machine, the watcher and re-keying.
 - `/join` (`skills/join/SKILL.md`) checks whether the machine is connected and whether the session has its intended address.
@@ -59,47 +59,6 @@ A lead's address is its Herdr `server:workspace:tab`. Run `agent-msg whoami` to 
 ## Inbox socket delivery
 
 The watcher posts mail to a lead's Claude Code inbox socket. This is the default. A session that has a socket is never typed into, and its hooks leave its mail for the watcher. A lead in bypass mode needs `crossSessionInbound: "accept"` in its user settings, which a plugin cannot set. [How it works](../../docs/how-it-works.md#delivery-through-the-claude-code-inbox-socket) describes the routes and the undocumented wire format.
-
-## Lane activity collection
-
-Enabling this plugin also installs local activity hooks for `UserPromptSubmit`,
-`PreToolUse`, `PostToolUse`, `SubagentStop`, `Stop`, and `Notification`.
-Each runs `ix-board lane-event emit` with the original hook JSON on stdin.
-The command suppresses output and exits zero if `ix-board` is absent or fails.
-Each hook has a two-second timeout, separate from the relay's message hooks.
-
-Install `ix-board` with the `lane-event` and `lane-events` commands on `PATH`.
-Before starting the agent, set `IX_LANE` to its full `server:workspace:tab` identity.
-An inherited `IX_RELAY_IDENTITY` supplies the fallback; the emitter detects the host.
-Without either identity binding, the emitter writes no event.
-
-Claude Code plugin loading covers Linux, WSL, and macOS without merging activity
-hooks into agent settings. Codex uses the matching activity entries in its
-[`hooks.json`](../codex/hooks.json) for `UserPromptSubmit`, `PostToolUse`, and `Stop`.
-Its collector also reads turn, tool, and token events from local rollout files.
-A hook event with the same session ID must first bind that rollout to the lane.
-
-Codex installations that load only `$CODEX_HOME/hooks.json`, and Claude sessions
-that cannot load plugins, need a fallback settings merge.
-`ix-board install-lane-hooks` is not available in the current CLI.
-Any future fallback installer must default to dry-run, back up files, and merge idempotently.
-The current Codex [installation steps](../codex/README.md#install) describe the
-manual fallback. Review any settings merge before applying it.
-
-Configure exactly one cadence job per host, running as the user whose HOME
-contains the event spools and Codex sessions. Run this command once per minute:
-
-```bash
-ix-board lane-events collect --textfile /var/lib/node_exporter/textfile_collector/lane-events.prom
-```
-
-Use the host's writable node_exporter textfile directory for the destination.
-The job reads `~/.ix/lane-events` and `~/.codex/sessions`, then checkpoints its offsets.
-The collector accepts one spool root and one sessions root per pass.
-It does not automatically discover isolated agent homes.
-For a nondefault home, pass its actual roots with `--spool` and `--sessions`.
-Do not schedule one collector per lane.
-The plugin supplies hooks; the host operator configures this cadence job separately.
 
 ## Verify
 

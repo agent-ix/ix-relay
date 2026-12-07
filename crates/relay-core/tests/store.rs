@@ -586,7 +586,7 @@ fn remembering_a_session_again_overwrites_the_previous_name() {
 
 fn new_escalation(ticket: &str, lead: &str) -> EscalationFiling {
     EscalationFiling {
-        ticket: Some(ticket.parse().unwrap()),
+        ticket: ticket.parse().unwrap(),
         lead: name(lead),
         machine: "node-a".parse().unwrap(),
         session_id: "sid-1".parse().unwrap(),

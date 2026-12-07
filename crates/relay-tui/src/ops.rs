@@ -479,7 +479,7 @@ mod tests {
             .unwrap();
         relay
             .escalate(EscalationFiling {
-                ticket: Some("AGE-2015".parse().unwrap()),
+                ticket: "AGE-2015".parse().unwrap(),
                 lead: "qsl-lead".parse().unwrap(),
                 machine: "node-a".parse().unwrap(),
                 session_id: "sid-1".parse().unwrap(),

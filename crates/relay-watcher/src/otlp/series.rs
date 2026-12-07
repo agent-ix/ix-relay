@@ -115,7 +115,7 @@ pub static FLEET_LANE_COMPILE_SECONDS: Instrument = Instrument {
 pub static HOOK_ACTIVITY_SKIPPED: Instrument = Instrument {
     name: "ix.relay.hook.activity_skipped",
     unit: "{event}",
-    description: "Activity events a hook did not write, by reason (backoff, failed, unregistered, lock, write_failed), cumulative on this host.",
+    description: "Activity events a hook did not write, by reason (failed: the spool refused it; lock, write_failed: its count was not updated), cumulative on this host.",
     kind: Kind::Sum,
 };
 
@@ -125,35 +125,6 @@ pub static HOOK_ACTIVITY_SKIP_SATURATED: Instrument = Instrument {
     unit: "1",
     description: "1 while the skip count of a reason (lock, write_failed) has reached its cap and so reads at least, else 0.",
     kind: Kind::Gauge,
-};
-
-/// `ix.relay.orders.unacted`: orders awaiting `Acted` or `AckExpired`, by recipient lane.
-pub static ORDERS_UNACTED: Instrument = Instrument {
-    name: "ix.relay.orders.unacted",
-    unit: "{order}",
-    description: "Orders awaiting Acted or AckExpired, by recipient lane address.",
-    kind: Kind::Gauge,
-};
-
-/// Bucket upper bounds of the order act-latency histogram, in seconds.
-pub const ORDER_LATENCY_BOUNDS: &[f64] = &[1.0, 5.0, 15.0, 60.0, 300.0, 900.0, 3600.0];
-
-/// `ix.relay.orders.escalation_failed`: orders whose escalation was given up.
-pub static ORDERS_ESCALATION_FAILED: Instrument = Instrument {
-    name: "ix.relay.orders.escalation_failed",
-    unit: "{order}",
-    description: "Orders of this host whose AckExpired escalation could not be filed and was given up after three attempts.",
-    kind: Kind::Gauge,
-};
-
-/// `ix.relay.order.act_latency`: seconds from `Delivered` to `Acted` of orders.
-pub static ORDER_ACT_LATENCY: Instrument = Instrument {
-    name: "ix.relay.order.act_latency",
-    unit: "s",
-    description: "Seconds from an order's Delivered receipt to its Acted receipt.",
-    kind: Kind::Histogram {
-        bounds: ORDER_LATENCY_BOUNDS,
-    },
 };
 
 macro_rules! fleet_gauge {
@@ -168,13 +139,6 @@ macro_rules! fleet_gauge {
     };
 }
 
-fleet_gauge!(
-    /// `ix.fleet.lane.state`: one series per registry lane.
-    FLEET_LANE_STATE,
-    "ix.fleet.lane.state",
-    "1",
-    "One series per lane of the lane registry, value 1, by state (working, idle, blocked, stuck, ended)."
-);
 fleet_gauge!(
     /// `ix.fleet.lane.last_activity`: seconds since the lane's newest activity.
     FLEET_LANE_LAST_ACTIVITY,
@@ -197,18 +161,11 @@ fleet_gauge!(
     "Value 1 per lane; ticket parsed from the lane's hook-reported branch or cwd, empty when none."
 );
 fleet_gauge!(
-    /// `ix.fleet.config`: the windows the lane state rules use.
+    /// `ix.fleet.config`: the configured fleet windows.
     FLEET_CONFIG,
     "ix.fleet.config",
     "s",
     "The configured working_window, no_events_after and max_tool_runtime in seconds."
-);
-fleet_gauge!(
-    /// `ix.fleet.lane.blocked`: a blocked lane and why.
-    FLEET_LANE_BLOCKED,
-    "ix.fleet.lane.blocked",
-    "1",
-    "Value 1 for a blocked lane, by reason."
 );
 fleet_gauge!(
     /// `ix.fleet.lane.dropped`: registry lanes left out past the cap.
@@ -323,10 +280,6 @@ pub(crate) const CATALOGUE: &[(&Instrument, &[&str])] = &[
     (&TICK_DURATION, &[]),
     (&REGISTRATIONS, &["machine"]),
     (&HEALTH_SNAPSHOT_READ_FAILURES, &["snapshot"]),
-    (&ORDERS_UNACTED, &["recipient"]),
-    (&ORDERS_ESCALATION_FAILED, &[]),
-    (&ORDER_ACT_LATENCY, &[]),
-    (&FLEET_LANE_STATE, &["host", "lane", "state"]),
     (&FLEET_LANE_LAST_ACTIVITY, &["host", "lane"]),
     (&FLEET_LANE_NO_EVENTS, &["host", "lane"]),
     (&FLEET_LANE_COMPILE_SECONDS, &["host", "lane"]),
@@ -337,7 +290,6 @@ pub(crate) const CATALOGUE: &[(&Instrument, &[&str])] = &[
     (&FLEET_CONFIG, &["host", "name"]),
     (&HOOK_ACTIVITY_SKIPPED, &["host", "reason"]),
     (&HOOK_ACTIVITY_SKIP_SATURATED, &["host", "reason"]),
-    (&FLEET_LANE_BLOCKED, &["host", "lane", "reason"]),
     (&FLEET_LANE_DROPPED, &["host"]),
     (&FLEET_BUSY_RATIO, &["host"]),
     (&FLEET_MEMORY_USED, &["host"]),

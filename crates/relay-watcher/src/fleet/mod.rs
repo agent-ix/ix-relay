@@ -1,20 +1,19 @@
 //! The host collector (FR-069) and its source health (FR-070).
 //!
 //! The collector measures this host natively (no shell, no ssh), keeps the
-//! lane registry of the host, classifies each lane's pane tail, and fills the
-//! `ix.fleet.*` series of FR-045 for the push. Every source runs under its own
+//! lane registry of the host, and fills the `ix.fleet.*` series of FR-045 for the push.
+//! It publishes facts only: it reads no pane text and gives no lane a class. Every source runs under its own
 //! time budget ([`host_probe::bound`]) and reports its own health ([`health`]): a failing
 //! source exports `probe_ok` 0 and leaves its measured series out, never an old
 //! value, never an absent `probe_ok`.
 //!
 //! The hook feed (FR-068) arrives through [`Collector::set_activity`]: it gives each lane
-//! its state, the `hook_events` health, the compiler attribution and the focus
+//! its last activity, the `hook_events` health, the compiler attribution and the focus
 //! info, all by the rules of [`feed`] and [`lanes`].
 
 pub mod feed;
 pub mod health;
 pub mod lanes;
-pub mod pane;
 pub mod procs;
 
 use std::{
@@ -31,22 +30,21 @@ use host_probe::{
     procs::Compiler,
 };
 use ix_trace_rs::implements;
-use relay_core::{MachineName, PaneId};
+use relay_core::MachineName;
 
 use self::{
     feed::{HookCounts, LaneActivity, Tickets, Windows},
     health::{Health, Outcome, Profile, Source},
-    lanes::{Lane, MAX_LANES, Signals},
-    pane::{Harness, PaneClass},
+    lanes::{Lane, MAX_LANES},
 };
 use crate::otlp::{
     registry::{Attrs, Registry},
     series::{
         FLEET_BUSY_RATIO, FLEET_CAPACITY_CONFIGURED, FLEET_CAPACITY_SLOTS, FLEET_CONFIG,
-        FLEET_LANE_BLOCKED, FLEET_LANE_COMPILE_SECONDS, FLEET_LANE_DROPPED, FLEET_LANE_FOCUS_INFO,
-        FLEET_LANE_LAST_ACTIVITY, FLEET_LANE_NO_EVENTS, FLEET_LANE_STATE, FLEET_MEMORY_TOTAL,
-        FLEET_MEMORY_USED, FLEET_NATIVE_WINDOWS, FLEET_PRESSURE, FLEET_PROBE_FAILURE,
-        FLEET_PROBE_OK, FLEET_PROBE_UNAVAILABLE, FLEET_TEMPERATURE, HOOK_ACTIVITY_SKIP_SATURATED,
+        FLEET_LANE_COMPILE_SECONDS, FLEET_LANE_DROPPED, FLEET_LANE_FOCUS_INFO,
+        FLEET_LANE_LAST_ACTIVITY, FLEET_LANE_NO_EVENTS, FLEET_MEMORY_TOTAL, FLEET_MEMORY_USED,
+        FLEET_NATIVE_WINDOWS, FLEET_PRESSURE, FLEET_PROBE_FAILURE, FLEET_PROBE_OK,
+        FLEET_PROBE_UNAVAILABLE, FLEET_TEMPERATURE, HOOK_ACTIVITY_SKIP_SATURATED,
         HOOK_ACTIVITY_SKIPPED,
     },
 };
@@ -61,17 +59,7 @@ struct StaleHost {
     recovered: Option<Instant>,
 }
 
-/// How much of one source slot the whole pane scan may use: the scan checks the
-/// time left before each read and caps the read at it, so it ends inside
-/// [`SOURCE_BUDGET`] with its completed reads kept.
-const PANE_SCAN_BUDGET: Duration = Duration::from_millis(450);
-
-/// The longest one pane read may take, and the least time left worth starting one.
-const PANE_READ_MAX: Duration = Duration::from_millis(450);
-const PANE_READ_MIN: Duration = Duration::from_millis(100);
-
 type Read<T> = Arc<dyn Fn() -> Result<T, ErrorClass> + Send + Sync>;
-type PaneRead = Arc<dyn Fn(&PaneId, Duration) -> Result<String, ErrorClass> + Send + Sync>;
 
 /// What the collector reads. [`Sources::native`] is this host; tests give
 /// fixtures.
@@ -91,8 +79,6 @@ pub struct Sources {
     pub native_windows: Option<Read<usize>>,
     /// The hook's local skip and drop counts.
     pub hook_counts: Read<Option<HookCounts>>,
-    /// The tail of one pane's output.
-    pub pane_tail: PaneRead,
 }
 
 impl Sources {
@@ -110,7 +96,6 @@ impl Sources {
             native_windows: (cfg!(target_os = "linux") && procs::is_wsl())
                 .then(|| Arc::new(procs::read_native_windows) as Read<usize>),
             hook_counts: Arc::new(read_native_hook_counts),
-            pane_tail: Arc::new(read_pane_tail),
         }
     }
 }
@@ -119,27 +104,6 @@ impl Sources {
 fn read_native_hook_counts() -> Result<Option<HookCounts>, ErrorClass> {
     let dir = relay_core::config::config_dir().ok_or(ErrorClass::Unavailable)?;
     feed::read_hook_counts(&dir.join("spool").join("activity.json"))
-}
-
-/// `herdr pane read <pane> --lines 80`: plain text, bounded by the runner.
-fn read_pane_tail(pane: &PaneId, timeout: Duration) -> Result<String, ErrorClass> {
-    use herdr_cli::{ProcessError, ProcessRunner, RealProcessRunner};
-    let lines = pane::TAIL_LINES.to_string();
-    let out = RealProcessRunner
-        .run(
-            "herdr",
-            &["pane", "read", pane.as_str(), "--lines", &lines],
-            timeout,
-        )
-        .map_err(|e| match e {
-            ProcessError::Timeout { .. } => ErrorClass::Timeout,
-            _ => ErrorClass::Unreadable,
-        })?;
-    if !out.success {
-        return Err(ErrorClass::Unreadable);
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    Ok(pane::bound_tail(&text).to_owned())
 }
 
 /// What the store told the collector at the last layout refresh.
@@ -217,7 +181,6 @@ pub struct Collector {
     capacity: CapacityRead,
     lanes: Vec<Lane>,
     first_seen: HashMap<String, Instant>,
-    classes: HashMap<String, (PaneClass, Instant)>,
     windows: Windows,
     tickets: Tickets,
     activity: HashMap<String, LaneActivity>,
@@ -225,11 +188,9 @@ pub struct Collector {
     activity_failure: Option<Instant>,
     epoch: Instant,
     last_sample: Option<Instant>,
-    compiling: std::collections::HashSet<String>,
     compile_ms: HashMap<String, u64>,
     hook_counts: Option<HookCounts>,
     counts_slot: Slot,
-    scan_from: usize,
     interval: Duration,
     status: StatusHandle,
     refresh_redis_ok: bool,
@@ -245,7 +206,7 @@ impl Collector {
         Self::with_windows(host, profile, sources, interval, Windows::default())
     }
 
-    /// A collector whose lane state rules use `windows`.
+    /// A collector with the fleet `windows`.
     #[cfg(test)]
     #[must_use]
     pub fn with_windows(
@@ -265,7 +226,7 @@ impl Collector {
         )
     }
 
-    /// A collector with the lane state windows and the ticket keys of `[fleet]`.
+    /// A collector with the fleet windows and the ticket keys of `[fleet]`.
     #[must_use]
     pub fn with_config(
         host: MachineName,
@@ -301,7 +262,6 @@ impl Collector {
             capacity: CapacityRead::Unread,
             lanes: Vec::new(),
             first_seen: HashMap::new(),
-            classes: HashMap::new(),
             windows,
             tickets,
             activity: HashMap::new(),
@@ -309,11 +269,9 @@ impl Collector {
             activity_failure: None,
             epoch: Instant::now(),
             last_sample: None,
-            compiling: std::collections::HashSet::new(),
             compile_ms: HashMap::new(),
             hook_counts: None,
             counts_slot: Slot::default(),
-            scan_from: 0,
             interval,
             status: StatusHandle::default(),
             refresh_redis_ok: true,
@@ -363,9 +321,7 @@ impl Collector {
             lanes.iter().map(|l| l.address.as_str()).collect();
         self.first_seen.retain(|a, _| keep.contains(a.as_str()));
         self.activity.retain(|a, _| keep.contains(a.as_str()));
-        self.compiling.retain(|a| keep.contains(a.as_str()));
         self.compile_ms.retain(|a, _| keep.contains(a.as_str()));
-        self.classes.retain(|a, _| keep.contains(a.as_str()));
         self.lanes = lanes;
         self.publish_status();
     }
@@ -411,19 +367,18 @@ impl Collector {
         self.activity_failure = age.map(|age| now.checked_sub(age).unwrap_or(self.epoch));
     }
 
-    /// The `hook_events` outcome (FR-070): the feed's own failure, else unhealthy
-    /// when at least one lane was non-idle and every such lane has gone silent past
-    /// `no_events_after`, or when an `activity` failure is newer than the newest
-    /// event of every lane. Quiet lanes are not unhealthy.
+    /// The `hook_events` outcome (FR-070): the feed's own failure, else unhealthy only
+    /// when a hook `activity` failure is newer than the newest event of every lane. A
+    /// silent lane is never a failure of the source: a lane whose newest event is quiet
+    /// (`stop`, `idle`, `session_end`) or that is idle in herdr reports nothing, and one
+    /// that should report but does not is the lane's fact (`lane.no_events`), not the host's.
+    #[implements("FR-070-AC-9")]
     fn hook_outcome(&self, now: Instant) -> Outcome {
         match self.feed {
             Feed::Detached => return Outcome::Failed(ErrorClass::Unavailable),
             Feed::Failed(class) => return Outcome::Failed(class),
             Feed::Attached => {}
         }
-        let mut non_idle = self.lanes.iter().filter(|l| self.lane_non_idle(l, now));
-        let all_silent = non_idle.clone().next().is_some()
-            && non_idle.all(|l| self.silence(l, now) >= self.windows.no_events_after);
         let failure_newer = self.activity_failure.is_some_and(|failed| {
             self.lanes.iter().all(|lane| {
                 self.activity
@@ -432,7 +387,7 @@ impl Collector {
                     .is_none_or(|(_, age)| now.checked_sub(age).unwrap_or(self.epoch) < failed)
             })
         });
-        if all_silent || failure_newer {
+        if failure_newer {
             Outcome::Failed(ErrorClass::Unavailable)
         } else {
             Outcome::Ok
@@ -479,7 +434,6 @@ impl Collector {
             now.saturating_duration_since(t).min(self.interval * 2)
         });
         self.last_sample = Some(now);
-        self.compiling.clear();
         if !ok {
             return;
         }
@@ -497,8 +451,7 @@ impl Collector {
         let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         for index in hit {
             let address = self.lanes[index].address.clone();
-            *self.compile_ms.entry(address.clone()).or_default() += ms;
-            self.compiling.insert(address);
+            *self.compile_ms.entry(address).or_default() += ms;
         }
     }
 
@@ -658,9 +611,6 @@ impl Collector {
                 .ok()
                 .and_then(Result::ok);
         }
-        if self.profile.expects(Source::PaneTail) {
-            self.scan_panes(now, log);
-        }
         if self.profile.expects(Source::ActivityCounters) {
             let counts = Arc::clone(&self.sources.hook_counts);
             let got = self
@@ -676,96 +626,6 @@ impl Collector {
         }
         if self.profile.expects(Source::HookEvents) {
             self.record_hook_events(now, log);
-        }
-    }
-
-    /// Reads pane tails round-robin until the scan budget is used, and keeps each
-    /// lane's class. The source fails when every read of a scan failed.
-    #[implements("FR-069-AC-9")]
-    fn scan_panes(&mut self, now: Instant, log: &mut impl FnMut(String)) {
-        let targets: Vec<(String, PaneId, Harness)> = self
-            .lanes
-            .iter()
-            .filter_map(|l| Some((l.address.clone(), l.pane.clone()?, l.harness)))
-            .collect();
-        if targets.is_empty() {
-            self.record(Source::PaneTail, Outcome::Ok, log);
-            return;
-        }
-        let start = self.scan_from % targets.len();
-        let read = Arc::clone(&self.sources.pane_tail);
-        let job_targets = targets.clone();
-        // Publish each completed read before starting another. A slow last pane
-        // must not discard earlier successful reads when the outer slot expires.
-        let (completed, reads) = std::sync::mpsc::channel();
-        let scanned = self
-            .slots
-            .get(&Source::PaneTail)
-            .cloned()
-            .unwrap_or_default()
-            .run(SOURCE_BUDGET, move || {
-                let began = Instant::now();
-                for offset in 0..job_targets.len() {
-                    let left = PANE_SCAN_BUDGET.saturating_sub(began.elapsed());
-                    if left < PANE_READ_MIN {
-                        break;
-                    }
-                    let (address, pane, harness) =
-                        &job_targets[(start + offset) % job_targets.len()];
-                    let class = read(pane, left.min(PANE_READ_MAX))
-                        .map(|tail| pane::classify(&tail, *harness));
-                    if completed.send((address.clone(), class)).is_err() {
-                        break;
-                    }
-                }
-            });
-        let done: Vec<_> = reads.try_iter().collect();
-        let scanned = if done.is_empty() {
-            scanned.map(|()| done)
-        } else {
-            Ok(done)
-        };
-        match scanned {
-            Err(class) => self.record(Source::PaneTail, Outcome::Failed(class), log),
-            Ok(done) => {
-                self.scan_from = start.saturating_add(done.len());
-                let mut any_ok = false;
-                let mut first_err = None;
-                for (address, result) in done {
-                    match result {
-                        Ok(class) => {
-                            any_ok = true;
-                            self.classes.insert(address, (class, now));
-                        }
-                        Err(class) => {
-                            first_err.get_or_insert(class);
-                            // An unread pane keeps no stale class.
-                            self.classes.remove(&address);
-                        }
-                    }
-                }
-                let outcome = match (any_ok, first_err) {
-                    (false, Some(class)) => Outcome::Failed(class),
-                    _ => Outcome::Ok,
-                };
-                self.record(Source::PaneTail, outcome, log);
-            }
-        }
-    }
-
-    /// The signals of a lane at `now`. A pane class counts only while `pane_tail`
-    /// reads ok and the class is younger than one scan interval: an old class is
-    /// never exported as current (FR-070).
-    fn signals(&self, address: &str, now: Instant) -> Signals {
-        let pane = self.classes.get(address).copied().filter(|(_, at)| {
-            self.health.ok(Source::PaneTail) && now.saturating_duration_since(*at) < self.interval
-        });
-        Signals {
-            pane,
-            hook: self
-                .activity
-                .get(address)
-                .and_then(|a| a.signal(now, &self.windows, self.epoch)),
         }
     }
 
@@ -859,16 +719,8 @@ impl Collector {
             registry.gauge(&FLEET_NATIVE_WINDOWS, host_attr(), clamp(n as u64));
         }
         for lane in self.lanes.iter().take(MAX_LANES) {
-            let signals = self.signals(&lane.address, now);
             let activity = self.activity.get(&lane.address);
-            let compiling = self.compiling.contains(&lane.address);
-            let (state, blocked) = signals.resolve(compiling);
             let lane_attrs = || Attrs::new().with("host", host).with("lane", &lane.address);
-            registry.gauge(
-                &FLEET_LANE_STATE,
-                lane_attrs().with("state", state.name()),
-                1,
-            );
             let since = activity
                 .and_then(|a| a.newest(now))
                 .map_or_else(|| self.silence(lane, now), |(_, age)| age);
@@ -877,13 +729,6 @@ impl Collector {
                 lane_attrs(),
                 clamp(since.as_secs()),
             );
-            if let Some(reason) = blocked {
-                registry.gauge(
-                    &FLEET_LANE_BLOCKED,
-                    lane_attrs().with("reason", reason.name()),
-                    1,
-                );
-            }
             if self.feed == Feed::Attached && self.lane_silent(lane, now) {
                 registry.gauge(&FLEET_LANE_NO_EVENTS, lane_attrs(), 1);
             }
@@ -912,11 +757,7 @@ impl Collector {
             );
         }
         if let Some(counts) = self.hook_counts {
-            let state = counts.has_state.then_some([
-                ("backoff", counts.skipped),
-                ("failed", counts.dropped),
-                ("unregistered", counts.unregistered),
-            ]);
+            let state = counts.has_state.then_some([("failed", counts.dropped)]);
             let sidecars = [
                 ("lock", counts.lock_skipped),
                 ("write_failed", counts.write_failed),
@@ -1021,9 +862,7 @@ pub(crate) mod fixtures {
             hook_counts: Arc::new(move || {
                 fail(Source::ActivityCounters).map_or(
                     Ok(Some(HookCounts {
-                        skipped: 3,
                         dropped: 2,
-                        unregistered: 1,
                         has_state: true,
                         lock_skipped: Some(4),
                         write_failed: Some(5),
@@ -1031,17 +870,12 @@ pub(crate) mod fixtures {
                     Err,
                 )
             }),
-            pane_tail: Arc::new(move |_, _| {
-                fail(Source::PaneTail).map_or(Ok("plain output\n".to_owned()), Err)
-            }),
         }
     }
 
-    pub(crate) fn lane(address: &str, pane: &str, kind: Harness) -> Lane {
+    pub(crate) fn lane(address: &str) -> Lane {
         Lane {
             address: address.into(),
-            pane: Some(pane.parse().unwrap()),
-            harness: kind,
             herdr_status: Some("working".into()),
         }
     }
@@ -1071,7 +905,7 @@ pub(crate) mod fixtures {
         let mut c = Collector::new(host(), profile, sources(failing), INTERVAL);
         let t0 = Instant::now();
         let mut log = |_| {};
-        c.set_lanes(t0, vec![lane("hub:QSL:plan", "w1:p1", Harness::Claude)]);
+        c.set_lanes(t0, vec![lane("hub:QSL:plan")]);
         c.set_activity_at(t0, NOW_MS, Ok(Vec::new()), &mut log);
         let all = |s: Source| failing.filter(|(f, _)| *f == s).map(|(_, e)| e);
         c.set_herdr(
@@ -1104,9 +938,7 @@ pub(crate) mod fixtures {
             &[Source::Herdr],
         );
         let (mut c, now) = healthy(profile, None);
-        c.set_lanes(now, vec![lane("hub:QSL:plan", "w1:p1", Harness::Claude)]);
-        c.classes
-            .insert("hub:QSL:plan".into(), (PaneClass::Dialog, now));
+        c.set_lanes(now, vec![lane("hub:QSL:plan")]);
         // A lane that was working and then went silent, in a branch that names a ticket.
         c.set_activity_at(
             now,
@@ -1132,10 +964,7 @@ mod tests {
     use std::time::Instant;
 
     use super::{fixtures::*, *};
-    use crate::otlp::{
-        encode::{Resource, encode},
-        registry::Value,
-    };
+    use crate::otlp::registry::Value;
 
     fn registry_of(c: &Collector, now: Instant) -> Registry {
         let mut r = Registry::new(2, 1);
@@ -1441,203 +1270,29 @@ mod tests {
         drop(release);
     }
 
-    #[trace("FR-069-AC-8")]
-    #[test]
-    fn tc_069_08_matched_pane_text_reaches_no_series_and_no_log_line() {
-        let marker = "SECRET-MARKER-9f3a";
-        let mut c = Collector::new(host(), Profile::default(), sources(None), INTERVAL);
-        c.sources.pane_tail = Arc::new(move |_, _| {
-            Ok(format!(
-                "{marker}\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
-            ))
-        });
-        let t0 = Instant::now();
-        let mut lines = Vec::new();
-        c.set_lanes(t0, vec![lane("hub:QSL:plan", "w1:p1", Harness::Claude)]);
-        c.sample(t0, &mut |l| lines.push(l));
-        let r = registry_of(&c, t0);
-        assert_eq!(
-            int(&r, "ix.fleet.lane.blocked", &[("reason", "dialog")]),
-            Some(1)
-        );
-        let body = String::from_utf8(
-            encode(&r, &Resource::new("s", None, "hub", "0", &[]))
-                .unwrap()
-                .body,
-        )
-        .unwrap();
-        assert!(!body.contains(marker), "{body}");
-        assert!(lines.iter().all(|l| !l.contains(marker)), "{lines:?}");
-    }
-
     #[trace("FR-069-AC-11")]
     #[test]
-    fn tc_069_11_every_registry_lane_has_state_and_last_activity_on_every_push() {
+    fn tc_069_11_every_registry_lane_has_last_activity_on_every_push() {
         let mut c = Collector::new(host(), Profile::default(), sources(None), INTERVAL);
         let t0 = Instant::now();
         let addrs = ["hub:A:one", "hub:A:two", "hub:B:three"];
-        c.set_lanes(
-            t0,
-            addrs
-                .iter()
-                .map(|a| lane(a, "w1:p1", Harness::Codex))
-                .collect(),
-        );
+        c.set_lanes(t0, addrs.iter().map(|a| lane(a)).collect());
         // No sample, no hook event: the lanes are still all there.
         let r = registry_of(&c, t0 + Duration::from_secs(7));
         for a in addrs {
-            assert_eq!(
-                int(&r, "ix.fleet.lane.state", &[("lane", a), ("state", "idle")]),
-                Some(1)
-            );
             assert_eq!(
                 int(&r, "ix.fleet.lane.last_activity", &[("lane", a)]),
                 Some(7)
             );
         }
         // A lane that leaves the registry leaves the series.
-        c.set_lanes(t0, vec![lane("hub:A:one", "w1:p1", Harness::Codex)]);
+        c.set_lanes(t0, vec![lane("hub:A:one")]);
         let r = registry_of(&c, t0);
-        assert!(int(&r, "ix.fleet.lane.state", &[("lane", "hub:A:two")]).is_none());
-    }
-
-    #[trace("FR-069-AC-12")]
-    #[test]
-    fn tc_069_12_every_pane_class_exports_its_mapped_blocked_reason() {
-        for harness in Harness::ALL {
-            for class in PaneClass::ALL {
-                let mut c = Collector::new(host(), Profile::default(), sources(None), INTERVAL);
-                let t0 = Instant::now();
-                c.set_lanes(t0, vec![lane("hub:A:one", "w1:p1", harness)]);
-                c.record(Source::PaneTail, Outcome::Ok, &mut |_| {});
-                c.classes.insert("hub:A:one".into(), (class, t0));
-                let r = registry_of(&c, t0);
-                for reason in pane::BlockedReason::ALL {
-                    let got = int(&r, "ix.fleet.lane.blocked", &[("reason", reason.name())]);
-                    assert_eq!(
-                        got.is_some(),
-                        class.reason() == Some(reason),
-                        "{class:?} {reason:?}"
-                    );
-                }
-                let blocked = int(&r, "ix.fleet.lane.state", &[("state", "blocked")]).is_some();
-                assert_eq!(blocked, class.reason().is_some());
-            }
-        }
-        // Hook causes map to their reasons too.
-        let mut c = Collector::new(host(), Profile::default(), sources(None), INTERVAL);
-        let t0 = Instant::now();
-        c.set_lanes(t0, vec![lane("hub:A:one", "w1:p1", Harness::Claude)]);
-        for reason in [
-            pane::BlockedReason::Permission,
-            pane::BlockedReason::Question,
-        ] {
-            let (kind, class) = if reason == pane::BlockedReason::Permission {
-                ("blocked", None)
-            } else {
-                ("stop", Some("question"))
-            };
-            c.set_activity_at(
-                t0,
-                NOW_MS,
-                Ok(vec![(
-                    "hub:A:one".to_owned(),
-                    record(&[(kind, 5, class)], "/w", "b"),
-                )]),
-                &mut |_| {},
-            );
-            let r = registry_of(&c, t0);
-            assert_eq!(
-                int(&r, "ix.fleet.lane.blocked", &[("reason", reason.name())]),
-                Some(1)
-            );
-        }
-    }
-
-    /// A class that is a scan interval old, or any class while `pane_tail` reads 0,
-    /// is not exported as current.
-    #[trace("FR-070-AC-10")]
-    #[test]
-    fn tc_070_10_a_stale_pane_class_or_an_unhealthy_pane_tail_exports_no_blocked_value() {
-        let (mut c, now) = healthy(Profile::default(), None);
-        c.classes
-            .insert("hub:QSL:plan".into(), (PaneClass::Dialog, now));
-        let blocked = |c: &Collector, at: Instant| {
-            int(
-                &registry_of(c, at),
-                "ix.fleet.lane.blocked",
-                &[("reason", "dialog")],
-            )
-        };
-        assert_eq!(blocked(&c, now), Some(1));
-        assert_eq!(blocked(&c, now + INTERVAL), None, "one scan interval old");
-        c.record(
-            Source::PaneTail,
-            Outcome::Failed(ErrorClass::Timeout),
-            &mut |_| {},
-        );
-        assert_eq!(blocked(&c, now), None, "pane_tail reads 0");
-    }
-
-    /// A slow herdr cannot push the scan past its slot: each read is capped at the time
-    /// left, the completed reads are kept and the next scan resumes after them.
-    #[trace("FR-069-AC-9")]
-    #[test]
-    fn tc_069_09_a_slow_herdr_ends_the_scan_inside_its_budget_and_keeps_completed_reads() {
-        let mut c = Collector::new(host(), Profile::default(), sources(None), INTERVAL);
-        c.sources.pane_tail = Arc::new(|_, timeout| {
-            let took = Duration::from_millis(200);
-            std::thread::sleep(took.min(timeout));
-            if timeout < took {
-                Err(ErrorClass::Timeout)
-            } else {
-                Ok("Do you want to proceed?\n❯ 1. Yes\n  2. No\n".to_owned())
-            }
-        });
-        let t0 = Instant::now();
-        let lanes: Vec<Lane> = (0..6)
-            .map(|n| lane(&format!("hub:W:t{n}"), &format!("w1:p{n}"), Harness::Claude))
-            .collect();
-        c.set_lanes(t0, lanes);
-        let started = Instant::now();
-        c.sample(t0, &mut |_| {});
-        assert!(started.elapsed() < SOURCE_BUDGET, "{:?}", started.elapsed());
+        assert!(int(&r, "ix.fleet.lane.last_activity", &[("lane", "hub:A:two")]).is_none());
         assert!(
-            c.health.ok(Source::PaneTail),
-            "not a timeout of the whole scan"
+            !has(&r, "ix.fleet.lane.state"),
+            "the watcher gives no lane a class"
         );
-        assert!(!c.classes.is_empty(), "completed reads are kept");
-        assert!(c.scan_from > 0 && c.scan_from < 6, "{}", c.scan_from);
-    }
-
-    #[test]
-    #[trace("FR-069-AC-9")]
-    fn a_later_hung_pane_does_not_discard_completed_reads() {
-        let mut c = Collector::new(host(), Profile::default(), sources(None), INTERVAL);
-        let (release, blocked) = std::sync::mpsc::channel();
-        let blocked = std::sync::Mutex::new(blocked);
-        c.sources.pane_tail = Arc::new(move |pane, _| {
-            if pane.as_str() == "w1:p2" {
-                blocked.lock().unwrap().recv().unwrap();
-            }
-            Ok("Do you want to proceed?\n❯ 1. Yes\n  2. No\n".into())
-        });
-        let at = Instant::now();
-        c.set_lanes(
-            at,
-            vec![
-                lane("host-a:team:first", "w1:p1", Harness::Claude),
-                lane("host-a:team:second", "w1:p2", Harness::Claude),
-            ],
-        );
-        c.scan_panes(at, &mut |_| {});
-        release.send(()).unwrap();
-        assert!(c.health.ok(Source::PaneTail));
-        assert_eq!(
-            c.classes.get("host-a:team:first").map(|(class, _)| *class),
-            Some(PaneClass::Dialog)
-        );
-        assert!(!c.classes.contains_key("host-a:team:second"));
     }
 
     /// The exporter half: the 51st lane is not folded into another, and the drop is counted.
@@ -1646,15 +1301,13 @@ mod tests {
     fn tc_045_31_the_51st_lane_is_dropped_and_counted_not_folded() {
         let mut c = Collector::new(host(), Profile::default(), sources(None), INTERVAL);
         let t0 = Instant::now();
-        let lanes: Vec<Lane> = (0..51)
-            .map(|n| lane(&format!("hub:W:t{n:02}"), "w1:p1", Harness::Claude))
-            .collect();
+        let lanes: Vec<Lane> = (0..51).map(|n| lane(&format!("hub:W:t{n:02}"))).collect();
         c.set_lanes(t0, lanes);
         let r = registry_of(&c, t0);
         let exported = r
             .points()
             .iter()
-            .filter(|p| p.instrument.name == "ix.fleet.lane.state")
+            .filter(|p| p.instrument.name == "ix.fleet.lane.last_activity")
             .count();
         assert_eq!(exported, 50);
         assert_eq!(int(&r, "ix.fleet.lane.dropped", &[]), Some(1));

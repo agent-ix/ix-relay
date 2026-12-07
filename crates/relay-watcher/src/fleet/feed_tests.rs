@@ -1,4 +1,4 @@
-//! The hook feed in the collector: lane state from events, `hook_events` health,
+//! The hook feed in the collector: lane facts from events, `hook_events` health,
 //! compile attribution, focus info, the configured windows and the hook counts.
 
 use std::time::{Duration, Instant};
@@ -29,13 +29,6 @@ fn value(r: &Registry, name: &str, want: &[(&str, &str)]) -> Option<i64> {
     })
 }
 
-fn state_of(r: &Registry, lane: &str) -> Vec<&'static str> {
-    ["working", "idle", "blocked", "stuck", "ended"]
-        .into_iter()
-        .filter(|s| value(r, "ix.fleet.lane.state", &[("lane", lane), ("state", s)]).is_some())
-        .collect()
-}
-
 fn no_events(r: &Registry, lane: &str) -> bool {
     value(r, "ix.fleet.lane.no_events", &[("lane", lane)]) == Some(1)
 }
@@ -50,8 +43,6 @@ type Ev<'a> = (&'a str, i64, Option<&'a str>);
 fn lane_with(address: &str, herdr: &str) -> Lane {
     Lane {
         address: address.into(),
-        pane: Some("w1:p1".parse().unwrap()),
-        harness: Harness::Claude,
         herdr_status: Some(herdr.into()),
     }
 }
@@ -78,17 +69,14 @@ fn collector_at(
 
 #[trace("FR-045-AC-30")]
 #[test]
-fn tc_045_30_the_newest_evidence_names_each_lanes_state() {
+fn tc_045_30_each_lane_exports_the_age_of_its_newest_event_and_no_class() {
     let (c, now) = collector_at(
         &[
             ("hub:S:none", "idle"),
             ("hub:S:blocked", "working"),
             ("hub:S:question", "idle"),
-            ("hub:S:open1h", "idle"),
-            ("hub:S:open3h", "idle"),
             ("hub:S:old11m", "idle"),
             ("hub:S:ended", "working"),
-            ("hub:S:stopped", "working"),
         ],
         &[
             (
@@ -96,82 +84,40 @@ fn tc_045_30_the_newest_evidence_names_each_lanes_state() {
                 vec![("post_tool", 60, None), ("blocked", 20, None)],
             ),
             ("hub:S:question", vec![("stop", 20, Some("question"))]),
-            ("hub:S:open1h", vec![("pre_tool", 60 * MIN, None)]),
-            ("hub:S:open3h", vec![("pre_tool", 180 * MIN, None)]),
             ("hub:S:old11m", vec![("post_tool", 11 * MIN, None)]),
             (
                 "hub:S:ended",
                 vec![("prompt", 600, None), ("session_end", 30, None)],
-            ),
-            (
-                "hub:S:stopped",
-                vec![("prompt", 600, None), ("stop", 30, Some("done"))],
             ),
         ],
         Windows::default(),
         Duration::ZERO,
     );
     let r = registry_of(&c, now);
-    assert_eq!(state_of(&r, "hub:S:none"), ["idle"]);
-    assert_eq!(state_of(&r, "hub:S:blocked"), ["blocked"]);
-    assert_eq!(
-        value(
-            &r,
-            "ix.fleet.lane.blocked",
-            &[("lane", "hub:S:blocked"), ("reason", "permission")]
-        ),
-        Some(1)
-    );
-    assert_eq!(state_of(&r, "hub:S:question"), ["blocked"]);
-    assert_eq!(
-        value(
-            &r,
-            "ix.fleet.lane.blocked",
-            &[("lane", "hub:S:question"), ("reason", "question")]
-        ),
-        Some(1)
-    );
-    assert_eq!(state_of(&r, "hub:S:open1h"), ["working"]);
-    assert_eq!(state_of(&r, "hub:S:open3h"), ["stuck"]);
-    assert_eq!(state_of(&r, "hub:S:old11m"), ["idle"]);
-    assert_eq!(state_of(&r, "hub:S:ended"), ["ended"]);
-    assert_eq!(
-        state_of(&r, "hub:S:stopped"),
-        ["idle"],
-        "the stop is newer than herdr's working"
-    );
-    assert_eq!(
-        value(
-            &r,
-            "ix.fleet.lane.last_activity",
-            &[("lane", "hub:S:old11m")]
-        ),
-        Some(11 * MIN)
-    );
-}
-
-#[trace("FR-069-AC-8")]
-#[test]
-fn tc_069_08_a_newer_hook_event_beats_an_older_pane_class_and_an_older_one_loses() {
-    let (mut c, now) = collector_at(
-        &[("hub:S:a", "idle")],
-        &[("hub:S:a", vec![("prompt", 5, None)])],
-        Windows::default(),
-        Duration::ZERO,
-    );
-    // The dialog was read 20 s before the prompt.
-    let read = now.checked_sub(Duration::from_secs(20)).unwrap();
-    c.record(Source::PaneTail, Outcome::Ok, &mut |_| {});
-    c.classes
-        .insert("hub:S:a".into(), (PaneClass::Dialog, read));
-    let r = registry_of(&c, now);
-    assert_eq!(state_of(&r, "hub:S:a"), ["working"]);
-    assert!(value(&r, "ix.fleet.lane.blocked", &[("lane", "hub:S:a")]).is_none());
+    for (lane, age) in [
+        ("hub:S:none", 0),
+        ("hub:S:blocked", 20),
+        ("hub:S:question", 20),
+        ("hub:S:old11m", 11 * MIN),
+        ("hub:S:ended", 30),
+    ] {
+        assert_eq!(
+            value(&r, "ix.fleet.lane.last_activity", &[("lane", lane)]),
+            Some(age),
+            "{lane}"
+        );
+    }
+    for gone in ["ix.fleet.lane.state", "ix.fleet.lane.blocked"] {
+        assert!(
+            r.points().iter().all(|p| p.instrument.name != gone),
+            "the watcher publishes facts, not a lane class: {gone}"
+        );
+    }
 }
 
 #[trace("FR-070-AC-9")]
 #[test]
-fn tc_070_09_silent_non_idle_lanes_count_unhealthy_and_quiet_lanes_do_not() {
+fn tc_070_09_silent_non_idle_lanes_are_flagged_and_never_fail_the_host_probe() {
     let silent = Duration::from_secs(31 * 60);
     // An open pre_tool, herdr working with no event ever, and a prompt with no stop.
     let (c, now) = collector_at(
@@ -191,7 +137,11 @@ fn tc_070_09_silent_non_idle_lanes_count_unhealthy_and_quiet_lanes_do_not() {
     for lane in ["hub:S:tool", "hub:S:herdr", "hub:S:prompt"] {
         assert!(no_events(&r, lane), "{lane}");
     }
-    assert_eq!(hook_events(&r), Some(0));
+    assert_eq!(
+        hook_events(&r),
+        Some(1),
+        "a silent lane is the lane's fact, not a failed source"
+    );
 
     // Lanes whose newest event is stop, idle or session_end are quiet.
     let (c, now) = collector_at(
@@ -346,12 +296,6 @@ fn tc_069_13_a_compiler_adds_its_seconds_to_the_lane_with_the_longest_cwd() {
         ),
         Some(0)
     );
-    assert_eq!(
-        state_of(&r, "hub:S:inner"),
-        ["working"],
-        "a compiler keeps the lane working"
-    );
-    assert_eq!(state_of(&r, "hub:S:outer"), ["idle"]);
 }
 
 #[trace("FR-069-AC-6")]
@@ -420,7 +364,6 @@ fn tc_045_32_the_config_series_reports_the_windows_and_the_rules_use_them() {
             "{name}"
         );
     }
-    assert_eq!(state_of(&r, "hub:S:a"), ["working"]);
 
     let windows = Windows {
         working_window: Duration::from_secs(60),
@@ -441,22 +384,10 @@ fn tc_045_32_the_config_series_reports_the_windows_and_the_rules_use_them() {
         value(&r, "ix.fleet.config", &[("name", "no_events_after")]),
         Some(100)
     );
-    assert_eq!(
-        state_of(&r, "hub:S:a"),
-        ["idle"],
-        "past the configured working window"
-    );
     assert!(
         no_events(&r, "hub:S:a"),
         "past the configured no_events_after"
     );
-    let (c, now) = collector_at(
-        &[("hub:S:a", "idle")],
-        &[("hub:S:a", vec![("pre_tool", 100, None)])],
-        windows,
-        Duration::ZERO,
-    );
-    assert_eq!(state_of(&registry_of(&c, now), "hub:S:a"), ["stuck"]);
 }
 
 #[trace("FR-045-AC-29")]
@@ -511,13 +442,7 @@ fn tc_068_11_the_hook_counts_are_exported_by_reason_and_left_out_when_unreadable
     let t0 = Instant::now();
     c.sample(t0, &mut |_| {});
     let r = registry_of(&c, t0);
-    for (reason, n) in [
-        ("backoff", 3),
-        ("failed", 2),
-        ("unregistered", 1),
-        ("lock", 4),
-        ("write_failed", 5),
-    ] {
+    for (reason, n) in [("failed", 2), ("lock", 4), ("write_failed", 5)] {
         assert_eq!(
             value(&r, "ix.relay.hook.activity_skipped", &[("reason", reason)]),
             Some(n)
@@ -556,10 +481,9 @@ fn tc_068_15_a_full_skip_count_is_saturated_and_an_unreadable_one_is_left_out() 
     c.sources.hook_counts = Arc::new(|| {
         Ok(Some(HookCounts {
             has_state: true,
-            skipped: 1,
+            dropped: 1,
             lock_skipped: Some(relay_core::hook_skips::MAX_SKIPS),
             write_failed: None,
-            ..HookCounts::default()
         }))
     });
     c.sample(t0 + Duration::from_secs(30), &mut |_| {});
@@ -578,92 +502,21 @@ fn tc_068_15_a_full_skip_count_is_saturated_and_an_unreadable_one_is_left_out() 
         value(
             &r,
             "ix.relay.hook.activity_skipped",
-            &[("reason", "backoff")]
+            &[("reason", "failed")]
         ),
         Some(1),
         "the state file's counts stay"
     );
 }
 
-/// One sample (which reads every pane tail as plain output, class `none`) and then
-/// the push, as production runs them.
-fn after_sample(lane: (&str, &str), events: Vec<Ev>, windows: Windows) -> (Collector, Instant) {
-    let (mut c, now) = collector_at(&[lane], &[(lane.0, events)], windows, Duration::ZERO);
-    c.sample(now, &mut |_| {});
-    (c, now)
-}
-
-#[trace("FR-045-AC-30")]
+#[trace("FR-070-AC-9")]
 #[test]
-fn tc_045_30_a_pane_class_of_none_never_overrides_the_hook_verdict_after_a_sample() {
-    let lane = ("hub:S:a", "idle");
-    let cases: [(&str, Vec<Ev>, &str); 4] = [
-        (
-            "an open pre_tool past max_tool_runtime",
-            vec![("pre_tool", 180 * MIN, None)],
-            "stuck",
-        ),
-        (
-            "a session_end",
-            vec![("prompt", 600, None), ("session_end", 30, None)],
-            "ended",
-        ),
-        (
-            "a recent prompt while herdr is idle",
-            vec![("prompt", 20, None)],
-            "working",
-        ),
-        (
-            "a question Stop",
-            vec![("stop", 20, Some("question"))],
-            "blocked",
-        ),
-    ];
-    for (what, events, want) in cases {
-        let (c, now) = after_sample(lane, events, Windows::default());
-        assert!(
-            c.classes.contains_key("hub:S:a"),
-            "the sample read the pane"
-        );
-        let r = registry_of(&c, now);
-        assert_eq!(state_of(&r, "hub:S:a"), [want], "{what}");
-        if want == "blocked" {
-            assert_eq!(
-                value(&r, "ix.fleet.lane.blocked", &[("reason", "question")]),
-                Some(1)
-            );
-        }
-    }
-}
-
-#[trace("FR-045-AC-30")]
-#[test]
-fn tc_045_30_a_pane_class_with_a_reason_read_after_the_newest_event_blocks_the_lane() {
-    let (mut c, now) = collector_at(
-        &[("hub:S:a", "idle")],
-        &[("hub:S:a", vec![("prompt", 20, None)])],
-        Windows::default(),
-        Duration::ZERO,
-    );
-    c.sources.pane_tail =
-        Arc::new(|_, _| Ok("Do you want to proceed?\n❯ 1. Yes\n  2. No\n".to_owned()));
-    c.sample(now, &mut |_| {});
-    let r = registry_of(&c, now);
-    assert_eq!(state_of(&r, "hub:S:a"), ["blocked"]);
-    assert_eq!(
-        value(&r, "ix.fleet.lane.blocked", &[("reason", "dialog")]),
-        Some(1)
-    );
-}
-
-#[trace("FR-045-AC-30")]
-#[test]
-fn tc_045_30_a_lane_with_no_hook_event_is_idle_whatever_herdr_says_and_no_events_marks_it() {
+fn tc_070_09_a_lane_with_no_hook_event_that_herdr_calls_working_is_flagged_after_a_sample() {
     let silent = Duration::from_secs(31 * 60);
     let (mut c, now) = collector_at(&[("hub:S:a", "working")], &[], Windows::default(), silent);
     c.sample(now, &mut |_| {});
     let r = registry_of(&c, now);
-    assert_eq!(state_of(&r, "hub:S:a"), ["idle"]);
+    assert_eq!(hook_events(&r), Some(1));
     assert!(no_events(&r, "hub:S:a"), "FR-070 still flags it");
 }
 
@@ -721,7 +574,6 @@ fn tc_070_11_a_lane_waiting_on_a_permission_is_quiet_not_unhealthy() {
     let r = registry_of(&c, now);
     assert!(!no_events(&r, "hub:S:a") && !no_events(&r, "hub:S:b"));
     assert_eq!(hook_events(&r), Some(1));
-    assert_eq!(state_of(&r, "hub:S:a"), ["blocked"]);
 }
 
 fn counters_probe(r: &Registry) -> Option<i64> {

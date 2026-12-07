@@ -12,7 +12,7 @@
         ]
       }
     ],
-    "PostToolUse": [
+    "PreToolUse": [
       {
         "matcher": "*",
         "hooks": [
@@ -20,10 +20,17 @@
             "type": "command",
             "command": "agent-msg hook claude",
             "timeout": 2
-          },
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
           {
             "type": "command",
-            "command": "ix-board lane-event emit >/dev/null 2>&1 || :",
+            "command": "agent-msg hook claude",
             "timeout": 2
           }
         ]
@@ -36,10 +43,17 @@
             "type": "command",
             "command": "agent-msg hook claude",
             "timeout": 2
-          },
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "*",
+        "hooks": [
           {
             "type": "command",
-            "command": "ix-board lane-event emit >/dev/null 2>&1 || :",
+            "command": "agent-msg hook claude",
             "timeout": 2
           }
         ]
@@ -52,45 +66,16 @@
             "type": "command",
             "command": "agent-msg hook claude",
             "timeout": 2
-          },
-          {
-            "type": "command",
-            "command": "ix-board lane-event emit >/dev/null 2>&1 || :",
-            "timeout": 2
           }
         ]
       }
     ],
-    "PreToolUse": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "ix-board lane-event emit >/dev/null 2>&1 || :",
-            "timeout": 2
-          }
-        ]
-      }
-    ],
-    "SubagentStop": [
+    "SessionEnd": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "ix-board lane-event emit >/dev/null 2>&1 || :",
-            "timeout": 2
-          }
-        ]
-      }
-    ],
-    "Notification": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "ix-board lane-event emit >/dev/null 2>&1 || :",
+            "command": "agent-msg hook claude",
             "timeout": 2
           }
         ]

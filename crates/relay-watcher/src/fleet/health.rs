@@ -21,8 +21,6 @@ pub enum Source {
     Capacity,
     /// The compiler process list.
     Compilers,
-    /// Pane tails.
-    PaneTail,
     /// Hook activity events.
     HookEvents,
     /// The hook's local skip and drop counts (`spool/activity.json`).
@@ -35,14 +33,13 @@ pub enum Source {
 
 impl Source {
     /// Every source, in the order FR-070 lists them.
-    pub const ALL: [Source; 11] = [
+    pub const ALL: [Source; 10] = [
         Source::Cpu,
         Source::Memory,
         Source::Pressure,
         Source::Temperature,
         Source::Capacity,
         Source::Compilers,
-        Source::PaneTail,
         Source::HookEvents,
         Source::ActivityCounters,
         Source::Herdr,
@@ -59,7 +56,6 @@ impl Source {
             Source::Temperature => "temperature",
             Source::Capacity => "capacity",
             Source::Compilers => "compilers",
-            Source::PaneTail => "pane_tail",
             Source::HookEvents => "hook_events",
             Source::ActivityCounters => "activity_counters",
             Source::Herdr => "herdr",
@@ -257,8 +253,12 @@ mod tests {
                 s.name()
             );
         }
-        assert_eq!(Source::ALL.map(Source::name).len(), 11);
-        assert!(Source::parse("pane_tail").is_some());
+        assert_eq!(Source::ALL.map(Source::name).len(), 10);
+        assert!(Source::parse("hook_events").is_some());
+        assert!(
+            Source::parse("pane_tail").is_none(),
+            "the watcher reads no pane text"
+        );
         assert!(Source::parse("gpu").is_none());
     }
 

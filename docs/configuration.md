@@ -16,7 +16,7 @@ interval_secs = 2
 # otlp_interval_secs = 30
 
 # [fleet]
-# expected_sources = ["cpu", "memory", "temperature", "pressure", "capacity", "compilers", "pane_tail", "hook_events", "activity_counters", "herdr", "redis"]
+# expected_sources = ["cpu", "memory", "temperature", "pressure", "capacity", "compilers", "hook_events", "activity_counters", "herdr", "redis"]
 # unavailable_sources = ["compilers"]
 # working_window_secs = 600
 # no_events_after_secs = 1800
