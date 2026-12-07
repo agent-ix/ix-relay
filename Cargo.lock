@@ -23,6 +23,7 @@ dependencies = [
  "ix-board",
  "ix-cli-kit",
  "ix-trace-rs",
+ "jiff",
  "proptest",
  "redis",
  "relay-core 0.6.11",

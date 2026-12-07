@@ -26,19 +26,6 @@ impl Binding {
         format!("{}:{}:{}", self.machine, self.session, self.process_id)
     }
 }
-/// Source scope payload; its clock is preserved but ordering uses server time.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ReportedScope {
-    /// Native initiatives.
-    pub initiatives: Vec<String>,
-    /// Native projects.
-    pub projects: Vec<String>,
-    /// Native tickets.
-    pub tickets: Vec<String>,
-    /// Source report timestamp.
-    pub reported_at_ms: i64,
-}
 /// Lead-reported assignment state; distinct from observed execution.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -79,11 +66,6 @@ pub struct Assignment {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
-    /// Scope selectors changed.
-    Scope {
-        /// New scope.
-        scope: ReportedScope,
-    },
     /// Assignment/stage update.
     Agent {
         /// Explicit assignment.
@@ -143,10 +125,34 @@ pub struct Snapshot {
     pub observed_at_ms: i64,
     /// Live verified process incarnation.
     pub binding: Binding,
-    /// Published scope, absent when the lead has not reported one.
-    pub scope: Option<ReportedScope>,
     /// Current assignments, which may predate transition instrumentation.
     pub assignments: Vec<Assignment>,
-    /// Explicit pause correction, absent when none was reported.
-    pub paused: Option<bool>,
+    /// The pause in force at `observed_at_ms`: an unexpired operator pause of the lane, else
+    /// the session's own pause. Absent when the lane is not paused.
+    pub paused: Option<Pause>,
+}
+
+/// One lane pause. An operator pause names the lane by address and always expires; a
+/// session's own pause has no expiry and no reason.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Pause {
+    /// Unix milliseconds when the pause ends; readers treat a pause at or past it as ended.
+    /// Absent for a session's own pause, which lasts until the session resumes.
+    pub until_ms: Option<i64>,
+    /// Why the lane is paused; required for an operator pause.
+    pub reason: Option<String>,
+    /// Who paused the lane: the operator's lane address or `orchestrator@<machine>`, or the
+    /// paused session's own address.
+    pub by: String,
+    /// Unix milliseconds when the pause was set.
+    pub at_ms: i64,
+}
+
+impl Pause {
+    /// Whether the pause is in force at `now_ms`: one without an end always is.
+    #[must_use]
+    pub fn in_force(&self, now_ms: i64) -> bool {
+        self.until_ms.is_none_or(|until| now_ms < until)
+    }
 }

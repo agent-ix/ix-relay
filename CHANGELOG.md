@@ -1,5 +1,10 @@
 # Release notes
 
+## Unreleased
+
+- `agent-msg focus <TARGET> [--summary <text>]` is the one focus command: it sets what this lane is on now as a typed target (a ticket id, `project:`, `initiative:` or `focus:` for a named focus) resolved against Linear or the named focus store. `focus --clear` and `focus --show [--lane] [--json]` clear and show it. The record is `{lane, session, target: {kind, id, label}, summary, set_at_ms}`, keyed by the lane address. Free-text `agent-msg focus <text>`, `agent-msg work focus` and `agent-msg work scope` are removed; the dashboard scope now comes from the lane focus target of the bound session, and `work snapshot` has no `scope` field. Old records are not read: before upgrading, delete `<prefix>lane:focus`, the `<prefix>work:*` report hashes, the `<prefix>work-activity:*` keys, the `<prefix>work-events` stream and `<prefix>work-events-start`.
+- `agent-msg work pause --lane <server:workspace:tab> --until <time|duration> --reason <text>` lets a caller with `[assign] orchestrator = true` pause another lane for at most 14 days; it ends on its own, and `work resume --lane` ends it early. `agent-msg who` shows `PAUSED until … by … at …: <reason>`, and `work snapshot` reports `paused: {until_ms, reason, by, at_ms}`. A session's own `work pause` and `work resume` keep working.
+
 ## 0.6.0
 
 - Add `agent-msg orders --since ... --until ... [--limit ...] [--cursor ...] [--json]` to

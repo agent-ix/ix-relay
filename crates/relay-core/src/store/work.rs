@@ -4,8 +4,8 @@
 
 use super::{decode, encode};
 use crate::{
-    Relay, Result,
-    work::{AgentWork, WorkBinding, WorkError, WorkFocus, WorkReport, WorkScope, validate_text},
+    LanePause, Relay, Result,
+    work::{AgentWork, WorkBinding, WorkError, WorkReport, validate_text},
     work_history::{WorkChange, WorkEvent, WorkEventPage},
 };
 use ix_trace_rs::implements;
@@ -44,7 +44,6 @@ end
 "#;
 const UPDATE: &str = r#"
 local agents = redis.call('HLEN', KEYS[1]) - redis.call('HEXISTS', KEYS[1], 'binding')
-  - redis.call('HEXISTS', KEYS[1], 'scope') - redis.call('HEXISTS', KEYS[1], 'focus')
 if string.sub(ARGV[2], 1, 6) == 'agent:' and redis.call('HEXISTS', KEYS[1], ARGV[2]) == 0
   and agents >= 128 then return -2 end
 if ARGV[2] == 'activity' then
@@ -62,7 +61,7 @@ redis.call('HDEL', KEYS[1], ARGV[2])
 "#;
 
 const READ: &str = r#"
-if redis.call('HLEN', KEYS[1]) > 131 then return {-1, {}} end
+if redis.call('HLEN', KEYS[1]) > 129 then return {-1, {}} end
 local fields = redis.call('HKEYS', KEYS[1])
 for _, field in ipairs(fields) do
   if string.len(field) > 134 or redis.call('HSTRLEN', KEYS[1], field) > 65536 then
@@ -122,26 +121,6 @@ impl Relay {
         }
     }
 
-    /// Replaces only this session's explicit scope, preserving agent and focus reports.
-    pub fn report_work_scope(&mut self, binding: &WorkBinding, scope: &WorkScope) -> Result<()> {
-        scope.validate()?;
-        self.update_work(
-            binding,
-            "scope",
-            Some(scope),
-            Some(&WorkChange::Scope {
-                scope: scope.into(),
-            }),
-        )
-    }
-
-    /// Replaces only this session's focus; it does not change tracker state.
-    #[implements("FR-048-AC-11")]
-    pub fn report_work_focus(&mut self, binding: &WorkBinding, focus: &WorkFocus) -> Result<()> {
-        focus.validate()?;
-        self.update_work(binding, "focus", Some(focus), None)
-    }
-
     /// Upserts one agent assignment atomically, without overwriting other agents.
     pub fn report_work_agent(&mut self, binding: &WorkBinding, agent: &AgentWork) -> Result<()> {
         agent.validate()?;
@@ -168,13 +147,21 @@ impl Relay {
         )
     }
 
-    /// Corrects activity intent without claiming execution or completing any ticket.
-    pub fn report_work_activity(&mut self, binding: &WorkBinding, paused: bool) -> Result<()> {
+    /// Sets (`Some`) or ends (`None`) this session's own pause, without claiming execution or
+    /// completing any ticket.
+    #[implements("FR-076-AC-5")]
+    pub fn report_work_activity(
+        &mut self,
+        binding: &WorkBinding,
+        pause: Option<&LanePause>,
+    ) -> Result<()> {
         self.update_work(
             binding,
             "activity",
-            Some(&paused),
-            Some(&WorkChange::Activity { paused }),
+            Some(&pause),
+            Some(&WorkChange::Activity {
+                paused: pause.is_some(),
+            }),
         )
     }
 
@@ -297,7 +284,10 @@ return {redis.call('GET', KEYS[2]) or '', first, rows,
         })
     }
 
-    /// Reads current verified reporting state without inventing transition timestamps.
+    /// Reads current verified reporting state without inventing transition timestamps. The
+    /// pause is an operator pause of the binding's lane in force at `observed_at_ms`, else
+    /// the session's own pause.
+    #[implements("FR-076-AC-4")]
     pub fn work_snapshot(
         &mut self,
         binding: &WorkBinding,
@@ -307,31 +297,35 @@ return {redis.call('GET', KEYS[2]) or '', first, rows,
         let key = self
             .keys
             .work_key(&binding.machine, &binding.session, binding.process_id);
-        let paused: Option<String> = redis::cmd("GET")
+        let own: Option<String> = redis::cmd("GET")
             .arg(self.keys.work_activity_key(
                 &binding.machine,
                 &binding.session,
                 binding.process_id,
             ))
             .query(&mut self.conn)?;
-        let paused = paused.map(|text| decode(&key, &text)).transpose()?;
+        let own: Option<LanePause> = own
+            .map(|text| decode::<Option<LanePause>>(&key, &text))
+            .transpose()?
+            .flatten();
+        let operator = match crate::lane_registry::canonical_lane(&binding.address) {
+            Ok(lane) => self.lane_pause(&lane, observed_at_ms)?,
+            Err(_) => None,
+        };
         Ok(relay_work_wire::Snapshot {
             version: 1,
             observed_at_ms,
             binding: binding.into(),
-            scope: report
-                .as_ref()
-                .and_then(|r| r.scope.as_ref())
-                .map(Into::into),
             assignments: report
                 .as_ref()
                 .map_or_else(Vec::new, |r| r.agents.iter().map(Into::into).collect()),
-            paused,
+            paused: operator.or(own),
         })
     }
 
-    /// Reads a bounded snapshot without registering anyone or consuming messages.
-    #[implements("FR-048-AC-11")]
+    /// Reads a bounded snapshot without registering anyone or consuming messages. The lane
+    /// focus is included only when this session set it.
+    #[implements("FR-057-AC-9")]
     pub fn work_report(&mut self, binding: &WorkBinding) -> Result<Option<WorkReport>> {
         binding.validate()?;
         let key = self
@@ -342,8 +336,18 @@ return {redis.call('GET', KEYS[2]) or '', first, rows,
         if status != 1 {
             return Err(WorkError::ReportLimit.into());
         }
+        let focus = match crate::lane_registry::canonical_lane(&binding.address) {
+            Ok(lane) => self
+                .lane_focus(&lane)?
+                .filter(|focus| focus.session == binding.session),
+            Err(_) => None,
+        };
         if fields.is_empty() {
-            return Ok(None);
+            return Ok(focus.map(|focus| WorkReport {
+                binding: binding.clone(),
+                focus: Some(focus),
+                agents: Vec::new(),
+            }));
         }
         let identity: WorkBinding = decode(
             &key,
@@ -355,26 +359,12 @@ return {redis.call('GET', KEYS[2]) or '', first, rows,
         }
         let mut report = WorkReport {
             binding: identity,
-            scope: None,
-            focus: None,
+            focus,
             agents: Vec::new(),
         };
         for (field, value) in fields {
             match field.as_str() {
                 "binding" => {}
-                "activity" => {
-                    let _: bool = decode(&key, &value)?;
-                }
-                "scope" => {
-                    let scope: WorkScope = decode(&key, &value)?;
-                    scope.validate()?;
-                    report.scope = Some(scope);
-                }
-                "focus" => {
-                    let focus: WorkFocus = decode(&key, &value)?;
-                    focus.validate()?;
-                    report.focus = Some(focus);
-                }
                 _ => {
                     let id = field
                         .strip_prefix("agent:")

@@ -190,6 +190,35 @@ Warnings alone exit 0 unless
 `--strict` is selected; unknown checks do not fail the exit. A successful
 Redis check or doctor exit 0 alone does not prove session placement or delivery.
 
+## Lane focus and pauses
+
+`agent-msg focus` sets what this lane is on now (typed target + summary). It is
+the only focus command.
+
+```bash
+agent-msg focus SWM-753 --summary "operator pause"
+agent-msg focus project:<id|name>
+agent-msg focus initiative:<id|name>
+agent-msg focus focus:<named focus id|name>
+agent-msg focus --show [--lane server:workspace:tab] [--json]
+agent-msg focus --clear
+agent-msg who --focus
+```
+
+Tickets, projects and initiatives resolve against Linear; `focus:` names an
+`agent-msg focuses` definition. Free text is refused.
+
+An orchestrator (`[assign] orchestrator = true`) can pause a lane that cannot
+pause itself, for at most 14 days, and end it early:
+
+```bash
+agent-msg work pause --lane host-a:SWM:code --until 6h --reason "quota exhausted"
+agent-msg work resume --lane host-a:SWM:code
+```
+
+`agent-msg who` shows `PAUSED until … by … at …: <reason>` while it is in force.
+`agent-msg work pause` and `work resume` without `--lane` pause this session.
+
 ## Message format
 
 `[ix-relay] from server:workspace:tab: text` identifies the sending lead.

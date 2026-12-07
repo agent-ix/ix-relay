@@ -21,6 +21,7 @@ relay-core.workspace = true
 relay-ops.workspace = true
 rustix.workspace = true
 herdr-cli.workspace = true
+jiff.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

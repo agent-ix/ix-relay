@@ -15,7 +15,7 @@ use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     widgets::TableState,
 };
-use relay_core::work::WorkScope;
+use relay_core::{FocusTargetKind, work::WorkScope};
 
 use crate::{
     monitor::{App, View, handle_key},
@@ -191,8 +191,8 @@ fn rendered_rows_keep_counts_prefixes_and_add_no_heading_rows() {
     extra.identifier = "SWM-99".into();
     extra.project_id = Some(ProjectId("other".into()));
     snapshot.issues.push(extra);
-    let report = app.report.value.as_mut().unwrap().as_mut().unwrap();
-    report.scope = Some(scope(&["initiative"], &["other"], &[]));
+    // No lane focus: the whole team, holding the initiative and the unlinked project.
+    app.report.value.as_mut().unwrap().as_mut().unwrap().focus = None;
     let text = screen(&mut app, 80, 24);
     let lines: Vec<&str> = text.lines().collect();
     let focus = lines
@@ -563,14 +563,17 @@ fn pinned_model_renders_unavailable_filter_and_the_key_keeps_its_mode() {
 fn fallback_and_ticket_only_scopes_are_labeled_without_inventing_focus() {
     let mut app = monitor_ui::tests::app();
     app.view = View::Scope;
-    app.report.value.as_mut().unwrap().as_mut().unwrap().scope = None;
+    app.report.value.as_mut().unwrap().as_mut().unwrap().focus = None;
     let fallback = screen(&mut app, 100, 24);
     assert!(fallback.contains("no focus reported"), "{fallback}");
     assert!(!fallback.contains("lead's reported focus"));
     assert!(fallback.contains("Product"));
     let report = app.report.value.clone().unwrap();
     let mut ticket_only = report;
-    ticket_only.as_mut().unwrap().scope = Some(scope(&[], &[], &["id-12"]));
+    ticket_only.as_mut().unwrap().focus = Some(monitor_ui::tests::lane_focus(
+        FocusTargetKind::Ticket,
+        "SWM-12",
+    ));
     app.report.success(ticket_only, Instant::now());
     let text = screen(&mut app, 100, 24);
     assert!(
@@ -691,7 +694,8 @@ fn a_changed_report_scope_updates_the_displayed_rows() {
     app.scope.invalidate();
     assert!(!screen(&mut app, 100, 24).contains("Other"));
     let mut report = app.report.value.clone().unwrap();
-    report.as_mut().unwrap().scope = Some(scope(&[], &["project", "other"], &[]));
+    // The whole team holds both projects.
+    report.as_mut().unwrap().focus = None;
     app.report.success(report, Instant::now());
     let text = screen(&mut app, 100, 24);
     assert!(text.contains("Other"), "{text}");
@@ -738,7 +742,9 @@ fn categorized_app() -> App {
         snapshot.projects.push(project);
         snapshot.issues.push(issue);
     }
-    app.report.value.as_mut().unwrap().as_mut().unwrap().scope = Some(scope(&["i1"], &[], &[]));
+    app.report.value.as_mut().unwrap().as_mut().unwrap().focus = Some(
+        monitor_ui::tests::lane_focus(FocusTargetKind::Initiative, "i1"),
+    );
     app.scope.invalidate();
     app
 }

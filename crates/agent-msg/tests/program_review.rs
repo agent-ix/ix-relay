@@ -1,4 +1,5 @@
-//! FR-056 through FR-058: the program review status, focus, and server CLI contracts.
+//! FR-056 through FR-058 and FR-076: the program review status, focus, server and lane pause
+//! CLI contracts.
 //! Redis-backed commands skip when `IX_RELAY_TEST_URL` is unset.
 #![allow(
     clippy::unwrap_used,
@@ -12,7 +13,15 @@ use std::time::Duration;
 use std::{collections::BTreeSet, num::NonZeroUsize};
 
 use ix_trace_rs::trace;
-use relay_core::{Place, Registration, Relay};
+use relay_core::{
+    FocusTarget, FocusTargetKind, Place, Registration, Relay,
+    named_focus::{FocusContent, LivenessEvidence, Member, MemberKind, OwnerBinding},
+};
+
+// The codec the command runs, so that a definition seeded here is stored exactly as
+// `focuses create` stores it.
+#[path = "../src/focuses/codec.rs"]
+mod codec;
 
 fn test_url() -> Option<String> {
     let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
@@ -459,9 +468,20 @@ fn tc_056_status_commands_parse_arguments_and_report_the_collection_contract() {
     assert_ne!(invalid_blocker.status, 0);
 }
 
-/// Trace: FR-057-AC-1, FR-057-AC-2, FR-057-AC-3, FR-057-AC-4, FR-057-AC-7, FR-061-AC-22
+/// One focus command sets a typed target with a summary, shows it and clears it, for the
+/// caller's lane only; `who --focus` renders it with its age.
 #[test]
-fn tc_057_focus_commands_set_clear_and_render_stale_focus() {
+#[trace(
+    "FR-057-AC-1",
+    "FR-057-AC-2",
+    "FR-057-AC-3",
+    "FR-057-AC-4",
+    "FR-057-AC-7",
+    "FR-057-AC-8",
+    "FR-057-AC-9",
+    "FR-057-AC-10"
+)]
+fn tc_057_focus_commands_set_show_clear_and_render_stale_focus() {
     let Some(url) = test_url() else { return };
     let prefix = format!("test:{}:program-review-focus:", std::process::id());
     let registered = run(&["register"], "hub:EA:code", &url, &prefix);
@@ -486,36 +506,84 @@ fn tc_057_focus_commands_set_clear_and_render_stale_focus() {
             last_seen_ms: 1,
         })
         .unwrap();
+    let named = relay
+        .focus_create(
+            &codec::IxBoardCodec,
+            FocusContent {
+                team: "SWM".into(),
+                name: "Lane focus program".into(),
+                description: String::new(),
+                include: vec![Member::new(MemberKind::Project, "p-1", "p-1")],
+                exclude: Vec::new(),
+            },
+            &OwnerBinding::new(
+                &"hub".parse().unwrap(),
+                &"s1".parse().unwrap(),
+                Some(1),
+                "hub:EA:code",
+                1,
+            ),
+            1,
+            &LivenessEvidence::complete(Vec::new()),
+        )
+        .unwrap()
+        .meta
+        .focus_id;
 
-    let set_args = ["focus", "SWM-108-lane-focus"];
+    for refused in [
+        &["focus", "SWM-108-lane-focus"][..],
+        &["focus", "focus:No such focus"][..],
+    ] {
+        let result = run(refused, "hub:EA:code", &url, &prefix);
+        assert_ne!(result.status, 0, "{refused:?}: {}", result.stdout);
+    }
+    let set_args = [
+        "focus",
+        "focus:Lane focus program",
+        "--summary",
+        "SWM-108 review",
+    ];
     let set = run(&set_args, "hub:EA:code", &url, &prefix);
     assert_success(&set, &set_args);
-    assert_eq!(set.stdout.trim(), "focus updated");
+    let described = format!("named {named} (Lane focus program): SWM-108 review");
+    assert_eq!(
+        set.stdout.trim(),
+        format!("focus set for hub:EA:code: {described}")
+    );
+    let shown_args = ["focus", "--show", "--json"];
+    let shown = run(&shown_args, "hub:EA:code", &url, &prefix);
+    assert_success(&shown, &shown_args);
+    let shown: serde_json::Value = serde_json::from_str(&shown.stdout).unwrap();
+    assert_json_keys(&shown, &["lane", "focus"]);
+    assert_json_keys(
+        &shown["focus"],
+        &["lane", "session", "target", "summary", "set_at_ms"],
+    );
+    assert_json_keys(&shown["focus"]["target"], &["kind", "id", "label"]);
+    assert_eq!(shown["lane"], "hub:EA:code");
+    assert_eq!(shown["focus"]["session"], "s1");
+    assert_eq!(shown["focus"]["target"]["kind"], "named");
+    assert_eq!(shown["focus"]["target"]["id"], named.as_str());
+    assert_eq!(shown["focus"]["summary"], "SWM-108 review");
+
     // Stale means older than the window: wait past a one-second window so the age only
     // grows with load, rather than racing a zero window against the clock tick.
     std::thread::sleep(Duration::from_millis(1_200));
     let who_args = ["who", "--focus", "--stale-after", "1s"];
     let listed = run(&who_args, "hub:EA:code", &url, &prefix);
     assert_success(&listed, &who_args);
-    assert!(
-        listed
-            .stdout
-            .contains("hub:EA:code  SWM-108-lane-focus  set "),
-        "{}",
-        listed.stdout
-    );
     let focus_line = listed
         .stdout
         .lines()
-        .find(|line| line.starts_with("hub:EA:code  SWM-108-lane-focus  set "))
-        .expect("focus line includes its set time");
+        .find(|line| line.starts_with(&format!("hub:EA:code  {described}  set ")))
+        .unwrap_or_else(|| panic!("focus line with its set time: {}", listed.stdout));
     assert!(
         focus_line
             .split("  set ")
             .nth(1)
             .is_some_and(|time| !time.trim().is_empty())
     );
-    assert!(listed.stdout.contains("STALE"), "{}", listed.stdout);
+    assert!(focus_line.contains("STALE"), "{}", listed.stdout);
     assert!(
         listed.stdout.contains("other-lane  focus unset"),
         "{}",
@@ -535,21 +603,24 @@ fn tc_057_focus_commands_set_clear_and_render_stale_focus() {
     assert_success(&with_activity, &["who", "--focus"]);
     assert!(with_activity.stdout.contains("other-lane  focus unset"));
     assert_eq!(relay.inbox_len(&other_lane).unwrap(), 1);
-    relay
-        .set_focus(&other_lane, Some("Other lane focus"))
-        .unwrap();
-    let both_focused = run(&["who", "--focus"], "hub:EA:code", &url, &prefix);
-    assert_success(&both_focused, &["who", "--focus"]);
-    assert!(
-        both_focused
-            .stdout
-            .contains("other-lane  Other lane focus  set ")
-    );
 
+    relay
+        .set_lane_focus(
+            "hub:EA:other",
+            &"other-lane-session".parse().unwrap(),
+            &FocusTarget {
+                kind: FocusTargetKind::Ticket,
+                id: "SWM-108".into(),
+                label: None,
+            },
+            None,
+        )
+        .unwrap();
+    let other_args = ["focus", "--show", "--lane", "hub:EA:other"];
     let clear_args = ["focus", "--clear"];
     let cleared = run(&clear_args, "hub:EA:code", &url, &prefix);
     assert_success(&cleared, &clear_args);
-    assert_eq!(cleared.stdout.trim(), "focus cleared");
+    assert_eq!(cleared.stdout.trim(), "focus cleared for hub:EA:code");
     let after_clear = run(&["who", "--focus"], "hub:EA:code", &url, &prefix);
     assert_success(&after_clear, &["who", "--focus"]);
     assert!(
@@ -557,13 +628,92 @@ fn tc_057_focus_commands_set_clear_and_render_stale_focus() {
         "{}",
         after_clear.stdout
     );
+    let other = run(&other_args, "hub:EA:code", &url, &prefix);
+    assert_success(&other, &other_args);
     assert!(
-        after_clear
+        other
             .stdout
-            .contains("other-lane  Other lane focus  set "),
+            .starts_with("hub:EA:other  ticket SWM-108  set "),
         "clearing the caller's focus changed another lane: {}",
-        after_clear.stdout
+        other.stdout
     );
+    let unset = run(&["focus", "--show"], "hub:EA:code", &url, &prefix);
+    assert_eq!(unset.stdout.trim(), "hub:EA:code  focus unset");
+}
+
+/// An operator pause of another lane needs the orchestrator role, shows in `who`, and ends
+/// early on resume.
+#[test]
+#[trace("FR-076-AC-1", "FR-076-AC-3", "FR-076-AC-4")]
+fn tc_076_operator_pause_needs_the_role_shows_in_who_and_resumes() {
+    let Some(url) = test_url() else { return };
+    let prefix = format!("test:{}:program-review-pause:", std::process::id());
+    let registered = run(&["register"], "hub:EA:code", &url, &prefix);
+    assert_success(&registered, &["register"]);
+    let pause_args = [
+        "work",
+        "pause",
+        "--lane",
+        "hub:EA:code",
+        "--until",
+        "6h",
+        "--reason",
+        "quota exhausted",
+    ];
+    let refused = run(&pause_args, "hub:EA:code", &url, &prefix);
+    assert_ne!(refused.status, 0);
+    assert!(
+        refused.stderr.contains("not_orchestrator"),
+        "{}",
+        refused.stderr
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "[assign]\norchestrator = true\n").unwrap();
+    let as_operator = |args: &[&str]| {
+        let mut cmd = support::base_cmd(args, None);
+        cmd.env("IX_RELAY_URL", &url)
+            .env("IX_RELAY_PREFIX", &prefix)
+            .env("IX_RELAY_MACHINE", "hub")
+            .env("IX_RELAY_CONFIG", &config);
+        support::run(cmd, "")
+    };
+    let paused = as_operator(&pause_args);
+    assert_success(&paused, &pause_args);
+    assert!(
+        paused.stdout.starts_with("paused hub:EA:code until "),
+        "{}",
+        paused.stdout
+    );
+    let who = run(&["who"], "hub:EA:code", &url, &prefix);
+    assert_success(&who, &["who"]);
+    let line = who
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("hub:EA:code"))
+        .unwrap_or_else(|| panic!("{}", who.stdout));
+    assert!(line.contains("  PAUSED until "), "{line}");
+    assert!(line.contains(" by orchestrator@hub at "), "{line}");
+    assert!(line.ends_with(": quota exhausted"), "{line}");
+    let too_long = as_operator(&[
+        "work",
+        "pause",
+        "--lane",
+        "hub:EA:code",
+        "--until",
+        "15d",
+        "--reason",
+        "x",
+    ]);
+    assert_ne!(too_long.status, 0);
+
+    let resume_args = ["work", "resume", "--lane", "hub:EA:code"];
+    let resumed = as_operator(&resume_args);
+    assert_success(&resumed, &resume_args);
+    assert_eq!(resumed.stdout.trim(), "resumed hub:EA:code");
+    let who = run(&["who"], "hub:EA:code", &url, &prefix);
+    assert!(!who.stdout.contains("PAUSED"), "{}", who.stdout);
 }
 
 /// Trace: FR-058-AC-1, FR-058-AC-2, FR-058-AC-3, FR-058-AC-4, FR-058-AC-5, FR-058-AC-6

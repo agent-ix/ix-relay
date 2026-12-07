@@ -271,22 +271,22 @@ mod tests {
         let Some(mut relay) = relay("lane-registry-focus-capacity") else {
             return;
         };
-        let lead = registration("lane-a").name;
+        let target = crate::FocusTarget {
+            kind: crate::FocusTargetKind::Ticket,
+            id: "SWM-108".into(),
+            label: None,
+        };
+        let session = "session-a".parse().expect("valid session");
         relay
-            .set_focus(&lead, Some("SWM-108: program review"))
+            .set_lane_focus("host-d:SWM:a", &session, &target, Some("program review"))
             .expect("set focus");
-        let focus = relay.focus_records().expect("read focus");
+        let focus = relay.lane_focuses().expect("read focus");
         assert_eq!(focus.len(), 1);
-        assert_eq!(focus[0].agent, lead);
-        assert_eq!(focus[0].focus, "SWM-108: program review");
+        assert_eq!(focus[0].lane, "host-d:SWM:a");
+        assert_eq!(focus[0].summary.as_deref(), Some("program review"));
         assert!(focus[0].set_at_ms > 0);
-        relay.set_focus(&lead, None).expect("clear focus");
-        assert!(
-            relay
-                .focus_records()
-                .expect("read cleared focus")
-                .is_empty()
-        );
+        relay.clear_lane_focus("host-d:SWM:a").expect("clear focus");
+        assert!(relay.lane_focuses().expect("read cleared focus").is_empty());
 
         let machine = "host-d".parse().expect("valid machine");
         let capacity = relay

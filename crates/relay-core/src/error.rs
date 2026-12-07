@@ -17,6 +17,9 @@ pub enum Error {
     /// An assignment list write or read was refused (FR-072).
     #[error(transparent)]
     Assign(#[from] crate::assignment::AssignError),
+    /// A lane focus or lane pause was refused (FR-057, FR-076).
+    #[error(transparent)]
+    Lane(#[from] crate::lane_registry::LaneError),
     /// An opaque storage identity or actor value was malformed.
     #[error("invalid storage identity {name:?}")]
     InvalidName {
@@ -306,6 +309,7 @@ impl Error {
             Self::Redis(e) => e.is_io_error() || e.is_unrecoverable_error(),
             Self::Work(_)
             | Self::Assign(_)
+            | Self::Lane(_)
             | Self::InvalidName { .. }
             | Self::UnverifiedEnrollment { .. }
             | Self::DirectoryChanged

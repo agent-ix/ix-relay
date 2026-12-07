@@ -522,7 +522,6 @@ mod tests {
         app.apply_runtime_refresh(crate::monitor_runtime::RuntimeRefresh::Report(
             Ok(Some(relay_core::work::WorkReport {
                 binding: replacement,
-                scope: None,
                 focus: None,
                 agents: Vec::new(),
             })),

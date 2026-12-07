@@ -107,10 +107,9 @@ pub fn summarize(
     report: Option<&WorkReport>,
     team: &str,
 ) -> Result<DashboardView, ix_board::Error> {
-    let whole_team = WorkScope::default();
-    let assignment = report.and_then(|r| r.scope.as_ref()).unwrap_or(&whole_team);
+    let assignment = report.and_then(WorkReport::scope).unwrap_or_default();
     let agents = report.map_or(&[][..], |r| r.agents.as_slice());
-    summarize_inputs(snapshot, assignment, agents, Some(team))
+    summarize_inputs(snapshot, &assignment, agents, Some(team))
 }
 
 /// Resolves explicit department selectors through the same authoritative scope path.
@@ -208,11 +207,10 @@ fn summarize_inputs(
         projects.push(project_progress);
     }
     for id in &assignment.tickets {
-        if let Some(issue) = snapshot
-            .issues
-            .iter()
-            .find(|i| i.id.0 == *id && scope.issue_ids.contains(&i.id))
-        {
+        if let Some(issue) = snapshot.issues.iter().find(|i| {
+            (i.id.0 == *id || i.identifier.eq_ignore_ascii_case(id))
+                && scope.issue_ids.contains(&i.id)
+        }) {
             ticket_roots.insert(issue.identifier.clone());
         }
     }

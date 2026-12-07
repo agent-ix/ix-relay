@@ -16,7 +16,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Cell, Paragraph, Row, Table, Wrap},
 };
-use relay_core::work::{AgentWork, FocusTicketFreshness, WorkStatus};
+use relay_core::work::{AgentWork, WorkStatus};
 use std::time::Instant;
 
 pub(crate) const PRIMARY: Color = Color::Rgb(79, 141, 247);
@@ -26,8 +26,21 @@ pub(crate) const WARNING: Color = Color::Rgb(224, 161, 92);
 pub(crate) const SELECTION: Color = Color::Rgb(31, 41, 55);
 const ERROR: Color = Color::Rgb(240, 163, 163);
 
+/// The lane focus on one line: kind, id, tracker name and summary.
+#[implements("FR-057-AC-9")]
+pub(crate) fn focus_text(focus: &relay_core::LaneFocus) -> String {
+    let mut text = format!("{} {}", focus.target.kind.as_str(), focus.target.id);
+    if let Some(label) = &focus.target.label {
+        text.push_str(&format!(" ({label})"));
+    }
+    if let Some(summary) = &focus.summary {
+        text.push_str(&format!(" · {summary}"));
+    }
+    text
+}
+
 /// Renders one bound session, retaining visibly labeled snapshots on source failure.
-#[implements("FR-048-AC-11")]
+#[implements("FR-048-AC-4")]
 pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
     if matches!(app.view, View::Status | View::Health | View::Retro) {
         crate::monitor_department::render(frame, app, now);
@@ -45,7 +58,7 @@ pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
                 .map(|address| address.workspace().to_ascii_uppercase())
         })
     });
-    let whole_team = report.and_then(|r| r.scope.as_ref()).is_none_or(|scope| {
+    let whole_team = report.and_then(|r| r.scope()).is_none_or(|scope| {
         scope.initiatives.is_empty() && scope.projects.is_empty() && scope.tickets.is_empty()
     });
     let team_label = format!(
@@ -167,11 +180,8 @@ pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
         width,
     );
     let footer_rows = u16::try_from(controls.len()).unwrap_or(1) + u16::from(app.show_status);
-    let focus_rows: u16 = if report.and_then(|r| r.focus.as_ref()).is_some() {
-        2
-    } else {
-        1
-    };
+    // The lane focus is one line: kind, id, tracker name and summary.
+    let focus_rows: u16 = 1;
     // Wrapped label text gets the rows it needs, bounded only by what the other panels leave.
     let needed: usize = summary.iter().map(|l| wrapped_rows(l, width)).sum();
     let spare = frame
@@ -225,33 +235,13 @@ pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
     let focus_lines = report.and_then(|r| r.focus.as_ref()).map_or_else(
         || vec![Line::from(vec![muted("Focus: "), muted("not reported")])],
         |f| {
-            let freshness = match f.ticket_freshness {
-                FocusTicketFreshness::Verified => "ticket details verified",
-                FocusTicketFreshness::Unrefreshed => "ticket details unrefreshed",
-                FocusTicketFreshness::Unknown => "ticket details freshness unknown",
-                FocusTicketFreshness::NotRequested => "ticket verification not requested",
-            };
-            let mut lines = vec![Line::from(vec![
+            vec![Line::from(vec![
                 muted("Focus: "),
-                muted(freshness),
-                muted(" · "),
-                Span::raw(display_text(&f.summary, 512)),
-            ])];
-            if !f.tickets.is_empty() {
-                lines.push(Line::from(vec![
-                    muted("Tickets: "),
-                    Span::raw(
-                        f.tickets
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    ),
-                ]));
-            }
-            lines
+                Span::raw(display_text(&focus_text(f), 1024)),
+            ])]
         },
     );
+
     frame.render_widget(
         Paragraph::new(focus_lines)
             .style(Style::default().fg(FOREGROUND))
@@ -1023,7 +1013,31 @@ pub(crate) mod tests {
         backend::TestBackend,
         crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     };
-    use relay_core::work::{WorkBinding, WorkReport, WorkScope};
+    use relay_core::{
+        FocusTarget, FocusTargetKind, LaneFocus,
+        work::{WorkBinding, WorkReport},
+    };
+
+    /// A lane focus on one target, set by the fixture session.
+    pub(crate) fn lane_focus(kind: FocusTargetKind, id: &str) -> LaneFocus {
+        LaneFocus {
+            lane: "host-b:SWM:code".into(),
+            session: "session-a".parse().unwrap(),
+            target: FocusTarget {
+                kind,
+                id: id.into(),
+                label: None,
+            },
+            summary: None,
+            set_at_ms: 100,
+        }
+    }
+
+    /// Sets the fixture report's lane focus.
+    pub(crate) fn set_focus(app: &mut App, focus: Option<LaneFocus>) {
+        app.report.value.as_mut().unwrap().as_mut().unwrap().focus = focus;
+        app.scope.invalidate();
+    }
 
     /// Bound SWM lead with a populated structured tracker snapshot.
     pub(crate) fn app() -> App {
@@ -1106,11 +1120,7 @@ pub(crate) mod tests {
         app.report.success(
             Some(WorkReport {
                 binding,
-                scope: Some(WorkScope {
-                    projects: vec!["project".into()],
-                    ..Default::default()
-                }),
-                focus: None,
+                focus: Some(lane_focus(FocusTargetKind::Project, "project")),
                 agents: vec![],
             }),
             now,
@@ -1183,17 +1193,14 @@ pub(crate) mod tests {
     }
 
     /// Trace: FR-048-AC-4
-    #[trace("FR-048-AC-4", "FR-048-AC-11")]
+    #[trace("FR-048-AC-4", "FR-057-AC-9")]
     #[test]
     fn header_distinguishes_labels_values_tabs_and_input_activity() {
         let mut app = app();
-        app.report.value.as_mut().unwrap().as_mut().unwrap().focus =
-            Some(relay_core::work::WorkFocus {
-                summary: "Review credentials".into(),
-                tickets: vec!["SWM-12".parse().unwrap()],
-                ticket_freshness: FocusTicketFreshness::Verified,
-                reported_at_ms: 100,
-            });
+        let mut focus = lane_focus(FocusTargetKind::Project, "project");
+        focus.target.label = Some("Product".into());
+        focus.summary = Some("Review credentials".into());
+        set_focus(&mut app, Some(focus));
         app.runtime.success(
             relay_ops::work::WorkObservation {
                 binding: app.binding.clone().unwrap(),
@@ -1257,12 +1264,9 @@ pub(crate) mod tests {
                     4,
                     vec![
                         ("Focus: ", MUTED),
-                        ("ticket details verified", MUTED),
-                        (" · ", MUTED),
-                        ("Review credentials", FOREGROUND),
+                        ("project project (Product) · Review credentials", FOREGROUND),
                     ],
                 ),
-                (5, vec![("Tickets: ", MUTED), ("SWM-12", FOREGROUND)]),
             ] {
                 let mut x = 0;
                 for (text, color) in pieces {
@@ -1602,36 +1606,17 @@ pub(crate) mod tests {
         extra.identifier = "SWM-99".into();
         extra.project_id = Some(ProjectId("other".into()));
         snapshot.issues.push(extra);
-        let report = app.report.value.as_mut().unwrap().as_mut().unwrap();
-        report
-            .scope
-            .as_mut()
-            .unwrap()
-            .initiatives
-            .push("initiative".into());
-        let view = summarize(snapshot, Some(report), "SWM").unwrap();
-        assert_eq!(view.initiatives.len(), 1);
-        assert_eq!(
-            (view.initiatives[0].done, view.initiatives[0].total),
-            (1, 3)
+        set_focus(
+            &mut app,
+            Some(lane_focus(FocusTargetKind::Initiative, "initiative")),
         );
-        app.report
-            .value
-            .as_mut()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .scope
-            .as_mut()
-            .unwrap()
-            .projects
-            .push("other".into());
         let view = summarize(
             app.tracker.value.as_ref().unwrap(),
             app.report.value.as_ref().unwrap().as_ref(),
             "SWM",
         )
         .unwrap();
+        assert_eq!(view.initiatives.len(), 1);
         assert_eq!(
             (view.initiatives[0].done, view.initiatives[0].total),
             (1, 3)
@@ -1641,20 +1626,15 @@ pub(crate) mod tests {
         assert!(screen(&mut app, 90, 25).contains("Initiatives (scoped): Program 1/3"));
     }
 
-    #[trace("FR-048-AC-6", "FR-048-AC-11")]
+    #[trace("FR-048-AC-6", "FR-057-AC-9")]
     #[test]
     fn agents_are_visible_without_scope_or_linear_and_details_follow_selection() {
         let mut app = app();
         {
             let report = app.report.value.as_mut().unwrap().as_mut().unwrap();
-            report.scope = None;
-            report.focus = Some(relay_core::work::WorkFocus {
-                summary: "Review credentials".into(),
-                tickets: (0..12)
-                    .map(|n| format!("SWM-{n}").parse().unwrap())
-                    .collect(),
-                ticket_freshness: FocusTicketFreshness::Unrefreshed,
-                reported_at_ms: 100,
+            report.focus = Some(LaneFocus {
+                summary: Some("Review credentials".into()),
+                ..lane_focus(FocusTargetKind::Ticket, "SWM-0")
             });
             report.agents = (0..12)
                 .map(|n| AgentWork {
@@ -1683,22 +1663,9 @@ pub(crate) mod tests {
         assert!(first.contains("SWM-12"));
         assert!(first.contains("stage done"));
         assert!(first.contains("11 active"));
-        assert!(first.contains("Focus: ticket details unrefreshed · Review credentials"));
-        assert!(first.contains("Tickets: SWM-0"));
-        app.report
-            .value
-            .as_mut()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .focus
-            .as_mut()
-            .unwrap()
-            .ticket_freshness = FocusTicketFreshness::Unknown;
-        let legacy = screen(&mut app, 69, 15);
         assert!(
-            legacy.contains("Focus: ticket details freshness unknown · Review credentials"),
-            "{legacy}"
+            first.contains("Focus: ticket SWM-0 · Review credentials"),
+            "{first}"
         );
         assert_eq!(app.row_count, 12);
         for _ in 0..11 {
@@ -1743,14 +1710,16 @@ pub(crate) mod tests {
         ready.state_type = WorkflowStateType::Unstarted;
         ready.blocked_by.clear();
         snapshot.issues.push(ready);
-        let report = app.report.value.as_mut().unwrap().as_mut().unwrap();
-        report
-            .scope
-            .as_mut()
-            .unwrap()
-            .initiatives
-            .push("program".into());
-        let view = summarize(snapshot, Some(report), "SWM").unwrap();
+        set_focus(
+            &mut app,
+            Some(lane_focus(FocusTargetKind::Initiative, "program")),
+        );
+        let view = summarize(
+            app.tracker.value.as_ref().unwrap(),
+            app.report.value.as_ref().unwrap().as_ref(),
+            "SWM",
+        )
+        .unwrap();
         for progress in [&view.projects[0], &view.initiatives[0]] {
             assert_eq!(
                 (
@@ -1774,7 +1743,7 @@ pub(crate) mod tests {
         let lines: Vec<_> = scope.lines().collect();
         let focus_row = lines
             .iter()
-            .position(|line| line.contains("Focus: not reported"))
+            .position(|line| line.contains("Focus: initiative program"))
             .unwrap();
         let header_row = lines
             .iter()
@@ -1811,22 +1780,10 @@ pub(crate) mod tests {
         app.details = false;
         let snapshot = app.tracker.value.as_mut().unwrap();
         let template = snapshot.projects[0].clone();
-        let scope = app
-            .report
-            .value
-            .as_mut()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .scope
-            .as_mut()
-            .unwrap();
         for n in 0..20 {
             let mut project = template.clone();
             project.id = ProjectId(format!("project-{n}"));
             project.name = format!("Project-{n:02}");
-            project.initiatives.clear();
-            scope.projects.push(project.id.0.clone());
             snapshot.projects.push(project);
         }
         app.scope.invalidate();
@@ -1880,7 +1837,7 @@ pub(crate) mod tests {
         assert!(compact.contains("SWM-12"));
         assert!(compact.contains("unknown"));
         assert!(!compact.contains("unassigned"));
-        assert!(compact.contains("Focus: not reported"));
+        assert!(compact.contains("Focus: project project"));
         app.details = true;
         let details = screen(&mut app, 69, 15);
         assert!(details.contains("OS credential store"));
@@ -2025,14 +1982,11 @@ pub(crate) mod tests {
                 .iter()
                 .any(|t| t.identifier == "AGE-1" || t.identifier == "SWM-99")
         );
-        report.scope = Some(WorkScope {
-            tickets: vec!["foreign".into()],
-            ..Default::default()
-        });
+        report.focus = Some(lane_focus(FocusTargetKind::Ticket, "foreign"));
         let foreign_focus = summarize(snapshot, Some(report), "SWM").unwrap();
         assert!(foreign_focus.scope.issue_ids.is_empty());
         assert!(foreign_focus.ticket_roots.is_empty());
-        report.scope = None;
+        report.focus = None;
         let whole = summarize(snapshot, Some(report), "SWM").unwrap();
         assert_eq!(whole.scope.leaf_ids.len(), 3);
         assert!(
@@ -2230,19 +2184,12 @@ pub(crate) mod tests {
         assert!(text.contains("Scope: SWM · Product"));
         assert!(!text.contains("focus reported") && !text.contains("no lead bound"));
         let mut whole = app();
-        whole.report.value.as_mut().unwrap().as_mut().unwrap().scope = None;
+        set_focus(&mut whole, None);
         let mut tickets = app();
-        tickets
-            .report
-            .value
-            .as_mut()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .scope = Some(WorkScope {
-            tickets: vec!["id-12".into()],
-            ..Default::default()
-        });
+        set_focus(
+            &mut tickets,
+            Some(lane_focus(FocusTargetKind::Ticket, "SWM-12")),
+        );
         let mut unbound = app();
         unbound.binding = None;
         unbound.team = Some("SWM".into());

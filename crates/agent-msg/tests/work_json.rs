@@ -5,7 +5,7 @@ mod support;
 
 use std::{fs, os::unix::fs::PermissionsExt};
 
-/// Trace: FR-049-AC-1, FR-061-AC-22
+/// Trace: FR-049-AC-1, FR-076-AC-4, FR-076-AC-5
 #[test]
 fn work_show_prints_the_existing_compact_report_and_one_newline() {
     let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
@@ -38,16 +38,26 @@ fn work_show_prints_the_existing_compact_report_and_one_newline() {
     assert_eq!(empty.status, 0, "{}", empty.stderr);
     assert_eq!(empty.stdout, "null\n");
 
-    let set = run(&["work", "scope", "--all-team"]);
+    let set = run(&["work", "pause"]);
     assert_eq!(set.status, 0, "{}", set.stderr);
     let filled = run(&["work", "show"]);
     assert_eq!(filled.status, 0, "{}", filled.stderr);
-    let report: serde_json::Value = serde_json::from_str(&filled.stdout).unwrap();
-    let reported_at_ms = report["scope"]["reported_at_ms"].as_i64().unwrap();
     assert_eq!(
         filled.stdout,
-        format!(
-            "{{\"binding\":{{\"machine\":\"host-a\",\"pane\":\"w1:p1\",\"session\":\"session-1\",\"process_id\":123,\"kind\":\"codex\",\"address\":\"host-a:misc:code\"}},\"scope\":{{\"initiatives\":[],\"projects\":[],\"tickets\":[],\"reported_at_ms\":{reported_at_ms}}},\"focus\":null,\"agents\":[]}}\n"
-        )
+        "{\"binding\":{\"machine\":\"host-a\",\"pane\":\"w1:p1\",\"session\":\"session-1\",\"process_id\":123,\"kind\":\"codex\",\"address\":\"host-a:misc:code\"},\"focus\":null,\"agents\":[]}\n"
     );
+    let snapshot = run(&["work", "snapshot"]);
+    assert_eq!(snapshot.status, 0, "{}", snapshot.stderr);
+    let snapshot: serde_json::Value = serde_json::from_str(&snapshot.stdout).unwrap();
+    let paused = &snapshot["paused"];
+    let keys: Vec<_> = paused.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(keys, ["at_ms", "by", "reason", "until_ms"]);
+    assert_eq!(paused["by"], "host-a:misc:code");
+    assert!(paused["until_ms"].is_null() && paused["reason"].is_null());
+    assert!(snapshot.get("scope").is_none());
+    let resumed = run(&["work", "resume"]);
+    assert_eq!(resumed.status, 0, "{}", resumed.stderr);
+    let snapshot = run(&["work", "snapshot"]);
+    let snapshot: serde_json::Value = serde_json::from_str(&snapshot.stdout).unwrap();
+    assert!(snapshot["paused"].is_null());
 }

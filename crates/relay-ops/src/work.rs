@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
-//! Measured session binding and authoritative scope resolution for work reports.
+//! Measured session binding for work reports.
 
 use crate::{OpsError, Result};
 use herdr_cli::{ProcessRunner, call, with_machine};
-use relay_core::{
-    Address, MachineName, PaneId, SessionId, TabId, WorkspaceId,
-    work::{WorkBinding, WorkScope},
-};
+use relay_core::{Address, MachineName, PaneId, SessionId, TabId, WorkspaceId, work::WorkBinding};
 use serde::Deserialize;
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 
 // These are selected fields of Herdr's externally owned payload, as in find.rs.
 // Unknown fields are not a version negotiation or a second wire schema.
@@ -296,55 +293,4 @@ pub fn observe_work_binding(
         return Err(OpsError::WorkSessionReplaced);
     }
     Ok(observation)
-}
-
-/// Resolves selectors into stable UUIDs, keeping initiative selectors dynamic.
-pub fn resolve_work_scope(
-    snapshot: &ix_board::WorkspaceSnapshot,
-    selection: &ix_board::ScopeSelection,
-    reported_at_ms: i64,
-) -> Result<WorkScope> {
-    ix_board::select_scope(snapshot, selection)?;
-    let mut projects = BTreeSet::new();
-    for project in &selection.projects {
-        let selected = ix_board::select_scope(
-            snapshot,
-            &ix_board::ScopeSelection {
-                projects: vec![project.clone()],
-                ..Default::default()
-            },
-        )?;
-        projects.extend(selected.project_ids.into_iter().map(|id| id.0));
-    }
-    let initiatives = snapshot
-        .projects
-        .iter()
-        .flat_map(|p| &p.initiatives)
-        .filter(|i| {
-            selection
-                .initiatives
-                .iter()
-                .any(|s| i.id == *s || i.name.eq_ignore_ascii_case(s))
-        })
-        .map(|i| i.id.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let tickets = snapshot
-        .issues
-        .iter()
-        .filter(|i| {
-            selection
-                .tickets
-                .iter()
-                .any(|s| i.id.0 == *s || i.identifier.eq_ignore_ascii_case(s))
-        })
-        .map(|i| i.id.0.clone())
-        .collect();
-    Ok(WorkScope {
-        projects: projects.into_iter().collect(),
-        initiatives,
-        tickets,
-        reported_at_ms,
-    })
 }

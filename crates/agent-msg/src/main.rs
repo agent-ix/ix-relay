@@ -22,6 +22,7 @@ mod hook_run;
 mod identity;
 mod inbox_report;
 mod json;
+mod lane_focus;
 mod render;
 mod report;
 mod retry;
@@ -123,10 +124,10 @@ enum Cmd {
     /// Write and read the ordered per-lane assignment list: set, append, remove, reorder,
     /// show and history. Writes need `[assign] orchestrator = true` in config.toml.
     Assign(assign::AssignArgs),
-    /// Report session scope, focus and agent assignments for the dashboard.
+    /// Report agent assignments and pauses for the dashboard; pause another lane as operator.
     Work(work::WorkArgs),
     /// Durable, revisioned named focus definitions with one owner: create, list, show,
-    /// update, archive, claim and transfer. Not `focus`, which sets this lane's free-text focus.
+    /// update, archive, claim and transfer. A named focus is one kind of `focus` target.
     Focuses(focuses::FocusesArgs),
     /// Send a message to one lead, or to `all`.
     Send {
@@ -211,7 +212,7 @@ enum Cmd {
         /// Emit stored registration evidence, including unverified locations, without mutation.
         #[arg(long, conflicts_with_all = ["focus", "servers"])]
         json: bool,
-        /// Include each lead's explicitly reported focus and freshness.
+        /// Include each lane's focus (`agent-msg focus`) and its freshness.
         #[arg(long, conflicts_with = "servers")]
         focus: bool,
         /// Group registered lanes by server and show operator-set capacity.
@@ -221,14 +222,8 @@ enum Cmd {
         #[arg(long, default_value = "7d", requires = "focus")]
         stale_after: Since,
     },
-    /// Set or clear this lead's lane focus.
-    Focus {
-        /// The current project, layer, or ticket focus.
-        focus: Option<String>,
-        /// Clear this lane's focus.
-        #[arg(long, conflicts_with = "focus")]
-        clear: bool,
-    },
+    /// Set what this lane is on now (typed target + summary), clear it, or show a lane's focus.
+    Focus(lane_focus::FocusArgs),
     /// Manage operator-entered build-server capacity.
     ServerCapacity {
         #[command(subcommand)]
@@ -1037,6 +1032,12 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 // tab is dropped only when it is alone in its workspace), so it needs
                 // the whole registry, which is in hand.
                 let book = AddressBook::from_registrations(&registrations);
+                // An operator pause is extra: a failed read of it is said, and the listing
+                // is still printed.
+                let pauses = relay.lane_pauses(now_ms()).unwrap_or_else(|e| {
+                    eprintln!("agent-msg who: could not read lane pauses: {e}");
+                    std::collections::BTreeMap::new()
+                });
                 for r in registrations {
                     let address = book
                         .place_address(&r.name)
@@ -1074,18 +1075,17 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                             clock(found.since_ms)
                         )?;
                     }
+                    if let Some(pause) = r
+                        .full_address()
+                        .and_then(|lane| pauses.get(&lane.to_string()))
+                    {
+                        write!(out, "  {}", status_request::pause_text(pause))?;
+                    }
                     writeln!(out)?;
                 }
             }
         }
-        Cmd::Focus { focus, clear } => {
-            let focus = if clear {
-                None
-            } else {
-                Some(focus.ok_or("provide focus text or use --clear")?)
-            };
-            status_request::set_focus(focus, &mut relay, &settings.machine.value, &mut out)?;
-        }
+        Cmd::Focus(args) => lane_focus::run(args, &mut relay, settings, &mut out)?,
         Cmd::ServerCapacity { cmd } => match cmd {
             ServerCapacityCmd::Set {
                 server,

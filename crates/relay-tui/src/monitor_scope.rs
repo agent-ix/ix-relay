@@ -355,7 +355,7 @@ impl ScopeState {
                     self.projection_builds += 1;
                     let mut built = project(
                         view,
-                        report_value.and_then(|r| r.scope.as_ref()),
+                        report_value.and_then(WorkReport::scope).as_ref(),
                         show_completed,
                     );
                     built.build = self.projection_builds;

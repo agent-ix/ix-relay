@@ -46,5 +46,6 @@ minutes without a successful observation. A replaced native session requires
 an explicit restart to bind its successor. The monitor does not change Linear
 or register agents on the message bus.
 
-To restore whole-team scope, report `agent-msg work scope --all-team`. This clears
-narrower selectors and preserves focus and agent assignments.
+The scope is the ticket, project or initiative the lead set with `agent-msg focus`.
+To restore whole-team scope, run `agent-msg focus --clear` or set a named focus
+(`focus:<name>`). Agent assignments are kept.

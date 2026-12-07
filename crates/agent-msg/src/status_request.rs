@@ -217,28 +217,8 @@ pub(super) fn replies(
     Ok(())
 }
 
-/// Stores or clears the current lead's focus.
-pub(super) fn set_focus(
-    focus: Option<String>,
-    relay: &mut relay_core::Relay,
-    machine: &MachineName,
-    out: &mut impl Write,
-) -> Result<(), BoxError> {
-    let agent = lead_name(relay, machine)?;
-    relay.set_focus(&agent, focus.as_deref())?;
-    writeln!(
-        out,
-        "{}",
-        if focus.is_some() {
-            "focus updated"
-        } else {
-            "focus cleared"
-        }
-    )?;
-    Ok(())
-}
-
 /// Displays every registered lane's focus and marks old entries without hiding them.
+#[implements("FR-057-AC-3")]
 pub(super) fn focus_list(
     relay: &mut relay_core::Relay,
     stale_after: Since,
@@ -248,24 +228,25 @@ pub(super) fn focus_list(
         eprintln!("agent-msg who: skipped {skipped}");
     });
     let focus = relay
-        .focus_records()?
+        .lane_focuses()?
         .into_iter()
-        .map(|record| (record.agent.clone(), record))
+        .map(|record| (record.lane.clone(), record))
         .collect::<BTreeMap<_, _>>();
     let max_age_ms = u64::try_from(stale_after.0.as_millis()).unwrap_or(u64::MAX);
     let now = now_ms();
     for registration in registrations {
-        let address = registration
-            .full_address()
-            .map_or_else(|| registration.name.to_string(), |place| place.to_string());
-        match focus.get(&registration.name) {
+        let lane = registration.full_address().map(|place| place.to_string());
+        let address = lane
+            .clone()
+            .unwrap_or_else(|| registration.name.to_string());
+        match lane.as_ref().and_then(|lane| focus.get(lane)) {
             Some(record) => {
                 let stale = relay_core::focus_is_stale(now, record.set_at_ms, max_age_ms);
                 writeln!(
                     out,
                     "{}  {}  set {}{}",
                     address,
-                    relay_core::text::sanitise_line(&record.focus),
+                    crate::lane_focus::describe(record),
                     crate::clock(record.set_at_ms),
                     if stale { "  STALE" } else { "" }
                 )?;
@@ -274,6 +255,21 @@ pub(super) fn focus_list(
         }
     }
     Ok(())
+}
+
+/// One operator pause as `who` shows it.
+#[implements("FR-076-AC-4")]
+pub(super) fn pause_text(pause: &relay_core::LanePause) -> String {
+    let line = relay_core::text::sanitise_line;
+    let until = pause
+        .until_ms
+        .map_or_else(|| "resumed".to_owned(), crate::clock);
+    format!(
+        "PAUSED until {until} by {} at {}: {}",
+        line(&pause.by),
+        crate::clock(pause.at_ms),
+        line(pause.reason.as_deref().unwrap_or("no reason")),
+    )
 }
 
 /// Stores operator-entered capacity for a build server.
