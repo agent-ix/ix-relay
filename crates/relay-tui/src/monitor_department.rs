@@ -400,7 +400,7 @@ fn status_rows(app: &App) -> Vec<DisplayRow> {
         .as_ref()
         .and_then(Option::as_ref)
         .and_then(|report| report.focus.as_ref());
-    rows.push(row("Next owned action", if focus.is_some() { "reported" } else { "unavailable" }, focus.map_or_else(|| "No explicit focus reported".into(), |focus| safe(&focus.summary)), "Owned actions require an explicit report; open tickets alone do not establish an assignment.".into()));
+    rows.push(row("Next owned action", if focus.is_some() { "reported" } else { "unavailable" }, focus.map_or_else(|| "No explicit focus reported".into(), |focus| safe(&crate::monitor_ui::focus_text(focus))), "Owned actions require an explicit report; open tickets alone do not establish an assignment.".into()));
     if let Some(delta) = &app.department.value {
         for id in [
             "wip_active",

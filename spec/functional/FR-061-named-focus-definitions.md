@@ -47,10 +47,10 @@ on it, in that order. The dependency direction is one way: those requirements
 declare edges to this one, and this one declares no edge back to them, because
 the reverse edges would form a cycle.
 
-The existing per-session work reports, scope selectors, free-text focus and
-assignments of [FR-048](./FR-048-session-work-monitor.md), the lane focus text of
-[FR-057](./FR-057-lane-focus-is-explicit-and-visible.md) (`agent-msg focus`), and
-`agent-msg work focus <summary>` are not changed by this requirement.
+The per-session work reports and assignments of
+[FR-048](./FR-048-session-work-monitor.md) are not changed by this requirement. The lane
+focus of [FR-057](./FR-057-lane-focus-is-explicit-and-visible.md) (`agent-msg focus`) takes a
+named focus as one kind of target (`focus:<id|name>`).
 
 ## Inputs
 
@@ -349,9 +349,9 @@ existing bounded-protocol limits where one applies:
 
 ### Command contract
 
-`agent-msg focuses` is a new command family, spelled in the plural so that
-`agent-msg focus [text] [--clear]` (FR-057) and `agent-msg work focus <summary>`
-keep their meanings and no subcommand is placed under either existing name.
+`agent-msg focuses` is a command family spelled in the plural so that it stays apart from
+`agent-msg focus` (FR-057), which sets a lane's current target; no subcommand is placed
+under that name.
 
 | Command | Effect |
 |---|---|
@@ -424,7 +424,7 @@ keep their meanings and no subcommand is placed under either existing name.
 | FR-061-AC-19 | With a snapshot fetched four minutes earlier, `create` and `update` resolve without a refresh; a missing, older than five minutes, partial or failed snapshot is refused with `source_unavailable` and the matching `reason`, exit status 1, and no store change. | Test |
 | FR-061-AC-20 | Given a source that never completes, `create` exits with status 1 and `source_unavailable` with reason `timeout` within the deadline plus one request timeout, measured from the point the credentials are ready (the default and a `--read-timeout` of 1 and 600 both honored), starts no background read, and leaves the store byte-identical. This criterion and AC-19 are blocked until the bounded shared read of SWM-178 exists. | Test |
 | FR-061-AC-21 | `focuses` commands in `--json` mode print exactly one compact JSON value and one newline on success and a typed error object with a code from the stable list on standard error on failure, with exit status 1; no `focuses` command consumes an inbox, changes a registration or writes to Linear. | Test |
-| FR-061-AC-22 | `agent-msg focus`, `agent-msg work focus` and `agent-msg work show` keep their previous behavior and bytes, and `agent-msg focuses` is a separate command family. | Test |
+| FR-061-AC-22 | `agent-msg focus` takes a named focus as a `focus:` target, `agent-msg work show` is unchanged, `agent-msg work focus` does not exist, and `agent-msg focuses` is a separate command family that refuses a focus target. | Test |
 
 ## Dependencies
 
@@ -432,7 +432,7 @@ keep their meanings and no subcommand is placed under either existing name.
   per-session reports this requirement leaves unchanged;
   [FR-047](./FR-047-herdr-placement-must-be-verified.md) defines the verified
   placement used by the liveness rule;
-  [FR-057](./FR-057-lane-focus-is-explicit-and-visible.md) keeps `agent-msg focus`.
+  [FR-057](./FR-057-lane-focus-is-explicit-and-visible.md) owns `agent-msg focus`.
 - [FR-049](./FR-049-shared-cli-json-and-version.md) defines the shared compact
   JSON encoding. [FR-008](./FR-008-tolerant-registry-decoding.md),
   [NFR-002](../non-functional/NFR-002-bounded-resources.md) and

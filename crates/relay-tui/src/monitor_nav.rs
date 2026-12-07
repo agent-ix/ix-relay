@@ -908,9 +908,14 @@ mod tests {
     #[test]
     fn the_inspector_reaches_every_blocker_and_action_by_scrolling_and_closing_restores_scope() {
         let mut app = app();
-        // A second scoped project gives Scope two visible rows, so selection 1 is valid and
+        // A second project under the focused initiative gives Scope more visible rows, so selection 1 is valid and
         // the draw before the popup does not clamp it.
         let snapshot = app.tracker.value.as_mut().unwrap();
+        snapshot.projects[0].initiatives.push(ix_board::Initiative {
+            id: "program".into(),
+            identifier: "I-1".into(),
+            name: "Program".into(),
+        });
         let mut other = snapshot.projects[0].clone();
         other.id = ix_board::ProjectId("other".into());
         other.name = "Other".into();
@@ -920,17 +925,13 @@ mod tests {
         extra.identifier = "SWM-99".into();
         extra.project_id = Some(ix_board::ProjectId("other".into()));
         snapshot.issues.push(extra);
-        app.report
-            .value
-            .as_mut()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .scope
-            .as_mut()
-            .unwrap()
-            .projects
-            .push("other".into());
+        crate::monitor_ui::tests::set_focus(
+            &mut app,
+            Some(crate::monitor_ui::tests::lane_focus(
+                relay_core::FocusTargetKind::Initiative,
+                "program",
+            )),
+        );
         app.view = View::Scope;
         app.table.select(Some(1));
         app.show_completed = true;

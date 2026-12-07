@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Agent-IX
 //! `agent-msg focuses`: durable, revisioned named focus definitions with one owner (FR-061).
 //!
-//! The family is spelled in the plural so that `agent-msg focus [text] [--clear]` (FR-057) and
-//! `agent-msg work focus <summary>` keep their meanings. The commands write only relay records:
+//! The family is spelled in the plural so that it stays apart from `agent-msg focus` (FR-057),
+//! which sets what a lane is on now and takes a named focus as one kind of target. The commands write only relay records:
 //! no inbox is consumed, no registration is changed and nothing is written to Linear.
 //!
 //! Reads (`list`, `show`) need no binding. Writes are made by the caller's verified live
@@ -12,7 +12,7 @@
 //! read service under one bounded read and write nothing until every reference resolved.
 
 mod caller;
-mod codec;
+pub(crate) mod codec;
 mod file;
 mod output;
 mod resolve;

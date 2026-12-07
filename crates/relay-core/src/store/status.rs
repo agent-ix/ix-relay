@@ -154,6 +154,8 @@ fn redis_now_ms(conn: &mut Connection) -> Result<u64, StatusError> {
 mod tests {
     use std::{num::NonZeroUsize, time::Duration};
 
+    use ix_trace_rs::trace;
+
     use super::*;
     use crate::{LaneState, Message, Registration, Relay, StatusItem, Target};
 
@@ -266,27 +268,28 @@ mod tests {
         assert_eq!(nonresponders, vec![second]);
     }
 
+    #[trace("FR-057-AC-1", "FR-057-AC-2", "FR-058-AC-1")]
     #[test]
     fn focus_can_be_cleared_and_server_capacity_is_explicit() {
         let Some(mut relay) = relay("lane-registry-focus-capacity") else {
             return;
         };
-        let lead = registration("lane-a").name;
+        let target = crate::FocusTarget {
+            kind: crate::FocusTargetKind::Ticket,
+            id: "SWM-108".into(),
+            label: None,
+        };
+        let session = "session-a".parse().expect("valid session");
         relay
-            .set_focus(&lead, Some("SWM-108: program review"))
+            .set_lane_focus("host-d:SWM:a", &session, &target, Some("program review"))
             .expect("set focus");
-        let focus = relay.focus_records().expect("read focus");
+        let focus = relay.lane_focuses().expect("read focus");
         assert_eq!(focus.len(), 1);
-        assert_eq!(focus[0].agent, lead);
-        assert_eq!(focus[0].focus, "SWM-108: program review");
+        assert_eq!(focus[0].lane, "host-d:SWM:a");
+        assert_eq!(focus[0].summary.as_deref(), Some("program review"));
         assert!(focus[0].set_at_ms > 0);
-        relay.set_focus(&lead, None).expect("clear focus");
-        assert!(
-            relay
-                .focus_records()
-                .expect("read cleared focus")
-                .is_empty()
-        );
+        relay.clear_lane_focus("host-d:SWM:a").expect("clear focus");
+        assert!(relay.lane_focuses().expect("read cleared focus").is_empty());
 
         let machine = "host-d".parse().expect("valid machine");
         let capacity = relay

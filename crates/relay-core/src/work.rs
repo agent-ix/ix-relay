@@ -23,8 +23,9 @@ pub struct WorkBinding {
     pub address: String,
 }
 
-/// Explicit assignment selectors, resolved to UUIDs by the reporting command.
-/// Empty selectors explicitly select the monitor-bound whole team.
+/// Tracker selectors the monitor narrows its view to, derived from the lane focus
+/// ([`crate::lane_registry::focus_scope`]) or an explicit department selection; never stored.
+/// Empty selectors select the monitor-bound whole team.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WorkScope {
@@ -34,38 +35,8 @@ pub struct WorkScope {
     pub projects: Vec<String>,
     /// Selected ticket UUIDs, including descendants.
     pub tickets: Vec<String>,
-    /// Time the lead reported this assignment, in Unix milliseconds.
+    /// Time the selection was set, in Unix milliseconds.
     pub reported_at_ms: i64,
-}
-
-/// Current focus explicitly reported by the lead.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct WorkFocus {
-    /// Plain-language action currently being pursued.
-    pub summary: String,
-    /// Related ticket identifiers.
-    pub tickets: Vec<TicketId>,
-    /// Whether related tracker ticket details were verified when this focus was reported.
-    #[serde(default)]
-    pub ticket_freshness: FocusTicketFreshness,
-    /// Last report time in Unix milliseconds.
-    pub reported_at_ms: i64,
-}
-
-/// Evidence state for ticket details attached to a reported focus.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum FocusTicketFreshness {
-    /// This is a legacy report without freshness evidence, or its evidence is otherwise unknown.
-    #[default]
-    Unknown,
-    /// No ticket selectors were attached to this focus.
-    NotRequested,
-    /// The ticket selectors were checked against a fresh tracker snapshot.
-    Verified,
-    /// The focus was recorded, but tracker details could not be refreshed.
-    Unrefreshed,
 }
 
 /// Status reported by the lead, separate from observed runtime activity.
@@ -112,10 +83,8 @@ pub struct AgentWork {
 pub struct WorkReport {
     /// Session owning the report.
     pub binding: WorkBinding,
-    /// Explicit scope, if reported.
-    pub scope: Option<WorkScope>,
-    /// Explicit current focus, if reported.
-    pub focus: Option<WorkFocus>,
+    /// The lane focus, when the lane's focus was set by this session.
+    pub focus: Option<crate::LaneFocus>,
     /// Agent assignments, in deterministic ID order.
     pub agents: Vec<AgentWork>,
 }
@@ -145,24 +114,6 @@ pub(crate) fn validate_text(value: &str, field: &'static str, max: usize) -> Res
         return Err(WorkError::InvalidField { field });
     }
     Ok(())
-}
-
-impl WorkScope {
-    pub(crate) fn validate(&self) -> Result<(), WorkError> {
-        let values: Vec<_> = self
-            .initiatives
-            .iter()
-            .chain(&self.projects)
-            .chain(&self.tickets)
-            .collect();
-        if values.len() > 100 {
-            return Err(WorkError::InvalidField { field: "scope" });
-        }
-        for value in values {
-            validate_text(value, "scope selector", 128)?;
-        }
-        Ok(())
-    }
 }
 
 impl AgentWork {
@@ -201,14 +152,12 @@ impl WorkBinding {
     }
 }
 
-impl WorkFocus {
-    pub(crate) fn validate(&self) -> Result<(), WorkError> {
-        validate_text(&self.summary, "focus", 512)?;
-        if self.tickets.len() > 100 {
-            return Err(WorkError::InvalidField {
-                field: "focus tickets",
-            });
-        }
-        Ok(())
+impl WorkReport {
+    /// The tracker selection named by the lane focus; `None` means the whole team.
+    #[must_use]
+    pub fn scope(&self) -> Option<WorkScope> {
+        self.focus
+            .as_ref()
+            .and_then(crate::lane_registry::focus_scope)
     }
 }

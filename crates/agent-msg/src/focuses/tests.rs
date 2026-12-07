@@ -1780,28 +1780,22 @@ fn an_answer_that_does_not_match_the_input_is_a_failed_read_and_yields_no_conten
     }
 }
 
-// --- AC-22: the existing commands keep their meanings -----------------------------------------
+// --- AC-22: the singular focus takes a named focus as one kind of target ----------------------
 
 #[test]
 #[trace("FR-061-AC-22")]
-fn the_singular_focus_and_work_commands_are_unchanged_and_focuses_is_separate() {
+fn the_singular_focus_takes_a_named_focus_target_and_focuses_is_separate() {
     use crate::{Cli, Cmd};
     let parse = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.cmd);
     assert!(matches!(
-        parse(&["agent-msg", "focus", "phase 2"]),
-        Ok(Cmd::Focus { focus: Some(text), clear: false }) if text == "phase 2"
+        parse(&["agent-msg", "focus", "focus:phase 2"]),
+        Ok(Cmd::Focus(_))
     ));
     assert!(matches!(
         parse(&["agent-msg", "focus", "--clear"]),
-        Ok(Cmd::Focus {
-            focus: None,
-            clear: true
-        })
+        Ok(Cmd::Focus(_))
     ));
-    assert!(matches!(
-        parse(&["agent-msg", "work", "focus", "summary"]),
-        Ok(Cmd::Work(_))
-    ));
+    assert!(parse(&["agent-msg", "work", "focus", "summary"]).is_err());
     assert!(matches!(
         parse(&["agent-msg", "work", "show"]),
         Ok(Cmd::Work(_))
@@ -1810,8 +1804,8 @@ fn the_singular_focus_and_work_commands_are_unchanged_and_focuses_is_separate() 
         parse(&["agent-msg", "focuses", "list"]),
         Ok(Cmd::Focuses(_))
     ));
-    // The plural family does not accept the singular's free text, nor the reverse.
-    assert!(parse(&["agent-msg", "focuses", "phase 2"]).is_err());
+    // The plural family does not accept a focus target, nor the singular a plural verb.
+    assert!(parse(&["agent-msg", "focuses", "focus:phase 2"]).is_err());
     assert!(parse(&["agent-msg", "focus", "list", "--json"]).is_err());
 }
 

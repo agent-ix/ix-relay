@@ -135,11 +135,12 @@ List registered leads
 Usage: agent-msg who [OPTIONS]
 
 Options:
-      --focus                      Include each lead's explicitly reported focus and freshness
+      --json                       Emit stored registration evidence, including unverified locations, without mutation
       --url <URL>                  Redis URL of the bus. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_URL`, then `redis://127.0.0.1:6379`
+      --focus                      Include each lane's focus (`agent-msg focus`) and its freshness
       --prefix <PREFIX>            Redis key prefix. Lets tests (and, in principle, separate buses) share one Redis without colliding. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_PREFIX`, then [`relay_core::DEFAULT_PREFIX`]
-      --servers                    Group registered lanes by server and show operator-set capacity
       --human <HUMAN>              The human inbox `escalate`/`resolve` notify/sign as. Defaults come from `~/.ix/relay/config.toml`'s `human` key, then `IX_RELAY_HUMAN`, then `operator`
+      --servers                    Group registered lanes by server and show operator-set capacity
       --stale-after <STALE_AFTER>  Mark focus older than this age as stale (for example `7d` or `12h`) [default: 7d]
   -h, --help                       Print help
 ```
@@ -371,19 +372,23 @@ Options:
 ### agent-msg focus
 
 ```text
-Set or clear this lead's lane focus
+Set what this lane is on now (typed target + summary), clear it, or show a lane's focus
 
-Usage: agent-msg focus [OPTIONS] [FOCUS]
+Usage: agent-msg focus [OPTIONS] [TARGET]
 
 Arguments:
-  [FOCUS]  The current project, layer, or ticket focus
+  [TARGET]  What this lane is on now: a ticket id (SWM-753), project:<id|name>, initiative:<id|name>, or focus:<id|name> for a named focus from `agent-msg focuses`
 
 Options:
-      --clear            Clear this lane's focus
-      --url <URL>        Redis URL of the bus. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_URL`, then `redis://127.0.0.1:6379`
-      --prefix <PREFIX>  Redis key prefix. Lets tests (and, in principle, separate buses) share one Redis without colliding. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_PREFIX`, then [`relay_core::DEFAULT_PREFIX`]
-      --human <HUMAN>    The human inbox `escalate`/`resolve` notify/sign as. Defaults come from `~/.ix/relay/config.toml`'s `human` key, then `IX_RELAY_HUMAN`, then `operator`
-  -h, --help             Print help
+      --summary <SUMMARY>  A plain-language summary of the work on the target
+      --url <URL>          Redis URL of the bus. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_URL`, then `redis://127.0.0.1:6379`
+      --clear              Clear this lane's focus
+      --prefix <PREFIX>    Redis key prefix. Lets tests (and, in principle, separate buses) share one Redis without colliding. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_PREFIX`, then [`relay_core::DEFAULT_PREFIX`]
+      --human <HUMAN>      The human inbox `escalate`/`resolve` notify/sign as. Defaults come from `~/.ix/relay/config.toml`'s `human` key, then `IX_RELAY_HUMAN`, then `operator`
+      --show               Print a lane's focus instead of setting it
+      --lane <LANE>        With --show: the lane to read, a full server:workspace:tab address; defaults to this lane
+      --json               With --show: print the record as JSON (`null` when unset)
+  -h, --help               Print help
 ```
 
 ### agent-msg server-capacity
@@ -513,17 +518,19 @@ Options:
 ### agent-msg work
 
 ```text
-Report session scope, focus and agent assignments for the dashboard
+Report agent assignments and pauses for the dashboard; pause another lane as operator
 
 Usage: agent-msg work [OPTIONS] <COMMAND>
 
 Commands:
-  scope   Set whole-team scope or resolve narrower selectors against Linear
-  focus   Report the lead's current focus and optionally related tickets
-  agent   Report one agent's assignment or completion without marking a ticket done
-  remove  Remove a finished assignment from this session's bounded report
-  show    Print the current session-qualified report as structured JSON
-  help    Print this message or the help of the given subcommand(s)
+  agent     Report one agent's assignment or completion without marking a ticket done
+  remove    Remove a finished assignment from this session's bounded report
+  show      Print the current session-qualified report as structured JSON
+  snapshot  Print verified current assignments and pause without private focus text
+  events    Read bounded transition history as JSON, without resolving a caller pane
+  pause     Pause expected activity: this session's own pause, or with `--lane` an operator pause of another lane (needs `[assign] orchestrator = true`)
+  resume    End a pause: this session's own, or with `--lane` an operator pause of that lane. Actual execution still requires observation
+  help      Print this message or the help of the given subcommand(s)
 
 Options:
       --lead <LEAD>        Target lead's Herdr address; omitted means the calling pane
@@ -532,42 +539,6 @@ Options:
       --session <SESSION>  Expected native session ID; refuse a different occupant
       --human <HUMAN>      The human inbox `escalate`/`resolve` notify/sign as. Defaults come from `~/.ix/relay/config.toml`'s `human` key, then `IX_RELAY_HUMAN`, then `operator`
   -h, --help               Print help
-```
-
-### agent-msg work scope
-
-```text
-Set whole-team scope or resolve narrower selectors against Linear
-
-Usage: agent-msg work scope [OPTIONS]
-
-Options:
-      --all-team                  Clear narrower selectors and monitor the lead's whole team
-      --url <URL>                 Redis URL of the bus. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_URL`, then `redis://127.0.0.1:6379`
-      --initiative <INITIATIVES>  Initiative UUID or exact name; repeatable
-      --prefix <PREFIX>           Redis key prefix. Lets tests (and, in principle, separate buses) share one Redis without colliding. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_PREFIX`, then [`relay_core::DEFAULT_PREFIX`]
-      --human <HUMAN>             The human inbox `escalate`/`resolve` notify/sign as. Defaults come from `~/.ix/relay/config.toml`'s `human` key, then `IX_RELAY_HUMAN`, then `operator`
-      --project <PROJECTS>        Project UUID, identifier or exact name; repeatable
-      --ticket <TICKETS>          Ticket UUID or identifier, including descendants; repeatable
-  -h, --help                      Print help
-```
-
-### agent-msg work focus
-
-```text
-Report the lead's current focus and optionally related tickets
-
-Usage: agent-msg work focus [OPTIONS] <SUMMARY>
-
-Arguments:
-  <SUMMARY>  Short plain-language action
-
-Options:
-      --ticket <TICKETS>  Ticket identifier; repeatable
-      --url <URL>         Redis URL of the bus. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_URL`, then `redis://127.0.0.1:6379`
-      --prefix <PREFIX>   Redis key prefix. Lets tests (and, in principle, separate buses) share one Redis without colliding. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_PREFIX`, then [`relay_core::DEFAULT_PREFIX`]
-      --human <HUMAN>     The human inbox `escalate`/`resolve` notify/sign as. Defaults come from `~/.ix/relay/config.toml`'s `human` key, then `IX_RELAY_HUMAN`, then `operator`
-  -h, --help              Print help
 ```
 
 ### agent-msg work agent
@@ -623,9 +594,41 @@ Options:
   -h, --help             Print help
 ```
 
+### agent-msg work pause
+
+```text
+Pause expected activity: this session's own pause, or with `--lane` an operator pause of another lane (needs `[assign] orchestrator = true`)
+
+Usage: agent-msg work pause [OPTIONS]
+
+Options:
+      --lane <LANE>      Lane to pause, a full server:workspace:tab address; needs --until and --reason
+      --url <URL>        Redis URL of the bus. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_URL`, then `redis://127.0.0.1:6379`
+      --prefix <PREFIX>  Redis key prefix. Lets tests (and, in principle, separate buses) share one Redis without colliding. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_PREFIX`, then [`relay_core::DEFAULT_PREFIX`]
+      --until <UNTIL>    When the operator pause ends: an RFC 3339 time or a duration such as 6h or 3d, at most 14 days away. The pause then ends on its own
+      --human <HUMAN>    The human inbox `escalate`/`resolve` notify/sign as. Defaults come from `~/.ix/relay/config.toml`'s `human` key, then `IX_RELAY_HUMAN`, then `operator`
+      --reason <REASON>  Why the lane is paused
+  -h, --help             Print help
+```
+
+### agent-msg work resume
+
+```text
+End a pause: this session's own, or with `--lane` an operator pause of that lane. Actual execution still requires observation
+
+Usage: agent-msg work resume [OPTIONS]
+
+Options:
+      --lane <LANE>      Lane whose operator pause ends now, a full server:workspace:tab address
+      --url <URL>        Redis URL of the bus. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_URL`, then `redis://127.0.0.1:6379`
+      --prefix <PREFIX>  Redis key prefix. Lets tests (and, in principle, separate buses) share one Redis without colliding. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_PREFIX`, then [`relay_core::DEFAULT_PREFIX`]
+      --human <HUMAN>    The human inbox `escalate`/`resolve` notify/sign as. Defaults come from `~/.ix/relay/config.toml`'s `human` key, then `IX_RELAY_HUMAN`, then `operator`
+  -h, --help             Print help
+```
+
 ### agent-msg focuses
 
-`agent-msg focuses` manages named focus definitions: durable, revisioned selections of Linear initiatives, projects, milestones and tickets, each with one owner session. Use `agent-msg focus` to set a lane's free-text focus.
+`agent-msg focuses` manages named focus definitions: durable, revisioned selections of Linear initiatives, projects, milestones and tickets, each with one owner session. Use `agent-msg focus focus:<id|name>` to set one as a lane's current target.
 
 ```text
 Durable, revisioned named focus definitions with one owner: create, list, show, update, archive, claim and transfer. Not `focus`, which sets this lane's free-text focus.

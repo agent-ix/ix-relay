@@ -62,7 +62,8 @@ This specification governs:
 - Escalations: identifiers, status transitions and text safety.
 - Configuration: precedence and malformed-file behaviour.
 - Repeatable program review: fixed-form lane status requests and replies,
-  explicitly reported lane focus, and operator-entered server capacity grouped
+  explicitly set lane focus as one typed target (FR-057), operator lane pauses with an
+  end time (FR-076), and operator-entered server capacity grouped
   with registered lanes.
 - Push-based lane ground truth (SWM-201): lane activity events from the hooks, the native host collector and its self-health, the `Acted` and `AckExpired` order states, the orchestrator-written lane assignment list and the `ix_fleet_*` series.
 - Failure visibility and self-healing (AGE-2033): watcher liveness, `agent-msg
@@ -351,7 +352,8 @@ asserts the exact field list.
 | Claude Code session transcript, `origin.msg_id` (the strong acknowledgement, read at the end of the file) | `claude_wire::scan` and `TranscriptMatch` (`Acked`, `Absent`, `ShapeUnrecognised`); the windowed file read stays in `relay_watcher::socket::transcript` | tolerated: Claude Code owns it; only `origin.msg_id` is read, and a line that names our id without it is `ShapeUnrecognised`, counted, and the batch is acknowledged as received but unconfirmed (no herdr fallback, no redelivery) | FR-044, FR-046 | `tc_044_04_*`, `tc_046_05_*`, `tc_046_06_*`, the `transcript-*` and `drift-transcript-*` fixtures |
 | Claude Code session transcript (JSONL), read at `identity.rs` `parse_custom_title_bytes` | none: an untyped `serde_json::Value`, only `type == "custom-title"` and `customTitle` are read | tolerated: the harness owns it | FR-021 (derived names) | `identity` tests |
 | `agent-msg send` confirmation line `queued for <lead> (<state>)` | plain text built in `send_state::describe` | n/a (emitted; machine names sanitised) | FR-041 | `send_state` unit tests and `tests/send_state.rs` assert each state's text |
-| `who`, `log` | plain text only; no `--json` exists | n/a | none | none |
+| `who --json` `{registrations, pauses}` | `Registration` (relay-core) and `relay_work_wire::LanePauseRecord` | strict for pauses (`deny_unknown_fields`) | FR-076-AC-6 | `who_json_preserves_unplaced_registration_evidence_without_mutation`, `tc_076_operator_pause_needs_the_role_shows_in_who_and_resumes` |
+| `who` (text), `log` | plain text only | n/a | none | none |
 | herdr CLI JSON (read) | `herdr_cli` envelope plus per-call structs in `relay-ops`, `relay-watcher`; pane, tab and workspace ids in them are `PaneId`, `TabId`, `WorkspaceId` (`herdr_cli` takes plain argument strings and does not know them) | tolerated: herdr owns the format; the version and shape check (`relay_ops::herdr_check`) lists the members ix-relay requires | FR-036 | fake-runner tests |
 | `linear` CLI (invoked) | text through `RealLinear` | n/a | FR-024-AC-5 | fake-runner tests |
 

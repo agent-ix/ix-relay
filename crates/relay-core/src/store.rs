@@ -17,6 +17,8 @@
 //! | `<prefix>health:hooks` | stream, capped | hook failure records flushed from each machine's local spool: fields `machine`, `lead`, `rec` (see [`Relay::push_hook_health`]) |
 //! | `<prefix>focus:def:<id>` | hash, no expiry | one named focus definition: `meta`, `owner`, `rev:<n>` per kept revision, `pin:<incarnation>` per adopter (FR-061, see [`crate::named_focus`]) |
 //! | `<prefix>focus:index`, `<prefix>focus:names` | hash, no expiry | definitions by focus ID, and non-archived names by team and folded name, written in the same atomic operation as the record they describe |
+//! | `<prefix>lane:focus` | hash, no expiry | lane address → [`crate::LaneFocus`] JSON: what the lane is on now (FR-057) |
+//! | `<prefix>lane:pause` | hash, no expiry | lane address → operator [`crate::LanePause`] JSON; readers ignore a pause past its `until_ms` (FR-076) |
 
 use std::{cell::Cell, collections::HashMap, num::NonZeroUsize, time::Duration};
 
@@ -69,6 +71,7 @@ mod inflight;
 #[cfg(test)]
 mod inflight_fault_tests;
 mod keys;
+mod lane;
 mod moves;
 mod named_focus;
 mod named_focus_scripts;
@@ -194,51 +197,6 @@ impl Relay {
             .arg(encode(reg))
             .query(&mut self.conn)?;
         Ok(())
-    }
-
-    /// Sets or clears one lead's lane focus without changing its registration.
-    pub fn set_focus(&mut self, agent: &AgentName, focus: Option<&str>) -> Result<()> {
-        let key = self.keys.lane_focus_key();
-        match focus {
-            Some(focus) => {
-                let item = crate::StatusItem::new(focus.to_owned()).map_err(|error| {
-                    Error::InvalidName {
-                        name: error.to_string(),
-                    }
-                })?;
-                let (seconds, microseconds): (u64, u64) =
-                    redis::cmd("TIME").query(&mut self.conn)?;
-                let set_at_ms = seconds
-                    .checked_mul(1_000)
-                    .and_then(|millis| millis.checked_add(microseconds / 1_000))
-                    .and_then(|millis| i64::try_from(millis).ok())
-                    .ok_or_else(|| Error::InvalidName {
-                        name: "focus timestamp overflow".into(),
-                    })?;
-                let record = crate::FocusRecord {
-                    agent: agent.clone(),
-                    focus: item.as_str().to_owned(),
-                    set_at_ms,
-                };
-                let (): () = self.conn.hset(&key, agent.as_str(), encode(&record))?;
-            }
-            None => {
-                let _: usize = self.conn.hdel(&key, agent.as_str())?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Reads explicitly stored focus values, sorted by lead name.
-    pub fn focus_records(&mut self) -> Result<Vec<crate::FocusRecord>> {
-        let key = self.keys.lane_focus_key();
-        let raw: Vec<(Vec<u8>, Vec<u8>)> = self.conn.hgetall(&key)?;
-        let mut records = raw
-            .into_iter()
-            .map(|(_, value)| decode_bytes::<crate::FocusRecord>(&key, &value))
-            .collect::<Result<Vec<_>>>()?;
-        records.sort_by(|a, b| a.agent.cmp(&b.agent));
-        Ok(records)
     }
 
     /// Stores explicitly supplied capacity for one server with a Redis timestamp.

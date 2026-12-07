@@ -5,10 +5,9 @@
 )]
 use ix_trace_rs::trace;
 use relay_core::{
-    Error,
-    work::{
-        AgentWork, FocusTicketFreshness, WorkBinding, WorkError, WorkFocus, WorkScope, WorkStatus,
-    },
+    Error, FocusTarget, FocusTargetKind, LaneError, LanePause, PauseEnd,
+    assignment::AssignWriter,
+    work::{AgentWork, WorkBinding, WorkError, WorkScope, WorkStatus},
 };
 use relay_test_support::Bus;
 
@@ -34,24 +33,22 @@ fn agent(id: &str) -> AgentWork {
         reported_at_ms: 100,
     }
 }
+fn project_target() -> FocusTarget {
+    FocusTarget {
+        kind: FocusTargetKind::Project,
+        id: "project-id".into(),
+        label: Some("Relay".into()),
+    }
+}
+const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// Trace: FR-048-AC-1, FR-048-AC-2
 #[test]
-fn scope_focus_and_concurrent_agents_survive_independent_updates_and_are_session_isolated() {
+fn concurrent_agents_survive_independent_updates_and_are_session_isolated() {
     let Some(mut bus) = Bus::connect("work-independent") else {
         return;
     };
     let owner = binding();
-    bus.relay
-        .report_work_scope(
-            &owner,
-            &WorkScope {
-                projects: vec!["project-id".into()],
-                reported_at_ms: 100,
-                ..Default::default()
-            },
-        )
-        .unwrap();
     let handles: Vec<_> = ["coder", "reviewer"]
         .into_iter()
         .map(|id| {
@@ -63,20 +60,8 @@ fn scope_focus_and_concurrent_agents_survive_independent_updates_and_are_session
     for handle in handles {
         handle.join().unwrap();
     }
-    bus.relay
-        .report_work_focus(
-            &owner,
-            &WorkFocus {
-                summary: "Review credentials".into(),
-                tickets: vec!["SWM-12".parse().unwrap()],
-                ticket_freshness: FocusTicketFreshness::Verified,
-                reported_at_ms: 101,
-            },
-        )
-        .unwrap();
     let got = bus.relay.work_report(&owner).unwrap().unwrap();
-    assert_eq!(got.scope.unwrap().projects, ["project-id"]);
-    assert_eq!(got.focus.unwrap().summary, "Review credentials");
+    assert_eq!(got.focus, None);
     assert_eq!(
         got.agents
             .iter()
@@ -146,23 +131,289 @@ fn scope_focus_and_concurrent_agents_survive_independent_updates_and_are_session
     );
 }
 
-#[trace("FR-048-AC-11")]
+/// The lane focus joins the work report of the session that set it, and names the
+/// monitor's scope; another session in the same tab does not inherit it.
+#[trace("FR-057-AC-9", "FR-057-AC-12", "FR-048-AC-9")]
 #[test]
-fn focus_with_unrefreshed_ticket_details_survives_the_redis_report_round_trip() {
-    let Some(mut bus) = Bus::connect("work-focus-unrefreshed") else {
+fn lane_focus_joins_the_report_of_the_session_that_set_it() {
+    let Some(mut bus) = Bus::connect("work-lane-focus") else {
         return;
     };
     let owner = binding();
-    let focus = WorkFocus {
-        summary: "Trace the quota refusal".into(),
-        tickets: vec!["SWM-608".parse().unwrap()],
-        ticket_freshness: FocusTicketFreshness::Unrefreshed,
-        reported_at_ms: 101,
+    assert_eq!(bus.relay.work_report(&owner).unwrap(), None);
+    let set = bus
+        .relay
+        .set_lane_focus(&owner.address, &owner.session, &project_target(), None)
+        .unwrap();
+    let report = bus.relay.work_report(&owner).unwrap().unwrap();
+    assert_eq!(report.focus, Some(set.clone()));
+    assert!(report.agents.is_empty());
+    let snapshot = bus.relay.work_snapshot(&owner, set.set_at_ms).unwrap();
+    assert_eq!(snapshot.version, 2);
+    assert_eq!(snapshot.focus, Some(set.clone()));
+    assert_eq!(
+        report.scope(),
+        Some(WorkScope {
+            projects: vec!["project-id".into()],
+            reported_at_ms: set.set_at_ms,
+            ..Default::default()
+        })
+    );
+    bus.relay
+        .report_work_agent(&owner, &agent("coder"))
+        .unwrap();
+    assert_eq!(
+        bus.relay.work_report(&owner).unwrap().unwrap().focus,
+        Some(set.clone())
+    );
+    let successor = WorkBinding {
+        session: "session-b".parse().unwrap(),
+        ..owner.clone()
     };
+    assert_eq!(bus.relay.work_report(&successor).unwrap(), None);
+    assert_eq!(
+        bus.relay
+            .work_snapshot(&successor, set.set_at_ms)
+            .unwrap()
+            .focus,
+        None,
+        "a later session of the lane does not carry the earlier focus"
+    );
+    bus.relay.clear_lane_focus(&owner.address).unwrap();
+    let report = bus.relay.work_report(&owner).unwrap().unwrap();
+    assert_eq!(report.focus, None);
+    assert_eq!(report.scope(), None, "no focus means the whole team");
+}
 
-    bus.relay.report_work_focus(&owner, &focus).unwrap();
-    let stored = bus.relay.work_report(&owner).unwrap().unwrap();
-    assert_eq!(stored.focus, Some(focus));
+/// Setting and clearing a lane focus touches that lane only; records are bounded.
+#[trace("FR-057-AC-1", "FR-057-AC-2", "FR-057-AC-3")]
+#[test]
+fn lane_focus_is_set_and_cleared_per_lane_and_validated() {
+    let Some(mut bus) = Bus::connect("work-lane-focus-lanes") else {
+        return;
+    };
+    let session = "session-a".parse().unwrap();
+    let ticket = FocusTarget {
+        kind: FocusTargetKind::Ticket,
+        id: "SWM-753".into(),
+        label: None,
+    };
+    let a = bus
+        .relay
+        .set_lane_focus("host-b:SWM:code", &session, &ticket, Some("pausing lanes"))
+        .unwrap();
+    assert_eq!(a.lane, "host-b:SWM:code");
+    assert_eq!(a.summary.as_deref(), Some("pausing lanes"));
+    bus.relay
+        .set_lane_focus("host-b:SWM:review", &session, &project_target(), None)
+        .unwrap();
+    assert_eq!(bus.relay.lane_focuses().unwrap().len(), 2);
+    assert!(bus.relay.clear_lane_focus("host-b:SWM:review").unwrap());
+    assert!(!bus.relay.clear_lane_focus("host-b:SWM:review").unwrap());
+    assert_eq!(bus.relay.lane_focuses().unwrap(), std::slice::from_ref(&a));
+    assert_eq!(bus.relay.lane_focus("host-b:SWM:code").unwrap(), Some(a));
+    for (lane, target, summary) in [
+        ("host-b:SWM", ticket.clone(), None),
+        ("host-b:SWM:code", ticket.clone(), Some("two\nlines")),
+        (
+            "host-b:SWM:code",
+            FocusTarget {
+                id: "x".repeat(257),
+                ..ticket.clone()
+            },
+            None,
+        ),
+    ] {
+        assert!(matches!(
+            bus.relay.set_lane_focus(lane, &session, &target, summary),
+            Err(Error::Lane(_))
+        ));
+    }
+}
+
+fn operator(lane: &str) -> AssignWriter {
+    AssignWriter {
+        name: lane.into(),
+        orchestrator: true,
+        caller_lane: Some(lane.parse().unwrap()),
+    }
+}
+
+/// An operator pause is lane-keyed, bounded to 14 days of relay time, records who and when
+/// by the relay clock, expires on its own, wins over a session's own pause in the snapshot,
+/// and ends early on resume.
+#[trace(
+    "FR-076-AC-1",
+    "FR-076-AC-2",
+    "FR-076-AC-3",
+    "FR-076-AC-4",
+    "FR-076-AC-5"
+)]
+#[test]
+fn operator_pause_is_bounded_expires_and_wins_in_the_snapshot() {
+    let Some(mut bus) = Bus::connect("work-lane-pause") else {
+        return;
+    };
+    let owner = binding();
+    let minder = operator("hub:ops:minder");
+    let reason = "quota exhausted";
+    for (end, error) in [
+        (PauseEnd::After(0), LaneError::PauseEnded),
+        (PauseEnd::At(1), LaneError::PauseEnded),
+        (
+            PauseEnd::After(14 * DAY_MS + 60_000),
+            LaneError::PauseTooLong,
+        ),
+    ] {
+        let refused = bus.relay.pause_lane(&minder, &owner.address, end, reason);
+        assert!(matches!(refused, Err(Error::Lane(e)) if e == error));
+    }
+    assert!(matches!(
+        bus.relay
+            .pause_lane(&minder, &owner.address, PauseEnd::After(DAY_MS), " "),
+        Err(Error::Lane(LaneError::InvalidField { .. }))
+    ));
+    assert!(
+        bus.relay.lane_pauses(0).unwrap().is_empty(),
+        "nothing written"
+    );
+    bus.relay
+        .pause_lane(
+            &minder,
+            &owner.address,
+            PauseEnd::After(14 * DAY_MS - 60_000),
+            reason,
+        )
+        .unwrap();
+    let before = bus.relay.relay_now_ms().unwrap();
+    let pause = bus
+        .relay
+        .pause_lane(&minder, &owner.address, PauseEnd::After(DAY_MS), reason)
+        .unwrap();
+    let after = bus.relay.relay_now_ms().unwrap();
+    assert!(
+        (before..=after).contains(&pause.at_ms),
+        "at_ms is relay time"
+    );
+    assert_eq!(pause.until_ms, Some(pause.at_ms + DAY_MS));
+    assert_eq!(pause.by, "hub:ops:minder");
+    assert_eq!(pause.reason.as_deref(), Some(reason));
+    let now = pause.at_ms;
+    assert_eq!(
+        bus.relay.lane_pause(&owner.address, now).unwrap(),
+        Some(pause.clone())
+    );
+    assert_eq!(bus.relay.lane_pauses(now).unwrap().len(), 1);
+
+    let own = LanePause {
+        until_ms: None,
+        reason: None,
+        by: owner.address.clone(),
+        at_ms: now - 5,
+    };
+    bus.relay.report_work_activity(&owner, Some(&own)).unwrap();
+    let paused = |bus: &mut Bus, at: i64| bus.relay.work_snapshot(&owner, at).unwrap().paused;
+    assert_eq!(paused(&mut bus, now + 1), Some(pause.clone()));
+    let expiry = now + DAY_MS;
+    assert_eq!(
+        paused(&mut bus, expiry),
+        Some(own.clone()),
+        "an expired operator pause is not in force"
+    );
+    assert_eq!(bus.relay.lane_pause(&owner.address, expiry).unwrap(), None);
+    assert!(bus.relay.lane_pauses(expiry).unwrap().is_empty());
+
+    assert!(bus.relay.resume_lane(&minder, &owner.address).unwrap());
+    assert!(!bus.relay.resume_lane(&minder, &owner.address).unwrap());
+    assert_eq!(paused(&mut bus, now + 1), Some(own));
+    bus.relay.report_work_activity(&owner, None).unwrap();
+    assert_eq!(paused(&mut bus, now + 1), None);
+    assert!(matches!(
+        bus.relay
+            .pause_lane(&minder, "host-b:SWM", PauseEnd::After(DAY_MS), reason),
+        Err(Error::Lane(LaneError::InvalidLane))
+    ));
+}
+
+/// The library refuses an operator pause or resume from a writer without the orchestrator
+/// role, and an operator pause of the writer's own lane, writing nothing.
+#[trace("FR-076-AC-1")]
+#[test]
+fn operator_pause_needs_the_role_and_another_lane() {
+    let Some(mut bus) = Bus::connect("work-lane-pause-guard") else {
+        return;
+    };
+    let lane = "host-b:SWM:code";
+    let lead = AssignWriter {
+        orchestrator: false,
+        ..operator("host-b:SWM:other")
+    };
+    assert!(matches!(
+        bus.relay
+            .pause_lane(&lead, lane, PauseEnd::After(DAY_MS), "quota"),
+        Err(Error::Lane(LaneError::NotOrchestrator))
+    ));
+    assert!(matches!(
+        bus.relay.resume_lane(&lead, lane),
+        Err(Error::Lane(LaneError::NotOrchestrator))
+    ));
+    assert!(matches!(
+        bus.relay.pause_lane(
+            &operator("HOST-B:SWM:code"),
+            lane,
+            PauseEnd::After(DAY_MS),
+            "quota"
+        ),
+        Err(Error::Lane(LaneError::OwnLane))
+    ));
+    let gone_host = AssignWriter {
+        name: "orchestrator@hub".into(),
+        orchestrator: true,
+        caller_lane: None,
+    };
+    let pause = bus
+        .relay
+        .pause_lane(&gone_host, lane, PauseEnd::After(DAY_MS), "quota")
+        .unwrap();
+    assert_eq!(pause.by, "orchestrator@hub");
+    assert_eq!(bus.relay.lane_pauses(pause.at_ms).unwrap().len(), 1);
+}
+
+/// A session's own resume ends only its own pause: an operator pause of its lane stays in
+/// force in the store and in the snapshot.
+#[trace("FR-076-AC-5", "FR-076-AC-3")]
+#[test]
+fn a_sessions_own_resume_leaves_an_operator_pause_in_force() {
+    let Some(mut bus) = Bus::connect("work-lane-pause-own-resume") else {
+        return;
+    };
+    let owner = binding();
+    let pause = bus
+        .relay
+        .pause_lane(
+            &operator("hub:ops:minder"),
+            &owner.address,
+            PauseEnd::After(DAY_MS),
+            "quota exhausted",
+        )
+        .unwrap();
+    let own = LanePause {
+        until_ms: None,
+        reason: None,
+        by: owner.address.clone(),
+        at_ms: pause.at_ms,
+    };
+    bus.relay.report_work_activity(&owner, Some(&own)).unwrap();
+    bus.relay.report_work_activity(&owner, None).unwrap();
+    let now = pause.at_ms + 1;
+    assert_eq!(
+        bus.relay.lane_pause(&owner.address, now).unwrap(),
+        Some(pause.clone())
+    );
+    assert_eq!(
+        bus.relay.work_snapshot(&owner, now).unwrap().paused,
+        Some(pause)
+    );
 }
 
 /// Trace: FR-048-AC-2
@@ -191,77 +442,18 @@ fn report_validation_and_read_bounds_refuse_unsafe_or_oversized_data() {
             .report_work_agent(&owner, &agent("early-overflow")),
         Err(Error::Work(WorkError::AgentLimit))
     ));
-    // Reserved fields remain writable even when all 128 agent slots are used.
-    bus.relay
-        .report_work_scope(
-            &owner,
-            &WorkScope {
-                projects: vec!["project-id".into()],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    bus.relay
-        .report_work_focus(
-            &owner,
-            &WorkFocus {
-                summary: "Working".into(),
-                tickets: vec![],
-                ticket_freshness: FocusTicketFreshness::NotRequested,
-                reported_at_ms: 100,
-            },
-        )
-        .unwrap();
+    // The session's own pause remains writable even when all 128 agent slots are used.
+    bus.relay.report_work_activity(&owner, None).unwrap();
     assert!(matches!(
         bus.relay.report_work_agent(&owner, &agent("overflow")),
         Err(Error::Work(WorkError::AgentLimit))
     ));
     let key = "work:host-b:session-a:42";
-    bus.hset_raw(key, "focus", &"x".repeat(65_537));
+    bus.hset_raw(key, "agent:0", &"x".repeat(65_537));
     assert!(matches!(
         bus.relay.work_report(&owner),
         Err(Error::Work(WorkError::ReportLimit))
     ));
-}
-
-/// Trace: FR-048-AC-9
-#[test]
-fn whole_team_report_clears_narrow_selectors_without_erasing_agents() {
-    let Some(mut bus) = Bus::connect("work-whole-team") else {
-        return;
-    };
-    let owner = binding();
-    bus.relay
-        .report_work_scope(
-            &owner,
-            &WorkScope {
-                projects: vec!["project".into()],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    bus.relay
-        .report_work_agent(&owner, &agent("coder"))
-        .unwrap();
-    bus.relay
-        .report_work_scope(
-            &owner,
-            &WorkScope {
-                reported_at_ms: 123,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let report = bus.relay.work_report(&owner).unwrap().unwrap();
-    assert_eq!(
-        report.scope,
-        Some(WorkScope {
-            reported_at_ms: 123,
-            ..Default::default()
-        })
-    );
-    assert_eq!(report.agents.len(), 1);
-    assert_eq!(report.agents[0].agent_id, "coder");
 }
 
 /// Provenance: SWM-180; atomic history preserves short stages and removals.
@@ -272,31 +464,24 @@ fn work_history_is_ordered_read_only_private_and_session_qualified() {
         return;
     };
     let owner = binding();
-    bus.relay
-        .report_work_scope(
-            &owner,
-            &WorkScope {
-                projects: vec!["project-id".into()],
-                reported_at_ms: 100,
-                ..Default::default()
-            },
-        )
-        .unwrap();
     let mut assignment = agent("child-a");
     bus.relay.report_work_agent(&owner, &assignment).unwrap();
     assignment.role = "reviewer".into();
     bus.relay.report_work_agent(&owner, &assignment).unwrap();
-    bus.relay.report_work_activity(&owner, true).unwrap();
+    let own = LanePause {
+        until_ms: None,
+        reason: None,
+        by: owner.address.clone(),
+        at_ms: 100,
+    };
+    bus.relay.report_work_activity(&owner, Some(&own)).unwrap();
     bus.relay.remove_work_agent(&owner, "child-a").unwrap();
     bus.relay
-        .report_work_focus(
-            &owner,
-            &WorkFocus {
-                summary: "private focus text".into(),
-                tickets: vec![],
-                ticket_freshness: FocusTicketFreshness::NotRequested,
-                reported_at_ms: 101,
-            },
+        .set_lane_focus(
+            &owner.address,
+            &owner.session,
+            &project_target(),
+            Some("private focus text"),
         )
         .unwrap();
     let first = bus.relay.work_events("0-0", 2).unwrap();
@@ -305,7 +490,7 @@ fn work_history_is_ordered_read_only_private_and_session_qualified() {
     assert_eq!(first.version, 1);
     assert!(first.available_from_ms.is_some());
     let second = bus.relay.work_events(&first.next_cursor, 100).unwrap();
-    assert_eq!(second.events.len(), 3);
+    assert_eq!(second.events.len(), 2);
     assert!(!second.has_more);
     assert_eq!(
         bus.relay.work_events("0-0", 2).unwrap().events,
@@ -319,10 +504,14 @@ fn work_history_is_ordered_read_only_private_and_session_qualified() {
             .all(|e| e.binding == relay_core::work_history::Binding::from(&owner))
     );
     assert!(
-        matches!(&second.events[0].change,relay_core::work_history::WorkChange::Agent{agent} if agent.role=="reviewer")
+        matches!(&first.events[1].change,relay_core::work_history::WorkChange::Agent{agent} if agent.role=="reviewer")
     );
     assert!(matches!(
-        second.events[2].change,
+        second.events[0].change,
+        relay_core::work_history::WorkChange::Activity { paused: true }
+    ));
+    assert!(matches!(
+        second.events[1].change,
         relay_core::work_history::WorkChange::Remove { .. }
     ));
     assert!(
@@ -339,7 +528,9 @@ fn work_history_is_ordered_read_only_private_and_session_qualified() {
             .is_empty()
     );
     let snapshot = bus.relay.work_snapshot(&owner, 1000).unwrap();
-    assert_eq!(snapshot.paused, Some(true));
+    assert_eq!(snapshot.paused, Some(own));
+    let focus = snapshot.focus.as_ref().expect("the session's focus target");
+    assert_eq!(focus.summary, None, "the summary is private text");
     assert_eq!(
         snapshot.binding,
         relay_core::work_history::Binding::from(&owner)
@@ -373,7 +564,7 @@ fn invalid_history_key_refuses_state_mutation_and_count_retention_is_explicit() 
         .query::<()>(&mut bus.raw)
         .unwrap();
     for _ in 0..4100 {
-        bus.relay.report_work_activity(&owner, false).unwrap();
+        bus.relay.report_work_activity(&owner, None).unwrap();
     }
     let count: usize = redis::cmd("XLEN")
         .arg(bus.key("work-events"))

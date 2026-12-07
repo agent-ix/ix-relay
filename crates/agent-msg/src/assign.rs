@@ -149,7 +149,7 @@ pub(crate) fn run(
 
 /// The caller as a writer: the role from `[assign]`, and the caller's own lane when its
 /// session is a registered lead with a verified place.
-fn writer(
+pub(crate) fn writer(
     relay: &mut Relay,
     settings: &relay_core::config::CoreSettings,
 ) -> Result<AssignWriter, BoxError> {

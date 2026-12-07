@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 //! Shared work-history contract and conversions from validated reporting identities.
-use crate::work::{AgentWork, WorkBinding, WorkScope, WorkStatus};
+use crate::work::{AgentWork, WorkBinding, WorkStatus};
 pub use relay_work_wire::{
     Binding, Change as WorkChange, Event as WorkEvent, EventPage as WorkEventPage,
 };
@@ -14,16 +14,6 @@ impl From<&WorkBinding> for Binding {
             process_id: b.process_id,
             kind: b.kind.clone(),
             address: b.address.clone(),
-        }
-    }
-}
-impl From<&WorkScope> for relay_work_wire::ReportedScope {
-    fn from(s: &WorkScope) -> Self {
-        Self {
-            initiatives: s.initiatives.clone(),
-            projects: s.projects.clone(),
-            tickets: s.tickets.clone(),
-            reported_at_ms: s.reported_at_ms,
         }
     }
 }

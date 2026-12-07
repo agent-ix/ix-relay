@@ -103,9 +103,8 @@ fn large_scope_app() -> App {
         .as_mut()
         .and_then(Option::as_mut)
         .expect("fixture report");
-    let scope = report.scope.as_mut().expect("fixture scope");
-    scope.projects.clear();
-    scope.initiatives = initiatives.iter().map(|i| i.id.clone()).collect();
+    // No lane focus: the whole team, which holds every initiative and project.
+    report.focus = None;
     app.view = View::Scope;
     app
 }

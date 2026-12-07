@@ -126,6 +126,10 @@ impl Keys {
         format!("{}lane:focus", self.prefix)
     }
 
+    pub(super) fn lane_pause_key(&self) -> String {
+        format!("{}lane:pause", self.prefix)
+    }
+
     pub(super) fn server_capacity_key(&self) -> String {
         format!("{}lane:server-capacity", self.prefix)
     }
@@ -361,6 +365,7 @@ mod tests {
             ("inbox_key", relay.inbox_key(&agent)),
             ("agents_key", relay.agents_key()),
             ("lane_focus_key", relay.lane_focus_key()),
+            ("lane_pause_key", relay.lane_pause_key()),
             ("server_capacity_key", relay.server_capacity_key()),
             ("fleet_lanes_key", relay.fleet_lanes_key()),
             ("assign_list_key", relay.assign_list_key(&lane)),
@@ -426,6 +431,7 @@ mod tests {
             ("inbox_key", "p:inbox:lead-a"),
             ("agents_key", "p:agents"),
             ("lane_focus_key", "p:lane:focus"),
+            ("lane_pause_key", "p:lane:pause"),
             ("server_capacity_key", "p:lane:server-capacity"),
             ("fleet_lanes_key", "p:fleet-lanes"),
             ("assign_list_key", "p:assign-list:node-a:EA:code"),
@@ -516,6 +522,7 @@ mod tests {
             other.inbox_key(&agent),
             other.agents_key(),
             other.lane_focus_key(),
+            other.lane_pause_key(),
             other.server_capacity_key(),
             other.fleet_lanes_key(),
             other.assign_list_key(&lane),
