@@ -9,8 +9,6 @@ relationships:
     type: "constrains"
   - target: "ix://agent-ix/ix-relay/FR-060"
     type: "constrains"
-  - target: "ix://agent-ix/ix-relay/FR-064"
-    type: "constrains"
   - target: "ix://agent-ix/dev-team/FR-004"
     type: "depends_on"
 ---
@@ -28,7 +26,7 @@ polling, binding fences, the `ix-cli-kit` terminal lifecycle and Ratatui
 unchanged. The six views, their data and their selection, scroll and detail
 semantics remain owned by [FR-048](./FR-048-session-work-monitor.md),
 [FR-059](./FR-059-department-monitor-adapter.md) and
-[FR-060](./FR-060-focused-scope-presentation.md). The Status, Health and Retro
+[FR-060](./FR-060-scoped-initiatives-and-projects.md). The Status, Health and Retro
 contents remain owned by [dev-team FR-004](ix://agent-ix/dev-team/FR-004).
 
 ### Terms
@@ -42,7 +40,7 @@ contents remain owned by [dev-team FR-004](ix://agent-ix/dev-team/FR-004).
 ### Permitted presentation differences
 
 This is the one list of differences that FR-065 allows in existing fixtures. A
-fixture of FR-048, FR-059, FR-060 or FR-064 may differ only in:
+fixture of FR-048, FR-059 or FR-060 may differ only in:
 
 1. the header View selector row, and its key styling;
 2. the identity row, including in the department views;
@@ -72,9 +70,6 @@ list above:
 - FR-060 "Scope fixtures change only for the rows, labels and key above", and
   "The Tickets and Agents views, the department views and the existing keys are
   unchanged" (the keys remain unchanged).
-- FR-064 "The department views ... are unchanged" and FR-064-AC-1 "Scope view output
-  identical to the FR-060 fixtures". FR-064-AC-13's equality between legacy and
-  named mode still holds, because both modes receive the same differences.
 - FR-048 and FR-059 statements that name `1`, `2`, `3`, `t`, `a`, `p`: these keys
   remain, as compatibility shortcuts with the same actions.
 
@@ -144,9 +139,6 @@ Escape quitting when no popup is open, is retained.
   | F1, `?` | help (FR-065) | all |
 
 - Help SHALL mark the keys that apply in the current view.
-- The key `f` (FR-064) is not part of this table or of FR-065's acceptance. When
-  FR-064 delivers `f`, that delivery adds its Help row (Scope view, named mode only)
-  and its popup-sweep entry, and FR-064 verifies them. FR-065 does not wait on it.
 - This requirement SHALL NOT change what `s`, Left or Right do in any view, or what
   `e` does in Status, Health and Retro. In Tickets, Agents and Scope, `e` opens the
   tracker inspector that FR-048 specifies.
@@ -215,10 +207,9 @@ Escape quitting when no popup is open, is retained.
 ### Scope labels
 
 - In Tickets and Scope, the label SHALL be the population label that FR-060 gives
-  for the current mode (Focused, whole-team fallback, ticket-only), verbatim; in
-  named mode the label SHALL follow FR-064.
+  for the current mode (Scoped, whole-team fallback, ticket-only), verbatim.
 - If no lead is bound, then Tickets, Agents and Scope SHALL say that no lead is bound
-  and SHALL NOT say or imply a reported lead focus.
+  and SHALL NOT say or imply a reported lead scope.
 - In Agents, the label SHALL say that every reported assignment is listed, not
   limited by scope (FR-048-AC-6). It SHALL NOT call the population a scope.
 - In Status, Health and Retro, the label SHALL name the department selection. The
@@ -226,7 +217,7 @@ Escape quitting when no popup is open, is retained.
   when only a lead is given and no team or project, the team derived from the bound
   lead's workspace across all its projects, labeled "derived from lead workspace".
 - Status, Health and Retro SHALL show the fixed text "Department scope, chosen
-  independently of the lead's reported focus; see Scope (p)."
+  independently of the lead's reported scope; see Scope (p)."
 - Label text SHALL NOT state or imply that the department population and the lead's
   scope are equal, the same, narrower or a subset.
 - This requirement adds no calculation of either population.
@@ -284,12 +275,12 @@ Escape quitting when no popup is open, is retained.
 | FR-065-AC-4 | For each popup, a fresh popup is opened per key and each key it does not own is sent, drawn from the keys defined by FR-048, FR-059 and FR-060 plus F1, `?` and `v`. After each, the popup is still open and quit, view, selection, scroll, details, refresh flag, status toggle, filter mode and the other popup are unchanged. Owned keys are asserted by AC-1 to AC-3. `q` while a popup is open does not quit. | Test |
 | FR-065-AC-5 | In all six views the footer contains `v View` and `F1 Help`, and no other shortcut list except the FR-060 Scope filter text; no persistent tab strip appears. At 80x24, with a source error, a stale source, a rate-limit countdown, a replaced session and an active filter present, all classified labels are intact and visible in at most 4 evidence rows, with `v View` and `F1 Help` on the footer. A long multi-source error fixture shows labels intact, detail truncated with a marker, a count of sources not shown, and, in Status/Health/Retro, the full text reachable through `e` then `d`. A below-80x24 fixture truncates without panic. | Test |
 | FR-065-AC-6 | The identity row (lead identity, binding state, activity markers, or the explicit no-lead and binding-diagnostic text) is identical across all six views for each of: a verified lead; a missing or ambiguous lead with explicit scope; a replaced session; explicit scope with no `--lead`; and a saved-report startup. | Test |
-| FR-065-AC-7 | One fixture per label case asserts the exact caption. Tickets and Scope: Focused, whole-team fallback, ticket-only and named mode (per FR-060 and FR-064), and no lead bound. Agents: every reported assignment listed, not a scope. Status, Health and Retro: explicit team and projects, saved report, and lead-only startup with the derived-from-lead-workspace label. With department and lead populations differing, all three department views show the fixed text and no label contains "equal", "same", "narrower" or "subset". Inspection confirms no scope comparison or calculation was added. | Test and Inspection |
+| FR-065-AC-7 | One fixture per label case asserts the exact caption. Tickets and Scope: Scoped, whole-team fallback and ticket-only (per FR-060), and no lead bound. Agents: every reported assignment listed, not a scope. Status, Health and Retro: explicit team and projects, saved report, and lead-only startup with the derived-from-lead-workspace label. With department and lead populations differing, all three department views show the fixed text and no label contains "equal", "same", "narrower" or "subset". Inspection confirms no scope comparison or calculation was added. | Test and Inspection |
 | FR-065-AC-8 | Status shows the specified purpose line at 80x24 and 120x40 without hiding evidence rows. Every Status row other than that line is unchanged by it for a shared fixture. | Test |
 | FR-065-AC-9 | Health and Retro fixtures show exactly one message each for: no configuration (live), saved report lacking the fields, configuration supplied before its first read, a successful configured read with the fields absent, a failed read with no model, and a stale retained model. Not configured, Waiting and Fields absent do not appear in source-failure rows or the `e` list, are not styled as errors, and are not called authentication failures; Retro names the history requirement; the live message names the label's population. No zero, green or complete value appears for missing data. | Test |
 | FR-065-AC-10 | In the saved-report case, fail-if-called credential, network, Herdr and Redis adapters record no call while Health or Retro shows Fields absent and while either popup is opened and closed. In the live case, with worker clocks held, adapter call counts, files and report, tracker and history stores are equal before and after the same interaction, and no authentication retry occurs. | Test |
 | FR-065-AC-11 | With help open at 80x24, a refresh that fails, a rate-limit countdown and a session replacement each appear in the evidence rows and the footer while the popup stays within the work area. A refresh that shrinks rows while a popup is open clamps selection as FR-059 and FR-060 state, and closing the popup leaves exactly that state. Source polling continues while it is open. | Test |
-| FR-065-AC-12 | The fixtures of FR-048-AC-1, FR-059, FR-060 and FR-064-AC-1/AC-13, quit and terminal restoration pass with differences only from the Permitted presentation differences list. The selector, dropdown, help and footer key hints use the primary blue, and descriptions and separators are muted. New stale and rate-limit evidence rows use the existing warning palette, pinned by test, and no canonical metric severity or classification color changes. | Test |
+| FR-065-AC-12 | The fixtures of FR-048-AC-1, FR-059 and FR-060, quit and terminal restoration pass with differences only from the Permitted presentation differences list. The selector, dropdown, help and footer key hints use the primary blue, and descriptions and separators are muted. New stale and rate-limit evidence rows use the existing warning palette, pinned by test, and no canonical metric severity or classification color changes. | Test |
 | FR-065-AC-13 | Inspection of the terminal setup shows it is unchanged and enables no mouse capture. The click behavior is verified only when a later change delivers mouse events. | Inspection |
 
 ## Dependencies
@@ -297,12 +288,10 @@ Escape quitting when no popup is open, is retained.
 - [FR-048](./FR-048-session-work-monitor.md), the views, Tickets/Agents/Scope keys
   and selection reset; [FR-059](./FR-059-department-monitor-adapter.md), the
   department views, startup modes and source diagnostics;
-  [FR-060](./FR-060-focused-scope-presentation.md), Scope labels and filter footer.
+  [FR-060](./FR-060-scoped-initiatives-and-projects.md), Scope labels and filter footer.
   These are delivered and are the prerequisites.
 - [dev-team FR-004](ix://agent-ix/dev-team/FR-004) owns the Status, Health and Retro
   contents. FR-065 changes none of them and opens no upstream change.
-- [FR-064](./FR-064-named-focus-dashboard-reader.md) is not a prerequisite. FR-065
-  only coordinates its presentation, and the `f` key is verified by FR-064.
 - Out of scope: metric formulas, new telemetry, credential or setup changes,
-  named-focus activation or adoption, changes to tracker initiatives, source
+  changes to tracker initiatives, source
   timing, a new renderer or framework, dependency repins and any other service.

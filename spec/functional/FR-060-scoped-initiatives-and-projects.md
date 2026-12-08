@@ -1,6 +1,6 @@
 ---
 id: FR-060
-title: Present the lead's focused initiative and project scope
+title: Present the lead's scoped initiatives and projects
 type: FR
 relationships:
   - target: ix://agent-ix/ix-relay/FR-048
@@ -8,7 +8,7 @@ relationships:
   - target: ix://agent-ix/ix-relay/FR-059
     type: depends_on
 ---
-# FR-060: Present the lead's focused initiative and project scope
+# FR-060: Present the lead's scoped initiatives and projects
 
 ## Description
 
@@ -18,7 +18,7 @@ hierarchy, hide finished projects by default, and stay responsive on large
 scopes. It reads the shared model adapted by
 [FR-059](./FR-059-department-monitor-adapter.md) and adds no model, renderer,
 metric, classification or readiness calculation. Tickets remain drill-down
-detail; they never define focus.
+detail; they never define a scope.
 
 ### Precedence
 
@@ -40,7 +40,7 @@ statements, and only to the extent listed:
   unchanged.
 
 Everything else in FR-048-AC-7 is retained: the `p` and `t` keys, the blank row
-below Focus, the Initiative/project column heading, no table title, the 🎯 and 📁
+below the lane scope line, the Initiative/project column heading, no table title, the 🎯 and 📁
 prefixes, no extra type or count-label row, the listed count columns, and the
 details content. The Tickets and Agents views, the department views and the
 existing keys are unchanged. FR-060 adds no heading, group or separator rows.
@@ -55,25 +55,25 @@ existing keys are unchanged. FR-060 adds no heading, group or separator rows.
 
 ## Behavior
 
-### Focus modes
+### Scope modes
 
 The three modes are mutually exclusive and are selected only from the reported
 scope:
 
-- **Focused**: the report names at least one initiative or project. The scope
-  line carries no mode caption; the rows are the lead's reported focus.
+- **Scoped**: the report names at least one initiative or project. The scope
+  line carries no mode caption; the rows are the lead's reported scope.
 - **Whole-team fallback**: the report names no initiative, project or ticket,
-  or no report exists. The scope line says plainly that no focus is reported and
-  the rows are the whole team. It never says or implies lead focus.
+  or no report exists. The scope line says plainly that no scope is reported and
+  the rows are the whole team. It never says or implies a lead scope.
 - **Ticket-only**: the report names tickets but no initiative or project. It uses
-  the fallback label ("no initiative/project focus reported"), and the tickets
+  the fallback label ("no initiative/project scope reported"), and the tickets
   narrow the shared result as FR-048-AC-9 states.
 
-Focus is never inferred from open tickets, assignments or activity.
+A scope is never inferred from open tickets, assignments or activity.
 
 ### Hierarchy
 
-- In Focused mode each reported initiative is a 🎯 row with its related projects
+- In Scoped mode each reported initiative is a 🎯 row with its related projects
   as 📁 rows indented beneath it, using the relationships carried by the shared
   model. Parent matching uses the initiative's stable tracker id where the model
   supplies it. Matching by name is allowed only when the name is unique among the
@@ -94,9 +94,9 @@ Focus is never inferred from open tickets, assignments or activity.
   Hiding or showing completed projects removes or adds rows without reordering
   the others.
 - In Whole-team fallback and Ticket-only modes, an initiative with no displayed
-  project row is omitted. A reported initiative in Focused mode is always rendered,
+  project row is omitted. A reported initiative in Scoped mode is always rendered,
   including when every project beneath it is hidden.
-- When Focused mode names projects only and all are hidden, the Scope view has no
+- When Scoped mode names projects only and all are hidden, the Scope view has no
   rows and shows a message line that names the number hidden and the toggle key.
 
 ### Classification
@@ -185,9 +185,9 @@ Focus is never inferred from open tickets, assignments or activity.
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-060-AC-1 | A shared-model fixture with two initiatives, a project under both, a project under one, and a project with complete links and no displayed initiative renders initiative rows with their projects nested and in model order. The shared project has a row and a shared marker under each, and the other project is labeled "(no selected initiative)" after the initiatives. Every row shows the model's counts, no total is formed, and no heading, group or separator row appears. Retained FR-048-AC-7 items (blank row below Focus, column heading, 🎯/📁 prefixes, no title, `t` returns to Tickets) are asserted. The same input renders the same order on repeat. | Test |
+| FR-060-AC-1 | A shared-model fixture with two initiatives, a project under both, a project under one, and a project with complete links and no displayed initiative renders initiative rows with their projects nested and in model order. The shared project has a row and a shared marker under each, and the other project is labeled "(no selected initiative)" after the initiatives. Every row shows the model's counts, no total is formed, and no heading, group or separator row appears. Retained FR-048-AC-7 items (blank row below the lane scope line, column heading, 🎯/📁 prefixes, no title, `t` returns to Tickets) are asserted. The same input renders the same order on repeat. | Test |
 | FR-060-AC-2 | A fixture with missing, partial and ambiguous initiative links, and one with duplicate initiative names, labels the affected projects "(initiative links unavailable)" and never "(no selected initiative)" or unassigned. Parent matching uses the stable id where supplied. | Test |
-| FR-060-AC-3 | Three reported-scope fixtures select exactly one mode each: initiative/project named is Focused, nothing named is Whole-team fallback with its plain no-focus label, and tickets only is Ticket-only with the fallback label. Open tickets and assignments never create focus. In fallback, an initiative with no displayed project is omitted; in Focused mode a reported initiative whose projects are all hidden is rendered, and a projects-only focus with all hidden shows no rows plus the message line with the count and key. | Test |
+| FR-060-AC-3 | Three reported-scope fixtures select exactly one mode each: initiative/project named is Scoped, nothing named is Whole-team fallback with its plain no-scope label, and tickets only is Ticket-only with the fallback label. Open tickets and assignments never create a scope. In fallback, an initiative with no displayed project is omitted; in Scoped mode a reported initiative whose projects are all hidden is rendered, and a projects-only scope with all hidden shows no rows plus the message line with the count and key. | Test |
 | FR-060-AC-4 | With a fixture whose model supplies status categories for active, completed, canceled, unknown and active-with-all-tasks-done projects, only completed and canceled are hidden by default. Key `c` toggles and re-toggles to the same rows with no write, the footer shows the key and mode in the Scope view only, mode survives view changes and refresh, and every existing key (`q`, `Esc`, `r`, `d`, `Enter`, `s`, `e`, `t`, `a`, `p`, `1`, `2`, `3`, `j`, `k`, arrows, paging) still performs its prior action. Selection stays on the same placement or clamps after a toggle or a shrinking refresh. | Test |
 | FR-060-AC-5 | A project hidden under two initiatives is counted once in the hidden-project count. Every remaining row and initiative has the same shared-model progress with completed projects hidden and shown, the view says initiative progress includes hidden projects, and no new total appears. Hiding or showing preserves the order of the other rows. | Test |
 | FR-060-AC-6 | With a fixture that lacks the status category, as the pinned ix-board `8381a601` does, no project is hidden even when its display name is "Completed" or "Canceled", the scope line says the completed filter is unavailable, no hidden count is offered, and the footer shows "completed filter unavailable" and never "hiding completed". Pressing `c` in that state changes the retained mode flag without hiding or showing rows, and the flag applies once a fixture supplies the category. A project with an unrecognized category is retained. No local status-name or done/total rule exists. | Test and Inspection |
@@ -209,7 +209,3 @@ Focus is never inferred from open tickets, assignments or activity.
 - Out of scope: shared planner publication and follower adoption, new metrics or
   readiness arithmetic, a second model or renderer, credential or token access,
   dependency changes in this change, and trace repairs for existing requirements.
-- Named focuses: for a session in named mode only, the Scope view follows
-  [FR-064](./FR-064-named-focus-dashboard-reader.md), which states exactly which
-  statements of this requirement it takes precedence over. Without a named record
-  this requirement applies unchanged.

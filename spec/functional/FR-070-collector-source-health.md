@@ -27,7 +27,7 @@ reported as unavailable, which is not a failure.
   `temperature` and, on a host that is not Linux, `pressure`; a host with a readable hwmon sensor declares `temperature`. A source
   listed as unavailable SHALL be exported through `ix.fleet.probe_unavailable` and SHALL NOT
   be exported as failed.
-- The watcher SHALL also export `ix_fleet_probe_ok{host,source="host_registry_stale"}` ([FR-072](./FR-072-ordered-lane-assignment-list.md)) once per host that has a stored assignment defect. It is not a collector source: it is outside `expected_sources`, `unavailable_sources`, the heartbeat failed list and `collector_source_failed`, and `agent-msg doctor` reports it as `assignment_host_registry_stale`. For it `host` names the stale host, not the reporting watcher, and consumers aggregate it with `min by (host, source)`.
+- The watcher SHALL also export `ix_fleet_probe_ok{host,source="host_registry_stale"}` ([FR-072](./FR-072-assignment-sends-the-message-and-sets-the-lane-scope.md)) once per host that has a stored assignment defect. It is not a collector source: it is outside `expected_sources`, `unavailable_sources`, the heartbeat failed list and `collector_source_failed`, and `agent-msg doctor` reports it as `assignment_host_registry_stale`. For it `host` names the stale host, not the reporting watcher, and consumers aggregate it with `min by (host, source)`.
 
 ### Health series
 

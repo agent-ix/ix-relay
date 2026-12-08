@@ -11,7 +11,7 @@ relationships:
 ## Story
 
 **As an** operator coordinating work across team-lead lanes
-**I want** to collect each lane's stated work and blocker status, see its declared focus, and inspect explicitly recorded server capacity
+**I want** to collect each lane's stated work and blocker status, see its declared scope, and inspect explicitly recorded server capacity
 **So that** I can review progress and allocation using attributable reports and operator-entered facts.
 
 ## Context
@@ -24,14 +24,14 @@ machine facts.
 ## Acceptance Example
 
 **Given** two registered lanes and a status request sent to both, with one lane
-having an explicitly set focus and its server having operator-recorded capacity,
+having an explicitly set scope and its server having operator-recorded capacity,
 **when** one lane submits its fixed-form reply and the operator reads the partial
 collection, **then** the JSON identifies the request, contains the submitted
-reply and lists the other lane as a nonresponder; `who --focus` shows only the
-explicitly reported focus, and `who --servers` shows only the recorded capacity.
+reply and lists the other lane as a nonresponder; `who --scope` shows only the
+explicitly set scope, and `who --servers` shows only the recorded capacity.
 
 ## Traceability (Informative)
 
 Drives [FR-056](../functional/FR-056-repeatable-program-review-status.md),
-[FR-057](../functional/FR-057-lane-focus-is-explicit-and-visible.md) and
+[FR-057](../functional/FR-057-lane-scope-is-explicit-and-visible.md) and
 [FR-058](../functional/FR-058-explicit-server-capacity.md).
