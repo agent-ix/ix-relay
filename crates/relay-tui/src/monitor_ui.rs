@@ -26,17 +26,10 @@ pub(crate) const WARNING: Color = Color::Rgb(224, 161, 92);
 pub(crate) const SELECTION: Color = Color::Rgb(31, 41, 55);
 const ERROR: Color = Color::Rgb(240, 163, 163);
 
-/// The lane focus on one line: kind, id, tracker name and summary.
-#[implements("FR-057-AC-9")]
-pub(crate) fn focus_text(focus: &relay_core::LaneFocus) -> String {
-    let mut text = format!("{} {}", focus.target.kind.as_str(), focus.target.id);
-    if let Some(label) = &focus.target.label {
-        text.push_str(&format!(" ({label})"));
-    }
-    if let Some(summary) = &focus.summary {
-        text.push_str(&format!(" · {summary}"));
-    }
-    text
+/// The lane scope on one line: each ref as kind, id and tracker name, then the description.
+#[implements("FR-057-AC-8")]
+pub(crate) fn scope_text(scope: &relay_core::LaneScope) -> String {
+    relay_core::scope::describe(scope)
 }
 
 /// Renders one bound session, retaining visibly labeled snapshots on source failure.
@@ -58,7 +51,7 @@ pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
                 .map(|address| address.workspace().to_ascii_uppercase())
         })
     });
-    let whole_team = report.and_then(|r| r.scope()).is_none_or(|scope| {
+    let whole_team = report.and_then(|r| r.work_scope()).is_none_or(|scope| {
         scope.initiatives.is_empty() && scope.projects.is_empty() && scope.tickets.is_empty()
     });
     let team_label = format!(
@@ -180,14 +173,14 @@ pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
         width,
     );
     let footer_rows = u16::try_from(controls.len()).unwrap_or(1) + u16::from(app.show_status);
-    // The lane focus is one line: kind, id, tracker name and summary.
-    let focus_rows: u16 = 1;
+    // The lane scope is one line: its refs and description.
+    let lane_scope_rows: u16 = 1;
     // Wrapped label text gets the rows it needs, bounded only by what the other panels leave.
     let needed: usize = summary.iter().map(|l| wrapped_rows(l, width)).sum();
     let spare = frame
         .area()
         .height
-        .saturating_sub(2 + focus_rows + evidence_rows + footer_rows + 3);
+        .saturating_sub(2 + lane_scope_rows + evidence_rows + footer_rows + 3);
     let scope_height = if app.view == View::Agents {
         u16::try_from(needed)
             .unwrap_or(u16::MAX)
@@ -201,7 +194,7 @@ pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
         identity,
         selector,
         scope,
-        focus,
+        lane_scope,
         work,
         evidence_area,
         footer,
@@ -209,7 +202,7 @@ pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(scope_height),
-        Constraint::Length(focus_rows),
+        Constraint::Length(lane_scope_rows),
         Constraint::Min(3),
         Constraint::Length(evidence_rows),
         Constraint::Length(footer_rows),
@@ -232,21 +225,26 @@ pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
             .wrap(Wrap { trim: true }),
         scope,
     );
-    let focus_lines = report.and_then(|r| r.focus.as_ref()).map_or_else(
-        || vec![Line::from(vec![muted("Focus: "), muted("not reported")])],
+    let lane_scope_lines = report.and_then(|r| r.scope.as_ref()).map_or_else(
+        || {
+            vec![Line::from(vec![
+                muted("Lane scope: "),
+                muted("not reported"),
+            ])]
+        },
         |f| {
             vec![Line::from(vec![
-                muted("Focus: "),
-                Span::raw(display_text(&focus_text(f), 1024)),
+                muted("Lane scope: "),
+                Span::raw(display_text(&scope_text(f), 1024)),
             ])]
         },
     );
 
     frame.render_widget(
-        Paragraph::new(focus_lines)
+        Paragraph::new(lane_scope_lines)
             .style(Style::default().fg(FOREGROUND))
             .wrap(Wrap { trim: true }),
-        focus,
+        lane_scope,
     );
     match app.view {
         View::Agents => crate::monitor_views::render_agents(frame, app, work, runtime_fresh, now),
@@ -270,7 +268,7 @@ pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
                 render_work(frame, app, view, work, runtime_fresh);
             } else {
                 app.row_count = 0;
-                frame.render_widget(Paragraph::new("Tickets unavailable until Linear loads. Agents are available with a.\nNo assignment or focus is inferred from open tickets.").style(Style::default().fg(MUTED)).wrap(Wrap { trim: true }), work);
+                frame.render_widget(Paragraph::new("Tickets unavailable until Linear loads. Agents are available with a.\nNo assignment or scope is inferred from open tickets.").style(Style::default().fg(MUTED)).wrap(Wrap { trim: true }), work);
             }
         }
         View::Status | View::Health | View::Retro => {}
@@ -313,7 +311,7 @@ pub fn render(frame: &mut Frame, app: &mut App, now: Instant) {
     crate::monitor_nav::render_popup(frame, app, work);
 }
 
-/// Fixed Scope-line statement while no lead is bound; it never implies a reported focus.
+/// Fixed Scope-line statement while no lead is bound; it never implies a reported scope.
 const UNBOUND_SCOPE: &str = "no lead bound · rows are the whole team";
 /// Population statement for Agents, which is not limited by scope (FR-048-AC-6).
 const AGENTS_LABEL: &str = "every reported assignment is listed, not limited by scope";
@@ -853,7 +851,7 @@ fn render_work(
                 if ticket.in_scope {
                     ""
                 } else {
-                    "Outside focus · "
+                    "Outside scope · "
                 },
                 display_text(&ticket.title, 160)
             );
@@ -1014,28 +1012,27 @@ pub(crate) mod tests {
         crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     };
     use relay_core::{
-        FocusTarget, FocusTargetKind, LaneFocus,
+        LaneScope, ScopeRef, ScopeRefKind,
         work::{WorkBinding, WorkReport},
     };
 
-    /// A lane focus on one target, set by the fixture session.
-    pub(crate) fn lane_focus(kind: FocusTargetKind, id: &str) -> LaneFocus {
-        LaneFocus {
-            lane: "host-b:SWM:code".into(),
-            session: "session-a".parse().unwrap(),
-            target: FocusTarget {
+    /// A lane scope of one ref.
+    pub(crate) fn lane_scope(kind: ScopeRefKind, id: &str) -> LaneScope {
+        LaneScope {
+            refs: vec![ScopeRef {
                 kind,
                 id: id.into(),
                 label: None,
-            },
-            summary: None,
+            }],
+            description: None,
+            set_by: "host-b:SWM:plan".into(),
             set_at_ms: 100,
         }
     }
 
-    /// Sets the fixture report's lane focus.
-    pub(crate) fn set_focus(app: &mut App, focus: Option<LaneFocus>) {
-        app.report.value.as_mut().unwrap().as_mut().unwrap().focus = focus;
+    /// Sets the fixture report's lane scope.
+    pub(crate) fn set_scope(app: &mut App, scope: Option<LaneScope>) {
+        app.report.value.as_mut().unwrap().as_mut().unwrap().scope = scope;
         app.scope.invalidate();
     }
 
@@ -1120,7 +1117,7 @@ pub(crate) mod tests {
         app.report.success(
             Some(WorkReport {
                 binding,
-                focus: Some(lane_focus(FocusTargetKind::Project, "project")),
+                scope: Some(lane_scope(ScopeRefKind::Project, "project")),
                 agents: vec![],
             }),
             now,
@@ -1193,14 +1190,14 @@ pub(crate) mod tests {
     }
 
     /// Trace: FR-048-AC-4
-    #[trace("FR-048-AC-4", "FR-057-AC-9")]
+    #[trace("FR-048-AC-4", "FR-057-AC-8")]
     #[test]
     fn header_distinguishes_labels_values_tabs_and_input_activity() {
         let mut app = app();
-        let mut focus = lane_focus(FocusTargetKind::Project, "project");
-        focus.target.label = Some("Product".into());
-        focus.summary = Some("Review credentials".into());
-        set_focus(&mut app, Some(focus));
+        let mut lane = lane_scope(ScopeRefKind::Project, "project");
+        lane.refs[0].label = Some("Product".into());
+        lane.description = Some("Review credentials".into());
+        set_scope(&mut app, Some(lane));
         app.runtime.success(
             relay_ops::work::WorkObservation {
                 binding: app.binding.clone().unwrap(),
@@ -1263,8 +1260,11 @@ pub(crate) mod tests {
                 (
                     4,
                     vec![
-                        ("Focus: ", MUTED),
-                        ("project project (Product) · Review credentials", FOREGROUND),
+                        ("Lane scope: ", MUTED),
+                        (
+                            "project project (Product) \u{2014} Review credentials",
+                            FOREGROUND,
+                        ),
                     ],
                 ),
             ] {
@@ -1401,7 +1401,7 @@ pub(crate) mod tests {
     /// A snapshot the service kept after a failed refresh is two minutes old, far under the
     /// thirty-minute stale label, yet the failure and the last-snapshot label show at once and
     /// the raw failure cause stays out of the display.
-    #[trace("FR-059-AC-5", "FR-064-AC-10")]
+    #[trace("FR-059-AC-5")]
     #[test]
     fn a_retained_snapshot_shows_the_failed_refresh_while_under_thirty_minutes_old() {
         let mut app = app();
@@ -1422,7 +1422,7 @@ pub(crate) mod tests {
     /// snapshot stored without read-start evidence. It is shown as unconfirmed, not as a failed
     /// refresh: no failure row, no remedy, no Partial exit; the source time is kept and it is
     /// not certified fresh. The next read the service reports clean clears the notice.
-    #[trace("FR-059-AC-5", "FR-064-AC-10")]
+    #[trace("FR-059-AC-5")]
     #[test]
     fn an_unconfirmed_snapshot_is_shown_as_unconfirmed_not_as_a_failed_refresh() {
         let mut app = app();
@@ -1477,7 +1477,7 @@ pub(crate) mod tests {
 
     /// A server reserve hold is labelled as that hold with the dashboard's next attempt, keeps
     /// the snapshot and its last-snapshot label, and is never worded as a rate limit.
-    #[trace("FR-048-AC-5", "FR-064-AC-10")]
+    #[trace("FR-048-AC-5")]
     #[test]
     fn a_reserve_hold_is_labelled_as_a_hold_and_never_as_a_rate_limit() {
         let mut app = app();
@@ -1495,7 +1495,7 @@ pub(crate) mod tests {
 
     /// Unavailable evidence has an unknown reevaluation time: no countdown is invented and the
     /// label says what is unavailable, not that Linear limited the request.
-    #[trace("FR-048-AC-5", "FR-064-AC-10")]
+    #[trace("FR-048-AC-5")]
     #[test]
     fn quarantined_quota_evidence_shows_no_countdown_and_is_not_a_rate_limit() {
         let mut app = app();
@@ -1518,7 +1518,7 @@ pub(crate) mod tests {
 
     /// Refusals that do not wait show their own label and no countdown at the screen. Only
     /// the ones that call for an action also show it.
-    #[trace("FR-048-AC-5", "FR-064-AC-10")]
+    #[trace("FR-048-AC-5")]
     #[test]
     fn refusals_that_do_not_wait_show_their_label_and_no_countdown() {
         use crate::monitor_ops::quota::fixture;
@@ -1553,7 +1553,7 @@ pub(crate) mod tests {
 
     /// An explicit backoff that also carries quarantined reservations keeps its own countdown
     /// and, beside it, the reconcile action.
-    #[trace("FR-048-AC-5", "FR-064-AC-10")]
+    #[trace("FR-048-AC-5")]
     #[test]
     fn a_backoff_with_quarantine_keeps_the_countdown_and_the_reconcile_action_in_view() {
         let mut app = app();
@@ -1572,7 +1572,7 @@ pub(crate) mod tests {
     }
 
     /// Only a typed server backoff decision carries the rate-limited label and its countdown.
-    #[trace("FR-048-AC-5", "FR-064-AC-10")]
+    #[trace("FR-048-AC-5")]
     #[test]
     fn a_server_backoff_decision_alone_carries_the_rate_limited_label() {
         let mut app = app();
@@ -1606,9 +1606,9 @@ pub(crate) mod tests {
         extra.identifier = "SWM-99".into();
         extra.project_id = Some(ProjectId("other".into()));
         snapshot.issues.push(extra);
-        set_focus(
+        set_scope(
             &mut app,
-            Some(lane_focus(FocusTargetKind::Initiative, "initiative")),
+            Some(lane_scope(ScopeRefKind::Initiative, "initiative")),
         );
         let view = summarize(
             app.tracker.value.as_ref().unwrap(),
@@ -1626,15 +1626,15 @@ pub(crate) mod tests {
         assert!(screen(&mut app, 90, 25).contains("Initiatives (scoped): Program 1/3"));
     }
 
-    #[trace("FR-048-AC-6", "FR-057-AC-9")]
+    #[trace("FR-048-AC-6", "FR-057-AC-8")]
     #[test]
     fn agents_are_visible_without_scope_or_linear_and_details_follow_selection() {
         let mut app = app();
         {
             let report = app.report.value.as_mut().unwrap().as_mut().unwrap();
-            report.focus = Some(LaneFocus {
-                summary: Some("Review credentials".into()),
-                ..lane_focus(FocusTargetKind::Ticket, "SWM-0")
+            report.scope = Some(LaneScope {
+                description: Some("Review credentials".into()),
+                ..lane_scope(ScopeRefKind::Ticket, "SWM-0")
             });
             report.agents = (0..12)
                 .map(|n| AgentWork {
@@ -1664,7 +1664,7 @@ pub(crate) mod tests {
         assert!(first.contains("stage done"));
         assert!(first.contains("11 active"));
         assert!(
-            first.contains("Focus: ticket SWM-0 · Review credentials"),
+            first.contains("Lane scope: ticket SWM-0 \u{2014} Review credentials"),
             "{first}"
         );
         assert_eq!(app.row_count, 12);
@@ -1710,9 +1710,9 @@ pub(crate) mod tests {
         ready.state_type = WorkflowStateType::Unstarted;
         ready.blocked_by.clear();
         snapshot.issues.push(ready);
-        set_focus(
+        set_scope(
             &mut app,
-            Some(lane_focus(FocusTargetKind::Initiative, "program")),
+            Some(lane_scope(ScopeRefKind::Initiative, "program")),
         );
         let view = summarize(
             app.tracker.value.as_ref().unwrap(),
@@ -1743,7 +1743,7 @@ pub(crate) mod tests {
         let lines: Vec<_> = scope.lines().collect();
         let focus_row = lines
             .iter()
-            .position(|line| line.contains("Focus: initiative program"))
+            .position(|line| line.contains("Lane scope: initiative program"))
             .unwrap();
         let header_row = lines
             .iter()
@@ -1837,7 +1837,7 @@ pub(crate) mod tests {
         assert!(compact.contains("SWM-12"));
         assert!(compact.contains("unknown"));
         assert!(!compact.contains("unassigned"));
-        assert!(compact.contains("Focus: project project"));
+        assert!(compact.contains("Lane scope: project project"));
         app.details = true;
         let details = screen(&mut app, 69, 15);
         assert!(details.contains("OS credential store"));
@@ -1955,7 +1955,7 @@ pub(crate) mod tests {
     }
     /// Trace: FR-048-AC-9
     #[test]
-    fn team_scope_defaults_and_project_focus_exclude_foreign_work() {
+    fn team_scope_defaults_and_project_scope_exclude_foreign_work() {
         let mut app = app();
         let snapshot = app.tracker.value.as_mut().unwrap();
         snapshot.projects[0].initiatives.push(ix_board::Initiative {
@@ -1982,11 +1982,11 @@ pub(crate) mod tests {
                 .iter()
                 .any(|t| t.identifier == "AGE-1" || t.identifier == "SWM-99")
         );
-        report.focus = Some(lane_focus(FocusTargetKind::Ticket, "foreign"));
-        let foreign_focus = summarize(snapshot, Some(report), "SWM").unwrap();
-        assert!(foreign_focus.scope.issue_ids.is_empty());
-        assert!(foreign_focus.ticket_roots.is_empty());
-        report.focus = None;
+        report.scope = Some(lane_scope(ScopeRefKind::Ticket, "foreign"));
+        let foreign_scope = summarize(snapshot, Some(report), "SWM").unwrap();
+        assert!(foreign_scope.scope.issue_ids.is_empty());
+        assert!(foreign_scope.ticket_roots.is_empty());
+        report.scope = None;
         let whole = summarize(snapshot, Some(report), "SWM").unwrap();
         assert_eq!(whole.scope.leaf_ids.len(), 3);
         assert!(
@@ -2000,7 +2000,7 @@ pub(crate) mod tests {
         let rendered = screen(&mut app, 69, 15);
         assert!(rendered.contains("Scope: SWM"), "{rendered}");
         assert!(rendered.contains("Tasks: 1/3"));
-        assert!(rendered.contains("Focus: not reported"));
+        assert!(rendered.contains("Lane scope: not reported"));
         app.team = Some("AGE".into());
         let overridden = screen(&mut app, 90, 15);
         assert!(overridden.contains("Scope: AGE team"));
@@ -2182,21 +2182,21 @@ pub(crate) mod tests {
         let mut focused = app();
         let text = screen(&mut focused, 200, 30);
         assert!(text.contains("Scope: SWM · Product"));
-        assert!(!text.contains("focus reported") && !text.contains("no lead bound"));
+        assert!(!text.contains("scope reported") && !text.contains("no lead bound"));
         let mut whole = app();
-        set_focus(&mut whole, None);
+        set_scope(&mut whole, None);
         let mut tickets = app();
-        set_focus(
+        set_scope(
             &mut tickets,
-            Some(lane_focus(FocusTargetKind::Ticket, "SWM-12")),
+            Some(lane_scope(ScopeRefKind::Ticket, "SWM-12")),
         );
         let mut unbound = app();
         unbound.binding = None;
         unbound.team = Some("SWM".into());
         unbound.report.value = Some(None);
         for (app, expected) in [
-            (&mut whole, "no focus reported · rows are the whole team"),
-            (&mut tickets, "no initiative/project focus reported"),
+            (&mut whole, "no scope reported · rows are the whole team"),
+            (&mut tickets, "no initiative/project scope reported"),
             (&mut unbound, "no lead bound · rows are the whole team"),
         ] {
             for view in [View::Tickets, View::Scope] {

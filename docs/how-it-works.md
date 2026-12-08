@@ -203,11 +203,11 @@ The watcher writes its heartbeat to `<prefix>health:watcher:<machine>` after eve
 
 Leads can publish what they are working on. Every value is reported explicitly, and nothing is inferred from tickets or activity.
 
+A scope is the work a program or lane covers: initiative, project and ticket refs plus an optional description. Set a scope only with `ix-board scope set` (no flag = your own lane; `--lane <addr>`; `--program <P>`). Read lanes' scopes with `agent-msg who --scope`.
+
 | Command | Effect |
 |---|---|
-| `agent-msg focus <TARGET> [--summary "<text>"]` | Set what this lane is on now: a typed target and a summary. `TARGET` is a ticket id (`SWM-753`), `project:<id\|name>`, `initiative:<id\|name>` or `focus:<id\|name>` (a named focus). Tickets, projects and initiatives resolve against Linear; anything else is refused. |
-| `agent-msg focus --clear` and `agent-msg focus --show [--lane <address>] [--json]` | Clear the calling lane's focus, or show one lane's focus or its unset state. A focus set by an earlier session of the lane is shown marked `stale (previous session)` (`"current": false` in JSON), here and in `who --focus`, and the dashboard ignores it. |
-| `agent-msg who --focus [--stale-after 12h]` | Show every lane's focus, its set time or an unset state. A focus older than the threshold (default `7d`) is marked stale and stays visible. The threshold is an integer with one suffix: `s`, `m`, `h` or `d`. |
+| `agent-msg who --scope [--stale-after 12h] [--json]` | Show every lane's scope (its initiative, project and ticket refs and description), who set it and when, or an unset state. A scope older than the threshold (default `7d`) is marked stale and stays visible. `--json` prints every stored scope by lane. The threshold is an integer with one suffix: `s`, `m`, `h` or `d`. |
 | `agent-msg server-capacity set <server> --cores N --ram-gib N [--max-agents N] [--owner-rule <text>]` | Record operator-entered capacity for a server. RAM is stored in MiB, and `--owner-rule` can repeat. |
 | `agent-msg server-capacity clear <server>` | Remove that server's capacity record. |
 | `agent-msg who --servers` | Group leads by server with the recorded capacity, or an unset state. |
@@ -215,7 +215,7 @@ Leads can publish what they are working on. Every value is reported explicitly, 
 | `agent-msg status-reply <id> --state active\|idle\|blocked --spare-coder-slots N` | A lead's structured reply. `--ticket`, `--pull-request`, `--blocker-ticket` and `--owner-decision` can repeat. |
 | `agent-msg status-replies <id>` | JSON of the replies and the leads that have not replied. |
 
-`agent-msg work` reports a lead's agent assignments and pauses for `team-leader-dashboard`. The dashboard scope is the ticket, project or initiative of the lane focus set by this session; no focus or a named focus monitors the whole team.
+`agent-msg work` reports a lead's agent assignments and pauses for `team-leader-dashboard`. The dashboard scope comes from the lane's scope; a lane without one monitors the whole team.
 
 ```bash
 agent-msg work agent <id> --ticket <ticket> --role reviewer --status running
@@ -223,14 +223,14 @@ agent-msg work pause
 agent-msg work resume
 ```
 
-An orchestrator (`[assign] orchestrator = true`) pauses a lane that cannot pause itself, quota-exhausted or gone, and can end the pause early. `--until` is an RFC 3339 time or a duration such as `6h`, at most 14 days away. The pause ends by itself at that time. The relay clock sets the end and the time it was set, and refuses a writer without the role or a pause of the writer's own lane. `agent-msg who`, the `pauses` list of `agent-msg who --json` (`{lane, until_ms, reason, by, at_ms}`, also for gone lanes) and the `paused` field of `agent-msg work snapshot` show it with who set it and when.
+An operator pauses another lane that cannot pause itself, quota-exhausted or gone, and can end the pause early. `--until` is an RFC 3339 time or a duration such as `6h`, at most 14 days away. The pause ends by itself at that time. The relay clock sets the end and the time it was set, and refuses a pause of the writer's own lane. `agent-msg who`, the `pauses` list of `agent-msg who --json` (`{lane, until_ms, reason, by, at_ms}`, also for gone lanes) and the `paused` field of `agent-msg work snapshot` show it with who set it and when.
 
 ```bash
 agent-msg work pause --lane <server:workspace:tab> --until 6h --reason "quota exhausted"
 agent-msg work resume --lane <server:workspace:tab>
 ```
 
-`agent-msg focus` and `work agent` read Linear before they write. The 120 seconds start once the credentials are ready. A wait for the keychain is not counted. The read finishes within that time. It uses a snapshot at most five minutes old. If a refresh fails or times out, the command exits with that error. It writes no report and does not fall back to an older snapshot. One exception: when a server-reserve hold refuses the read, `agent-msg focus` stores a ticket id or a project or initiative UUID as typed and says its details are unrefreshed; a project or initiative given by name is refused.
+`agent-msg work agent` reads Linear before it writes. The 120 seconds start once the credentials are ready. A wait for the keychain is not counted. The read finishes within that time. It uses a snapshot at most five minutes old. If a refresh fails or times out, the command exits with that error. It writes no report and does not fall back to an older snapshot.
 
 `team-leader-dashboard --lead <address>` monitors one lead session. It reads Herdr, Linear and the lead's work reports. Linear accepts an approved saved credential or the `LINEAR_API_KEY` override. `--session <native-session-id>` refuses an unexpected occupant at startup. The monitor keeps the original session and process binding, so restart it to follow a replacement.
 

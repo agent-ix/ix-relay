@@ -25,9 +25,9 @@ use ratatui::{
 };
 use std::time::Instant;
 
-/// Fixed statement relating the department population to the lead's reported focus.
+/// Fixed statement relating the department population to the lead's reported scope.
 const DEPARTMENT_RELATION: &str =
-    "Department scope, chosen independently of the lead's reported focus; see Scope (p).";
+    "Department scope, chosen independently of the lead's reported scope; see Scope (p).";
 /// Relay-local orientation for Status; it defines none of the Status contents.
 const STATUS_PURPOSE: &str =
     "Status: progress, blockers and lane evidence for the selected department scope.";
@@ -399,8 +399,8 @@ fn status_rows(app: &App) -> Vec<DisplayRow> {
         .value
         .as_ref()
         .and_then(Option::as_ref)
-        .and_then(|report| report.focus.as_ref());
-    rows.push(row("Next owned action", if focus.is_some() { "reported" } else { "unavailable" }, focus.map_or_else(|| "No explicit focus reported".into(), |focus| safe(&crate::monitor_ui::focus_text(focus))), "Owned actions require an explicit report; open tickets alone do not establish an assignment.".into()));
+        .and_then(|report| report.scope.as_ref());
+    rows.push(row("Next owned action", if focus.is_some() { "reported" } else { "unavailable" }, focus.map_or_else(|| "No explicit scope reported".into(), |focus| safe(&crate::monitor_ui::scope_text(focus))), "Owned actions require an explicit report; open tickets alone do not establish an assignment.".into()));
     if let Some(delta) = &app.department.value {
         for id in [
             "wip_active",
@@ -613,7 +613,7 @@ fn department_selection(app: &App) -> String {
     )
 }
 
-/// Population label, its fixed relation to the lead's focus and, in Status, its purpose.
+/// Population label, its fixed relation to the lead's scope and, in Status, its purpose.
 fn label_lines(app: &App) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::from(vec![
@@ -1318,7 +1318,7 @@ pub(crate) mod tests {
 
     /// The exact texts the specification fixes, written out so a reworded constant fails.
     const RELATION: &str =
-        "Department scope, chosen independently of the lead's reported focus; see Scope (p).";
+        "Department scope, chosen independently of the lead's reported scope; see Scope (p).";
     const PURPOSE: &str =
         "Status: progress, blockers and lane evidence for the selected department scope.";
 
@@ -1431,7 +1431,7 @@ pub(crate) mod tests {
             (
                 "Next owned action",
                 "unavailable",
-                "No explicit focus reported",
+                "No explicit scope reported",
             ),
             ("wip_active", "ok", "17"),
             (

@@ -268,28 +268,32 @@ mod tests {
         assert_eq!(nonresponders, vec![second]);
     }
 
-    #[trace("FR-057-AC-1", "FR-057-AC-2", "FR-058-AC-1")]
+    #[trace("FR-057-AC-1", "FR-057-AC-3", "FR-058-AC-1")]
     #[test]
-    fn focus_can_be_cleared_and_server_capacity_is_explicit() {
-        let Some(mut relay) = relay("lane-registry-focus-capacity") else {
+    fn scope_can_be_cleared_and_server_capacity_is_explicit() {
+        let Some(mut relay) = relay("lane-registry-scope-capacity") else {
             return;
         };
-        let target = crate::FocusTarget {
-            kind: crate::FocusTargetKind::Ticket,
-            id: "SWM-108".into(),
-            label: None,
+        let scope = crate::LaneScope {
+            refs: vec![crate::ScopeRef {
+                kind: crate::ScopeRefKind::Ticket,
+                id: "SWM-108".into(),
+                label: None,
+            }],
+            description: Some("program review".into()),
+            set_by: "host-d:SWM:plan".into(),
+            set_at_ms: 0,
         };
-        let session = "session-a".parse().expect("valid session");
         relay
-            .set_lane_focus("host-d:SWM:a", &session, &target, Some("program review"))
-            .expect("set focus");
-        let focus = relay.lane_focuses().expect("read focus");
-        assert_eq!(focus.len(), 1);
-        assert_eq!(focus[0].lane, "host-d:SWM:a");
-        assert_eq!(focus[0].summary.as_deref(), Some("program review"));
-        assert!(focus[0].set_at_ms > 0);
-        relay.clear_lane_focus("host-d:SWM:a").expect("clear focus");
-        assert!(relay.lane_focuses().expect("read cleared focus").is_empty());
+            .set_lane_scope("host-d:SWM:a", &scope)
+            .expect("set scope");
+        let scopes = relay.lane_scopes().expect("read scope");
+        assert_eq!(scopes.len(), 1);
+        let stored = &scopes["host-d:SWM:a"];
+        assert_eq!(stored.description.as_deref(), Some("program review"));
+        assert!(stored.set_at_ms > 0);
+        assert!(relay.clear_lane_scope("host-d:SWM:a").expect("clear scope"));
+        assert!(relay.lane_scopes().expect("read cleared scope").is_empty());
 
         let machine = "host-d".parse().expect("valid machine");
         let capacity = relay

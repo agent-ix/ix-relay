@@ -1,5 +1,26 @@
 # Release notes
 
+## Unreleased
+
+Breaking: the lane scope replaces lane focus, named focuses and the assignment list.
+
+- A lane scope is one record per lane, `{refs, description, set_by, set_at_ms}`, where each ref is `{kind, id, label}` with `kind` one of `initiative`, `project` or `ticket`. `ix-board scope set` is its one writer, through `relay_core::Relay::set_lane_scope`; `clear_lane_scope`, `lane_scope` and `lane_scopes` clear and read it. The relay checks only its shape: ticket ids match `^[A-Z][A-Z0-9]*-\d+$`, initiative and project ids are UUIDs, refs are non-empty, kept in order and not repeated. The types are `relay_core::{LaneScope, ScopeRef, ScopeRefKind, ScopeError}`. It is stored in the `<prefix>lane:scope` hash and follows a renamed lane.
+- `Relay::assign(lane, scope, message)` sends the lane its message through the ordinary transport and then sets the lane scope. Refusals (`invalid_lane`, `unknown_lane`, `host_registry_stale`) send and store nothing; the stale-host probe defect and its `ix_fleet_probe_ok{source="host_registry_stale"}` export are unchanged.
+- `agent-msg who --scope [--stale-after <age>] [--json]` replaces `who --focus` and reads the lane scope. `agent-msg` has no command that writes a scope.
+- `agent-msg work snapshot` is now version 3: `focus` is gone and `scope` carries the lane scope (`null` without one). `work show` carries it as `scope` too. Version 2 snapshots are not read. The monitor takes its selection from the lane scope.
+- Removed: `agent-msg focus`, `agent-msg focuses`, `agent-msg assign`, `who --focus`, the `focus:` target, named focus definitions, `lane:focus`, the ordered assignment list with its history and events, `relay_core::{LaneFocus, FocusTarget, FocusTargetKind, AssignWriter}`, and the `[assign]` configuration table with its `orchestrator` flag. A `config.toml` that still has an `[assign]` table is refused; remove the table.
+- An operator pause of another lane no longer needs an orchestrator role; the relay still refuses a pause of the writer's own lane. Its `by` names the writer's lane, or `operator@<machine>`. `Relay::pause_lane` takes a `relay_core::LaneWriter` and `Relay::resume_lane` takes only the lane. Who may assign or pause is checked by ix-board.
+- Doctor code `assignment_move_failed` is now `scope_move_failed`.
+
+Manual reset, once per bus, with every `relay-watcher` stopped and the new `agent-msg` installed on every host: delete these keys under the bus prefix (default `ixr:v3:`), then start the watchers.
+
+- `<prefix>lane:focus`
+- `<prefix>focus:*` (`focus:def:*`, `focus:index`, `focus:names`)
+- `<prefix>assign-list:*` and `<prefix>assign-meta:*`
+- `<prefix>assign-lanes`, `<prefix>assign-events`, `<prefix>assign-events-start` and `<prefix>assign-move-defects`
+
+For example `redis-cli --scan --pattern 'ixr:v3:focus:*'` piped to `xargs redis-cli DEL`, and the same for each pattern above. Keep `<prefix>assign-defects`: it holds the stale-host probe defects. Then remove any `[assign]` table from `~/.ix/relay/config.toml`.
+
 ## 0.8.0
 
 - The order layer is removed: `send --order`, `--ack-deadline` and `--expect-ticket`, `agent-msg orders`, the `[send] ack_deadline` key, `assign --order-id`, the `Acted` and `AckExpired` receipt outcomes, the watcher's order-deadline scan and the `ix.relay.orders.unacted`, `ix.relay.orders.escalation_failed` and `ix.relay.order.act_latency` series. An escalation now always needs a ticket. Transport receipts (`Queued` to `Removed`), `delivery-status` and `log --receipts` are unchanged. Before upgrading, remove `[send]` from `config.toml`. With every watcher stopped, run `DEL <prefix>receipts <prefix>receipt-meta` as one command: the receipt history holds `acted` and `ack_expired` events and the `session`, `expect_ticket` and `delivered_at_ms` fields, which the new reader refuses. Nothing reads the leftover `<prefix>receipt-meta:*` order keys; delete them too. Delete any queued message whose metadata carries an order. A stored escalation must now have a ticket and order escalations had none, so reset the escalation store: delete every `<prefix>esc:*` key (records, attempts, `esc:index` and `esc:seq`).

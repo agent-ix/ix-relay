@@ -2823,16 +2823,13 @@ mod tests {
         );
     }
 
-    /// A refused write to a lane of a host with an expired registry lease is exported as
+    /// A refused assignment to a lane of a host with an expired registry lease is exported as
     /// `probe_ok` 0 for that host's `host_registry_stale` source, and as 1 once the host
     /// publishes its lane list again. Redis lane.
     #[trace("FR-072-AC-9")]
     #[test]
     fn tc_072_09_a_stale_host_assignment_refusal_exports_probe_ok_0_until_the_host_refreshes() {
-        use relay_core::{
-            assignment::{AssignWrite, AssignWriter, AssignedTicket},
-            fleet::HostLaneList,
-        };
+        use relay_core::{LaneScope, Message, ScopeRef, ScopeRefKind, Target, fleet::HostLaneList};
         let Some(mut relay) = test_relay("stale-probe-ok") else {
             eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
             return;
@@ -2852,16 +2849,24 @@ mod tests {
             .arg(serde_json::to_string(&old).unwrap())
             .exec(&mut raw)
             .expect("plant the expired lane list");
-        let writer = AssignWriter {
-            name: "host-a:SWM:plan".into(),
-            orchestrator: true,
-            caller_lane: None,
+        let scope = LaneScope {
+            refs: vec![ScopeRef {
+                kind: ScopeRefKind::Ticket,
+                id: "A-1".into(),
+                label: None,
+            }],
+            description: None,
+            set_by: "host-a:SWM:plan".into(),
+            set_at_ms: 0,
         };
-        let write = AssignWrite::Set(vec![AssignedTicket {
-            id: "A-1".into(),
-            reference: "https://linear.app/t/A-1".into(),
-        }]);
-        assert!(relay.assign(&writer, "oldhost:SWM:code", &write).is_err());
+        let message = Message {
+            from: "ix-board".parse().unwrap(),
+            to: Target::All,
+            text: "take A-1".into(),
+            sent_at_ms: 1,
+            forwarded: false,
+        };
+        assert!(relay.assign("oldhost:SWM:code", &scope, &message).is_err());
         let here: MachineName = "here".parse().unwrap();
         let view = relay_ops::find::MachineView {
             machine: here.clone(),

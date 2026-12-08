@@ -23,9 +23,9 @@ pub mod lane_registry;
 mod message;
 pub mod moves;
 mod name;
-pub mod named_focus;
 pub mod receipts;
 mod resolve;
+pub mod scope;
 pub mod socket_status;
 pub mod status;
 mod store;
@@ -51,8 +51,7 @@ pub use escalation::{
 };
 pub use ids::{MAX_ID_BYTES, MachineName, PaneId, PaneRef, SessionId, TabId, WorkspaceId};
 pub use lane_registry::{
-    FocusTarget, FocusTargetKind, LaneError, LaneFocus, LanePause, PauseEnd, ServerCapacity,
-    ServerCapacityError, focus_is_current, focus_is_stale,
+    LaneError, LanePause, LaneWriter, PauseEnd, ServerCapacity, ServerCapacityError,
 };
 pub use message::{
     CLAUDE_KIND, CLAUDE_OPERATOR_CLAIM_KIND, CLAUDE_OPERATOR_DISPLACED_KIND, Message, Registration,
@@ -60,6 +59,7 @@ pub use message::{
 };
 pub use name::{AgentName, Target};
 pub use resolve::{resolve_target, resolve_target_scoped};
+pub use scope::{LaneScope, ScopeError, ScopeRef, ScopeRefKind};
 pub use status::{
     LaneState, MAX_STATUS_AGENTS, MAX_STATUS_ITEM_BYTES, MAX_STATUS_ITEMS, STATUS_REQUEST_TTL_SECS,
     StatusError, StatusItem, StatusReply, StatusRequest, StatusRequestId,

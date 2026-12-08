@@ -11,7 +11,6 @@ use crate::{
     escalation::EscalationId,
     ids::{MachineName, SessionId},
     name::AgentName,
-    named_focus::FocusId,
     status::StatusRequestId,
 };
 
@@ -88,32 +87,6 @@ impl Keys {
         format!("{}work:{machine}:{session}:{process_id}", self.prefix)
     }
 
-    /// One named focus definition's record (a hash: `meta`, `owner`, `rev:<n>`, `pin:<…>`).
-    pub(super) fn focus_key(&self, id: &FocusId) -> String {
-        format!("{}focus:def:{id}", self.prefix)
-    }
-
-    /// What every [`Keys::focus_key`] starts with, for the scripts that reach other
-    /// definitions' records.
-    pub(super) fn focus_stem(&self) -> String {
-        format!("{}focus:def:", self.prefix)
-    }
-
-    /// [`Keys::focus_stem`] as a script argument.
-    pub(super) fn focus_stem_arg(&self) -> Vec<u8> {
-        self.focus_stem().into_bytes()
-    }
-
-    /// The index of definitions by focus ID, archived ones included.
-    pub(super) fn focus_index_key(&self) -> String {
-        format!("{}focus:index", self.prefix)
-    }
-
-    /// The index of non-archived names by team and folded name.
-    pub(super) fn focus_names_key(&self) -> String {
-        format!("{}focus:names", self.prefix)
-    }
-
     pub(super) fn inbox_key(&self, agent: &AgentName) -> String {
         format!("{}inbox:{agent}", self.prefix)
     }
@@ -122,8 +95,15 @@ impl Keys {
         format!("{}agents", self.prefix)
     }
 
-    pub(super) fn lane_focus_key(&self) -> String {
-        format!("{}lane:focus", self.prefix)
+    /// Lane address to its [`crate::LaneScope`] JSON (FR-057).
+    pub(super) fn lane_scope_key(&self) -> String {
+        format!("{}lane:scope", self.prefix)
+    }
+
+    /// Lane scopes that did not follow their lane: field `from>to`, a
+    /// [`crate::assignment::MoveDefect`] JSON.
+    pub(super) fn scope_move_defects_key(&self) -> String {
+        format!("{}lane:scope-move-defects", self.prefix)
     }
 
     pub(super) fn lane_pause_key(&self) -> String {
@@ -138,49 +118,9 @@ impl Keys {
         format!("{}fleet-lanes", self.prefix)
     }
 
-    /// One lane's ordered assignment list (FR-072): a list of JSON entries.
-    pub(super) fn assign_list_key(&self, lane: &Address) -> String {
-        format!("{}assign-list:{lane}", self.prefix)
-    }
-
-    /// What every [`Keys::assign_list_key`] starts with, for the read of all lists.
-    pub(super) fn assign_list_stem(&self) -> String {
-        format!("{}assign-list:", self.prefix)
-    }
-
-    /// One lane's list metadata: `version` and `at_ms`.
-    pub(super) fn assign_meta_key(&self, lane: &Address) -> String {
-        format!("{}assign-meta:{lane}", self.prefix)
-    }
-
-    /// What every [`Keys::assign_meta_key`] starts with.
-    pub(super) fn assign_meta_stem(&self) -> String {
-        format!("{}assign-meta:", self.prefix)
-    }
-
-    /// The set of lanes that hold a list, so a read of all lists needs no key scan.
-    pub(super) fn assign_lanes_key(&self) -> String {
-        format!("{}assign-lanes", self.prefix)
-    }
-
-    /// The capped stream of assignment transitions.
-    pub(super) fn assign_events_key(&self) -> String {
-        format!("{}assign-events", self.prefix)
-    }
-
-    /// When the transition stream began, for its retained lower bound.
-    pub(super) fn assign_events_start_key(&self) -> String {
-        format!("{}assign-events-start", self.prefix)
-    }
-
     /// Hosts whose stale lanes were written to, until the host refreshes its lanes.
     pub(super) fn assign_defects_key(&self) -> String {
         format!("{}assign-defects", self.prefix)
-    }
-
-    /// Lists that did not follow their lane, under both addresses, until a write settles them.
-    pub(super) fn assign_move_defects_key(&self) -> String {
-        format!("{}assign-move-defects", self.prefix)
     }
 
     pub(super) fn status_sequence_key(&self) -> String {
@@ -323,17 +263,8 @@ mod tests {
         let sid: SessionId = "sid-1".parse().unwrap();
         let machine: MachineName = "node-a".parse().unwrap();
         let request: StatusRequestId = "r1".parse().unwrap();
-        let focus: FocusId = "foc-00000000000000000000000000000001".parse().unwrap();
         let lane = Address::new("node-a", "EA", Some("code"));
         vec![
-            ("focus_key", relay.focus_key(&focus)),
-            ("focus_stem", relay.focus_stem()),
-            (
-                "focus_stem_arg",
-                String::from_utf8(relay.focus_stem_arg()).unwrap(),
-            ),
-            ("focus_index_key", relay.focus_index_key()),
-            ("focus_names_key", relay.focus_names_key()),
             (
                 "directory_committed_key",
                 relay.directory_committed_key(&machine),
@@ -359,19 +290,12 @@ mod tests {
             ("work_events_start_key", relay.work_events_start_key()),
             ("inbox_key", relay.inbox_key(&agent)),
             ("agents_key", relay.agents_key()),
-            ("lane_focus_key", relay.lane_focus_key()),
+            ("lane_scope_key", relay.lane_scope_key()),
+            ("scope_move_defects_key", relay.scope_move_defects_key()),
             ("lane_pause_key", relay.lane_pause_key()),
             ("server_capacity_key", relay.server_capacity_key()),
             ("fleet_lanes_key", relay.fleet_lanes_key()),
-            ("assign_list_key", relay.assign_list_key(&lane)),
-            ("assign_list_stem", relay.assign_list_stem()),
-            ("assign_meta_key", relay.assign_meta_key(&lane)),
-            ("assign_meta_stem", relay.assign_meta_stem()),
-            ("assign_lanes_key", relay.assign_lanes_key()),
-            ("assign_events_key", relay.assign_events_key()),
-            ("assign_events_start_key", relay.assign_events_start_key()),
             ("assign_defects_key", relay.assign_defects_key()),
-            ("assign_move_defects_key", relay.assign_move_defects_key()),
             ("status_sequence_key", relay.status_sequence_key()),
             ("status_request_key", relay.status_request_key(&request)),
             ("status_reply_key", relay.status_reply_key(&request, &agent)),
@@ -403,14 +327,6 @@ mod tests {
     #[test]
     fn the_keys_are_the_documented_ones() {
         let want = [
-            (
-                "focus_key",
-                "p:focus:def:foc-00000000000000000000000000000001",
-            ),
-            ("focus_stem", "p:focus:def:"),
-            ("focus_stem_arg", "p:focus:def:"),
-            ("focus_index_key", "p:focus:index"),
-            ("focus_names_key", "p:focus:names"),
             ("directory_committed_key", "p:directory-committed:node-a"),
             ("directory_key", "p:directory:node-a"),
             ("directory_sequence_key", "p:directory-sequence:node-a"),
@@ -424,19 +340,12 @@ mod tests {
             ("work_events_start_key", "p:work-events-start"),
             ("inbox_key", "p:inbox:lead-a"),
             ("agents_key", "p:agents"),
-            ("lane_focus_key", "p:lane:focus"),
+            ("lane_scope_key", "p:lane:scope"),
+            ("scope_move_defects_key", "p:lane:scope-move-defects"),
             ("lane_pause_key", "p:lane:pause"),
             ("server_capacity_key", "p:lane:server-capacity"),
             ("fleet_lanes_key", "p:fleet-lanes"),
-            ("assign_list_key", "p:assign-list:node-a:EA:code"),
-            ("assign_list_stem", "p:assign-list:"),
-            ("assign_meta_key", "p:assign-meta:node-a:EA:code"),
-            ("assign_meta_stem", "p:assign-meta:"),
-            ("assign_lanes_key", "p:assign-lanes"),
-            ("assign_events_key", "p:assign-events"),
-            ("assign_events_start_key", "p:assign-events-start"),
             ("assign_defects_key", "p:assign-defects"),
-            ("assign_move_defects_key", "p:assign-move-defects"),
             ("status_sequence_key", "p:status:sequence"),
             ("status_request_key", "p:status:request:r1"),
             ("status_reply_key", "p:status:reply:r1:lead-a"),
@@ -493,14 +402,8 @@ mod tests {
         let sid: SessionId = "sid-1".parse().unwrap();
         let machine: MachineName = "node-a".parse().unwrap();
         let request: StatusRequestId = "r1".parse().unwrap();
-        let focus: FocusId = "foc-00000000000000000000000000000001".parse().unwrap();
         let lane = Address::new("node-a", "EA", Some("code"));
         let moved = [
-            other.focus_key(&focus),
-            other.focus_stem(),
-            String::from_utf8(other.focus_stem_arg()).unwrap(),
-            other.focus_index_key(),
-            other.focus_names_key(),
             other.directory_committed_key(&machine),
             other.directory_key(&machine),
             other.directory_sequence_key(&machine),
@@ -514,19 +417,12 @@ mod tests {
             other.work_events_start_key(),
             other.inbox_key(&agent),
             other.agents_key(),
-            other.lane_focus_key(),
+            other.lane_scope_key(),
+            other.scope_move_defects_key(),
             other.lane_pause_key(),
             other.server_capacity_key(),
             other.fleet_lanes_key(),
-            other.assign_list_key(&lane),
-            other.assign_list_stem(),
-            other.assign_meta_key(&lane),
-            other.assign_meta_stem(),
-            other.assign_lanes_key(),
-            other.assign_events_key(),
-            other.assign_events_start_key(),
             other.assign_defects_key(),
-            other.assign_move_defects_key(),
             other.status_sequence_key(),
             other.status_request_key(&request),
             other.status_reply_key(&request, &agent),

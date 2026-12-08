@@ -15,12 +15,12 @@ use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     widgets::TableState,
 };
-use relay_core::{FocusTargetKind, work::WorkScope};
+use relay_core::{ScopeRefKind, work::WorkScope};
 
 use crate::{
     monitor::{App, View, handle_key},
     monitor_scope::{
-        Entry, FILTER_UNAVAILABLE, FocusMode, LINKS_UNAVAILABLE, NO_SELECTED_INITIATIVE,
+        Entry, FILTER_UNAVAILABLE, LINKS_UNAVAILABLE, NO_SELECTED_INITIATIVE, ScopeMode,
         ScopeProjection, ScopeState, footer_mode, project,
     },
     monitor_tracker::{
@@ -191,13 +191,13 @@ fn rendered_rows_keep_counts_prefixes_and_add_no_heading_rows() {
     extra.identifier = "SWM-99".into();
     extra.project_id = Some(ProjectId("other".into()));
     snapshot.issues.push(extra);
-    // No lane focus: the whole team, holding the initiative and the unlinked project.
-    app.report.value.as_mut().unwrap().as_mut().unwrap().focus = None;
+    // No lane scope: the whole team, holding the initiative and the unlinked project.
+    app.report.value.as_mut().unwrap().as_mut().unwrap().scope = None;
     let text = screen(&mut app, 80, 24);
     let lines: Vec<&str> = text.lines().collect();
     let focus = lines
         .iter()
-        .position(|l| l.contains("Focus: not reported"))
+        .position(|l| l.contains("Lane scope: not reported"))
         .unwrap();
     assert!(lines[focus + 1].trim().is_empty(), "{text}");
     assert!(lines[focus + 2].contains("Initiative/project"), "{text}");
@@ -214,7 +214,7 @@ fn rendered_rows_keep_counts_prefixes_and_add_no_heading_rows() {
     assert!(!text.contains(NO_SELECTED_INITIATIVE), "{text}");
     assert!(lines[focus + 6].trim().is_empty(), "{text}");
     assert!(
-        !text.contains("rows are the lead's reported focus"),
+        !text.contains("rows are the lead's reported scope"),
         "{text}"
     );
     press(&mut app, KeyCode::Char('t'));
@@ -277,35 +277,35 @@ fn missing_partial_and_ambiguous_links_are_never_called_unassigned() {
 /// Trace: FR-060-AC-3
 #[trace("FR-060-AC-3")]
 #[test]
-fn exactly_one_focus_mode_is_chosen_from_the_reported_scope_only() {
+fn exactly_one_scope_mode_is_chosen_from_the_reported_scope_only() {
     assert_eq!(
-        FocusMode::of(Some(&scope(&["i"], &[], &[]))),
-        FocusMode::Focused
+        ScopeMode::of(Some(&scope(&["i"], &[], &[]))),
+        ScopeMode::Scoped
     );
     assert_eq!(
-        FocusMode::of(Some(&scope(&[], &["p"], &["t"]))),
-        FocusMode::Focused
+        ScopeMode::of(Some(&scope(&[], &["p"], &["t"]))),
+        ScopeMode::Scoped
     );
     assert_eq!(
-        FocusMode::of(Some(&scope(&[], &[], &[]))),
-        FocusMode::WholeTeam
+        ScopeMode::of(Some(&scope(&[], &[], &[]))),
+        ScopeMode::WholeTeam
     );
-    assert_eq!(FocusMode::of(None), FocusMode::WholeTeam);
+    assert_eq!(ScopeMode::of(None), ScopeMode::WholeTeam);
     assert_eq!(
-        FocusMode::of(Some(&scope(&[], &[], &["t"]))),
-        FocusMode::TicketOnly
+        ScopeMode::of(Some(&scope(&[], &[], &["t"]))),
+        ScopeMode::TicketOnly
     );
-    assert!(FocusMode::WholeTeam.text().contains("no focus reported"));
-    assert!(FocusMode::WholeTeam.text().contains("whole team"));
+    assert!(ScopeMode::WholeTeam.text().contains("no scope reported"));
+    assert!(ScopeMode::WholeTeam.text().contains("whole team"));
     assert!(
-        FocusMode::TicketOnly
+        ScopeMode::TicketOnly
             .text()
-            .contains("no initiative/project focus reported")
+            .contains("no initiative/project scope reported")
     );
     assert!(
-        !FocusMode::TicketOnly
+        !ScopeMode::TicketOnly
             .text()
-            .contains("lead's reported focus")
+            .contains("lead's reported scope")
     );
 }
 
@@ -560,27 +560,27 @@ fn pinned_model_renders_unavailable_filter_and_the_key_keeps_its_mode() {
 /// Trace: FR-060-AC-3
 #[trace("FR-060-AC-3")]
 #[test]
-fn fallback_and_ticket_only_scopes_are_labeled_without_inventing_focus() {
+fn fallback_and_ticket_only_scopes_are_labeled_without_inventing_a_scope() {
     let mut app = monitor_ui::tests::app();
     app.view = View::Scope;
-    app.report.value.as_mut().unwrap().as_mut().unwrap().focus = None;
+    app.report.value.as_mut().unwrap().as_mut().unwrap().scope = None;
     let fallback = screen(&mut app, 100, 24);
-    assert!(fallback.contains("no focus reported"), "{fallback}");
-    assert!(!fallback.contains("lead's reported focus"));
+    assert!(fallback.contains("no scope reported"), "{fallback}");
+    assert!(!fallback.contains("lead's reported scope"));
     assert!(fallback.contains("Product"));
     let report = app.report.value.clone().unwrap();
     let mut ticket_only = report;
-    ticket_only.as_mut().unwrap().focus = Some(monitor_ui::tests::lane_focus(
-        FocusTargetKind::Ticket,
+    ticket_only.as_mut().unwrap().scope = Some(monitor_ui::tests::lane_scope(
+        ScopeRefKind::Ticket,
         "SWM-12",
     ));
     app.report.success(ticket_only, Instant::now());
     let text = screen(&mut app, 100, 24);
     assert!(
-        text.contains("no initiative/project focus reported"),
+        text.contains("no initiative/project scope reported"),
         "{text}"
     );
-    assert!(!text.contains("lead's reported focus"));
+    assert!(!text.contains("lead's reported scope"));
 }
 
 /// Trace: FR-060-AC-7
@@ -695,7 +695,7 @@ fn a_changed_report_scope_updates_the_displayed_rows() {
     assert!(!screen(&mut app, 100, 24).contains("Other"));
     let mut report = app.report.value.clone().unwrap();
     // The whole team holds both projects.
-    report.as_mut().unwrap().focus = None;
+    report.as_mut().unwrap().scope = None;
     app.report.success(report, Instant::now());
     let text = screen(&mut app, 100, 24);
     assert!(text.contains("Other"), "{text}");
@@ -742,8 +742,8 @@ fn categorized_app() -> App {
         snapshot.projects.push(project);
         snapshot.issues.push(issue);
     }
-    app.report.value.as_mut().unwrap().as_mut().unwrap().focus = Some(
-        monitor_ui::tests::lane_focus(FocusTargetKind::Initiative, "i1"),
+    app.report.value.as_mut().unwrap().as_mut().unwrap().scope = Some(
+        monitor_ui::tests::lane_scope(ScopeRefKind::Initiative, "i1"),
     );
     app.scope.invalidate();
     app
@@ -807,8 +807,8 @@ fn assert_scope_essentials(text: &str, footer_mode: &str) {
     let lines: Vec<&str> = text.lines().collect();
     let focus = lines
         .iter()
-        .position(|l| l.contains("Focus:"))
-        .unwrap_or_else(|| panic!("no Focus line\n{text}"));
+        .position(|l| l.contains("Lane scope:"))
+        .unwrap_or_else(|| panic!("no Lane scope line\n{text}"));
     assert!(lines[focus + 1].trim().is_empty(), "blank row\n{text}");
     assert!(lines[focus + 2].contains("Initiative/project"), "{text}");
     assert!(

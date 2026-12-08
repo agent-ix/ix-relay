@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: AGPL-3.0-or-later
+// SPDX-License-Identifie            scope: report.as_ref().and_then(|r| r.scope.clone()),: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 //! Atomic, bounded reporting fields isolated from message inboxes.
 
@@ -285,9 +285,9 @@ return {redis.call('GET', KEYS[2]) or '', first, rows,
     }
 
     /// Reads current verified reporting state without inventing transition timestamps. The
-    /// focus is the lane focus this session set, if any. The pause is an operator pause of the binding's lane in force at `observed_at_ms`, else
-    /// the session's own pause.
-    #[implements("FR-076-AC-4", "FR-057-AC-9")]
+    /// scope is the scope of the binding's lane, if any. The pause is an operator pause of
+    /// the binding's lane in force at `observed_at_ms`, else the session's own pause.
+    #[implements("FR-076-AC-4", "FR-057-AC-8")]
     pub fn work_snapshot(
         &mut self,
         binding: &WorkBinding,
@@ -319,21 +319,14 @@ return {redis.call('GET', KEYS[2]) or '', first, rows,
             assignments: report
                 .as_ref()
                 .map_or_else(Vec::new, |r| r.agents.iter().map(Into::into).collect()),
-            // The summary is private text (FR-066): the snapshot carries the target only.
-            focus: report
-                .as_ref()
-                .and_then(|r| r.focus.clone())
-                .map(|focus| crate::LaneFocus {
-                    summary: None,
-                    ..focus
-                }),
+            scope: report.as_ref().and_then(|r| r.scope.clone()),
             paused: operator.or(own),
         })
     }
 
-    /// Reads a bounded snapshot without registering anyone or consuming messages. The lane
-    /// focus is included only when this session set it.
-    #[implements("FR-057-AC-9", "FR-057-AC-12")]
+    /// Reads a bounded snapshot without registering anyone or consuming messages, with the
+    /// scope of the binding's lane.
+    #[implements("FR-057-AC-8")]
     pub fn work_report(&mut self, binding: &WorkBinding) -> Result<Option<WorkReport>> {
         binding.validate()?;
         let key = self
@@ -344,16 +337,14 @@ return {redis.call('GET', KEYS[2]) or '', first, rows,
         if status != 1 {
             return Err(WorkError::ReportLimit.into());
         }
-        let focus = match crate::lane_registry::canonical_lane(&binding.address) {
-            Ok(lane) => self
-                .lane_focus(&lane)?
-                .filter(|focus| crate::focus_is_current(focus, Some(&binding.session))),
+        let scope = match crate::lane_registry::canonical_lane(&binding.address) {
+            Ok(lane) => self.lane_scope(&lane)?,
             Err(_) => None,
         };
         if fields.is_empty() {
-            return Ok(focus.map(|focus| WorkReport {
+            return Ok(scope.map(|scope| WorkReport {
                 binding: binding.clone(),
-                focus: Some(focus),
+                scope: Some(scope),
                 agents: Vec::new(),
             }));
         }
@@ -367,7 +358,7 @@ return {redis.call('GET', KEYS[2]) or '', first, rows,
         }
         let mut report = WorkReport {
             binding: identity,
-            focus,
+            scope,
             agents: Vec::new(),
         };
         for (field, value) in fields {

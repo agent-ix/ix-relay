@@ -10,7 +10,7 @@ use ix_board::{
 };
 use ix_trace_rs::implements;
 use relay_core::{
-    LanePause, PauseEnd, Relay, SessionId, TicketId,
+    LanePause, LaneWriter, PauseEnd, Relay, SessionId, TicketId,
     work::{AgentWork, WorkStatus},
 };
 use relay_ops::work::resolve_work_target;
@@ -57,7 +57,7 @@ enum WorkCommand {
     },
     /// Print the current session-qualified report as structured JSON.
     Show,
-    /// Print verified current assignments and pause without private focus text.
+    /// Print verified current assignments, the lane scope and the pause (snapshot version 3).
     Snapshot,
     /// Read bounded transition history as JSON, without resolving a caller pane.
     Events {
@@ -69,7 +69,7 @@ enum WorkCommand {
         limit: usize,
     },
     /// Pause expected activity: this session's own pause, or with `--lane` an operator pause
-    /// of another lane (needs `[assign] orchestrator = true`).
+    /// of another lane.
     Pause {
         /// Lane to pause, a full server:workspace:tab address; needs --until and --reason.
         #[arg(long, requires_all = ["until", "reason"])]
@@ -103,7 +103,7 @@ const SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(300);
 /// Bound on the whole read, from the moment the credentials are ready.
 const READ_DEADLINE: Duration = Duration::from_secs(120);
 
-/// A fresh tracker snapshot for resolving a focus target or verifying a ticket.
+/// A fresh tracker snapshot for verifying a ticket.
 pub(crate) fn source_snapshot() -> Result<WorkspaceSnapshot, ix_board::Error> {
     // The credentials are resolved before the deadline starts: obtaining them can wait for
     // the user's keychain.
@@ -154,8 +154,27 @@ fn parse_until(text: &str) -> Result<PauseEnd, String> {
         .map_err(|_| format!("--until {text:?}: too far away"))
 }
 
+/// The caller as the writer of an operator pause: its own lane when its session is a
+/// registered lead with a verified place, so that the library can refuse a pause of it.
+fn operator(
+    relay: &mut Relay,
+    settings: &relay_core::config::CoreSettings,
+) -> Result<LaneWriter, BoxError> {
+    let machine = &settings.machine.value;
+    let caller = crate::derive_or_hint(relay, machine)?.and_then(|id| {
+        relay
+            .agents()
+            .ok()?
+            .registrations
+            .into_iter()
+            .find(|r| r.name == id.name)
+            .and_then(|r| r.verified_place().map(|p| p.address(&r.machine)))
+    });
+    Ok(LaneWriter::new(machine, caller))
+}
+
 /// Operator pause and resume of another lane: no Herdr binding, since the lane may be gone.
-/// The role, own-lane and clock checks are the relay library's.
+/// The own-lane and clock checks are the relay library's.
 #[implements("FR-076-AC-1")]
 fn operator_pause(
     command: WorkCommand,
@@ -163,7 +182,7 @@ fn operator_pause(
     settings: &relay_core::config::CoreSettings,
     out: &mut impl Write,
 ) -> Result<(), BoxError> {
-    let writer = crate::assign::writer(relay, settings)?;
+    let writer = operator(relay, settings)?;
     match command {
         WorkCommand::Pause {
             lane: Some(lane),
@@ -181,7 +200,7 @@ fn operator_pause(
             )?;
         }
         WorkCommand::Resume { lane: Some(lane) } => {
-            let ended = relay.resume_lane(&writer, &lane)?;
+            let ended = relay.resume_lane(&lane)?;
             let lane = relay_core::lane_registry::canonical_lane(&lane)?;
             if ended {
                 writeln!(out, "resumed {lane}")?;
@@ -401,8 +420,8 @@ mod tests {
     }
 
     /// Past five minutes the snapshot must be refreshed. When that refresh fails the error is
-    /// returned and the retained snapshot is not used, so `agent-msg focus` and
-    /// `work agent` stop before they resolve a target or verify a ticket and write no report.
+    /// returned and the retained snapshot is not used, so `work agent` stops before it
+    /// verifies a ticket and writes no report.
     #[trace("FR-048-AC-3")]
     #[test]
     fn work_fails_closed_when_a_snapshot_older_than_five_minutes_cannot_be_refreshed() {
@@ -484,11 +503,17 @@ mod tests {
         assert!(parse(&["agent-msg", "work", "resume"]).is_ok());
     }
 
-    /// The per-lane scope and the session focus are gone: `agent-msg focus` is the one focus.
-    #[trace("FR-057-AC-10")]
+    /// agent-msg only reads scopes: `ix-board scope set` is the one writer, and the focus and
+    /// assignment-list commands are gone.
+    #[trace("FR-057-AC-9")]
     #[test]
-    fn work_scope_and_work_focus_are_not_commands() {
+    fn agent_msg_has_no_scope_writer_or_focus_command() {
         for args in [
+            &["agent-msg", "scope", "set", "SWM-1"][..],
+            &["agent-msg", "focus", "SWM-1"][..],
+            &["agent-msg", "focuses", "list"][..],
+            &["agent-msg", "assign", "show"][..],
+            &["agent-msg", "who", "--focus"][..],
             &["agent-msg", "work", "scope", "--all-team"][..],
             &["agent-msg", "work", "focus", "Reviewing"][..],
         ] {

@@ -190,25 +190,11 @@ Warnings alone exit 0 unless
 `--strict` is selected; unknown checks do not fail the exit. A successful
 Redis check or doctor exit 0 alone does not prove session placement or delivery.
 
-## Lane focus and pauses
+## Lane scope and pauses
 
-`agent-msg focus` sets what this lane is on now (typed target + summary). It is
-the only focus command.
+A scope is the work a program or lane covers: initiative, project and ticket refs plus an optional description. Set a scope only with `ix-board scope set` (no flag = your own lane; `--lane <addr>`; `--program <P>`). Read lanes' scopes with `agent-msg who --scope`.
 
-```bash
-agent-msg focus SWM-753 --summary "operator pause"
-agent-msg focus project:<id|name>
-agent-msg focus initiative:<id|name>
-agent-msg focus focus:<named focus id|name>
-agent-msg focus --show [--lane server:workspace:tab] [--json]
-agent-msg focus --clear
-agent-msg who --focus
-```
-
-Tickets, projects and initiatives resolve against Linear; `focus:` names an
-`agent-msg focuses` definition. Free text is refused.
-
-An orchestrator (`[assign] orchestrator = true`) can pause a lane that cannot
+An operator can pause another lane that cannot
 pause itself, for at most 14 days, and end it early:
 
 ```bash

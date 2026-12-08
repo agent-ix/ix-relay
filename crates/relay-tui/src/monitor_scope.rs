@@ -24,20 +24,20 @@ pub const FILTER_UNAVAILABLE: &str = "completed filter unavailable: status categ
 
 /// Which reported selectors produced the rows; chosen only from the reported scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FocusMode {
+pub enum ScopeMode {
     /// The report names an initiative or a project.
-    Focused,
+    Scoped,
     /// Nothing is named, or no report exists.
     WholeTeam,
     /// Only tickets are named.
     TicketOnly,
 }
 
-impl FocusMode {
-    /// Classifies the reported scope; tickets, assignments and activity never create focus.
+impl ScopeMode {
+    /// Classifies the reported scope; tickets, assignments and activity never create a scope.
     pub fn of(scope: Option<&WorkScope>) -> Self {
         match scope {
-            Some(s) if !s.initiatives.is_empty() || !s.projects.is_empty() => Self::Focused,
+            Some(s) if !s.initiatives.is_empty() || !s.projects.is_empty() => Self::Scoped,
             Some(s) if !s.tickets.is_empty() => Self::TicketOnly,
             _ => Self::WholeTeam,
         }
@@ -46,10 +46,10 @@ impl FocusMode {
     /// Plain statement of what the rows represent.
     pub fn text(self) -> &'static str {
         match self {
-            Self::Focused => "",
-            Self::WholeTeam => "no focus reported · rows are the whole team",
+            Self::Scoped => "",
+            Self::WholeTeam => "no scope reported · rows are the whole team",
             Self::TicketOnly => {
-                "no initiative/project focus reported · rows are the whole team narrowed by reported tickets"
+                "no initiative/project scope reported · rows are the whole team narrowed by reported tickets"
             }
         }
     }
@@ -95,8 +95,8 @@ pub struct ScopeRow {
 pub struct ScopeProjection {
     /// Distinguishes builds, so selection can be re-resolved once per build.
     pub build: usize,
-    /// Focus mode from the reported scope.
-    pub mode: FocusMode,
+    /// Scope mode from the reported scope.
+    pub mode: ScopeMode,
     /// Displayed rows in order.
     pub rows: Vec<ScopeRow>,
     /// Distinct hidden projects (not placements).
@@ -140,9 +140,9 @@ impl ScopeProjection {
         (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
-    /// Message shown when a project-only focus has every project hidden.
+    /// Message shown when a project-only scope has every project hidden.
     pub fn all_hidden_message(&self) -> Option<String> {
-        (self.mode == FocusMode::Focused
+        (self.mode == ScopeMode::Scoped
             && self.rows.is_empty()
             && self.filter_available
             && self.hidden_projects > 0)
@@ -179,7 +179,7 @@ pub fn project(
     scope: Option<&WorkScope>,
     show_completed: bool,
 ) -> ScopeProjection {
-    let mode = FocusMode::of(scope);
+    let mode = ScopeMode::of(scope);
     let filter_available = view.completion_supplied;
     let hidden = |p: &ScopeProgress| {
         filter_available && !show_completed && p.completion == ProjectCompletion::Terminal
@@ -217,7 +217,7 @@ pub fn project(
         let children: Vec<usize> = (0..view.projects.len())
             .filter(|&p| related[p].contains(&i) && !hidden(&view.projects[p]))
             .collect();
-        if children.is_empty() && mode != FocusMode::Focused {
+        if children.is_empty() && mode != ScopeMode::Scoped {
             omitted_initiatives += 1;
             continue;
         }
@@ -355,7 +355,7 @@ impl ScopeState {
                     self.projection_builds += 1;
                     let mut built = project(
                         view,
-                        report_value.and_then(WorkReport::scope).as_ref(),
+                        report_value.and_then(WorkReport::work_scope).as_ref(),
                         show_completed,
                     );
                     built.build = self.projection_builds;
