@@ -23,6 +23,14 @@ pub enum Error {
     /// A program document write was refused (FR-077).
     #[error(transparent)]
     ProgramDoc(#[from] crate::program::ProgramDocError),
+    /// A stored program record could not be read (FR-077).
+    #[error("program {name}: {source}")]
+    ProgramDocRead {
+        /// The program name.
+        name: String,
+        /// Why the record could not be read.
+        source: crate::program::ProgramDocReadError,
+    },
     /// A lane pause was refused (FR-076).
     #[error(transparent)]
     Lane(#[from] crate::lane_registry::LaneError),
@@ -317,6 +325,7 @@ impl Error {
             | Self::Assign(_)
             | Self::Scope(_)
             | Self::ProgramDoc(_)
+            | Self::ProgramDocRead { .. }
             | Self::Lane(_)
             | Self::InvalidName { .. }
             | Self::UnverifiedEnrollment { .. }

@@ -10,7 +10,10 @@ use redis::Commands;
 use super::{Relay, Result};
 use crate::{
     error::Error,
-    program::{ProgramDoc, ProgramDocError, is_program_name, validate_program_write},
+    program::{
+        ProgramDoc, ProgramDocError, ProgramDocReadError, decode_program_record, is_program_name,
+        validate_program_write,
+    },
 };
 
 /// Creates or compare-and-sets one program document.
@@ -22,11 +25,11 @@ const PUT_PROGRAM: &str = r"
 local current = redis.call('HGET', KEYS[1], 'revision')
 local rev
 if ARGV[2] == '' then
-  if current then return {-1, tonumber(current), 0} end
+  if current then return {-1, tonumber(current) or -1, 0} end
   rev = 1
 else
   if not current then return {-2, 0, 0} end
-  if current ~= ARGV[2] then return {-3, tonumber(current), 0} end
+  if current ~= ARGV[2] then return {-3, tonumber(current) or -1, 0} end
   rev = tonumber(current) + 1
 end
 local t = redis.call('TIME')
@@ -46,10 +49,29 @@ if not current then
   redis.call('SREM', KEYS[2], ARGV[1])
   return {0, 0}
 end
-if current ~= ARGV[2] then return {-3, tonumber(current)} end
+if current ~= ARGV[2] then return {-3, tonumber(current) or -1} end
 redis.call('DEL', KEYS[1])
 redis.call('SREM', KEYS[2], ARGV[1])
 return {1, 0}
+";
+
+/// Removes one program record only while its fields equal the ones the caller read, or an
+/// index name whose record is gone.
+/// KEYS: 1 the document hash, 2 the name index. ARGV: 1 name, then the field/value pairs read.
+/// Replies 2 removed the record; 1 removed only the index name; 0 nothing to remove; -1 the
+/// record differs from the one read.
+const DELETE_UNDECODABLE_PROGRAM: &str = r"
+local now = redis.call('HGETALL', KEYS[1])
+if #now ~= #ARGV - 1 then return -1 end
+if #now == 0 then return redis.call('SREM', KEYS[2], ARGV[1]) end
+local seen = {}
+for i = 1, #now, 2 do seen[now[i]] = now[i + 1] end
+for i = 2, #ARGV, 2 do
+  if seen[ARGV[i]] ~= ARGV[i + 1] then return -1 end
+end
+redis.call('DEL', KEYS[1])
+redis.call('SREM', KEYS[2], ARGV[1])
+return 2
 ";
 
 fn revision(reply: i64) -> u64 {
@@ -57,47 +79,79 @@ fn revision(reply: i64) -> u64 {
 }
 
 impl Relay {
+    /// One program's stored record, as its hash fields; empty when there is none.
+    fn program_record(&mut self, name: &str) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+        Ok(self.conn.hgetall(self.keys.program_doc_key(name))?)
+    }
+
     /// One program's document, if it has one. Changes nothing.
     ///
     /// # Errors
-    /// [`ProgramDocError::InvalidName`], a stored record that does not decode, and Redis
-    /// failures.
+    /// [`ProgramDocError::InvalidName`]; [`Error::ProgramDocRead`] for a stored record that
+    /// does not decode; Redis failures.
     #[implements("FR-077-AC-1")]
     pub fn program_doc(&mut self, name: &str) -> Result<Option<ProgramDoc>> {
         if !is_program_name(name) {
             return Err(ProgramDocError::InvalidName.into());
         }
-        let key = self.keys.program_doc_key(name);
-        let fields: BTreeMap<String, String> = self.conn.hgetall(&key)?;
-        if fields.is_empty() {
-            return Ok(None);
+        match decode_program_record(name, &self.program_record(name)?) {
+            Ok(doc) => Ok(Some(doc)),
+            Err(ProgramDocReadError::Missing) => Ok(None),
+            Err(source) => Err(Error::ProgramDocRead {
+                name: name.to_owned(),
+                source,
+            }),
         }
-        let field = |f: &str| fields.get(f).map_or("", String::as_str);
-        let decode = |source| Error::Decode {
-            key: key.clone(),
-            source,
-        };
-        Ok(Some(ProgramDoc {
-            name: name.to_owned(),
-            revision: serde_json::from_str(field("revision")).map_err(decode)?,
-            body: serde_json::from_str(field("body")).map_err(decode)?,
-            updated_by: field("updated_by").to_owned(),
-            updated_at_ms: serde_json::from_str(field("updated_at_ms")).map_err(decode)?,
-        }))
+    }
+
+    /// The name of every program that has a document, from the index, sorted. Reads no
+    /// document. Changes nothing.
+    ///
+    /// # Errors
+    /// Redis failures.
+    #[implements("FR-077-AC-7")]
+    pub fn program_names(&mut self) -> Result<Vec<String>> {
+        let mut names: Vec<String> = self.conn.smembers(self.keys.program_index_key())?;
+        names.sort();
+        Ok(names)
+    }
+
+    /// Every indexed program with its own read result, sorted by name: a record that does
+    /// not decode, an index name with no record and an index name that is not a program name
+    /// each fail alone. Changes nothing.
+    ///
+    /// # Errors
+    /// Redis failures only.
+    #[implements("FR-077-AC-7")]
+    pub fn program_doc_results(
+        &mut self,
+    ) -> Result<Vec<(String, std::result::Result<ProgramDoc, ProgramDocReadError>)>> {
+        let names = self.program_names()?;
+        let mut results = Vec::with_capacity(names.len());
+        for name in names {
+            let result = if is_program_name(&name) {
+                decode_program_record(&name, &self.program_record(&name)?)
+            } else {
+                Err(ProgramDocReadError::InvalidName)
+            };
+            results.push((name, result));
+        }
+        Ok(results)
     }
 
     /// Every program document, sorted by name. Changes nothing.
     ///
     /// # Errors
-    /// A stored record that does not decode, and Redis failures.
+    /// [`Error::ProgramDocRead`] for the first stored record that does not decode (see
+    /// [`Relay::program_doc_results`] to read the others), and Redis failures.
     #[implements("FR-077-AC-5")]
     pub fn program_docs(&mut self) -> Result<Vec<ProgramDoc>> {
-        let mut names: Vec<String> = self.conn.smembers(self.keys.program_index_key())?;
-        names.sort();
-        let mut docs = Vec::with_capacity(names.len());
-        for name in names.iter().filter(|n| is_program_name(n)) {
-            if let Some(doc) = self.program_doc(name)? {
-                docs.push(doc);
+        let mut docs = Vec::new();
+        for (name, result) in self.program_doc_results()? {
+            match result {
+                Ok(doc) => docs.push(doc),
+                Err(ProgramDocReadError::Missing | ProgramDocReadError::InvalidName) => {}
+                Err(source) => return Err(Error::ProgramDocRead { name, source }),
             }
         }
         Ok(docs)
@@ -172,6 +226,42 @@ impl Relay {
                 current: revision(current),
             }
             .into()),
+        }
+    }
+
+    /// Removes a program record that does not decode as a [`ProgramDoc`], or an index name
+    /// with no record; returns whether anything was removed. The record is read, checked here,
+    /// and removed only if every field still holds the value read, so a valid record is never
+    /// removed without its revision.
+    ///
+    /// # Errors
+    /// [`ProgramDocError::InvalidName`]; [`ProgramDocError::Decodable`] for a record that
+    /// decodes (use [`Relay::delete_program_doc`]); [`ProgramDocError::Changed`] when the
+    /// record changed between the read and the removal; Redis failures. Nothing is removed on
+    /// an error.
+    #[implements("FR-077-AC-8")]
+    pub fn delete_undecodable_program_doc(&mut self, name: &str) -> Result<bool> {
+        if !is_program_name(name) {
+            return Err(ProgramDocError::InvalidName.into());
+        }
+        let record = self.program_record(name)?;
+        if !record.is_empty() && decode_program_record(name, &record).is_ok() {
+            return Err(ProgramDocError::Decodable.into());
+        }
+        let delete = redis::Script::new(DELETE_UNDECODABLE_PROGRAM);
+        let mut script = delete.prepare_invoke();
+        script
+            .key(self.keys.program_doc_key(name))
+            .key(self.keys.program_index_key())
+            .arg(name);
+        for (field, value) in &record {
+            script.arg(field).arg(value);
+        }
+        let status: i64 = script.invoke(&mut self.conn)?;
+        match status {
+            0 => Ok(false),
+            -1 => Err(ProgramDocError::Changed.into()),
+            _ => Ok(true),
         }
     }
 }
