@@ -59,6 +59,90 @@ pub enum ProgramDocError {
         "invalid_updated_by: a nonempty single line of at most {MAX_PROGRAM_UPDATED_BY_BYTES} bytes"
     )]
     InvalidUpdatedBy,
+    /// A repair delete named a record that decodes; delete it with its revision.
+    #[error("decodable: the record is a valid program document; delete it with its revision")]
+    Decodable,
+    /// The record changed while a repair delete checked it; nothing was removed.
+    #[error("changed: the record changed while it was checked; read it again")]
+    Changed,
+}
+
+/// Why one stored program record could not be read as a [`ProgramDoc`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProgramDocReadError {
+    /// The index holds a name that is not a program name.
+    #[error("invalid_name: the index holds a name that is not a program name")]
+    InvalidName,
+    /// The index names a program that has no stored record.
+    #[error("missing: the index names a program with no stored record")]
+    Missing,
+    /// A field of the stored record is missing or does not decode.
+    #[error("undecodable: field {field}: {reason}")]
+    Undecodable {
+        /// The field: `body`, `revision`, `updated_by` or `updated_at_ms`.
+        field: &'static str,
+        /// Why it does not decode.
+        reason: String,
+    },
+}
+
+/// Reads a stored program record, its hash fields, as a [`ProgramDoc`]. Every field must be
+/// present; `revision` must be a `u64` and `updated_at_ms` an `i64`, each in canonical decimal
+/// text (no sign but a leading `-`, no leading zero, no whitespace), and `body` JSON.
+///
+/// # Errors
+/// [`ProgramDocReadError::Missing`] for no fields, else
+/// [`ProgramDocReadError::Undecodable`] naming the first bad field.
+#[implements("FR-077-AC-7")]
+pub fn decode_program_record(
+    name: &str,
+    fields: &std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+) -> Result<ProgramDoc, ProgramDocReadError> {
+    if fields.is_empty() {
+        return Err(ProgramDocReadError::Missing);
+    }
+    let field = |field: &'static str| {
+        let bytes =
+            fields
+                .get(field.as_bytes())
+                .ok_or_else(|| ProgramDocReadError::Undecodable {
+                    field,
+                    reason: "missing".into(),
+                })?;
+        std::str::from_utf8(bytes).map_err(|_| ProgramDocReadError::Undecodable {
+            field,
+            reason: "not UTF-8".into(),
+        })
+    };
+    fn json<T: serde::de::DeserializeOwned>(
+        field: &'static str,
+        text: &str,
+    ) -> Result<T, ProgramDocReadError> {
+        serde_json::from_str(text).map_err(|e| ProgramDocReadError::Undecodable {
+            field,
+            reason: e.to_string(),
+        })
+    }
+    /// An integer as the canonical decimal text the store scripts compare exactly.
+    fn integer<T: std::str::FromStr + ToString>(
+        field: &'static str,
+        text: &str,
+    ) -> Result<T, ProgramDocReadError> {
+        text.parse::<T>()
+            .ok()
+            .filter(|value| value.to_string() == text)
+            .ok_or_else(|| ProgramDocReadError::Undecodable {
+                field,
+                reason: format!("not a canonical decimal integer: {text:?}"),
+            })
+    }
+    Ok(ProgramDoc {
+        name: name.to_owned(),
+        revision: integer("revision", field("revision")?)?,
+        body: json("body", field("body")?)?,
+        updated_by: field("updated_by")?.to_owned(),
+        updated_at_ms: integer("updated_at_ms", field("updated_at_ms")?)?,
+    })
 }
 
 /// Whether `name` is a program name: `^[A-Za-z][A-Za-z0-9_-]{0,63}$`.
@@ -107,6 +191,61 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn record(fields: &[(&str, &[u8])]) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+        fields
+            .iter()
+            .map(|(f, v)| (f.as_bytes().to_vec(), v.to_vec()))
+            .collect()
+    }
+
+    #[trace("FR-077-AC-7")]
+    #[test]
+    fn a_record_decodes_only_with_every_field_well_formed() {
+        let good: &[(&str, &[u8])] = &[
+            ("body", br#"{"a":1}"#),
+            ("revision", b"3"),
+            ("updated_by", b"w"),
+            ("updated_at_ms", b"17"),
+        ];
+        let doc = decode_program_record("QSL", &record(good)).unwrap();
+        assert_eq!((doc.revision, doc.updated_at_ms), (3, 17));
+        assert_eq!(
+            decode_program_record("QSL", &record(&[])),
+            Err(ProgramDocReadError::Missing)
+        );
+        for (field, bad) in [
+            ("revision", &b"-1"[..]),
+            ("revision", b"x"),
+            ("revision", b" 1"),
+            ("revision", b"1\n"),
+            ("revision", b"01"),
+            ("revision", b"+1"),
+            ("updated_at_ms", b"-0"),
+            ("updated_at_ms", b"017"),
+            ("body", b"{"),
+            ("updated_at_ms", b"1.5"),
+            ("updated_by", b"\xff"),
+        ] {
+            let mut fields = record(good);
+            fields.insert(field.as_bytes().to_vec(), bad.to_vec());
+            assert!(
+                matches!(
+                    decode_program_record("QSL", &fields),
+                    Err(ProgramDocReadError::Undecodable { field: f, .. }) if f == field
+                ),
+                "{field}"
+            );
+            fields.remove(field.as_bytes());
+            assert!(
+                matches!(
+                    decode_program_record("QSL", &fields),
+                    Err(ProgramDocReadError::Undecodable { field: f, ref reason }) if f == field && reason == "missing"
+                ),
+                "{field}"
+            );
+        }
+    }
 
     #[trace("FR-077-AC-6")]
     #[test]

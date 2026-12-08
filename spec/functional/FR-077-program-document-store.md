@@ -51,6 +51,21 @@ reader and writer, through `relay-core`.
   nothing.
 - `Relay::program_doc` SHALL read one document by name, or none; `Relay::program_docs`
   SHALL read every document, sorted by name. Reads change nothing.
+- A stored record decodes when its `body` is JSON, its `revision` a nonnegative integer and
+  its `updated_at_ms` an integer, each in canonical decimal text (no `+`, no leading zero,
+  no whitespace, as the relay writes them), and its `updated_by` present, all as UTF-8. `Relay::program_doc`
+  and `Relay::program_docs` SHALL fail on a record that does not decode, naming the program.
+- `Relay::program_names` SHALL read the names in the index, sorted, without reading any
+  document. `Relay::program_doc_results` SHALL read every indexed name, sorted, each with
+  its own result: the document, or why it cannot be read (`invalid_name`, `missing`, or
+  `undecodable` naming the field). One record that cannot be read SHALL NOT fail the others;
+  only a store failure fails the whole read.
+- `Relay::delete_undecodable_program_doc` SHALL remove a record that does not decode, or an
+  index name with no record, and report whether it removed anything. It SHALL refuse with
+  `Decodable` a record that decodes, which only `Relay::delete_program_doc` with its
+  revision removes, and with `Changed` a record that changed after it was checked; it SHALL
+  remove nothing when it refuses. A record with an undecodable `revision` never matches an
+  expected revision, so `delete_program_doc` refuses it with `RevisionMismatch`.
 - Names are compared exactly, case included.
 
 ## Acceptance Criteria
@@ -63,6 +78,8 @@ reader and writer, through `relay-core`.
 | FR-077-AC-4 | A delete with the current revision removes the document and reports true; with another revision it is refused as `RevisionMismatch` and the document stays; for an absent name it reports false. | Test |
 | FR-077-AC-5 | Listing returns every program document sorted by name, and an empty list when there are none. | Test |
 | FR-077-AC-6 | A name outside `^[A-Za-z][A-Za-z0-9_-]{0,63}$`, a body that is not a JSON object, a body over 262,144 serialized bytes and an empty, oversized or control-character `updated_by` are each refused and nothing is written; a body of exactly 262,144 bytes is stored. | Test |
+| FR-077-AC-7 | Given an index with two valid records, one whose `revision` does not decode and one name with no record, the names read back sorted; the per-program results hold both documents, `undecodable` naming `revision` and `missing`; reading the bad program alone, or all documents, fails naming it. A record decodes only with every field present and well formed, a revision such as ` 1`, `1\n` or `01` included as undecodable. | Test |
+| FR-077-AC-8 | The repair delete is refused as `Decodable` for a valid record, which stays; it removes the undecodable record and the index-only name and reports true, reports false for an absent name, refuses a bad name, and leaves the valid documents readable; the revision delete refuses the undecodable record as `RevisionMismatch`. | Test |
 
 ## Dependencies
 

@@ -59,7 +59,7 @@ pub use message::{
     tries_socket,
 };
 pub use name::{AgentName, Target};
-pub use program::{ProgramDoc, ProgramDocError};
+pub use program::{ProgramDoc, ProgramDocError, ProgramDocReadError};
 pub use resolve::{resolve_target, resolve_target_scoped};
 pub use scope::{LaneScope, ScopeError, ScopeRef, ScopeRefKind};
 pub use status::{

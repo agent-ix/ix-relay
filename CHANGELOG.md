@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Program documents can be read and repaired one by one (FR-077): `Relay::program_names` lists the indexed names without reading documents, `Relay::program_doc_results` returns each name with its own result (`ProgramDocReadError::{InvalidName, Missing, Undecodable}`) so one corrupt record does not fail the others, and `Relay::delete_undecodable_program_doc` removes a record that does not decode (refused as `ProgramDocError::Decodable` for a valid one). `program_doc` and `program_docs` now fail on a corrupt record with `Error::ProgramDocRead { name, source }`. Additive: no reset is needed.
 - Program documents (FR-077): `relay_core::Relay::{program_doc, program_docs, put_program_doc, delete_program_doc}` store one versioned JSON object per program in `<prefix>program:<name>`, with the names in `<prefix>programs`, so every host reads the same program record. A create takes no expected revision and is refused as `Exists` when the name is taken; a write or delete takes the current revision and is refused as `RevisionMismatch` otherwise. The relay stamps `updated_at_ms` and checks only the name (`^[A-Za-z][A-Za-z0-9_-]{0,63}$`), that the body is a JSON object of at most 256 KiB, and the writer; ix-board owns the schema and is the only reader and writer. Additive: no reset is needed.
 
 ## 0.9.0
