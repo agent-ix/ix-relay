@@ -1082,9 +1082,9 @@ fn fleet_checks(machine: &MachineName, beat: Option<&MachineHeartbeat>) -> Vec<C
     out
 }
 
-/// The standing defects of the assignment lists (FR-072): a warning for each host whose stale
-/// lanes refused a write and for each list that did not follow its lane. Nothing is added
-/// while there are none.
+/// The standing defects of assignments (FR-072) and lane scopes (FR-057): a warning for each
+/// host whose stale lanes refused an assignment and for each scope that did not follow its
+/// lane. Nothing is added while there are none.
 fn assignments(up: &RedisUp, checks: &mut Vec<Check>) {
     let defects = match &up.assignments {
         Ok(defects) => defects,
@@ -1093,8 +1093,8 @@ fn assignments(up: &RedisUp, checks: &mut Vec<Check>) {
                 Family::Assignments,
                 Code::AssignmentsUnreadable,
                 None,
-                format!("could not read the assignment list defects: {error}"),
-                "read the `assign-defects` and `assign-move-defects` keys with redis-cli",
+                format!("could not read the assignment and lane scope defects: {error}"),
+                "read the `assign-defects` and `lane:scope-move-defects` keys with redis-cli",
             ));
             return;
         }
@@ -1106,10 +1106,10 @@ fn assignments(up: &RedisUp, checks: &mut Vec<Check>) {
             Code::AssignmentHostRegistryStale,
             Some(&name),
             format!(
-                "{} write(s) to assignment lists of lanes on {name} were refused as host_registry_stale",
+                "{} assignment(s) to lanes on {name} were refused as host_registry_stale",
                 host.refused
             ),
-            "the registry lease of that host has expired, so its lanes are stale and the orchestrator cannot assign to them",
+            "the registry lease of that host has expired, so its lanes are stale and no work can be assigned to them",
             "restart or repair the watcher on that host; the defect ends when it publishes its lane list again",
         ));
     }
@@ -1120,14 +1120,14 @@ fn assignments(up: &RedisUp, checks: &mut Vec<Check>) {
         );
         checks.push(Check::warn(
             Family::Assignments,
-            Code::AssignmentMoveFailed,
+            Code::ScopeMoveFailed,
             Some(&from),
             format!(
-                "the assignment list of {from} did not follow its lane to {to}: {}",
+                "the lane scope of {from} did not follow its lane to {to}: {}",
                 relay_core::text::neutralise(&defect.reason)
             ),
-            "the lane was renamed or moved while the new address held a list or the store could not take the move, so the list is still under the old address",
-            "write the list again with `agent-msg assign set` under the lane's current address; a write to that address ends this warning",
+            "the lane was renamed or moved while the new address held a scope or the store could not take the move, so the scope is still under the old address",
+            "set the scope again with `ix-board scope set --lane` under the lane's current address; a scope set there ends this warning",
         ));
     }
 }
@@ -3967,9 +3967,9 @@ mod tests {
 
     /// Tracing: TC-072-12
     /// ACs: FR-072-AC-9
-    #[trace("FR-072-AC-9")]
+    #[trace("FR-072-AC-9", "FR-057-AC-10")]
     #[test]
-    fn tc_072_12_stale_host_refusals_and_unfollowed_lists_are_warnings_and_none_adds_nothing() {
+    fn tc_072_12_stale_host_refusals_and_unfollowed_scopes_are_warnings_and_none_adds_nothing() {
         use relay_core::assignment::{MoveDefect, ProbeDefect};
         let mut f = healthy();
         assert!(
@@ -3993,7 +3993,7 @@ mod tests {
             status_of(&f, Code::AssignmentHostRegistryStale),
             Status::Warn
         );
-        assert_eq!(status_of(&f, Code::AssignmentMoveFailed), Status::Warn);
+        assert_eq!(status_of(&f, Code::ScopeMoveFailed), Status::Warn);
         up(&mut f).assignments = Err("boom".into());
         assert_eq!(status_of(&f, Code::AssignmentsUnreadable), Status::Unknown);
     }

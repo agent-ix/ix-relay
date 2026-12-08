@@ -103,8 +103,8 @@ fn large_scope_app() -> App {
         .as_mut()
         .and_then(Option::as_mut)
         .expect("fixture report");
-    // No lane focus: the whole team, which holds every initiative and project.
-    report.focus = None;
+    // No lane scope: the whole team, which holds every initiative and project.
+    report.scope = None;
     app.view = View::Scope;
     app
 }

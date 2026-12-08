@@ -654,7 +654,7 @@ mod tests {
     /// A snapshot kept after a rate-limited refresh keeps its source time, shows the failure
     /// and the countdown at once (it is seconds old, far under the thirty-minute stale label)
     /// and coalesces manual refreshes, because the service reported a cooldown.
-    #[trace("FR-059-AC-5", "FR-064-AC-10", "FR-048-AC-5")]
+    #[trace("FR-059-AC-5", "FR-048-AC-5")]
     #[test]
     fn a_snapshot_kept_after_a_rate_limited_refresh_shows_the_cooldown_and_its_original_time() {
         let fixture = KeptSnapshot::seeded();
@@ -691,7 +691,7 @@ mod tests {
 
     /// A snapshot kept after any other failed refresh shows on a cold start, names no cause
     /// and invents no cooldown. The service types it as a source failure, not a quota hold.
-    #[trace("FR-059-AC-5", "FR-064-AC-10", "FR-048-AC-5")]
+    #[trace("FR-059-AC-5", "FR-048-AC-5")]
     #[test]
     fn a_snapshot_kept_after_a_failed_refresh_shows_on_a_cold_start_without_cause_or_cooldown() {
         let fixture = KeptSnapshot::seeded();
@@ -740,7 +740,7 @@ mod tests {
     }
 
     /// The next successful read clears the notice and the countdown.
-    #[trace("FR-059-AC-5", "FR-064-AC-10")]
+    #[trace("FR-059-AC-5")]
     #[test]
     fn a_successful_read_after_a_kept_snapshot_clears_the_notice_and_the_countdown() {
         let fixture = KeptSnapshot::seeded();
@@ -846,7 +846,7 @@ mod tests {
 
     /// A server reserve hold while local usage is zero keeps the snapshot and its time, is not
     /// a rate limit and not a local hold, and still waits like any hold to wait out.
-    #[trace("FR-048-AC-5", "FR-059-AC-5", "FR-064-AC-10")]
+    #[trace("FR-048-AC-5", "FR-059-AC-5")]
     #[test]
     fn a_reserve_hold_with_zero_local_usage_is_neither_a_rate_limit_nor_a_local_hold() {
         let fixture = KeptSnapshot::seeded();
@@ -983,7 +983,7 @@ mod tests {
 
     /// A served cache and a real refresh each carry their typed outcome, and a refresh after a
     /// hold clears the notice, the countdown and the status.
-    #[trace("FR-059-AC-5", "FR-064-AC-10")]
+    #[trace("FR-059-AC-5")]
     #[test]
     fn cache_reuse_and_a_real_refresh_are_current_and_recovery_clears_a_hold() {
         let fixture = KeptSnapshot::seeded();
@@ -1037,7 +1037,7 @@ mod tests {
     /// With no snapshot the typed outcome the service recorded survives the error, so a cold
     /// actual backoff carries the same decision facts and action as the warm one, not only the
     /// SDK's legacy retry duration.
-    #[trace("FR-048-AC-5", "FR-064-AC-10")]
+    #[trace("FR-048-AC-5")]
     #[test]
     fn a_cold_backoff_with_quarantine_carries_the_same_facts_as_a_warm_one() {
         let warm =
@@ -1080,7 +1080,7 @@ mod tests {
     }
 
     /// With no snapshot, every non-backoff refusal also keeps its decision and its waiting rule.
-    #[trace("FR-048-AC-5", "FR-064-AC-10")]
+    #[trace("FR-048-AC-5")]
     #[test]
     fn a_cold_refusal_keeps_its_decision_and_its_waiting_rule() {
         let fixture = KeptSnapshot::cold();
@@ -1107,7 +1107,7 @@ mod tests {
     }
 
     /// A refused refresh lock is the same typed lock notice with and without a snapshot.
-    #[trace("FR-048-AC-5", "FR-064-AC-10")]
+    #[trace("FR-048-AC-5")]
     #[test]
     fn a_cold_refused_refresh_lock_is_the_lock_notice() {
         let fixture = KeptSnapshot::cold();

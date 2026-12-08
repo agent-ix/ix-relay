@@ -107,7 +107,7 @@ pub fn summarize(
     report: Option<&WorkReport>,
     team: &str,
 ) -> Result<DashboardView, ix_board::Error> {
-    let assignment = report.and_then(WorkReport::scope).unwrap_or_default();
+    let assignment = report.and_then(WorkReport::work_scope).unwrap_or_default();
     let agents = report.map_or(&[][..], |r| r.agents.as_slice());
     summarize_inputs(snapshot, &assignment, agents, Some(team))
 }

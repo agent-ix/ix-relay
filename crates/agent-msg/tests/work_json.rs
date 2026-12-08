@@ -8,7 +8,7 @@ use std::{fs, os::unix::fs::PermissionsExt};
 use ix_trace_rs::trace;
 
 /// The compact report and snapshot bytes, with the snapshot's pause and version.
-#[trace("FR-049-AC-1", "FR-076-AC-4", "FR-076-AC-5", "FR-057-AC-9")]
+#[trace("FR-049-AC-1", "FR-076-AC-4", "FR-076-AC-5", "FR-057-AC-8")]
 #[test]
 fn work_show_prints_the_existing_compact_report_and_one_newline() {
     let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
@@ -47,7 +47,7 @@ fn work_show_prints_the_existing_compact_report_and_one_newline() {
     assert_eq!(filled.status, 0, "{}", filled.stderr);
     assert_eq!(
         filled.stdout,
-        "{\"binding\":{\"machine\":\"host-a\",\"pane\":\"w1:p1\",\"session\":\"session-1\",\"process_id\":123,\"kind\":\"codex\",\"address\":\"host-a:misc:code\"},\"focus\":null,\"agents\":[]}\n"
+        "{\"binding\":{\"machine\":\"host-a\",\"pane\":\"w1:p1\",\"session\":\"session-1\",\"process_id\":123,\"kind\":\"codex\",\"address\":\"host-a:misc:code\"},\"scope\":null,\"agents\":[]}\n"
     );
     let snapshot = run(&["work", "snapshot"]);
     assert_eq!(snapshot.status, 0, "{}", snapshot.stderr);
@@ -57,9 +57,9 @@ fn work_show_prints_the_existing_compact_report_and_one_newline() {
     assert_eq!(keys, ["at_ms", "by", "reason", "until_ms"]);
     assert_eq!(paused["by"], "host-a:misc:code");
     assert!(paused["until_ms"].is_null() && paused["reason"].is_null());
-    assert!(snapshot.get("scope").is_none());
-    assert_eq!(snapshot["version"], 2);
-    assert!(snapshot["focus"].is_null());
+    assert_eq!(snapshot["version"], 3);
+    assert!(snapshot["scope"].is_null());
+    assert!(snapshot.get("focus").is_none());
     let resumed = run(&["work", "resume"]);
     assert_eq!(resumed.status, 0, "{}", resumed.stderr);
     let snapshot = run(&["work", "snapshot"]);

@@ -78,7 +78,7 @@ holds no Redis or OTLP code so the build scheduler can read the same probes.
 ### Facts, not classes
 
 - The collector SHALL publish facts only: each lane's last activity, its silence
-  (`ix.fleet.lane.no_events`), its compile time and its focus. It SHALL NOT read pane text
+  (`ix.fleet.lane.no_events`), its compile time and the ticket its branch names. It SHALL NOT read pane text
   and SHALL NOT export a lane state or a blocked reason; a consumer classifies lanes from
   these facts and the windows of `ix.fleet.config`.
 

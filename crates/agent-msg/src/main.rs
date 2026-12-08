@@ -11,18 +11,15 @@
 
 mod activity;
 mod activity_state;
-mod assign;
 mod budget;
 mod claude_inbox;
 mod doctor;
 mod find;
-mod focuses;
 mod hook;
 mod hook_run;
 mod identity;
 mod inbox_report;
 mod json;
-mod lane_focus;
 mod render;
 mod report;
 mod retry;
@@ -93,14 +90,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Write and read the ordered per-lane assignment list: set, append, remove, reorder,
-    /// show and history. Writes need `[assign] orchestrator = true` in config.toml.
-    Assign(assign::AssignArgs),
     /// Report agent assignments and pauses for the dashboard; pause another lane as operator.
     Work(work::WorkArgs),
-    /// Durable, revisioned named focus definitions with one owner: create, list, show,
-    /// update, archive, claim and transfer. A named focus is one kind of `focus` target.
-    Focuses(focuses::FocusesArgs),
     /// Send a message to one lead, or to `all`.
     Send {
         /// Full server:workspace:tab, :workspace:tab, :tab, or all.
@@ -150,20 +141,19 @@ enum Cmd {
     /// List registered leads.
     Who {
         /// Emit stored registration evidence, including unverified locations, without mutation.
-        #[arg(long, conflicts_with_all = ["focus", "servers"])]
-        json: bool,
-        /// Include each lane's focus (`agent-msg focus`) and its freshness.
         #[arg(long, conflicts_with = "servers")]
-        focus: bool,
+        json: bool,
+        /// Show each lane's scope (set with `ix-board scope set`) and its age; with `--json`,
+        /// print every stored lane scope by lane.
+        #[arg(long, conflicts_with = "servers")]
+        scope: bool,
         /// Group registered lanes by server and show operator-set capacity.
-        #[arg(long, conflicts_with = "focus")]
+        #[arg(long, conflicts_with = "scope")]
         servers: bool,
-        /// Mark focus older than this age as stale (for example `7d` or `12h`).
-        #[arg(long, default_value = "7d", requires = "focus")]
+        /// Mark a scope older than this age as stale (for example `7d` or `12h`).
+        #[arg(long, default_value = "7d", requires = "scope")]
         stale_after: Since,
     },
-    /// Set what this lane is on now (typed target + summary), clear it, or show a lane's focus.
-    Focus(lane_focus::FocusArgs),
     /// Manage operator-entered build-server capacity.
     ServerCapacity {
         #[command(subcommand)]
@@ -492,11 +482,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // `focuses` reports every failure as a typed error (one JSON object with `--json`), so it
-    // connects for itself.
-    if let Cmd::Focuses(args) = &cli.cmd {
-        return focuses::main(args, &settings);
-    }
     match run(cli, &settings) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -585,7 +570,6 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             )?;
         }
         Cmd::Work(args) => work::run(args, &mut relay, settings, &mut out)?,
-        Cmd::Assign(args) => assign::run(args, &mut relay, settings, &mut out)?,
         Cmd::Send {
             to,
             text: _,
@@ -773,18 +757,20 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
         }
         Cmd::Who {
             json,
-            focus,
+            scope,
             servers,
             stale_after,
         } => {
-            if json {
+            if scope && json {
+                json::write_line(&mut out, &relay.lane_scopes()?)?;
+            } else if scope {
+                status_request::scope_list(&mut relay, stale_after, &mut out)?;
+            } else if json {
                 let registrations = relay.agents()?.into_registrations_reporting(|skipped| {
                     eprintln!("agent-msg who: {skipped}");
                 });
                 let document = status_request::who_json(&mut relay, registrations)?;
                 json::write_line(&mut out, &document)?;
-            } else if focus {
-                status_request::focus_list(&mut relay, stale_after, &mut out)?;
             } else if servers {
                 status_request::server_list(&mut relay, &mut out)?;
             } else {
@@ -873,7 +859,6 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 }
             }
         }
-        Cmd::Focus(args) => lane_focus::run(args, &mut relay, settings, &mut out)?,
         Cmd::ServerCapacity { cmd } => match cmd {
             ServerCapacityCmd::Set {
                 server,
@@ -1102,7 +1087,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 None => writeln!(out, "not a lead")?,
             }
         }
-        Cmd::Hook { .. } | Cmd::Doctor { .. } | Cmd::Focuses(_) => {
+        Cmd::Hook { .. } | Cmd::Doctor { .. } => {
             unreachable!("handled in main")
         }
     }

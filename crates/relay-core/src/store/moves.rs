@@ -205,7 +205,7 @@ impl Relay {
             },
         )?;
         if swapped {
-            self.follow_assignments(reg.place.as_ref(), place, &reg.machine);
+            self.follow_lane_scope(reg.place.as_ref(), place, &reg.machine);
         }
         Ok(match (swapped, event) {
             (false, _) => PlaceRefresh::Unchanged,
@@ -292,7 +292,7 @@ impl Relay {
             },
         )?;
         if swapped {
-            self.follow_assignments(seen.place.as_ref(), place, &seen.machine);
+            self.follow_lane_scope(seen.place.as_ref(), place, &seen.machine);
         }
         Ok(swapped.then_some(event))
     }

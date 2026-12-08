@@ -13,7 +13,7 @@ relationships:
 When a lead reports scope, assignment, removal or explicit pause/resume, the
 relay SHALL append an immutable session-qualified transition atomically with
 its current-state update. The shared `relay-work-wire` crate owns the version-one
-wire contract consumed by metrics readers. Free-text focus and message bodies
+wire contract consumed by metrics readers. Lane scopes and message bodies
 remain outside this event stream.
 
 ## Behavior
@@ -32,10 +32,9 @@ can remain stored until that TTL expires, approaching fourteen days after its
 observation. Expired entries are excluded from readable coverage; reads do not
 trim storage or renew the TTL.
 
-A current snapshot (version 2) exposes verified identity and current reports, the lane
-focus target of [FR-057](./FR-057-lane-focus-is-explicit-and-visible.md) set by the session
-and the pause of [FR-076](./FR-076-operator-lane-pause.md), omitting the private focus
-summary text. Snapshot observation time does not establish historical
+A current snapshot (version 3) exposes verified identity and current reports, the lane
+scope of [FR-057](./FR-057-lane-scope-is-explicit-and-visible.md) (`scope`, `null` without
+one) and the pause of [FR-076](./FR-076-operator-lane-pause.md). Snapshot observation time does not establish historical
 assignment starts. Explicit pause/resume corrects assigned-scope intent and
 never completes a tracker ticket or proves execution.
 
@@ -45,7 +44,7 @@ never completes a tracker ticket or proves execution.
 |----|----------|--------------|
 | FR-066-AC-1 | Scope, short stage changes, activity corrections and removals appear in order with stable event IDs; a malformed history storage key prevents current-state mutation. | Test |
 | FR-066-AC-2 | Repeated cursor reads return identical retained events without modifying current assignments or mail state; malformed cursors and oversize page requests fail. | Test |
-| FR-066-AC-3 | Events preserve verified native session/process identity; focus summary text is absent from history and bootstrap snapshots, which carry only the focus target. Replacement sessions retain their separate reporting incarnation. | Test |
+| FR-066-AC-3 | Events preserve verified native session/process identity; the lane scope is absent from history and present in bootstrap snapshots as `scope`. Replacement sessions retain their separate reporting incarnation. | Test |
 | FR-066-AC-4 | More than 4,096 writes evict the oldest events; a cursor preceding retained data reports truncation and the retained lower bound. | Test |
 
 ## Dependencies

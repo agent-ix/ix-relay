@@ -89,12 +89,12 @@ Press `r` to refresh and `q` or Escape to quit when no popup is open.
 
 ## Know which population each view shows
 
-Tickets and Scope describe the lead's reported focus, or say that no lead is bound.
+Tickets and Scope describe the lead's lane scope, or say that no lead is bound.
 Agents lists every reported assignment and is not limited by scope.
 Status, Health and Retro name the department selection.
 The selection is the explicit team and projects, the saved report's scope, or the team derived from the lead's workspace.
 A derived team covers all of its projects.
-The department selection is chosen independently of the lead's reported focus; see Scope (`p`).
+The department selection is chosen independently of the lead's lane scope; see Scope (`p`).
 Status also shows a short purpose line.
 
 Source ages belong to the evidence timestamps and remain visible in department views.

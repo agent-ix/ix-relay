@@ -217,9 +217,11 @@ pub(super) fn replies(
     Ok(())
 }
 
-/// Displays every registered lane's focus and marks old entries without hiding them.
-#[implements("FR-057-AC-3", "FR-057-AC-12")]
-pub(super) fn focus_list(
+/// Displays every registered lane's scope, or says it is unset, and marks old scopes stale
+/// without hiding them. Lanes are named by address; a scope is the lane's, whichever session
+/// is there now.
+#[implements("FR-057-AC-4", "FR-057-AC-7")]
+pub(super) fn scope_list(
     relay: &mut relay_core::Relay,
     stale_after: Since,
     out: &mut impl Write,
@@ -227,11 +229,7 @@ pub(super) fn focus_list(
     let registrations = relay.agents()?.into_registrations_reporting(|skipped| {
         eprintln!("agent-msg who: skipped {skipped}");
     });
-    let focus = relay
-        .lane_focuses()?
-        .into_iter()
-        .map(|record| (record.lane.clone(), record))
-        .collect::<BTreeMap<_, _>>();
+    let scopes = relay.lane_scopes()?;
     let max_age_ms = u64::try_from(stale_after.0.as_millis()).unwrap_or(u64::MAX);
     let now = now_ms();
     for registration in registrations {
@@ -239,26 +237,26 @@ pub(super) fn focus_list(
         let address = lane
             .clone()
             .unwrap_or_else(|| registration.name.to_string());
-        match lane.as_ref().and_then(|lane| focus.get(lane)) {
-            Some(record) => {
-                let stale = relay_core::focus_is_stale(now, record.set_at_ms, max_age_ms);
-                let current =
-                    relay_core::focus_is_current(record, registration.session_id.as_ref());
+        let scope = lane.as_ref().and_then(|lane| {
+            scopes
+                .iter()
+                .find(|(stored, _)| stored.eq_ignore_ascii_case(lane))
+                .map(|(_, scope)| scope)
+        });
+        match scope {
+            Some(scope) => {
+                let stale = relay_core::scope::scope_is_stale(now, scope.set_at_ms, max_age_ms);
                 writeln!(
                     out,
-                    "{}  {}  set {}{}{}",
+                    "{}  {}  set by {} {}{}",
                     address,
-                    crate::lane_focus::describe(record),
-                    crate::clock(record.set_at_ms),
-                    if current {
-                        String::new()
-                    } else {
-                        format!("  {}", crate::lane_focus::PREVIOUS_SESSION)
-                    },
+                    relay_core::scope::describe(scope),
+                    relay_core::text::sanitise_line(&scope.set_by),
+                    crate::clock(scope.set_at_ms),
                     if stale { "  STALE" } else { "" }
                 )?;
             }
-            None => writeln!(out, "{address}  focus unset")?,
+            None => writeln!(out, "{address}  scope unset")?,
         }
     }
     Ok(())

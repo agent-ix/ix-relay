@@ -15,9 +15,9 @@
 //! | `<prefix>health:moves` | stream, capped | one [`crate::moves::MoveEvent`] per relink or rename, written by the script that changes the registration: fields `machine`, `lead`, `rec` (FR-043) |
 //! | `<prefix>health:replaced:<lead>` | string, expiring | one lead's [`crate::moves::PaneReplaced`] JSON: the lead's pane now hosts another session (FR-032) |
 //! | `<prefix>health:hooks` | stream, capped | hook failure records flushed from each machine's local spool: fields `machine`, `lead`, `rec` (see [`Relay::push_hook_health`]) |
-//! | `<prefix>focus:def:<id>` | hash, no expiry | one named focus definition: `meta`, `owner`, `rev:<n>` per kept revision, `pin:<incarnation>` per adopter (FR-061, see [`crate::named_focus`]) |
-//! | `<prefix>focus:index`, `<prefix>focus:names` | hash, no expiry | definitions by focus ID, and non-archived names by team and folded name, written in the same atomic operation as the record they describe |
-//! | `<prefix>lane:focus` | hash, no expiry | lane address → [`crate::LaneFocus`] JSON: what the lane is on now (FR-057) |
+//! | `<prefix>lane:scope` | hash, no expiry | lane address → [`crate::LaneScope`] JSON: the work the lane covers (FR-057) |
+//! | `<prefix>lane:scope-move-defects` | hash, no expiry | `from>to` → [`crate::assignment::MoveDefect`] JSON: a scope that did not follow its lane |
+//! | `<prefix>assign-defects` | hash, expiring | host → last refused assignment time, and `count:<host>`: the probe defect of FR-072 |
 //! | `<prefix>lane:pause` | hash, no expiry | lane address → operator [`crate::LanePause`] JSON; readers ignore a pause past its `until_ms` (FR-076) |
 
 use std::{cell::Cell, collections::HashMap, num::NonZeroUsize, time::Duration};
@@ -73,8 +73,6 @@ mod inflight_fault_tests;
 mod keys;
 mod lane;
 mod moves;
-mod named_focus;
-mod named_focus_scripts;
 #[cfg(test)]
 mod pop_budget_tests;
 pub(crate) mod receipts;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
-//! Work history contract (events version 1, snapshot version 2) shared by the relay producer and metrics readers.
+//! Work history contract (events version 1, snapshot version 3) shared by the relay producer and metrics readers.
 use serde::{Deserialize, Serialize};
 
 /// Verified source session incarnation; pane names never substitute for session identity.
@@ -116,13 +116,13 @@ pub struct EventPage {
 }
 
 /// The [`Snapshot`] protocol version.
-pub const SNAPSHOT_VERSION: u32 = 2;
+pub const SNAPSHOT_VERSION: u32 = 3;
 
 /// Verified current report used to bootstrap a collector without inventing history.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
-    /// Protocol version: 2 since the lane focus and pause record.
+    /// Protocol version: 3 since the lane scope record.
     pub version: u32,
     /// Observation instant; this is not a historical assignment start.
     pub observed_at_ms: i64,
@@ -130,9 +130,8 @@ pub struct Snapshot {
     pub binding: Binding,
     /// Current assignments, which may predate transition instrumentation.
     pub assignments: Vec<Assignment>,
-    /// The lane focus set by this session, absent when it set none. Its summary is private
-    /// text and is always absent here.
-    pub focus: Option<LaneFocus>,
+    /// The scope of the binding's lane, absent when none is set.
+    pub scope: Option<LaneScope>,
     /// The pause in force at `observed_at_ms`: an unexpired operator pause of the lane, else
     /// the session's own pause. Absent when the lane is not paused.
     pub paused: Option<Pause>,
@@ -148,7 +147,7 @@ pub struct Pause {
     pub until_ms: Option<i64>,
     /// Why the lane is paused; required for an operator pause.
     pub reason: Option<String>,
-    /// Who paused the lane: the operator's lane address or `orchestrator@<machine>`, or the
+    /// Who paused the lane: the operator's lane address or `operator@<machine>`, or the
     /// paused session's own address.
     pub by: String,
     /// Unix milliseconds when the pause was set.
@@ -163,70 +162,57 @@ impl Pause {
     }
 }
 
-/// What kind of thing a lane focus names.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "snake_case")]
-pub enum FocusTargetKind {
-    /// A tracker ticket, such as `SWM-753`.
-    Ticket,
-    /// A tracker project.
-    Project,
-    /// A tracker initiative.
+/// What kind of work a scope ref names.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum ScopeRefKind {
+    /// A tracker initiative, by UUID.
     Initiative,
-    /// A named focus definition of `agent-msg focuses`.
-    Named,
+    /// A tracker project, by UUID.
+    Project,
+    /// A tracker ticket, by identifier such as `SWM-753`.
+    Ticket,
 }
 
-impl FocusTargetKind {
+impl ScopeRefKind {
     /// The stable lowercase name used in JSON and text output.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Ticket => "ticket",
-            Self::Project => "project",
             Self::Initiative => "initiative",
-            Self::Named => "named",
+            Self::Project => "project",
+            Self::Ticket => "ticket",
         }
     }
 }
 
-/// The typed thing a lane focus names.
+/// One resolved piece of work a scope covers.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct FocusTarget {
-    /// Which kind of thing `id` names.
-    pub kind: FocusTargetKind,
-    /// Stable id: the ticket identifier, the project or initiative UUID, or the named focus
-    /// ID.
+pub struct ScopeRef {
+    /// Which kind of work `id` names.
+    pub kind: ScopeRefKind,
+    /// Stable id: the initiative or project UUID, or the ticket identifier.
     pub id: String,
-    /// Display name from the tracker or the named focus definition; absent when it could not
-    /// be read.
+    /// Display name from the tracker; absent when the writer had none.
+    #[serde(default)]
     pub label: Option<String>,
 }
 
-/// What one lane is on now, set by `agent-msg focus`.
+/// The work one lane covers: ordered refs plus an optional description, written by
+/// `ix-board scope set` and read by every reader of the relay.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct LaneFocus {
-    /// The lane, as a full `server:workspace:tab` address.
-    pub lane: String,
-    /// The native session that set the focus.
-    pub session: String,
-    /// What the lane is on.
-    pub target: FocusTarget,
-    /// Optional plain-language summary of the work on the target.
-    pub summary: Option<String>,
-    /// Relay time when the focus was set, in Unix milliseconds.
+pub struct LaneScope {
+    /// The refs, in the writer's order; never empty.
+    pub refs: Vec<ScopeRef>,
+    /// Optional free-text description of the work.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Who set the scope.
+    pub set_by: String,
+    /// Relay time when the scope was set, in Unix milliseconds.
     pub set_at_ms: i64,
-}
-
-impl LaneFocus {
-    /// Whether the focus belongs to `session`, the session now registered at its lane. A
-    /// focus set by an earlier session of the lane is not current.
-    #[must_use]
-    pub fn is_current(&self, session: Option<&str>) -> bool {
-        session == Some(self.session.as_str())
-    }
 }
 
 /// One operator pause in force, named by its lane: the `pauses` entries of `agent-msg who

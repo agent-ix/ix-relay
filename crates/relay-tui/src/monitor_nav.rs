@@ -759,7 +759,7 @@ mod tests {
             assert_eq!(app.popup, Some(Popup::Help { scroll: 0 }));
             // The operator-facing text carries no requirement ids, owners or repeated "all".
             let everything = format!("{} {tall} {wide} {end}", lines.join(" "));
-            for forbidden in ["FR-", "requirement", "owner", "Views:", "named focus"] {
+            for forbidden in ["FR-", "requirement", "owner", "Views:"] {
                 assert!(!everything.contains(forbidden), "{view:?}: {forbidden}");
             }
             assert!(!lines.iter().any(|line| line.ends_with(" · all")));
@@ -925,10 +925,10 @@ mod tests {
         extra.identifier = "SWM-99".into();
         extra.project_id = Some(ix_board::ProjectId("other".into()));
         snapshot.issues.push(extra);
-        crate::monitor_ui::tests::set_focus(
+        crate::monitor_ui::tests::set_scope(
             &mut app,
-            Some(crate::monitor_ui::tests::lane_focus(
-                relay_core::FocusTargetKind::Initiative,
+            Some(crate::monitor_ui::tests::lane_scope(
+                relay_core::ScopeRefKind::Initiative,
                 "program",
             )),
         );

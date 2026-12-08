@@ -23,8 +23,8 @@ pub struct WorkBinding {
     pub address: String,
 }
 
-/// Tracker selectors the monitor narrows its view to, derived from the lane focus
-/// ([`crate::lane_registry::focus_scope`]) or an explicit department selection; never stored.
+/// Tracker selectors the monitor narrows its view to, derived from the lane scope
+/// ([`crate::scope::work_scope`]) or an explicit department selection; never stored.
 /// Empty selectors select the monitor-bound whole team.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -83,8 +83,8 @@ pub struct AgentWork {
 pub struct WorkReport {
     /// Session owning the report.
     pub binding: WorkBinding,
-    /// The lane focus, when the lane's focus was set by this session.
-    pub focus: Option<crate::LaneFocus>,
+    /// The scope of the binding's lane, when one is set.
+    pub scope: Option<crate::LaneScope>,
     /// Agent assignments, in deterministic ID order.
     pub agents: Vec<AgentWork>,
 }
@@ -153,11 +153,9 @@ impl WorkBinding {
 }
 
 impl WorkReport {
-    /// The tracker selection named by the lane focus; `None` means the whole team.
+    /// The tracker selection named by the lane scope; `None` means the whole team.
     #[must_use]
-    pub fn scope(&self) -> Option<WorkScope> {
-        self.focus
-            .as_ref()
-            .and_then(crate::lane_registry::focus_scope)
+    pub fn work_scope(&self) -> Option<WorkScope> {
+        self.scope.as_ref().map(crate::scope::work_scope)
     }
 }

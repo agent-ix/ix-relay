@@ -105,10 +105,10 @@ pub(crate) enum Code {
     CollectorSourceFailed,
     /// A watcher left registry lanes out of its per-lane series past the cap (FR-045).
     FleetLanesDropped,
-    /// A write to a lane of a host with an expired registry lease was refused (FR-072).
+    /// An assignment to a lane of a host with an expired registry lease was refused (FR-072).
     AssignmentHostRegistryStale,
-    /// An assignment list did not follow its lane to the lane's new address (FR-072).
-    AssignmentMoveFailed,
+    /// A lane scope did not follow its lane to the lane's new address (FR-057).
+    ScopeMoveFailed,
     /// The assignment defects could not be read.
     AssignmentsUnreadable,
     /// `watcher.json` is absent.
@@ -459,7 +459,7 @@ mod tests {
             Code::CollectorSourceFailed => "collector_source_failed",
             Code::FleetLanesDropped => "fleet_lanes_dropped",
             Code::AssignmentHostRegistryStale => "assignment_host_registry_stale",
-            Code::AssignmentMoveFailed => "assignment_move_failed",
+            Code::ScopeMoveFailed => "scope_move_failed",
             Code::AssignmentsUnreadable => "assignments_unreadable",
             Code::WatcherFileMissing => "watcher_file_missing",
             Code::WatcherFileUnlocated => "watcher_file_unlocated",
@@ -527,7 +527,7 @@ mod tests {
             Code::CollectorSourceFailed,
             Code::FleetLanesDropped,
             Code::AssignmentHostRegistryStale,
-            Code::AssignmentMoveFailed,
+            Code::ScopeMoveFailed,
             Code::AssignmentsUnreadable,
             Code::WatcherFileMissing,
             Code::WatcherFileUnlocated,

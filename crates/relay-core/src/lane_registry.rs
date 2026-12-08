@@ -1,9 +1,9 @@
-//! Shared operator-set lane metadata used by `agent-msg who`: focus, pause and capacity.
+//! Shared operator-set lane metadata used by `agent-msg who`: pause and capacity.
 
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
-use crate::{MachineName, SessionId};
+use crate::{Address, MachineName};
 
 /// Safe, fixed diagnostics for a capacity-store failure. Raw Redis replies and
 /// stored JSON are never copied into telemetry or doctor output.
@@ -87,18 +87,10 @@ pub enum ServerCapacityError {
 pub const MAX_OPERATOR_PAUSE_MS: i64 = 14 * 24 * 60 * 60 * 1_000;
 /// Longest pause reason, in bytes.
 pub const MAX_PAUSE_REASON_BYTES: usize = 512;
-/// Longest focus summary, in bytes.
-pub const MAX_FOCUS_SUMMARY_BYTES: usize = 512;
-/// Longest focus target id or label, in bytes.
-pub const MAX_FOCUS_TARGET_BYTES: usize = 256;
-
 /// A lane pause, shared with the work snapshot contract.
 pub use relay_work_wire::Pause as LanePause;
 
-/// The lane focus types, shared with the work snapshot contract.
-pub use relay_work_wire::{FocusTarget, FocusTargetKind, LaneFocus};
-
-/// A lane focus or lane pause value violates its bounds or the caller's role.
+/// A lane pause value violates its bounds, or names the caller's own lane.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LaneError {
     /// The lane is not a full `server:workspace:tab` address.
@@ -110,11 +102,6 @@ pub enum LaneError {
         /// The rejected field.
         field: &'static str,
     },
-    /// The caller does not hold the orchestrator role.
-    #[error(
-        "not_orchestrator: set `[assign] orchestrator = true` in config.toml to pause another lane"
-    )]
-    NotOrchestrator,
     /// An operator pause needs an end time later than now.
     #[error("pause end is not in the future")]
     PauseEnded,
@@ -143,60 +130,28 @@ pub fn canonical_lane(lane: &str) -> Result<String, LaneError> {
         .map_err(|_| LaneError::InvalidLane)
 }
 
-/// Checks a focus target's id and label bounds.
-///
-/// # Errors
-/// [`LaneError::InvalidField`] for an empty, unsafe or oversized id or label.
-pub fn validate_focus_target(target: &FocusTarget) -> Result<(), LaneError> {
-    bounded_text(&target.id, "focus target id", MAX_FOCUS_TARGET_BYTES)?;
-    if let Some(label) = &target.label {
-        bounded_text(label, "focus target label", MAX_FOCUS_TARGET_BYTES)?;
-    }
-    Ok(())
+/// Who writes an operator pause: the name recorded as `by`, and the caller's own lane when
+/// its session is one, so that a lane never pauses itself as an operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneWriter {
+    /// Recorded as the pause's `by`.
+    pub name: String,
+    /// The lane of the calling session, when it is one.
+    pub caller_lane: Option<Address>,
 }
 
-/// Checks a lane focus: a canonical lane, a session, and the target and summary bounds.
-///
-/// # Errors
-/// [`LaneError`] for a lane that is not canonical or a field out of bounds.
-#[implements("FR-057-AC-1")]
-pub fn validate_lane_focus(focus: &LaneFocus) -> Result<(), LaneError> {
-    if canonical_lane(&focus.lane)? != focus.lane {
-        return Err(LaneError::InvalidLane);
+impl LaneWriter {
+    /// The writer for a caller on `machine`: named by its own lane when it has one, else
+    /// `operator@<machine>`.
+    #[must_use]
+    pub fn new(machine: &MachineName, caller_lane: Option<Address>) -> Self {
+        Self {
+            name: caller_lane
+                .as_ref()
+                .map_or_else(|| format!("operator@{machine}"), ToString::to_string),
+            caller_lane,
+        }
     }
-    bounded_text(&focus.session, "focus session", 256)?;
-    validate_focus_target(&focus.target)?;
-    if let Some(summary) = &focus.summary {
-        bounded_text(summary, "focus summary", MAX_FOCUS_SUMMARY_BYTES)?;
-    }
-    Ok(())
-}
-
-/// Whether `focus` belongs to `session`, the session registered at its lane now. Every
-/// reader uses this one rule: the work report, `who --focus` and `focus --show`.
-#[must_use]
-#[implements("FR-057-AC-12")]
-pub fn focus_is_current(focus: &LaneFocus, session: Option<&SessionId>) -> bool {
-    focus.is_current(session.map(SessionId::as_str))
-}
-
-/// The tracker selection a ticket, project or initiative focus names, for the monitor's
-/// scope. A named focus has none here: its definition carries its own selection.
-#[must_use]
-#[implements("FR-048-AC-9")]
-pub fn focus_scope(focus: &LaneFocus) -> Option<crate::work::WorkScope> {
-    let id = vec![focus.target.id.clone()];
-    let mut scope = crate::work::WorkScope {
-        reported_at_ms: focus.set_at_ms,
-        ..Default::default()
-    };
-    match focus.target.kind {
-        FocusTargetKind::Ticket => scope.tickets = id,
-        FocusTargetKind::Project => scope.projects = id,
-        FocusTargetKind::Initiative => scope.initiatives = id,
-        FocusTargetKind::Named => return None,
-    }
-    Some(scope)
 }
 
 /// When an operator pause ends: a relay time, or a span counted from the relay time at the
@@ -313,15 +268,6 @@ impl ServerCapacity {
     }
 }
 
-/// Whether a focus record is older than the configured freshness window.
-/// Future timestamps are considered fresh, accommodating small clock skew.
-#[must_use]
-pub fn focus_is_stale(now_ms: i64, set_at_ms: i64, max_age_ms: u64) -> bool {
-    now_ms
-        .checked_sub(set_at_ms)
-        .is_some_and(|age| age >= 0 && u64::try_from(age).is_ok_and(|age| age > max_age_ms))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,14 +298,6 @@ mod tests {
                 failure
             );
         }
-    }
-
-    /// Trace: FR-057-AC-4, FR-057-AC-5
-    #[test]
-    fn focus_staleness_marks_old_records_without_hiding_future_records() {
-        assert!(!focus_is_stale(10_000, 9_000, 1_000));
-        assert!(focus_is_stale(10_001, 9_000, 1_000));
-        assert!(!focus_is_stale(9_000, 10_000, 1_000));
     }
 
     #[test]

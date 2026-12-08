@@ -14,10 +14,13 @@ pub enum Error {
     /// Work reporting validation failed.
     #[error(transparent)]
     Work(#[from] crate::work::WorkError),
-    /// An assignment list write or read was refused (FR-072).
+    /// An assignment was refused (FR-072).
     #[error(transparent)]
     Assign(#[from] crate::assignment::AssignError),
-    /// A lane focus or lane pause was refused (FR-057, FR-076).
+    /// A lane scope was refused (FR-057).
+    #[error(transparent)]
+    Scope(#[from] crate::scope::ScopeError),
+    /// A lane pause was refused (FR-076).
     #[error(transparent)]
     Lane(#[from] crate::lane_registry::LaneError),
     /// An opaque storage identity or actor value was malformed.
@@ -309,6 +312,7 @@ impl Error {
             Self::Redis(e) => e.is_io_error() || e.is_unrecoverable_error(),
             Self::Work(_)
             | Self::Assign(_)
+            | Self::Scope(_)
             | Self::Lane(_)
             | Self::InvalidName { .. }
             | Self::UnverifiedEnrollment { .. }

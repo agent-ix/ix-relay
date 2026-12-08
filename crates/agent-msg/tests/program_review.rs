@@ -1,4 +1,4 @@
-//! FR-056 through FR-058 and FR-076: the program review status, focus, server and lane pause
+//! FR-056 through FR-058 and FR-076: the program review status, lane scope, server and lane pause
 //! CLI contracts.
 //! Redis-backed commands skip when `IX_RELAY_TEST_URL` is unset.
 #![allow(
@@ -13,15 +13,7 @@ use std::time::Duration;
 use std::{collections::BTreeSet, num::NonZeroUsize};
 
 use ix_trace_rs::trace;
-use relay_core::{
-    FocusTarget, FocusTargetKind, Place, Registration, Relay,
-    named_focus::{FocusContent, LivenessEvidence, Member, MemberKind, OwnerBinding},
-};
-
-// The codec the command runs, so that a definition seeded here is stored exactly as
-// `focuses create` stores it.
-#[path = "../src/focuses/codec.rs"]
-mod codec;
+use relay_core::{LaneScope, Place, Registration, Relay, ScopeRef, ScopeRefKind};
 
 fn test_url() -> Option<String> {
     let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
@@ -472,23 +464,14 @@ fn tc_056_status_commands_parse_arguments_and_report_the_collection_contract() {
     assert_ne!(invalid_blocker.status, 0);
 }
 
-/// One focus command sets a typed target with a summary, shows it and clears it, for the
-/// caller's lane only; `who --focus` renders it with its age.
+/// `who --scope` lists every registered lane with the scope ix-board set for it, or says it is
+/// unset, marks an old scope stale without hiding it, and never reads a scope from activity;
+/// `who --scope --json` prints the stored records by lane.
 #[test]
-#[trace(
-    "FR-057-AC-1",
-    "FR-057-AC-2",
-    "FR-057-AC-3",
-    "FR-057-AC-4",
-    "FR-057-AC-7",
-    "FR-057-AC-8",
-    "FR-057-AC-9",
-    "FR-057-AC-10",
-    "FR-057-AC-12"
-)]
-fn tc_057_focus_commands_set_show_clear_and_render_stale_focus() {
+#[trace("FR-057-AC-1", "FR-057-AC-4", "FR-057-AC-7")]
+fn tc_057_who_scope_lists_each_lane_scope_or_unset_and_marks_stale() {
     let Some(url) = test_url() else { return };
-    let prefix = format!("test:{}:program-review-focus:", std::process::id());
+    let prefix = format!("test:{}:program-review-scope:", std::process::id());
     let registered = run(&["register"], "hub:EA:code", &url, &prefix);
     assert_success(&registered, &["register"]);
     let mut relay = Relay::connect(&url, Duration::from_secs(2))
@@ -511,91 +494,29 @@ fn tc_057_focus_commands_set_show_clear_and_render_stale_focus() {
             last_seen_ms: 1,
         })
         .unwrap();
-    let named = relay
-        .focus_create(
-            &codec::IxBoardCodec,
-            FocusContent {
-                team: "SWM".into(),
-                name: "Lane focus program".into(),
-                description: String::new(),
-                include: vec![Member::new(MemberKind::Project, "p-1", "p-1")],
-                exclude: Vec::new(),
+    let set = relay
+        .set_lane_scope(
+            "hub:EA:code",
+            &LaneScope {
+                refs: vec![
+                    ScopeRef {
+                        kind: ScopeRefKind::Project,
+                        id: "0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d".into(),
+                        label: Some("Relay".into()),
+                    },
+                    ScopeRef {
+                        kind: ScopeRefKind::Ticket,
+                        id: "SWM-108".into(),
+                        label: None,
+                    },
+                ],
+                description: Some("program review".into()),
+                set_by: "hub:EA:plan".into(),
+                set_at_ms: 0,
             },
-            &OwnerBinding::new(
-                &"hub".parse().unwrap(),
-                &"s1".parse().unwrap(),
-                Some(1),
-                "hub:EA:code",
-                1,
-            ),
-            1,
-            &LivenessEvidence::complete(Vec::new()),
         )
-        .unwrap()
-        .meta
-        .focus_id;
-
-    for refused in [
-        &["focus", "SWM-108-lane-focus"][..],
-        &["focus", "focus:No such focus"][..],
-    ] {
-        let result = run(refused, "hub:EA:code", &url, &prefix);
-        assert_ne!(result.status, 0, "{refused:?}: {}", result.stdout);
-    }
-    let set_args = [
-        "focus",
-        "focus:Lane focus program",
-        "--summary",
-        "SWM-108 review",
-    ];
-    let set = run(&set_args, "hub:EA:code", &url, &prefix);
-    assert_success(&set, &set_args);
-    let described = format!("named {named} (Lane focus program): SWM-108 review");
-    assert_eq!(
-        set.stdout.trim(),
-        format!("focus set for hub:EA:code: {described}")
-    );
-    let shown_args = ["focus", "--show", "--json"];
-    let shown = run(&shown_args, "hub:EA:code", &url, &prefix);
-    assert_success(&shown, &shown_args);
-    let shown: serde_json::Value = serde_json::from_str(&shown.stdout).unwrap();
-    assert_json_keys(&shown, &["lane", "focus", "current"]);
-    assert_eq!(shown["current"], true);
-    assert_json_keys(
-        &shown["focus"],
-        &["lane", "session", "target", "summary", "set_at_ms"],
-    );
-    assert_json_keys(&shown["focus"]["target"], &["kind", "id", "label"]);
-    assert_eq!(shown["lane"], "hub:EA:code");
-    assert_eq!(shown["focus"]["session"], "s1");
-    assert_eq!(shown["focus"]["target"]["kind"], "named");
-    assert_eq!(shown["focus"]["target"]["id"], named.as_str());
-    assert_eq!(shown["focus"]["summary"], "SWM-108 review");
-
-    // Stale means older than the window: wait past a one-second window so the age only
-    // grows with load, rather than racing a zero window against the clock tick.
-    std::thread::sleep(Duration::from_millis(1_200));
-    let who_args = ["who", "--focus", "--stale-after", "1s"];
-    let listed = run(&who_args, "hub:EA:code", &url, &prefix);
-    assert_success(&listed, &who_args);
-    let focus_line = listed
-        .stdout
-        .lines()
-        .find(|line| line.starts_with(&format!("hub:EA:code  {described}  set ")))
-        .unwrap_or_else(|| panic!("focus line with its set time: {}", listed.stdout));
-    assert!(
-        focus_line
-            .split("  set ")
-            .nth(1)
-            .is_some_and(|time| !time.trim().is_empty())
-    );
-    assert!(focus_line.contains("STALE"), "{}", listed.stdout);
-    assert!(
-        listed.stdout.contains("other-lane  focus unset"),
-        "{}",
-        listed.stdout
-    );
-    assert_eq!(relay.inbox_len(&other_lane).unwrap(), 0);
+        .unwrap();
+    // Activity that could suggest a scope does not make one.
     relay
         .send(&relay_core::Message {
             from: "hub:EA:code".parse().unwrap(),
@@ -605,92 +526,53 @@ fn tc_057_focus_commands_set_show_clear_and_render_stale_focus() {
             forwarded: false,
         })
         .unwrap();
-    let with_activity = run(&["who", "--focus"], "hub:EA:code", &url, &prefix);
-    assert_success(&with_activity, &["who", "--focus"]);
-    assert!(with_activity.stdout.contains("other-lane  focus unset"));
-    assert_eq!(relay.inbox_len(&other_lane).unwrap(), 1);
-
-    relay
-        .set_lane_focus(
-            "hub:EA:other",
-            &"other-lane-session".parse().unwrap(),
-            &FocusTarget {
-                kind: FocusTargetKind::Ticket,
-                id: "SWM-108".into(),
-                label: None,
-            },
-            None,
-        )
-        .unwrap();
-    let other_args = ["focus", "--show", "--lane", "hub:EA:other"];
-    // A focus left on a lane by an earlier session is shown, marked, by every reader; the
-    // session registered at hub:EA:code now is s1.
-    let own_json = ["focus", "--show", "--json"];
-    let earlier = relay
-        .set_lane_focus(
-            "hub:EA:code",
-            &"earlier-session".parse().unwrap(),
-            &FocusTarget {
-                kind: FocusTargetKind::Ticket,
-                id: "SWM-108".into(),
-                label: None,
-            },
-            None,
-        )
-        .unwrap();
-    let shown = run(&own_json, "hub:EA:code", &url, &prefix);
-    let shown: serde_json::Value = serde_json::from_str(&shown.stdout).unwrap();
-    assert_eq!(shown["current"], false);
-    assert_eq!(shown["focus"]["session"], "earlier-session");
-    let previous = run(&["focus", "--show"], "hub:EA:code", &url, &prefix);
-    assert!(
-        previous
-            .stdout
-            .trim_end()
-            .ends_with("session earlier-session  stale (previous session)"),
-        "{}",
-        previous.stdout
-    );
-    let listed = run(&["who", "--focus"], "hub:EA:code", &url, &prefix);
-    let own_line = listed
+    std::thread::sleep(Duration::from_millis(1_100));
+    let who_args = ["who", "--scope", "--stale-after", "1s"];
+    let listed = run(&who_args, "hub:EA:code", &url, &prefix);
+    assert_success(&listed, &who_args);
+    let own = listed
         .stdout
         .lines()
         .find(|line| line.starts_with("hub:EA:code  "))
         .unwrap_or_else(|| panic!("{}", listed.stdout));
     assert!(
-        own_line.contains("  stale (previous session)"),
-        "{own_line}"
+        own.starts_with(
+            "hub:EA:code  project 0a1b2c3d-4e5f-6a7b-8c9d-0e1f2a3b4c5d (Relay), ticket SWM-108 \u{2014} program review  set by hub:EA:plan "
+        ),
+        "{own}"
     );
-    assert_eq!(earlier.session, "earlier-session");
-    let clear_args = ["focus", "--clear"];
-    let cleared = run(&clear_args, "hub:EA:code", &url, &prefix);
-    assert_success(&cleared, &clear_args);
-    assert_eq!(cleared.stdout.trim(), "focus cleared for hub:EA:code");
-    let after_clear = run(&["who", "--focus"], "hub:EA:code", &url, &prefix);
-    assert_success(&after_clear, &["who", "--focus"]);
+    assert!(own.ends_with("  STALE"), "{own}");
     assert!(
-        after_clear.stdout.contains("hub:EA:code  focus unset"),
+        listed.stdout.contains("other-lane  scope unset"),
         "{}",
-        after_clear.stdout
+        listed.stdout
     );
-    let other = run(&other_args, "hub:EA:code", &url, &prefix);
-    assert_success(&other, &other_args);
-    assert!(
-        other
-            .stdout
-            .starts_with("hub:EA:other  ticket SWM-108  set "),
-        "clearing the caller's focus changed another lane: {}",
-        other.stdout
+    assert_eq!(
+        relay.inbox_len(&other_lane).unwrap(),
+        1,
+        "who consumed no mail"
     );
-    let unset = run(&["focus", "--show"], "hub:EA:code", &url, &prefix);
-    assert_eq!(unset.stdout.trim(), "hub:EA:code  focus unset");
+    let fresh = run(&["who", "--scope"], "hub:EA:code", &url, &prefix);
+    assert!(!fresh.stdout.contains("STALE"), "{}", fresh.stdout);
+
+    let json_args = ["who", "--scope", "--json"];
+    let shown = run(&json_args, "hub:EA:code", &url, &prefix);
+    assert_success(&shown, &json_args);
+    let shown: serde_json::Value = serde_json::from_str(&shown.stdout).unwrap();
+    assert_eq!(shown.as_object().unwrap().len(), 1);
+    assert_json_keys(
+        &shown["hub:EA:code"],
+        &["refs", "description", "set_by", "set_at_ms"],
+    );
+    assert_json_keys(&shown["hub:EA:code"]["refs"][0], &["kind", "id", "label"]);
+    assert_eq!(shown["hub:EA:code"]["refs"][0]["kind"], "project");
+    assert_eq!(shown["hub:EA:code"]["set_at_ms"], set.set_at_ms);
 }
 
-/// An operator pause of another lane needs the orchestrator role, shows in `who`, and ends
-/// early on resume.
+/// An operator pause names another lane, shows in `who`, and ends early on resume.
 #[test]
 #[trace("FR-076-AC-1", "FR-076-AC-3", "FR-076-AC-4", "FR-076-AC-6")]
-fn tc_076_operator_pause_needs_the_role_shows_in_who_and_resumes() {
+fn tc_076_operator_pause_names_another_lane_shows_in_who_and_resumes() {
     let Some(url) = test_url() else { return };
     let prefix = format!("test:{}:program-review-pause:", std::process::id());
     let registered = run(&["register"], "hub:EA:code", &url, &prefix);
@@ -707,15 +589,11 @@ fn tc_076_operator_pause_needs_the_role_shows_in_who_and_resumes() {
     ];
     let refused = run(&pause_args, "hub:EA:code", &url, &prefix);
     assert_ne!(refused.status, 0);
-    assert!(
-        refused.stderr.contains("not_orchestrator"),
-        "{}",
-        refused.stderr
-    );
+    assert!(refused.stderr.contains("own_lane"), "{}", refused.stderr);
 
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
-    std::fs::write(&config, "[assign]\norchestrator = true\n").unwrap();
+    std::fs::write(&config, "").unwrap();
     let as_operator = |args: &[&str]| {
         let mut cmd = support::base_cmd(args, None);
         cmd.env("IX_RELAY_URL", &url)
@@ -739,7 +617,7 @@ fn tc_076_operator_pause_needs_the_role_shows_in_who_and_resumes() {
         .find(|line| line.starts_with("hub:EA:code"))
         .unwrap_or_else(|| panic!("{}", who.stdout));
     assert!(line.contains("  PAUSED until "), "{line}");
-    assert!(line.contains(" by orchestrator@hub at "), "{line}");
+    assert!(line.contains(" by operator@hub at "), "{line}");
     assert!(line.ends_with(": quota exhausted"), "{line}");
     let too_long = as_operator(&[
         "work",
@@ -772,7 +650,7 @@ fn tc_076_operator_pause_needs_the_role_shows_in_who_and_resumes() {
     assert_eq!(pauses.len(), 2, "{who_json}");
     for pause in pauses {
         assert_json_keys(pause, &["lane", "until_ms", "reason", "by", "at_ms"]);
-        assert_eq!(pause["by"], "orchestrator@hub");
+        assert_eq!(pause["by"], "operator@hub");
     }
     assert_eq!(pauses[0]["lane"], "hub:EA:code");
     assert_eq!(pauses[1]["lane"], "hub:gone:lane");

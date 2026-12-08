@@ -102,7 +102,7 @@ agent-msg investigate <id>
 agent-msg resolve <id> "<decision>"
 ```
 
-[Escalations](docs/escalations.md) describes the full flow and the `relay-tui` inbox. The [CLI reference](docs/cli-reference.md) lists every command and flag, including lane focus, server capacity, program-review status requests and the work report.
+[Escalations](docs/escalations.md) describes the full flow and the `relay-tui` inbox. The [CLI reference](docs/cli-reference.md) lists every command and flag, including lane scopes, server capacity, program-review status requests and the work report.
 
 ## Components
 
