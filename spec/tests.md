@@ -396,7 +396,7 @@ to fail until the named ticket lands; the ticket is given on each such row.
 | FR-076 | FR-076-AC-4 | TC-076-04 | ✅ written (`operator_pause_is_bounded_expires_and_wins_in_the_snapshot`, `tc_076_operator_pause_names_another_lane_shows_in_who_and_resumes`, `work_show_prints_the_existing_compact_report_and_one_newline`). |
 | FR-076 | FR-076-AC-5 | TC-076-05 | ✅ written (`a_sessions_own_resume_leaves_an_operator_pause_in_force`, `operator_pause_is_bounded_expires_and_wins_in_the_snapshot`, `work_show_prints_the_existing_compact_report_and_one_newline`). |
 | FR-076 | FR-076-AC-6 | TC-076-06 | ✅ written (`tc_076_operator_pause_names_another_lane_shows_in_who_and_resumes` lists the pauses of a registered and a gone lane in `who --json`). |
-| FR-077 | FR-077-AC-1 | TC-077-01 | ✅ written (`a_program_document_is_created_once_and_read_back`). |
+| FR-077 | FR-077-AC-1 | TC-077-01 | ✅ written (`a_program_document_is_created_once_and_read_back`, `floats_in_a_body_read_back_equal_to_the_value_written`). |
 | FR-077 | FR-077-AC-2 | TC-077-02 | ✅ written (`a_write_needs_the_current_revision`). |
 | FR-077 | FR-077-AC-3 | TC-077-03 | ✅ written (`a_write_needs_the_current_revision`). |
 | FR-077 | FR-077-AC-4 | TC-077-04 | ✅ written (`a_delete_needs_the_current_revision`). |
@@ -527,7 +527,7 @@ to fail until the named ticket lands; the ticket is given on each such row.
 | TC-076-04 | `who` and the snapshot show the operator pause in force with who and when; an expired pause reads as ended. | Integration | FR-076-AC-4 | ✅ written (`operator_pause_is_bounded_expires_and_wins_in_the_snapshot`, `tc_076_operator_pause_names_another_lane_shows_in_who_and_resumes`). |
 | TC-076-05 | A session's own pause and resume still work and show in the snapshot when no operator pause is in force. | Integration | FR-076-AC-5 | ✅ written (`operator_pause_is_bounded_expires_and_wins_in_the_snapshot`, `work_show_prints_the_existing_compact_report_and_one_newline`). |
 | TC-076-06 | `who --json` lists every operator pause in force by lane, with a lane that has no registration. | Integration | FR-076-AC-6 | ✅ written (`tc_076_operator_pause_names_another_lane_shows_in_who_and_resumes`). |
-| TC-077-01 | A program document is created at revision 1 with relay time and read back by exact name; a second create is refused as `Exists` and changes nothing. | Integration | FR-077-AC-1 | ✅ written (`a_program_document_is_created_once_and_read_back`). |
+| TC-077-01 | A program document is created at revision 1 with relay time and read back by exact name; floats read back equal to the value written; a second create is refused as `Exists` and changes nothing. | Integration | FR-077-AC-1 | ✅ written (`a_program_document_is_created_once_and_read_back`, `floats_in_a_body_read_back_equal_to_the_value_written`). |
 | TC-077-02 | A write with the current revision stores the next revision; another revision is refused as `RevisionMismatch` with the current one, an absent name as `NotFound`, and nothing changes. | Integration | FR-077-AC-2 | ✅ written (`a_write_needs_the_current_revision`). |
 | TC-077-03 | Of two writers that read revision 1, the second write is refused as `RevisionMismatch { current: 2 }`. | Integration | FR-077-AC-3 | ✅ written (`a_write_needs_the_current_revision`). |
 | TC-077-04 | A delete with the current revision removes the document and its index entry; another revision is refused and the document stays; an absent name reports false. | Integration | FR-077-AC-4 | ✅ written (`a_delete_needs_the_current_revision`). |

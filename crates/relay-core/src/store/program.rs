@@ -105,8 +105,9 @@ impl Relay {
 
     /// Creates a program document (`expected_revision` `None`) at revision 1, or replaces one
     /// whose current revision is `expected_revision` at the next revision. The check and the
-    /// write are one atomic step. The relay stamps `updated_at_ms`; `body` and `updated_by`
-    /// are stored as given. Returns the document as stored.
+    /// write are one atomic step. The relay stamps `updated_at_ms`; `updated_by` is stored
+    /// as given and `body` as its JSON serialization, which reads back equal to `body`.
+    /// Returns the document as stored.
     ///
     /// # Errors
     /// [`ProgramDocError`] with nothing written: a bad name, body or writer, a body over

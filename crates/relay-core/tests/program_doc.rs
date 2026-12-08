@@ -179,3 +179,29 @@ fn bad_names_bodies_and_writers_write_nothing_and_the_size_bound_is_exact() {
     let stored = bus.relay.put_program_doc("QSL", None, &exact, "a").unwrap();
     assert_eq!(bus.relay.program_doc("QSL").unwrap(), Some(stored));
 }
+
+#[trace("FR-077-AC-1")]
+#[test]
+fn floats_in_a_body_read_back_equal_to_the_value_written() {
+    let Some(mut bus) = Bus::connect("program-floats") else {
+        return;
+    };
+    let mut floats = vec![0.1 + 0.2, f64::MIN_POSITIVE, f64::MAX, 5e-324];
+    // Finite f64 values from a fixed pseudorandom sequence of bit patterns.
+    let mut bits: u64 = 0x9E37_79B9_7F4A_7C15;
+    while floats.len() < 4_000 {
+        bits = bits
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let value = f64::from_bits(bits);
+        if value.is_finite() {
+            floats.push(value);
+        }
+    }
+    let body = json!({ "floats": floats });
+    let written = bus.relay.put_program_doc("QSL", None, &body, "a").unwrap();
+    assert_eq!(written.body, body);
+    let read = bus.relay.program_doc("QSL").unwrap().unwrap();
+    assert_eq!(read.body, body, "a float changed through the store");
+    assert_eq!(read, written);
+}

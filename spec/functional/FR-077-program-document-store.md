@@ -37,9 +37,10 @@ reader and writer, through `relay-core`.
   current revision equals the expected one, and SHALL then store it at the next revision. It
   SHALL refuse with `RevisionMismatch` naming the current revision when they differ, and
   with `NotFound` when no document has that name, writing nothing in both cases.
-- The relay SHALL stamp `updated_at_ms` from its own clock and store `body` and
-  `updated_by` as given. The check and the write SHALL be one atomic step, so that of two
-  writers with the same expected revision exactly one succeeds.
+- The relay SHALL stamp `updated_at_ms` from its own clock, store `updated_by` as given and
+  store `body` as its JSON serialization, which SHALL read back equal to the value written,
+  floating-point numbers included. The check and the write SHALL be one atomic step, so
+  that of two writers with the same expected revision exactly one succeeds.
 - The relay SHALL refuse, writing nothing: a name that does not match the pattern
   (`InvalidName`); a body that is not a JSON object (`InvalidBody`); a body larger than
   262,144 bytes as serialized JSON (`TooLarge`); and an `updated_by` that is empty, longer
@@ -56,7 +57,7 @@ reader and writer, through `relay-core`.
 
 | ID | Criteria | Verification |
 |----|----------|--------------|
-| FR-077-AC-1 | Creating a program document stores the body and writer at revision 1 with relay time; reading it by name returns the same document; a second create of the name is refused as `Exists` and changes nothing. | Test |
+| FR-077-AC-1 | Creating a program document stores the body and writer at revision 1 with relay time; reading it by name returns the same document; a body of floating-point numbers reads back equal to the value written; a second create of the name is refused as `Exists` and changes nothing. | Test |
 | FR-077-AC-2 | A write with the current revision stores the new body at the next revision; a write with any other revision is refused as `RevisionMismatch` with the current revision, and a write naming an absent document as `NotFound`; neither changes anything. | Test |
 | FR-077-AC-3 | Of two writers that read the same revision, the first write succeeds and the second is refused as `RevisionMismatch`. | Test |
 | FR-077-AC-4 | A delete with the current revision removes the document and reports true; with another revision it is refused as `RevisionMismatch` and the document stays; for an absent name it reports false. | Test |
