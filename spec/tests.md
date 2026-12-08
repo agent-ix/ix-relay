@@ -402,6 +402,8 @@ to fail until the named ticket lands; the ticket is given on each such row.
 | FR-077 | FR-077-AC-4 | TC-077-04 | ✅ written (`a_delete_needs_the_current_revision`). |
 | FR-077 | FR-077-AC-5 | TC-077-05 | ✅ written (`every_program_document_is_listed_by_name`). |
 | FR-077 | FR-077-AC-6 | TC-077-06 | ✅ written (`bad_names_bodies_and_writers_write_nothing_and_the_size_bound_is_exact`, `names_follow_the_pattern`, `a_write_needs_an_object_body_in_bounds_and_a_one_line_writer`). |
+| FR-077 | FR-077-AC-7 | TC-077-07 | ✅ written (`names_and_per_program_results_survive_a_corrupt_record`, `a_record_decodes_only_with_every_field_well_formed`). |
+| FR-077 | FR-077-AC-8 | TC-077-08 | ✅ written (`only_an_undecodable_record_is_removed_without_a_revision`). |
 
 ### Non-Functional Requirement Coverage
 
@@ -533,6 +535,8 @@ to fail until the named ticket lands; the ticket is given on each such row.
 | TC-077-04 | A delete with the current revision removes the document and its index entry; another revision is refused and the document stays; an absent name reports false. | Integration | FR-077-AC-4 | ✅ written (`a_delete_needs_the_current_revision`). |
 | TC-077-05 | Listing returns every program document sorted by name, and none when empty. | Integration | FR-077-AC-5 | ✅ written (`every_program_document_is_listed_by_name`). |
 | TC-077-06 | Bad names, a non-object body, an over-size body and a bad writer are refused with no key written; a body of exactly the bound is stored. | Integration | FR-077-AC-6 | ✅ written (`bad_names_bodies_and_writers_write_nothing_and_the_size_bound_is_exact`). |
+| TC-077-07 | With one record whose revision does not decode and one index-only name, names and per-program results list all four sorted, the bad ones each with their own reason, while the single and full reads fail naming the program. | Integration | FR-077-AC-7 | ✅ written (`names_and_per_program_results_survive_a_corrupt_record`). |
+| TC-077-08 | The repair delete refuses a valid record as `Decodable`, removes the undecodable record and the index-only name, and the revision delete refuses the undecodable record. | Integration | FR-077-AC-8 | ✅ written (`only_an_undecodable_record_is_removed_without_a_revision`). |
 | TC-010-01 | Every send from any registered sender to any registered lead X increases X's inbox length by exactly one … | Property | FR-010-AC-1 | ✅ written |
 | TC-010-02 | Given alias `old` pointing at registered `new`, sending to `old` queues the message in `new`'s inbox and … | Unit | FR-010-AC-2 | ✅ written |
 | TC-010-03 | Given an unregistered target name, the send returns an unknown-agent error and no inbox or log entry is added. | Unit | FR-010-AC-3 | ✅ written |
@@ -859,7 +863,7 @@ to fail until the named ticket lands; the ticket is given on each such row.
 
 | Gap ID | Description | Risk Level | Mitigation |
 |--------|-------------|------------|------------|
-| GAP-001 | 305 of 403 rows have a written test; changed 0.3.0 obligations have replacement evidence above. Retired alias tests are not evidence for the new contract. Remaining pending/partial rows require their stated evidence. | High | Complete remaining evidence without claiming full coverage. |
+| GAP-001 | 307 of 405 rows have a written test; changed 0.3.0 obligations have replacement evidence above. Retired alias tests are not evidence for the new contract. Remaining pending/partial rows require their stated evidence. | High | Complete remaining evidence without claiming full coverage. |
 | GAP-002 | 15 rows still say `red on main`: obligations of requirements `main` does not yet meet, red when written (FR-031, FR-033-AC-2, FR-034-AC-4, FR-035, FR-037). The rest of FR-032..FR-034 are written or partial since the relink work (FR-043). | High | AGE-2033 (AGE-2032 landed; the NFR-001 stdin row landed under AGE-2033). |
 | GAP-003 | No `herdr` stub or blackholed-Redis harness exists yet for the fault-injection and benchmark rows. | Medium | Build with the NFR-001..003 suites. |
 
@@ -870,7 +874,7 @@ to fail until the named ticket lands; the ticket is given on each such row.
 | Benchmark | 8 | 5 | 0 | 0 | 0 | 0 | 62% |
 | Fuzz | 3 | 0 | 3 | 0 | 0 | 0 | 0% |
 | Inspection | 3 | 0 | 0 | 0 | 0 | 0 | 0% |
-| Integration | 226 | 166 | 0 | 12 | 0 | 0 | 73% |
+| Integration | 228 | 168 | 0 | 12 | 0 | 0 | 73% |
 | Property | 38 | 29 | 0 | 5 | 0 | 0 | 76% |
 | Static | 2 | 0 | 2 | 0 | 0 | 0 | 0% |
 | Unit | 123 | 95 | 0 | 3 | 0 | 0 | 77% |
