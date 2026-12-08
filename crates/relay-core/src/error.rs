@@ -20,6 +20,9 @@ pub enum Error {
     /// A lane scope was refused (FR-057).
     #[error(transparent)]
     Scope(#[from] crate::scope::ScopeError),
+    /// A program document write was refused (FR-077).
+    #[error(transparent)]
+    ProgramDoc(#[from] crate::program::ProgramDocError),
     /// A lane pause was refused (FR-076).
     #[error(transparent)]
     Lane(#[from] crate::lane_registry::LaneError),
@@ -313,6 +316,7 @@ impl Error {
             Self::Work(_)
             | Self::Assign(_)
             | Self::Scope(_)
+            | Self::ProgramDoc(_)
             | Self::Lane(_)
             | Self::InvalidName { .. }
             | Self::UnverifiedEnrollment { .. }

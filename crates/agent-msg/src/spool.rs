@@ -200,7 +200,9 @@ impl ErrorKind {
             | E::InflightUnreadable { .. }
             | E::MoveUnreadable { .. } => Self::Corrupt,
             E::InvalidName { .. } => Self::InvalidName,
-            E::Work(_) | E::Assign(_) | E::Scope(_) | E::Lane(_) => Self::Rejected,
+            E::Work(_) | E::Assign(_) | E::Scope(_) | E::ProgramDoc(_) | E::Lane(_) => {
+                Self::Rejected
+            }
             E::DirectoryChanged
             | E::UnverifiedEnrollment { .. }
             | E::UnknownAgent(_)

@@ -19,6 +19,8 @@
 //! | `<prefix>lane:scope-move-defects` | hash, no expiry | `from>to` → [`crate::assignment::MoveDefect`] JSON: a scope that did not follow its lane |
 //! | `<prefix>assign-defects` | hash, expiring | host → last refused assignment time, and `count:<host>`: the probe defect of FR-072 |
 //! | `<prefix>lane:pause` | hash, no expiry | lane address → operator [`crate::LanePause`] JSON; readers ignore a pause past its `until_ms` (FR-076) |
+//! | `<prefix>program:<name>` | hash, no expiry | one program document (FR-077): `body` (JSON object), `revision`, `updated_by`, `updated_at_ms` |
+//! | `<prefix>programs` | set, no expiry | the names of every program document |
 
 use std::{cell::Cell, collections::HashMap, num::NonZeroUsize, time::Duration};
 
@@ -75,6 +77,7 @@ mod lane;
 mod moves;
 #[cfg(test)]
 mod pop_budget_tests;
+mod program;
 pub(crate) mod receipts;
 mod scan;
 mod status;

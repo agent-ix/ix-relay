@@ -118,6 +118,16 @@ impl Keys {
         format!("{}fleet-lanes", self.prefix)
     }
 
+    /// One program document (FR-077): fields `body`, `revision`, `updated_by`, `updated_at_ms`.
+    pub(super) fn program_doc_key(&self, name: &str) -> String {
+        format!("{}program:{name}", self.prefix)
+    }
+
+    /// The names of every program document (FR-077).
+    pub(super) fn program_index_key(&self) -> String {
+        format!("{}programs", self.prefix)
+    }
+
     /// Hosts whose stale lanes were written to, until the host refreshes its lanes.
     pub(super) fn assign_defects_key(&self) -> String {
         format!("{}assign-defects", self.prefix)
@@ -295,6 +305,8 @@ mod tests {
             ("lane_pause_key", relay.lane_pause_key()),
             ("server_capacity_key", relay.server_capacity_key()),
             ("fleet_lanes_key", relay.fleet_lanes_key()),
+            ("program_doc_key", relay.program_doc_key("QSL")),
+            ("program_index_key", relay.program_index_key()),
             ("assign_defects_key", relay.assign_defects_key()),
             ("status_sequence_key", relay.status_sequence_key()),
             ("status_request_key", relay.status_request_key(&request)),
@@ -345,6 +357,8 @@ mod tests {
             ("lane_pause_key", "p:lane:pause"),
             ("server_capacity_key", "p:lane:server-capacity"),
             ("fleet_lanes_key", "p:fleet-lanes"),
+            ("program_doc_key", "p:program:QSL"),
+            ("program_index_key", "p:programs"),
             ("assign_defects_key", "p:assign-defects"),
             ("status_sequence_key", "p:status:sequence"),
             ("status_request_key", "p:status:request:r1"),
@@ -422,6 +436,8 @@ mod tests {
             other.lane_pause_key(),
             other.server_capacity_key(),
             other.fleet_lanes_key(),
+            other.program_doc_key("QSL"),
+            other.program_index_key(),
             other.assign_defects_key(),
             other.status_sequence_key(),
             other.status_request_key(&request),
