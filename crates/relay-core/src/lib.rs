@@ -23,6 +23,7 @@ pub mod lane_registry;
 mod message;
 pub mod moves;
 mod name;
+pub mod program;
 pub mod receipts;
 mod resolve;
 pub mod scope;
@@ -58,6 +59,7 @@ pub use message::{
     tries_socket,
 };
 pub use name::{AgentName, Target};
+pub use program::{ProgramDoc, ProgramDocError};
 pub use resolve::{resolve_target, resolve_target_scoped};
 pub use scope::{LaneScope, ScopeError, ScopeRef, ScopeRefKind};
 pub use status::{
