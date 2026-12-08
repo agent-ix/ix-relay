@@ -396,6 +396,12 @@ to fail until the named ticket lands; the ticket is given on each such row.
 | FR-076 | FR-076-AC-4 | TC-076-04 | ✅ written (`operator_pause_is_bounded_expires_and_wins_in_the_snapshot`, `tc_076_operator_pause_names_another_lane_shows_in_who_and_resumes`, `work_show_prints_the_existing_compact_report_and_one_newline`). |
 | FR-076 | FR-076-AC-5 | TC-076-05 | ✅ written (`a_sessions_own_resume_leaves_an_operator_pause_in_force`, `operator_pause_is_bounded_expires_and_wins_in_the_snapshot`, `work_show_prints_the_existing_compact_report_and_one_newline`). |
 | FR-076 | FR-076-AC-6 | TC-076-06 | ✅ written (`tc_076_operator_pause_names_another_lane_shows_in_who_and_resumes` lists the pauses of a registered and a gone lane in `who --json`). |
+| FR-077 | FR-077-AC-1 | TC-077-01 | ✅ written (`a_program_document_is_created_once_and_read_back`). |
+| FR-077 | FR-077-AC-2 | TC-077-02 | ✅ written (`a_write_needs_the_current_revision`). |
+| FR-077 | FR-077-AC-3 | TC-077-03 | ✅ written (`a_write_needs_the_current_revision`). |
+| FR-077 | FR-077-AC-4 | TC-077-04 | ✅ written (`a_delete_needs_the_current_revision`). |
+| FR-077 | FR-077-AC-5 | TC-077-05 | ✅ written (`every_program_document_is_listed_by_name`). |
+| FR-077 | FR-077-AC-6 | TC-077-06 | ✅ written (`bad_names_bodies_and_writers_write_nothing_and_the_size_bound_is_exact`, `names_follow_the_pattern`, `a_write_needs_an_object_body_in_bounds_and_a_one_line_writer`). |
 
 ### Non-Functional Requirement Coverage
 
@@ -521,6 +527,12 @@ to fail until the named ticket lands; the ticket is given on each such row.
 | TC-076-04 | `who` and the snapshot show the operator pause in force with who and when; an expired pause reads as ended. | Integration | FR-076-AC-4 | ✅ written (`operator_pause_is_bounded_expires_and_wins_in_the_snapshot`, `tc_076_operator_pause_names_another_lane_shows_in_who_and_resumes`). |
 | TC-076-05 | A session's own pause and resume still work and show in the snapshot when no operator pause is in force. | Integration | FR-076-AC-5 | ✅ written (`operator_pause_is_bounded_expires_and_wins_in_the_snapshot`, `work_show_prints_the_existing_compact_report_and_one_newline`). |
 | TC-076-06 | `who --json` lists every operator pause in force by lane, with a lane that has no registration. | Integration | FR-076-AC-6 | ✅ written (`tc_076_operator_pause_names_another_lane_shows_in_who_and_resumes`). |
+| TC-077-01 | A program document is created at revision 1 with relay time and read back by exact name; a second create is refused as `Exists` and changes nothing. | Integration | FR-077-AC-1 | ✅ written (`a_program_document_is_created_once_and_read_back`). |
+| TC-077-02 | A write with the current revision stores the next revision; another revision is refused as `RevisionMismatch` with the current one, an absent name as `NotFound`, and nothing changes. | Integration | FR-077-AC-2 | ✅ written (`a_write_needs_the_current_revision`). |
+| TC-077-03 | Of two writers that read revision 1, the second write is refused as `RevisionMismatch { current: 2 }`. | Integration | FR-077-AC-3 | ✅ written (`a_write_needs_the_current_revision`). |
+| TC-077-04 | A delete with the current revision removes the document and its index entry; another revision is refused and the document stays; an absent name reports false. | Integration | FR-077-AC-4 | ✅ written (`a_delete_needs_the_current_revision`). |
+| TC-077-05 | Listing returns every program document sorted by name, and none when empty. | Integration | FR-077-AC-5 | ✅ written (`every_program_document_is_listed_by_name`). |
+| TC-077-06 | Bad names, a non-object body, an over-size body and a bad writer are refused with no key written; a body of exactly the bound is stored. | Integration | FR-077-AC-6 | ✅ written (`bad_names_bodies_and_writers_write_nothing_and_the_size_bound_is_exact`). |
 | TC-010-01 | Every send from any registered sender to any registered lead X increases X's inbox length by exactly one … | Property | FR-010-AC-1 | ✅ written |
 | TC-010-02 | Given alias `old` pointing at registered `new`, sending to `old` queues the message in `new`'s inbox and … | Unit | FR-010-AC-2 | ✅ written |
 | TC-010-03 | Given an unregistered target name, the send returns an unknown-agent error and no inbox or log entry is added. | Unit | FR-010-AC-3 | ✅ written |
@@ -847,7 +859,7 @@ to fail until the named ticket lands; the ticket is given on each such row.
 
 | Gap ID | Description | Risk Level | Mitigation |
 |--------|-------------|------------|------------|
-| GAP-001 | 299 of 397 rows have a written test; changed 0.3.0 obligations have replacement evidence above. Retired alias tests are not evidence for the new contract. Remaining pending/partial rows require their stated evidence. | High | Complete remaining evidence without claiming full coverage. |
+| GAP-001 | 305 of 403 rows have a written test; changed 0.3.0 obligations have replacement evidence above. Retired alias tests are not evidence for the new contract. Remaining pending/partial rows require their stated evidence. | High | Complete remaining evidence without claiming full coverage. |
 | GAP-002 | 15 rows still say `red on main`: obligations of requirements `main` does not yet meet, red when written (FR-031, FR-033-AC-2, FR-034-AC-4, FR-035, FR-037). The rest of FR-032..FR-034 are written or partial since the relink work (FR-043). | High | AGE-2033 (AGE-2032 landed; the NFR-001 stdin row landed under AGE-2033). |
 | GAP-003 | No `herdr` stub or blackholed-Redis harness exists yet for the fault-injection and benchmark rows. | Medium | Build with the NFR-001..003 suites. |
 
@@ -858,7 +870,7 @@ to fail until the named ticket lands; the ticket is given on each such row.
 | Benchmark | 8 | 5 | 0 | 0 | 0 | 0 | 62% |
 | Fuzz | 3 | 0 | 3 | 0 | 0 | 0 | 0% |
 | Inspection | 3 | 0 | 0 | 0 | 0 | 0 | 0% |
-| Integration | 220 | 160 | 0 | 12 | 0 | 0 | 73% |
+| Integration | 226 | 166 | 0 | 12 | 0 | 0 | 73% |
 | Property | 38 | 29 | 0 | 5 | 0 | 0 | 76% |
 | Static | 2 | 0 | 2 | 0 | 0 | 0 | 0% |
 | Unit | 123 | 95 | 0 | 3 | 0 | 0 | 77% |

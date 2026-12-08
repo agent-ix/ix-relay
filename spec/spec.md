@@ -65,6 +65,8 @@ This specification governs:
   explicitly set lane scopes (FR-057), operator lane pauses with an
   end time (FR-076), and operator-entered server capacity grouped
   with registered lanes.
+- Program documents (FR-077): one versioned JSON object per program, shared by every host
+  through the relay; ix-board owns the schema.
 - Push-based lane ground truth (SWM-201): lane activity events from the hooks, the native host collector and its self-health, assignments that send a lane its message and set its scope (FR-072) and the `ix_fleet_*` series. The watcher publishes facts; it does not classify lanes.
 - Failure visibility and self-healing (AGE-2033): watcher liveness, `agent-msg
   doctor`, hook-failure spooling, dead letters, undeliverable-recipient state,
