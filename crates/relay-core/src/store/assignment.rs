@@ -52,12 +52,15 @@ impl Relay {
     /// message to the lane's lead. Refused before anything is sent or written for a scope
     /// that is not valid, a lane that no registry lists, and a lane of a host whose lease has
     /// expired (the refusal raises the host's probe defect, see
-    /// [`Relay::assignment_probe_defects`]). When the send fails nothing is written.
+    /// [`Relay::assignment_probe_defects`]). When the send fails nothing is written. The scope
+    /// is stored under the lane the registry check resolved.
     ///
     /// # Errors
     /// [`crate::Error::Scope`] or [`crate::Error::Assign`] with the reason; the send's errors;
-    /// [`crate::Error::Redis`] when Redis fails.
-    #[implements("FR-072-AC-1", "FR-072-AC-2", "FR-072-AC-9")]
+    /// [`crate::Error::Redis`] when Redis fails before the send. When the send succeeded and
+    /// storing the scope then failed, [`AssignError::SentScopeNotStored`] with the recipients:
+    /// the message went out and must not be sent again.
+    #[implements("FR-072-AC-1", "FR-072-AC-2", "FR-072-AC-9", "FR-072-AC-10")]
     pub fn assign(&mut self, lane: &str, scope: &LaneScope, message: &Message) -> Result<Assigned> {
         validate_lane_scope(scope)?;
         let asked = lane_address(lane)?;
@@ -70,9 +73,19 @@ impl Relay {
             return Err(AssignError::HostRegistryStale(lane.to_string()).into());
         }
         let recipients = self.send(message)?;
-        let scope = self.set_lane_scope(&lane.to_string(), scope)?;
+        let lane = lane.to_string();
+        let scope = match self.store_lane_scope(&lane, scope) {
+            Ok(scope) => scope,
+            Err(error) => {
+                return Err(AssignError::SentScopeNotStored {
+                    recipients,
+                    reason: error.to_string(),
+                }
+                .into());
+            }
+        };
         Ok(Assigned {
-            lane: lane.to_string(),
+            lane,
             recipients,
             scope,
         })

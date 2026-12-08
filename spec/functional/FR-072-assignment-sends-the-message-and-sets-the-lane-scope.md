@@ -27,7 +27,8 @@ caller against the program's orchestrator); the relay holds no orchestrator role
 ## Outputs
 
 - The lane as the fleet registry spells it, the leads the message was queued for, and the
-  lane scope as stored.
+  lane scope as stored; or `sent_scope_not_stored` with those leads when only the send
+  succeeded.
 - The probe defect of a host whose stale lanes refused an assignment.
 
 ## Behavior
@@ -50,7 +51,12 @@ caller against the program's orchestrator); the relay holds no orchestrator role
   keep the last known ones and read `ix_fleet_probe_ok{source="redis"}` as 0.
 - After the checks the relay SHALL send the message through the ordinary transport
   (delivery and receipts unchanged) and then store the scope under the registry's spelling
-  of the lane. When the send fails nothing SHALL be stored.
+  of the lane, resolved by the registry check above without a second read. When the send
+  fails nothing SHALL be stored.
+- When the send succeeded and storing the scope then fails, the relay SHALL report the
+  distinct error `sent_scope_not_stored` naming the leads the message was queued for, so
+  that the caller knows the message went out and does not send it again; the caller may set
+  the scope again.
 - A refused assignment SHALL send nothing and store nothing.
 - An assignment SHALL NOT be read as proof that the lane works on the work or that the work
   remains open; hook activity and tracker state are separate facts.
@@ -63,6 +69,7 @@ caller against the program's orchestrator); the relay holds no orchestrator role
 | FR-072-AC-2 | Given a scope FR-057 refuses, an address that is not a lane, or a lane in no registry, the assignment is refused with a named reason, and no message is queued and no scope stored. | Test |
 | FR-072-AC-8 | Given a lane holding an assignment and no hook events, no series or read presents the assigned work as worked. | Test |
 | FR-072-AC-9 | Given an assignment naming a lane of a host whose registry lease has expired, it is refused with `host_registry_stale`, nothing is sent or stored, the probe defect is raised and `relay-watcher` exports `ix_fleet_probe_ok` 0 for that host with source `host_registry_stale`; after the host refreshes its lease the same assignment succeeds and the export reads 1. Given a failed read of the stored defects, the export keeps its last value and `ix_fleet_probe_ok{source="redis"}` reads 0; one hour after the host recovers the series is gone. | Test |
+| FR-072-AC-10 | Given a send that fails after the checks pass, no scope is stored; given a send that succeeds and a scope store that then fails, the assignment reports `sent_scope_not_stored` with the recipients, the message is queued once, and no scope is stored. | Test |
 
 ## Dependencies
 

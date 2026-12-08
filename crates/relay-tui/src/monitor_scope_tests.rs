@@ -149,8 +149,8 @@ fn projects_nest_under_initiatives_in_model_order_with_shared_markers() {
         ],
         true,
     );
-    let focus = scope(&["a", "b"], &[], &[]);
-    let p = project(&v, Some(&focus), false);
+    let scope = scope(&["a", "b"], &[], &[]);
+    let p = project(&v, Some(&scope), false);
     assert_eq!(
         outline(&v, &p),
         [
@@ -164,7 +164,7 @@ fn projects_nest_under_initiatives_in_model_order_with_shared_markers() {
     );
     assert_eq!(
         outline(&v, &p),
-        outline(&v, &project(&v, Some(&focus), false)),
+        outline(&v, &project(&v, Some(&scope), false)),
         "the same input renders the same order"
     );
 }
@@ -195,24 +195,27 @@ fn rendered_rows_keep_counts_prefixes_and_add_no_heading_rows() {
     app.report.value.as_mut().unwrap().as_mut().unwrap().scope = None;
     let text = screen(&mut app, 80, 24);
     let lines: Vec<&str> = text.lines().collect();
-    let focus = lines
+    let scope_row = lines
         .iter()
         .position(|l| l.contains("Lane scope: not reported"))
         .unwrap();
-    assert!(lines[focus + 1].trim().is_empty(), "{text}");
-    assert!(lines[focus + 2].contains("Initiative/project"), "{text}");
-    assert!(lines[focus + 3].contains("🎯") && lines[focus + 3].contains("Program"));
-    assert!(lines[focus + 3].contains("1/2"));
-    assert!(lines[focus + 4].contains("📁") && lines[focus + 4].contains("Product"));
-    assert!(lines[focus + 4].contains("1/2"));
+    assert!(lines[scope_row + 1].trim().is_empty(), "{text}");
+    assert!(
+        lines[scope_row + 2].contains("Initiative/project"),
+        "{text}"
+    );
+    assert!(lines[scope_row + 3].contains("🎯") && lines[scope_row + 3].contains("Program"));
+    assert!(lines[scope_row + 3].contains("1/2"));
+    assert!(lines[scope_row + 4].contains("📁") && lines[scope_row + 4].contains("Product"));
+    assert!(lines[scope_row + 4].contains("1/2"));
     // The shared model supplies no link-completeness marker, so a project without a
     // displayed initiative is labeled unavailable, never "(no selected initiative)".
     assert!(
-        lines[focus + 5].contains("Other") && lines[focus + 5].contains(LINKS_UNAVAILABLE),
+        lines[scope_row + 5].contains("Other") && lines[scope_row + 5].contains(LINKS_UNAVAILABLE),
         "{text}"
     );
     assert!(!text.contains(NO_SELECTED_INITIATIVE), "{text}");
-    assert!(lines[focus + 6].trim().is_empty(), "{text}");
+    assert!(lines[scope_row + 6].trim().is_empty(), "{text}");
     assert!(
         !text.contains("rows are the lead's reported scope"),
         "{text}"
@@ -363,9 +366,9 @@ fn only_completed_and_canceled_are_hidden_and_the_others_keep_order_and_progress
         ],
         true,
     );
-    let focus = scope(&["a", "b"], &[], &[]);
-    let hiding = project(&v, Some(&focus), false);
-    let showing = project(&v, Some(&focus), true);
+    let scope = scope(&["a", "b"], &[], &[]);
+    let hiding = project(&v, Some(&scope), false);
+    let showing = project(&v, Some(&scope), true);
     let shown = outline(&v, &showing);
     let hidden = outline(&v, &hiding);
     assert_eq!(
@@ -403,7 +406,7 @@ fn only_completed_and_canceled_are_hidden_and_the_others_keep_order_and_progress
         }
     }
     // Toggling twice returns to the same rows.
-    assert_eq!(outline(&v, &project(&v, Some(&focus), false)), hidden);
+    assert_eq!(outline(&v, &project(&v, Some(&scope), false)), hidden);
 }
 
 /// Trace: FR-060-AC-4
@@ -465,15 +468,15 @@ fn selection_follows_the_same_placement_or_clamps_after_rows_change() {
         ],
         true,
     );
-    let focus = scope(&["a"], &[], &[]);
-    let mut shown = project(&v, Some(&focus), true);
+    let scope = scope(&["a"], &[], &[]);
+    let mut shown = project(&v, Some(&scope), true);
     shown.build = 1;
     let mut state = ScopeState::default();
     let mut table = TableState::default();
     state.restore_selection(&mut table, &shown);
     table.select(Some(3));
     state.remember_selection(&shown, 3);
-    let mut hidden = project(&v, Some(&focus), false);
+    let mut hidden = project(&v, Some(&scope), false);
     hidden.build = 2;
     state.restore_selection(&mut table, &hidden);
     assert_eq!(table.selected(), Some(2), "third moved up when first hid");
@@ -805,12 +808,15 @@ fn projects_outside_a_displayed_initiative_are_never_called_unassigned_without_a
 /// The text FR-060 requires in the Scope view at the 80x24 target, whatever the state.
 fn assert_scope_essentials(text: &str, footer_mode: &str) {
     let lines: Vec<&str> = text.lines().collect();
-    let focus = lines
+    let scope_row = lines
         .iter()
         .position(|l| l.contains("Lane scope:"))
         .unwrap_or_else(|| panic!("no Lane scope line\n{text}"));
-    assert!(lines[focus + 1].trim().is_empty(), "blank row\n{text}");
-    assert!(lines[focus + 2].contains("Initiative/project"), "{text}");
+    assert!(lines[scope_row + 1].trim().is_empty(), "blank row\n{text}");
+    assert!(
+        lines[scope_row + 2].contains("Initiative/project"),
+        "{text}"
+    );
     assert!(
         flat(text).contains(&format!("c {footer_mode}")),
         "footer key and mode\n{text}"

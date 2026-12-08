@@ -48,6 +48,12 @@ impl Relay {
     pub fn set_lane_scope(&mut self, lane: &str, scope: &LaneScope) -> Result<LaneScope> {
         validate_lane_scope(scope)?;
         let lane = self.scope_lane(lane)?;
+        self.store_lane_scope(&lane, scope)
+    }
+
+    /// Stores a valid `scope` under `lane`, already spelled as [`Relay::scope_lane`] gives it,
+    /// with relay time as `set_at_ms`, and settles the move defects onto that lane.
+    pub(super) fn store_lane_scope(&mut self, lane: &str, scope: &LaneScope) -> Result<LaneScope> {
         let stored = LaneScope {
             set_at_ms: self.relay_time_ms()?,
             ..scope.clone()
@@ -55,7 +61,7 @@ impl Relay {
         let _: i64 = redis::Script::new(SET_SCOPE)
             .key(self.keys.lane_scope_key())
             .key(self.keys.scope_move_defects_key())
-            .arg(&lane)
+            .arg(lane)
             .arg(encode(&stored))
             .invoke(&mut self.conn)?;
         Ok(stored)

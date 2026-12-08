@@ -139,6 +139,56 @@ fn a_bad_scope_or_an_unlisted_lane_sends_nothing_and_stores_nothing() {
     assert!(bus.relay.lane_scopes().unwrap().is_empty());
 }
 
+#[trace("FR-072-AC-10")]
+#[test]
+fn a_failed_send_stores_no_scope() {
+    let Some(mut bus) = Bus::connect("assign-send-fails") else {
+        return;
+    };
+    let reg = lead(&mut bus, "s-1", "w1:p1", "code");
+    let machine: relay_core::MachineName = "host-c".parse().unwrap();
+    let nobody = AgentName::for_session(&machine, &"s-gone".parse().unwrap());
+    let mut text = message(&reg, "work");
+    text.to = Target::Agent(nobody);
+    let error = refused(bus.relay.assign(LANE, &scope(&["A-1"]), &text));
+    assert!(
+        !matches!(error, Error::Assign(_) | Error::Scope(_)),
+        "{error:?}"
+    );
+    assert_eq!(queued(&mut bus, &reg), 0);
+    assert!(bus.relay.lane_scopes().unwrap().is_empty());
+}
+
+#[trace("FR-072-AC-10")]
+#[test]
+fn a_sent_message_whose_scope_cannot_be_stored_says_so_with_its_recipients() {
+    let Some(mut bus) = Bus::connect("assign-store-fails") else {
+        return;
+    };
+    let reg = lead(&mut bus, "s-1", "w1:p1", "code");
+    // A string where the scope hash belongs makes the store fail after the send.
+    let key = bus.key("lane:scope");
+    redis::cmd("SET")
+        .arg(&key)
+        .arg("not a hash")
+        .query::<()>(&mut bus.raw)
+        .unwrap();
+    let error = refused(
+        bus.relay
+            .assign(LANE, &scope(&["A-1"]), &message(&reg, "work")),
+    );
+    match error {
+        Error::Assign(AssignError::SentScopeNotStored { recipients, reason }) => {
+            assert_eq!(recipients, std::slice::from_ref(&reg.name));
+            assert!(reason.contains("WRONGTYPE"), "{reason}");
+        }
+        other => panic!("expected sent_scope_not_stored, got {other:?}"),
+    }
+    assert_eq!(queued(&mut bus, &reg), 1);
+    let held: String = redis::cmd("GET").arg(&key).query(&mut bus.raw).unwrap();
+    assert_eq!(held, "not a hash");
+}
+
 #[trace("FR-072-AC-1")]
 #[test]
 fn any_spelling_of_an_address_stores_the_one_scope() {

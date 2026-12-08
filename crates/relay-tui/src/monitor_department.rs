@@ -394,13 +394,13 @@ fn status_rows(app: &App) -> Vec<DisplayRow> {
         "unknown"
     };
     rows.push(row("Bound activity", activity, if app.binding.is_some() { "See Agents (a) for verified observations".into() } else { "No verified native identity".into() }, "Restart explicitly to rebind a replaced native session. Department scope remains independent.".into()));
-    let focus = app
+    let scope = app
         .report
         .value
         .as_ref()
         .and_then(Option::as_ref)
         .and_then(|report| report.scope.as_ref());
-    rows.push(row("Next owned action", if focus.is_some() { "reported" } else { "unavailable" }, focus.map_or_else(|| "No explicit scope reported".into(), |focus| safe(&crate::monitor_ui::scope_text(focus))), "Owned actions require an explicit report; open tickets alone do not establish an assignment.".into()));
+    rows.push(row("Next owned action", if scope.is_some() { "reported" } else { "unavailable" }, scope.map_or_else(|| "No explicit scope reported".into(), |scope| safe(&crate::monitor_ui::scope_text(scope))), "Owned actions require an explicit report; open tickets alone do not establish an assignment.".into()));
     if let Some(delta) = &app.department.value {
         for id in [
             "wip_active",

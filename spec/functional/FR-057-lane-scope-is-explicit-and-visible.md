@@ -96,5 +96,5 @@ explicitly set.
 
 - **Upstream**: [US-008](../usecase/US-008-review-program-status-from-reported-lane-facts.md)
 - The writer is ix-board `scope set`, outside this repository; assignment writes the scope
-  too ([FR-072](./FR-072-ordered-lane-assignment-list.md)).
+  too ([FR-072](./FR-072-assignment-sends-the-message-and-sets-the-lane-scope.md)).
 - The session work report and dashboard scope are [FR-048](./FR-048-session-work-monitor.md).

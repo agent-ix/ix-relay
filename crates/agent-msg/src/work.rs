@@ -161,15 +161,15 @@ fn operator(
     settings: &relay_core::config::CoreSettings,
 ) -> Result<LaneWriter, BoxError> {
     let machine = &settings.machine.value;
-    let caller = crate::derive_or_hint(relay, machine)?.and_then(|id| {
-        relay
-            .agents()
-            .ok()?
+    let caller = match crate::derive_or_hint(relay, machine)? {
+        Some(id) => relay
+            .agents()?
             .registrations
             .into_iter()
             .find(|r| r.name == id.name)
-            .and_then(|r| r.verified_place().map(|p| p.address(&r.machine)))
-    });
+            .and_then(|r| r.verified_place().map(|p| p.address(&r.machine))),
+        None => None,
+    };
     Ok(LaneWriter::new(machine, caller))
 }
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifie            scope: report.as_ref().and_then(|r| r.scope.clone()),: AGPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 //! Atomic, bounded reporting fields isolated from message inboxes.
 

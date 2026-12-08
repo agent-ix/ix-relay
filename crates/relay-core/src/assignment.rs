@@ -58,7 +58,8 @@ pub enum FollowOutcome {
     Failed(String),
 }
 
-/// Why an assignment was refused. Nothing was sent and no scope was written.
+/// Why an assignment failed. Every variant but [`AssignError::SentScopeNotStored`] is a
+/// refusal: nothing was sent and no scope was written.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AssignError {
     /// The address is not a lane address `server:workspace:tab`.
@@ -70,6 +71,18 @@ pub enum AssignError {
     /// The lane's host has an expired registry lease.
     #[error("host_registry_stale: the registry lease of the host of {0} has expired")]
     HostRegistryStale(String),
+    /// The message was sent and queued for `recipients`, but the scope could not be stored.
+    /// The caller must not send the message again; it may set the scope again with
+    /// [`crate::Relay::set_lane_scope`].
+    #[error(
+        "sent_scope_not_stored: the message was sent to {recipients:?} but the scope was not stored: {reason}"
+    )]
+    SentScopeNotStored {
+        /// The leads the message was queued for.
+        recipients: Vec<AgentName>,
+        /// Why the scope was not stored.
+        reason: String,
+    },
 }
 
 /// The lane as stored: a full `server:workspace:tab` address, nothing more.
