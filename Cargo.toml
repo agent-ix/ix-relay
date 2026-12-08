@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 # ix-cli-kit's own rust-version is 1.98.1 (see relay-core's dependency below);
 # this compatibility floor is independent of the compiler pinned in
