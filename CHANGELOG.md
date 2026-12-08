@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 0.9.0
 
 Breaking: the lane scope replaces lane focus, named focuses and the assignment list.
 
