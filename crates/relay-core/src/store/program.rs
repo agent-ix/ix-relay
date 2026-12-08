@@ -265,3 +265,76 @@ impl Relay {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use ix_trace_rs::trace;
+    use redis::Commands;
+
+    use super::DELETE_UNDECODABLE_PROGRAM;
+    use crate::Relay;
+
+    fn relay(test: &str) -> Option<Relay> {
+        let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
+            eprintln!("skipping {test}: IX_RELAY_TEST_URL unset (run `make test-redis`)");
+            return None;
+        };
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        Some(
+            Relay::connect(&url, Duration::from_secs(5))
+                .expect("connect to test redis")
+                .with_prefix(format!("test:{}:{test}:{nonce}:", std::process::id())),
+        )
+    }
+
+    /// Runs the guarded removal with `snapshot` as the field/value pairs the caller read.
+    fn remove(relay: &mut Relay, name: &str, snapshot: &[(&str, &str)]) -> i64 {
+        let script = redis::Script::new(DELETE_UNDECODABLE_PROGRAM);
+        let mut invocation = script.prepare_invoke();
+        invocation
+            .key(relay.keys.program_doc_key(name))
+            .key(relay.keys.program_index_key())
+            .arg(name);
+        for (field, value) in snapshot {
+            invocation.arg(*field).arg(*value);
+        }
+        invocation.invoke(&mut relay.conn).expect("script runs")
+    }
+
+    #[trace("FR-077-AC-8")]
+    #[test]
+    fn the_guarded_removal_keeps_a_record_that_differs_from_the_one_read() {
+        let Some(mut relay) = relay("program-guard") else {
+            return;
+        };
+        let (key, index) = (
+            relay.keys.program_doc_key("QSL"),
+            relay.keys.program_index_key(),
+        );
+        let read = [
+            ("body", "{"),
+            ("revision", "1"),
+            ("updated_at_ms", "5"),
+            ("updated_by", "a"),
+        ];
+        for (field, value) in read {
+            let _: () = relay.conn.hset(&key, field, value).unwrap();
+        }
+        let _: () = relay.conn.sadd(&index, "QSL").unwrap();
+        // Another writer changed `body` after the read: the stale snapshot is refused.
+        let _: () = relay.conn.hset(&key, "body", "{}").unwrap();
+        assert_eq!(remove(&mut relay, "QSL", &read), -1);
+        // A snapshot that saw no record is refused against a record that now exists.
+        assert_eq!(remove(&mut relay, "QSL", &[]), -1);
+        let body: Option<String> = relay.conn.hget(&key, "body").unwrap();
+        assert_eq!(body.as_deref(), Some("{}"));
+        let indexed: bool = relay.conn.sismember(&index, "QSL").unwrap();
+        assert!(indexed);
+        let _: () = relay.conn.del(&[&key, &index]).unwrap();
+    }
+}

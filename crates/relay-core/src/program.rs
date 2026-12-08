@@ -87,7 +87,8 @@ pub enum ProgramDocReadError {
 }
 
 /// Reads a stored program record, its hash fields, as a [`ProgramDoc`]. Every field must be
-/// present; `revision` must be a `u64`, `updated_at_ms` an `i64` and `body` JSON.
+/// present; `revision` must be a `u64` and `updated_at_ms` an `i64`, each in canonical decimal
+/// text (no sign but a leading `-`, no leading zero, no whitespace), and `body` JSON.
 ///
 /// # Errors
 /// [`ProgramDocReadError::Missing`] for no fields, else
@@ -122,12 +123,25 @@ pub fn decode_program_record(
             reason: e.to_string(),
         })
     }
+    /// An integer as the canonical decimal text the store scripts compare exactly.
+    fn integer<T: std::str::FromStr + ToString>(
+        field: &'static str,
+        text: &str,
+    ) -> Result<T, ProgramDocReadError> {
+        text.parse::<T>()
+            .ok()
+            .filter(|value| value.to_string() == text)
+            .ok_or_else(|| ProgramDocReadError::Undecodable {
+                field,
+                reason: format!("not a canonical decimal integer: {text:?}"),
+            })
+    }
     Ok(ProgramDoc {
         name: name.to_owned(),
-        revision: json("revision", field("revision")?)?,
+        revision: integer("revision", field("revision")?)?,
         body: json("body", field("body")?)?,
         updated_by: field("updated_by")?.to_owned(),
-        updated_at_ms: json("updated_at_ms", field("updated_at_ms")?)?,
+        updated_at_ms: integer("updated_at_ms", field("updated_at_ms")?)?,
     })
 }
 
@@ -203,6 +217,12 @@ mod tests {
         for (field, bad) in [
             ("revision", &b"-1"[..]),
             ("revision", b"x"),
+            ("revision", b" 1"),
+            ("revision", b"1\n"),
+            ("revision", b"01"),
+            ("revision", b"+1"),
+            ("updated_at_ms", b"-0"),
+            ("updated_at_ms", b"017"),
             ("body", b"{"),
             ("updated_at_ms", b"1.5"),
             ("updated_by", b"\xff"),

@@ -402,8 +402,8 @@ to fail until the named ticket lands; the ticket is given on each such row.
 | FR-077 | FR-077-AC-4 | TC-077-04 | ✅ written (`a_delete_needs_the_current_revision`). |
 | FR-077 | FR-077-AC-5 | TC-077-05 | ✅ written (`every_program_document_is_listed_by_name`). |
 | FR-077 | FR-077-AC-6 | TC-077-06 | ✅ written (`bad_names_bodies_and_writers_write_nothing_and_the_size_bound_is_exact`, `names_follow_the_pattern`, `a_write_needs_an_object_body_in_bounds_and_a_one_line_writer`). |
-| FR-077 | FR-077-AC-7 | TC-077-07 | ✅ written (`names_and_per_program_results_survive_a_corrupt_record`, `a_record_decodes_only_with_every_field_well_formed`). |
-| FR-077 | FR-077-AC-8 | TC-077-08 | ✅ written (`only_an_undecodable_record_is_removed_without_a_revision`). |
+| FR-077 | FR-077-AC-7 | TC-077-07 | ✅ written (`names_and_per_program_results_survive_a_corrupt_record`, `a_record_decodes_only_with_every_field_well_formed`, `a_revision_that_is_not_canonical_decimal_is_undecodable_and_repairable`). |
+| FR-077 | FR-077-AC-8 | TC-077-08 | ✅ written (`only_an_undecodable_record_is_removed_without_a_revision`, `a_revision_that_is_not_canonical_decimal_is_undecodable_and_repairable`, `the_guarded_removal_keeps_a_record_that_differs_from_the_one_read`). |
 
 ### Non-Functional Requirement Coverage
 

@@ -296,3 +296,39 @@ fn only_an_undecodable_record_is_removed_without_a_revision() {
         1
     );
 }
+
+#[trace("FR-077-AC-7", "FR-077-AC-8")]
+#[test]
+fn a_revision_that_is_not_canonical_decimal_is_undecodable_and_repairable() {
+    let Some(mut bus) = Bus::connect("program-noncanonical") else {
+        return;
+    };
+    for (name, revision) in [("A", " 1"), ("B", "1\n"), ("C", "01")] {
+        bus.relay
+            .put_program_doc(name, None, &json!({}), "a")
+            .unwrap();
+        bus.hset_raw(&format!("program:{name}"), "revision", revision);
+    }
+    let results = bus.relay.program_doc_results().unwrap();
+    assert_eq!(results.len(), 3);
+    for (name, result) in &results {
+        assert!(
+            matches!(
+                result,
+                Err(ProgramDocReadError::Undecodable {
+                    field: "revision",
+                    ..
+                })
+            ),
+            "{name}: {result:?}"
+        );
+    }
+    for name in ["A", "B", "C"] {
+        assert!(
+            bus.relay.delete_undecodable_program_doc(name).unwrap(),
+            "{name}"
+        );
+    }
+    assert!(bus.relay.program_names().unwrap().is_empty());
+    assert!(bus.keys().is_empty(), "{:?}", bus.keys());
+}
