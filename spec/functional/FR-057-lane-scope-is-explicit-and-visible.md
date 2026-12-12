@@ -91,6 +91,7 @@ explicitly set.
 | FR-057-AC-8 | The work report and the version 3 work snapshot carry the lane's scope for every session at the lane, `null` without one; the dashboard shows it, and its refs name the monitor's selection while no scope leaves the whole team. | Test |
 | FR-057-AC-9 | `agent-msg scope set`, `agent-msg focus`, `agent-msg focuses`, `agent-msg assign`, `agent-msg who --focus`, `agent-msg work scope` and `agent-msg work focus` are refused by the CLI. | Test |
 | FR-057-AC-10 | Given a lane moved or renamed (including a case-only rename), its scope is readable under the new address; given a new address that already holds a scope, no scope is overwritten and a doctor-reported defect stands until a scope is set for the new address or the old address holds none. | Test |
+| FR-057-AC-11 | A snapshot reads the scopes and lane revisions together. Set, clear and assignment compare the expected revision, initially zero. Writes, clears and moves advance affected revisions, including absent lanes after a clear. Competing explicit ticket reservations cannot overwrite one another. | Test |
 
 ## Dependencies
 
