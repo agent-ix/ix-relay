@@ -178,6 +178,15 @@ fn a_renamed_lane_carries_its_scope_including_a_case_only_rename() {
     assert_eq!(all.keys().collect::<Vec<_>>(), ["host-c:SWM:REVIEW"]);
     assert_eq!(all["host-c:SWM:REVIEW"], set);
     assert_eq!(
+        bus.relay.lane_scope_versioned("HOST-C:swm:CODE").unwrap(),
+        (None, 2)
+    );
+    assert_eq!(
+        bus.relay.lane_scope_versioned("host-c:SWM:review").unwrap(),
+        (Some(set), 2)
+    );
+    assert!(bus.relay.clear_lane_scope("host-c:SWM:review", 1).is_err());
+    assert_eq!(
         bus.relay
             .lane_scope_follow("host-c:SWM:gone", "host-c:SWM:x")
             .unwrap(),

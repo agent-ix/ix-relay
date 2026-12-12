@@ -52,10 +52,13 @@ if ARGV[3] == 'fail' then
 end
 local scope = redis.call('HGET', KEYS[1], ARGV[1])
 if not scope then return 0 end
-if redis.call('HEXISTS', KEYS[1], ARGV[2]) == 1 then
-  fail('target_occupied')
-  return -8
+for _, lane in ipairs(redis.call('HKEYS', KEYS[1])) do
+  if lane ~= ARGV[1] and string.lower(lane) == string.lower(ARGV[2]) then
+    fail('target_occupied')
+    return -8
+  end
 end
+redis.call('HLEN', KEYS[2])
 local old = redis.call('HGET', KEYS[3], ARGV[5]) or '0'
 local new = redis.call('HGET', KEYS[3], ARGV[6]) or '0'
 if not string.match(old, '^%d+$') or not string.match(new, '^%d+$')
@@ -231,15 +234,19 @@ impl Relay {
     }
 
     fn run_move(&mut self, from: &str, to: &str, mode: &str, reason: &str) -> Result<i64> {
+        let from = self.scope_lane(from)?;
+        if from == to && mode == "move" {
+            return Ok(1);
+        }
         Ok(redis::Script::new(MOVE_SCOPE)
             .key(self.keys.lane_scope_key())
             .key(self.keys.scope_move_defects_key())
             .key(self.keys.scope_versions_key())
-            .arg(from)
+            .arg(&from)
             .arg(to)
             .arg(mode)
             .arg(reason)
-            .arg(revision_key(from))
+            .arg(revision_key(&from))
             .arg(revision_key(to))
             .invoke(&mut self.conn)?)
     }

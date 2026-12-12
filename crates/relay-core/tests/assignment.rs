@@ -280,6 +280,41 @@ fn an_assignment_alone_is_no_activity_or_work() {
             .all(|k| !k.contains(":work:") && !k.contains("work-events"))
     );
 }
+
+#[test]
+fn receipt_failure_leaves_the_revision_retryable() {
+    let Some(mut bus) = Bus::connect("assign-receipt") else {
+        return;
+    };
+    let reg = lead(&mut bus, "s-1", "w1:p1", "code");
+    let msg = message(&reg, "go");
+    let first = scope(&["A-1"]);
+    let key = bus.key("receipts");
+    redis::cmd("SET")
+        .arg(&key)
+        .arg("wrong type")
+        .query::<()>(&mut bus.raw)
+        .unwrap();
+    let err = refused(bus.relay.assign(LANE, &first, &msg, 0));
+    assert!(err.to_string().contains("receipt history"), "{err}");
+    assert_eq!(queued(&mut bus, &reg), 0);
+    assert_eq!(bus.relay.lane_scope_versioned(LANE).unwrap(), (None, 0));
+    redis::cmd("DEL")
+        .arg(&key)
+        .query::<()>(&mut bus.raw)
+        .unwrap();
+    bus.relay.assign(LANE, &first, &msg, 0).unwrap();
+    bus.relay.assign(LANE, &first, &msg, 0).unwrap();
+    assert_eq!(queued(&mut bus, &reg), 1);
+    assert_eq!(
+        redis::cmd("XLEN")
+            .arg(&key)
+            .query::<usize>(&mut bus.raw)
+            .unwrap(),
+        1
+    );
+}
+
 #[test]
 fn replay_and_stale_replacements_cannot_duplicate_or_reopen_work() {
     let Some(mut bus) = Bus::connect("assign-replay") else {
