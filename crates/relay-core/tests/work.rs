@@ -148,7 +148,7 @@ fn the_lane_scope_joins_the_report_and_the_snapshot() {
     assert_eq!(bus.relay.work_report(&owner).unwrap(), None);
     let set = bus
         .relay
-        .set_lane_scope(&owner.address, &project_scope())
+        .set_lane_scope(&owner.address, &project_scope(), 0)
         .unwrap();
     let report = bus.relay.work_report(&owner).unwrap().unwrap();
     assert_eq!(report.scope, Some(set.clone()));
@@ -183,7 +183,7 @@ fn the_lane_scope_joins_the_report_and_the_snapshot() {
         Some(set),
         "a scope belongs to the lane, not the session that was there"
     );
-    bus.relay.clear_lane_scope(&owner.address).unwrap();
+    bus.relay.clear_lane_scope(&owner.address, 1).unwrap();
     let report = bus.relay.work_report(&owner).unwrap().unwrap();
     assert_eq!(report.scope, None);
     assert_eq!(report.work_scope(), None, "no scope means the whole team");
@@ -414,7 +414,7 @@ fn work_history_is_ordered_read_only_private_and_session_qualified() {
     bus.relay.report_work_activity(&owner, Some(&own)).unwrap();
     bus.relay.remove_work_agent(&owner, "child-a").unwrap();
     bus.relay
-        .set_lane_scope(&owner.address, &project_scope())
+        .set_lane_scope(&owner.address, &project_scope(), 0)
         .unwrap();
     let first = bus.relay.work_events("0-0", 2).unwrap();
     assert_eq!(first.events.len(), 2);

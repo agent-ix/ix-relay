@@ -514,6 +514,7 @@ fn tc_057_who_scope_lists_each_lane_scope_or_unset_and_marks_stale() {
                 set_by: "hub:EA:plan".into(),
                 set_at_ms: 0,
             },
+            0,
         )
         .unwrap();
     // Activity that could suggest a scope does not make one.

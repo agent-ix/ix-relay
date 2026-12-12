@@ -14,23 +14,39 @@ use crate::{
     scope::{ScopeError, validate_lane_scope},
 };
 
-/// Settles the move defects whose new address is the lane given a scope, then stores it.
-/// KEYS: 1 scope hash, 2 move defects hash. ARGV: 1 lane, 2 scope JSON.
-const SET_SCOPE: &str = r"
-local all = redis.call('HGETALL', KEYS[2])
-for i = 1, #all, 2 do
-  local ok, defect = pcall(cjson.decode, all[i + 1])
-  if ok and defect.to == ARGV[1] then redis.call('HDEL', KEYS[2], all[i]) end
-end
-redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
-return 1
-";
+const SET_SCOPE: &str = concat!(
+    include_str!("lua/scope_write.lua"),
+    "\nreturn write_scope(ARGV[1], ARGV[2], ARGV[3], ARGV[4])"
+);
+
+pub(super) fn scope_reply((status, value): (i64, String)) -> Result<Option<String>> {
+    use crate::assignment::AssignError;
+    match status {
+        1 => Ok(Some(value)),
+        0 => Ok(None),
+        -2 => Err(AssignError::Reserved(value).into()),
+        -3 => Err(AssignError::SessionChanged(value).into()),
+        -4 => Err(AssignError::Paused(value).into()),
+        _ => Err(AssignError::StaleScope.into()),
+    }
+}
+
+pub(super) fn revision_key(lane: &str) -> String {
+    lane.chars().flat_map(char::to_lowercase).collect()
+}
 
 impl Relay {
     /// The lane's address as the fleet registry spells it when the registry lists it, else
     /// its canonical text: the one field a lane's scope is stored under.
     pub(super) fn scope_lane(&mut self, lane: &str) -> Result<String> {
         let address = crate::assignment::lane_address(lane).map_err(|_| ScopeError::InvalidLane)?;
+        let names: Vec<String> = self.conn.hkeys(self.keys.lane_scope_key())?;
+        if let Some(name) = names
+            .into_iter()
+            .find(|name| crate::assignment::lane_address(name).is_ok_and(|other| other == address))
+        {
+            return Ok(name);
+        }
         Ok(self
             .registry_lane(&address)?
             .map_or(address, |(listed, _)| listed)
@@ -45,37 +61,61 @@ impl Relay {
     /// [`crate::ScopeError`] for a lane that is not a full address or a scope that is not
     /// valid (see [`validate_lane_scope`]), with nothing written; Redis failures.
     #[implements("FR-057-AC-1", "FR-057-AC-2", "FR-057-AC-10")]
-    pub fn set_lane_scope(&mut self, lane: &str, scope: &LaneScope) -> Result<LaneScope> {
+    pub fn set_lane_scope(
+        &mut self,
+        lane: &str,
+        scope: &LaneScope,
+        expected_revision: u64,
+    ) -> Result<LaneScope> {
         validate_lane_scope(scope)?;
         let lane = self.scope_lane(lane)?;
-        self.store_lane_scope(&lane, scope)
-    }
-
-    /// Stores a valid `scope` under `lane`, already spelled as [`Relay::scope_lane`] gives it,
-    /// with relay time as `set_at_ms`, and settles the move defects onto that lane.
-    pub(super) fn store_lane_scope(&mut self, lane: &str, scope: &LaneScope) -> Result<LaneScope> {
         let stored = LaneScope {
             set_at_ms: self.relay_time_ms()?,
             ..scope.clone()
         };
-        let _: i64 = redis::Script::new(SET_SCOPE)
-            .key(self.keys.lane_scope_key())
-            .key(self.keys.scope_move_defects_key())
-            .arg(lane)
-            .arg(encode(&stored))
-            .invoke(&mut self.conn)?;
+        self.change_scope(&lane, &encode(&stored), expected_revision)?;
         Ok(stored)
     }
 
-    /// Removes one lane's scope; returns whether there was one.
+    fn change_scope(&mut self, lane: &str, raw: &str, expected_revision: u64) -> Result<bool> {
+        let reply = redis::Script::new(SET_SCOPE)
+            .key(self.keys.lane_scope_key())
+            .key(self.keys.scope_move_defects_key())
+            .key(self.keys.scope_versions_key())
+            .arg(lane)
+            .arg(raw)
+            .arg(expected_revision)
+            .arg(revision_key(lane))
+            .invoke(&mut self.conn)?;
+        Ok(scope_reply(reply)?.is_some())
+    }
+
+    /// Clear only the revision the caller read. Clearing an absent lane returns false.
     ///
     /// # Errors
-    /// [`crate::ScopeError::InvalidLane`] and Redis failures.
-    #[implements("FR-057-AC-3")]
-    pub fn clear_lane_scope(&mut self, lane: &str) -> Result<bool> {
+    /// Invalid lane, stale revision or Redis failures.
+    pub fn clear_lane_scope(&mut self, lane: &str, expected_revision: u64) -> Result<bool> {
         let lane = self.scope_lane(lane)?;
-        let removed: usize = self.conn.hdel(self.keys.lane_scope_key(), lane)?;
-        Ok(removed > 0)
+        self.change_scope(&lane, "", expected_revision)
+    }
+
+    /// Read a scope and its revision together. An absent lane may have been cleared,
+    /// so use the returned revision even when the scope is absent.
+    ///
+    /// # Errors
+    /// Invalid lane, unreadable scope or Redis failure.
+    pub fn lane_scope_versioned(&mut self, lane: &str) -> Result<(Option<LaneScope>, u64)> {
+        let lane = self.scope_lane(lane)?;
+        let key = self.keys.lane_scope_key();
+        let (raw, version): (Option<Vec<u8>>, Option<u64>) = redis::pipe()
+            .atomic()
+            .hget(&key, &lane)
+            .hget(self.keys.scope_versions_key(), revision_key(&lane))
+            .query(&mut self.conn)?;
+        let scope = raw
+            .map(|bytes| decode_bytes::<LaneScope>(&key, &bytes))
+            .transpose()?;
+        Ok((scope, version.unwrap_or(0)))
     }
 
     /// One lane's scope, if set. Changes nothing.

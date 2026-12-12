@@ -58,8 +58,7 @@ pub enum FollowOutcome {
     Failed(String),
 }
 
-/// Why an assignment failed. Every variant but [`AssignError::SentScopeNotStored`] is a
-/// refusal: nothing was sent and no scope was written.
+/// A refused assignment or conflicting scope mutation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AssignError {
     /// The address is not a lane address `server:workspace:tab`.
@@ -71,18 +70,18 @@ pub enum AssignError {
     /// The lane's host has an expired registry lease.
     #[error("host_registry_stale: the registry lease of the host of {0} has expired")]
     HostRegistryStale(String),
-    /// The message was sent and queued for `recipients`, but the scope could not be stored.
-    /// The caller must not send the message again; it may set the scope again with
-    /// [`crate::Relay::set_lane_scope`].
-    #[error(
-        "sent_scope_not_stored: the message was sent to {recipients:?} but the scope was not stored: {reason}"
-    )]
-    SentScopeNotStored {
-        /// The leads the message was queued for.
-        recipients: Vec<AgentName>,
-        /// Why the scope was not stored.
-        reason: String,
-    },
+    /// Another writer changed or cleared the lane after the caller read it.
+    #[error("stale_scope: read the lane scope again")]
+    StaleScope,
+    /// An explicit ticket is already assigned to another lane.
+    #[error("ticket_reserved: {0}")]
+    Reserved(String),
+    /// The target is no longer the single verified session on the lane.
+    #[error("session_changed: {0}")]
+    SessionChanged(String),
+    /// An operator pause is in force.
+    #[error("lane_paused: {0}")]
+    Paused(String),
 }
 
 /// The lane as stored: a full `server:workspace:tab` address, nothing more.

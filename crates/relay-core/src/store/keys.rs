@@ -100,6 +100,11 @@ impl Keys {
         format!("{}lane:scope", self.prefix)
     }
 
+    /// Per-lane revisions and the digest of each lane's latest committed assignment.
+    pub(super) fn scope_versions_key(&self) -> String {
+        format!("{}lane:scope-versions", self.prefix)
+    }
+
     /// Lane scopes that did not follow their lane: field `from>to`, a
     /// [`crate::assignment::MoveDefect`] JSON.
     pub(super) fn scope_move_defects_key(&self) -> String {
@@ -301,6 +306,7 @@ mod tests {
             ("inbox_key", relay.inbox_key(&agent)),
             ("agents_key", relay.agents_key()),
             ("lane_scope_key", relay.lane_scope_key()),
+            ("scope_versions_key", relay.scope_versions_key()),
             ("scope_move_defects_key", relay.scope_move_defects_key()),
             ("lane_pause_key", relay.lane_pause_key()),
             ("server_capacity_key", relay.server_capacity_key()),
@@ -353,6 +359,7 @@ mod tests {
             ("inbox_key", "p:inbox:lead-a"),
             ("agents_key", "p:agents"),
             ("lane_scope_key", "p:lane:scope"),
+            ("scope_versions_key", "p:lane:scope-versions"),
             ("scope_move_defects_key", "p:lane:scope-move-defects"),
             ("lane_pause_key", "p:lane:pause"),
             ("server_capacity_key", "p:lane:server-capacity"),
@@ -432,6 +439,7 @@ mod tests {
             other.inbox_key(&agent),
             other.agents_key(),
             other.lane_scope_key(),
+            other.scope_versions_key(),
             other.scope_move_defects_key(),
             other.lane_pause_key(),
             other.server_capacity_key(),
