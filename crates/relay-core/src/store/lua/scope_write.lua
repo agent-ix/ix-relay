@@ -1,6 +1,6 @@
 -- The last three keys are the scope, move-defect and version hashes.
 -- A clear keeps a tombstone revision. A direct set always invalidates delivery claims.
-local function write_scope(lane, raw, expected, key, claim, enqueue)
+local function write_scope(lane, raw, expected, key, spellings, claim, enqueue)
     local scopes, moves, versions = KEYS[#KEYS-2], KEYS[#KEYS-1], KEYS[#KEYS]
     local version = redis.call('HGET', versions, key) or '0'
     local held = redis.call('HGET', scopes, lane)
@@ -31,7 +31,7 @@ local function write_scope(lane, raw, expected, key, claim, enqueue)
     local all = redis.call('HGETALL', scopes)
     for i = 1, #all, 2 do
         if all[i] ~= lane then
-            if string.lower(all[i]) == string.lower(lane) then return {-1, lane} end
+            if lane_key(all[i], spellings) == key then return {-1, lane} end
             for _, ref in ipairs(cjson.decode(all[i+1]).refs) do
                 if ref.kind == 'ticket' and wanted[string.upper(ref.id)] then
                     return {-2, ref.id .. ' held by ' .. all[i]}

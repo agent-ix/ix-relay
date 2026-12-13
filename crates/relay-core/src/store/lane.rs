@@ -15,8 +15,10 @@ use crate::{
 };
 
 const SET_SCOPE: &str = concat!(
+    include_str!("lua/lane_key.lua"),
+    "\n",
     include_str!("lua/scope_write.lua"),
-    "\nreturn write_scope(ARGV[1], ARGV[2], ARGV[3], ARGV[4])"
+    "\nreturn write_scope(ARGV[1], ARGV[2], ARGV[3], ARGV[4], cjson.decode(ARGV[5]))"
 );
 
 #[implements("FR-057-AC-11", "FR-072-AC-12")]
@@ -38,6 +40,30 @@ pub(super) fn revision_key(lane: &str) -> String {
 }
 
 impl Relay {
+    /// Lua compares the exact current labels against this spelling table. The
+    /// proof covers lane identity only, so unrelated heartbeat times may change.
+    pub(super) fn lane_spellings(&mut self, assignment: bool) -> Result<String> {
+        let mut names: Vec<String> = self.conn.hkeys(self.keys.lane_scope_key())?;
+        if assignment {
+            let pauses: Vec<String> = self.conn.hkeys(self.keys.lane_pause_key())?;
+            names.extend(pauses);
+            names.extend(self.agents()?.registrations.into_iter().filter_map(|reg| {
+                reg.place
+                    .as_ref()
+                    .map(|p| p.tab_address(&reg.machine).to_string())
+            }));
+        }
+        let spellings: BTreeMap<_, _> = names
+            .into_iter()
+            .filter(|name| !name.is_ascii())
+            .map(|name| {
+                let key = revision_key(&name);
+                (name, key)
+            })
+            .collect();
+        Ok(encode(&spellings))
+    }
+
     /// The lane's address as the fleet registry spells it when the registry lists it, else
     /// its canonical text: the one field a lane's scope is stored under.
     #[implements("FR-057-AC-1", "FR-057-AC-11")]
@@ -90,6 +116,7 @@ impl Relay {
             .arg(raw)
             .arg(expected_revision)
             .arg(revision_key(lane))
+            .arg(self.lane_spellings(false)?)
             .invoke(&mut self.conn)?;
         Ok(scope_reply(reply)?.is_some())
     }

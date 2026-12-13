@@ -18,6 +18,8 @@ static ASSIGN: LazyLock<String> = LazyLock::new(|| {
             "local function enqueue()\n",
             include_str!("lua/receipt_send.lua"),
             "\nend\n",
+            include_str!("lua/lane_key.lua"),
+            "\n",
             include_str!("lua/scope_write.lua"),
             "\n",
             include_str!("lua/assign.lua")
@@ -39,7 +41,9 @@ const DEFECTS_TTL_SECS: u64 = 604_800;
 /// `fail` to record a failure the caller saw), 4 the reason for `fail`.
 /// Replies 1 moved; 0 the old lane holds no scope; -8 the new lane holds one already (a
 /// defect is recorded, nothing else changed); 2 a `fail` was recorded.
-const MOVE_SCOPE: &str = r"
+const MOVE_SCOPE: &str = concat!(
+    include_str!("lua/lane_key.lua"),
+    r"
 local t = redis.call('TIME')
 local ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local function fail(reason)
@@ -52,8 +56,9 @@ if ARGV[3] == 'fail' then
 end
 local scope = redis.call('HGET', KEYS[1], ARGV[1])
 if not scope then return 0 end
+local spellings = cjson.decode(ARGV[7])
 for _, lane in ipairs(redis.call('HKEYS', KEYS[1])) do
-  if lane ~= ARGV[1] and string.lower(lane) == string.lower(ARGV[2]) then
+  if lane ~= ARGV[1] and lane_key(lane, spellings) == ARGV[6] then
     fail('target_occupied')
     return -8
   end
@@ -72,7 +77,8 @@ redis.call('HSET', KEYS[1], ARGV[2], scope)
 redis.call('HDEL', KEYS[1], ARGV[1])
 redis.call('HDEL', KEYS[2], ARGV[1] .. '>' .. ARGV[2])
 return 1
-";
+"
+);
 
 impl Relay {
     /// Atomically assign work to the verified session, using the revision from
@@ -171,6 +177,7 @@ impl Relay {
             .arg(claim)
             .arg(proof)
             .arg(revision_key(&lane))
+            .arg(self.lane_spellings(true)?)
             .arg(self.keys.receipt_stream_key())
             .arg(self.keys.receipt_meta_key())
             .query(&mut self.conn)?;
@@ -262,6 +269,7 @@ impl Relay {
             .arg(reason)
             .arg(revision_key(&from))
             .arg(revision_key(to))
+            .arg(self.lane_spellings(false)?)
             .invoke(&mut self.conn)?)
     }
 

@@ -441,3 +441,43 @@ fn competing_assignments_reserve_a_ticket_and_enqueue_only_once() {
     assert_eq!(queued(&mut bus, &a) + queued(&mut bus, &b), 1);
     assert_eq!(bus.relay.lane_scopes().unwrap().len(), 1);
 }
+
+#[test]
+fn unicode_aliases_cannot_bypass_a_pause_an_occupant_or_a_scope() {
+    use relay_core::lane_registry::{LaneWriter, PauseEnd};
+    let Some(mut bus) = Bus::connect("assign-unicode") else {
+        return;
+    };
+    let lane = "host-c:SWM:Équipe";
+    let alias = "host-c:SWM:équipe";
+    let reg = lead(&mut bus, "s-1", "w1:p1", "Équipe");
+    let msg = message(&reg, "go");
+    let proposed = scope(&["A-1"]);
+    let operator = LaneWriter::new(&reg.machine, None);
+    bus.relay
+        .pause_lane(&operator, alias, PauseEnd::After(60_000), "hold")
+        .unwrap();
+    assert!(matches!(
+        bus.relay.assign(lane, &proposed, &msg, 0),
+        Err(Error::Assign(AssignError::Paused(_)))
+    ));
+    bus.relay.resume_lane(alias).unwrap();
+    let other = lead(&mut bus, "s-2", "w1:p2", "équipe");
+    assert!(matches!(
+        bus.relay.assign(lane, &proposed, &msg, 0),
+        Err(Error::Assign(AssignError::SessionChanged(_)))
+    ));
+    assert_eq!(queued(&mut bus, &reg) + queued(&mut bus, &other), 0);
+    bus.relay.set_lane_scope(lane, &proposed, 0).unwrap();
+    assert!(
+        bus.relay
+            .set_lane_scope(alias, &scope(&["B-2"]), 0)
+            .is_err()
+    );
+    bus.relay.set_lane_scope(LANE, &scope(&["B-2"]), 0).unwrap();
+    assert!(matches!(
+        bus.relay.lane_scope_follow(LANE, alias).unwrap(),
+        relay_core::assignment::FollowOutcome::Failed(_)
+    ));
+    assert_eq!(bus.relay.lane_scopes().unwrap().len(), 2);
+}
