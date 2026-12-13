@@ -23,7 +23,7 @@ const SET_SCOPE: &str = concat!(
     "\nreturn write_scope(ARGV[1], ARGV[2], ARGV[3], ARGV[4], cjson.decode(ARGV[5]))"
 );
 
-#[implements("FR-057-AC-11", "FR-072-AC-12")]
+#[implements("FR-057-AC-11", "FR-072-AC-12", "FR-079-AC-3")]
 pub(super) fn scope_reply((status, value): (i64, String)) -> Result<Option<String>> {
     use crate::assignment::AssignError;
     match status {
@@ -110,7 +110,7 @@ impl Relay {
         Ok(stored)
     }
 
-    #[implements("FR-057-AC-11")]
+    #[implements("FR-057-AC-11", "FR-079-AC-2")]
     fn change_scope(&mut self, lane: &str, raw: &str, expected_revision: u64) -> Result<bool> {
         let reply = redis::Script::new(SET_SCOPE)
             .key(self.keys.coord_events_key())
@@ -200,7 +200,7 @@ impl Relay {
     /// [`crate::LaneError`] for the writer's own lane, a lane that
     /// is not a full address, or a pause that is not valid (see [`validate_operator_pause`]);
     /// Redis failures.
-    #[implements("FR-076-AC-1", "FR-076-AC-2")]
+    #[implements("FR-076-AC-1", "FR-076-AC-2", "FR-079-AC-2")]
     pub fn pause_lane(
         &mut self,
         writer: &LaneWriter,
@@ -233,12 +233,13 @@ impl Relay {
     ///
     /// # Errors
     /// [`crate::LaneError::InvalidLane`] and Redis failures.
-    #[implements("FR-076-AC-3")]
+    #[implements("FR-076-AC-3", "FR-079-AC-2")]
     pub fn resume_lane(&mut self, lane: &str) -> Result<bool> {
         let lane = canonical_lane(lane)?;
         self.change_pause(&lane, "")
     }
 
+    #[implements("FR-079-AC-2")]
     fn change_pause(&mut self, lane: &str, raw: &str) -> Result<bool> {
         let script = concat!(
             include_str!("lua/coord.lua"),

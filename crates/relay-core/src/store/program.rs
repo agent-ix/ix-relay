@@ -188,6 +188,8 @@ impl Relay {
         "FR-077-AC-2",
         "FR-077-AC-3",
         "FR-077-AC-6",
+        "FR-079-AC-2",
+        "FR-079-AC-4"
     )]
     pub fn put_program_doc(
         &mut self,
@@ -238,7 +240,7 @@ impl Relay {
     /// # Errors
     /// [`ProgramDocError::InvalidName`]; [`ProgramDocError::RevisionMismatch`] with nothing
     /// removed; Redis failures.
-    #[implements("FR-077-AC-4")]
+    #[implements("FR-077-AC-4", "FR-079-AC-2")]
     pub fn delete_program_doc(&mut self, name: &str, expected_revision: u64) -> Result<bool> {
         if !is_program_name(name) {
             return Err(ProgramDocError::InvalidName.into());

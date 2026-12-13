@@ -23,6 +23,7 @@ pub(super) struct Keys {
 }
 
 impl Keys {
+    #[implements("FR-079-AC-1", "FR-079-AC-2")]
     pub(super) fn coord_events_key(&self) -> String {
         format!("{}coord-events", self.prefix)
     }

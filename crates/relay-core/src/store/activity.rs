@@ -26,6 +26,7 @@ pub(super) static WRITE: LazyLock<CachedScript> = LazyLock::new(|| {
 
 /// Only transitions worth re-reading native evidence. A tool return by itself
 /// proves neither a child identity nor a successful dispatch or completion.
+#[implements("FR-079-AC-1")]
 fn subject(event: &ActivityEvent) -> &'static str {
     use crate::ActivityKind;
     match event.kind {
@@ -89,7 +90,7 @@ impl Relay {
         self.record_activity_inner(lane, event, Some(captured_at), id)
     }
 
-    #[implements("FR-068-AC-17")]
+    #[implements("FR-068-AC-17", "FR-079-AC-1")]
     fn record_activity_inner(
         &mut self,
         lane: &Address,

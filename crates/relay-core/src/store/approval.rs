@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use ix_trace_rs::implements;
 use redis::Commands;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -42,6 +43,7 @@ struct Queue {
 }
 
 impl Queue {
+    #[implements("FR-079-AC-3")]
     fn read(doc: &ProgramDoc, name: &str) -> Result<Self> {
         let denied = AssignError::ApprovalChanged;
         let queues = doc
@@ -68,6 +70,7 @@ impl Queue {
         Ok(selected)
     }
 
+    #[implements("FR-079-AC-4")]
     fn field(&self) -> String {
         format!("spent:{}", self.approval_id)
     }
@@ -79,6 +82,7 @@ impl Relay {
     ///
     /// # Errors
     /// Invalid program or queue, undecodable consumption record, or Redis failure.
+    #[implements("FR-079-AC-4")]
     pub fn spent_approvals(&mut self, program: &ProgramDoc, queue: &str) -> Result<Vec<String>> {
         validate_program_write(&program.name, &program.body, &program.updated_by)?;
         let selected = Queue::read(program, queue)?;
@@ -106,6 +110,7 @@ impl Relay {
     /// # Errors
     /// Refuses stale approvals, non-appends, changed occupants, paused lanes,
     /// ownership conflicts, invalid records and Redis failures.
+    #[implements("FR-079-AC-3", "FR-079-AC-4", "FR-079-AC-5")]
     #[allow(
         clippy::too_many_arguments,
         reason = "each argument is an independent check on the proposed assignment"

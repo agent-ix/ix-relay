@@ -104,6 +104,7 @@ impl Relay {
         "FR-072-AC-11",
         "FR-072-AC-12",
         "FR-057-AC-11",
+        "FR-079-AC-2"
     )]
     pub fn assign(
         &mut self,
@@ -262,7 +263,7 @@ impl Relay {
         })
     }
 
-    #[implements("FR-057-AC-10", "FR-057-AC-11")]
+    #[implements("FR-057-AC-10", "FR-057-AC-11", "FR-079-AC-2")]
     fn run_move(&mut self, from: &str, to: &str, mode: &str, reason: &str) -> Result<i64> {
         let from = self.scope_lane(from)?;
         if from == to && mode == "move" {
