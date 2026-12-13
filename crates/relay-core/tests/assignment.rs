@@ -281,6 +281,7 @@ fn an_assignment_alone_is_no_activity_or_work() {
     );
 }
 
+#[trace("FR-072-AC-10", "FR-072-AC-11")]
 #[test]
 fn receipt_failure_leaves_the_revision_retryable() {
     let Some(mut bus) = Bus::connect("assign-receipt") else {
@@ -315,6 +316,7 @@ fn receipt_failure_leaves_the_revision_retryable() {
     );
 }
 
+#[trace("FR-057-AC-11", "FR-072-AC-11")]
 #[test]
 fn replay_and_stale_replacements_cannot_duplicate_or_reopen_work() {
     let Some(mut bus) = Bus::connect("assign-replay") else {
@@ -359,6 +361,7 @@ fn replay_and_stale_replacements_cannot_duplicate_or_reopen_work() {
     assert_eq!(queued(&mut bus, &reg), 2);
 }
 
+#[trace("FR-072-AC-12")]
 #[test]
 fn a_pause_or_replaced_session_cannot_receive_an_assignment() {
     use relay_core::lane_registry::{LaneWriter, PauseEnd};
@@ -406,6 +409,7 @@ fn a_pause_or_replaced_session_cannot_receive_an_assignment() {
     assert_eq!(bus.relay.lane_scope_versioned(LANE).unwrap(), (None, 0));
 }
 
+#[trace("FR-057-AC-11", "FR-072-AC-11")]
 #[test]
 fn competing_assignments_reserve_a_ticket_and_enqueue_only_once() {
     let Some(mut bus) = Bus::connect("assign-race") else {

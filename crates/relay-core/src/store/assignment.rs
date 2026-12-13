@@ -82,6 +82,15 @@ impl Relay {
     /// # Errors
     /// Invalid scope, target or message, stale ownership, conflicting reservation,
     /// operator pause or Redis failure.
+    #[implements(
+        "FR-072-AC-1",
+        "FR-072-AC-2",
+        "FR-072-AC-9",
+        "FR-072-AC-10",
+        "FR-072-AC-11",
+        "FR-072-AC-12",
+        "FR-057-AC-11"
+    )]
     pub fn assign(
         &mut self,
         lane: &str,
@@ -233,6 +242,7 @@ impl Relay {
         })
     }
 
+    #[implements("FR-057-AC-10", "FR-057-AC-11")]
     fn run_move(&mut self, from: &str, to: &str, mode: &str, reason: &str) -> Result<i64> {
         let from = self.scope_lane(from)?;
         if from == to && mode == "move" {

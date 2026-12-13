@@ -6,6 +6,8 @@
 //! `&str`: a raw string cannot reach a key. Adding a key means adding a builder
 //! here and a row to `KEY_TABLE`, which the tests hold to the builders.
 
+use ix_trace_rs::implements;
+
 use crate::{
     address::Address,
     escalation::EscalationId,
@@ -101,6 +103,7 @@ impl Keys {
     }
 
     /// Per-lane revisions and the digest of each lane's latest committed assignment.
+    #[implements("FR-057-AC-11")]
     pub(super) fn scope_versions_key(&self) -> String {
         format!("{}lane:scope-versions", self.prefix)
     }

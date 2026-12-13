@@ -150,7 +150,7 @@ fn place_of(session: &relay_core::SessionId, pane: &str, tab: &str) -> Place {
     }
 }
 
-#[trace("FR-057-AC-10")]
+#[trace("FR-057-AC-10", "FR-057-AC-11")]
 #[test]
 fn a_renamed_lane_carries_its_scope_including_a_case_only_rename() {
     let Some(mut bus) = Bus::connect("scope-rename") else {

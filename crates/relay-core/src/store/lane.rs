@@ -19,6 +19,7 @@ const SET_SCOPE: &str = concat!(
     "\nreturn write_scope(ARGV[1], ARGV[2], ARGV[3], ARGV[4])"
 );
 
+#[implements("FR-057-AC-11", "FR-072-AC-12")]
 pub(super) fn scope_reply((status, value): (i64, String)) -> Result<Option<String>> {
     use crate::assignment::AssignError;
     match status {
@@ -31,6 +32,7 @@ pub(super) fn scope_reply((status, value): (i64, String)) -> Result<Option<Strin
     }
 }
 
+#[implements("FR-057-AC-11")]
 pub(super) fn revision_key(lane: &str) -> String {
     lane.chars().flat_map(char::to_lowercase).collect()
 }
@@ -38,6 +40,7 @@ pub(super) fn revision_key(lane: &str) -> String {
 impl Relay {
     /// The lane's address as the fleet registry spells it when the registry lists it, else
     /// its canonical text: the one field a lane's scope is stored under.
+    #[implements("FR-057-AC-1", "FR-057-AC-11")]
     pub(super) fn scope_lane(&mut self, lane: &str) -> Result<String> {
         let address = crate::assignment::lane_address(lane).map_err(|_| ScopeError::InvalidLane)?;
         let names: Vec<String> = self.conn.hkeys(self.keys.lane_scope_key())?;
@@ -60,7 +63,7 @@ impl Relay {
     /// # Errors
     /// [`crate::ScopeError`] for a lane that is not a full address or a scope that is not
     /// valid (see [`validate_lane_scope`]), with nothing written; Redis failures.
-    #[implements("FR-057-AC-1", "FR-057-AC-2", "FR-057-AC-10")]
+    #[implements("FR-057-AC-1", "FR-057-AC-2", "FR-057-AC-10", "FR-057-AC-11")]
     pub fn set_lane_scope(
         &mut self,
         lane: &str,
@@ -77,6 +80,7 @@ impl Relay {
         Ok(stored)
     }
 
+    #[implements("FR-057-AC-11")]
     fn change_scope(&mut self, lane: &str, raw: &str, expected_revision: u64) -> Result<bool> {
         let reply = redis::Script::new(SET_SCOPE)
             .key(self.keys.lane_scope_key())
@@ -94,6 +98,7 @@ impl Relay {
     ///
     /// # Errors
     /// Invalid lane, stale revision or Redis failures.
+    #[implements("FR-057-AC-3", "FR-057-AC-11")]
     pub fn clear_lane_scope(&mut self, lane: &str, expected_revision: u64) -> Result<bool> {
         let lane = self.scope_lane(lane)?;
         self.change_scope(&lane, "", expected_revision)
@@ -104,6 +109,7 @@ impl Relay {
     ///
     /// # Errors
     /// Invalid lane, unreadable scope or Redis failure.
+    #[implements("FR-057-AC-11")]
     pub fn lane_scope_versioned(&mut self, lane: &str) -> Result<(Option<LaneScope>, u64)> {
         let lane = self.scope_lane(lane)?;
         let key = self.keys.lane_scope_key();

@@ -590,6 +590,13 @@ return added
         Ok(hook_health_of(&reply))
     }
 
+    #[implements(
+        "FR-010-AC-4",
+        "FR-015-AC-1",
+        "FR-015-AC-3",
+        "FR-015-AC-4",
+        "FR-015-AC-5"
+    )]
     fn validate_message(msg: &Message) -> Result<()> {
         if msg.text.len() > MAX_MESSAGE_BYTES {
             return Err(Error::MessageTooLarge {
@@ -621,6 +628,13 @@ return added
     /// [`Error::UnsafeMessageText`] when `msg.text` holds a character
     /// [`crate::text::is_unsafe_char`] rejects, also checked before anything
     /// is queued.
+    #[implements(
+        "FR-010-AC-1",
+        "FR-010-AC-3",
+        "FR-010-AC-4",
+        "FR-010-AC-5",
+        "FR-015-AC-1"
+    )]
     pub fn send(&mut self, msg: &Message) -> Result<Vec<AgentName>> {
         Self::validate_message(msg)?;
         let agents_key = self.keys.agents_key();
