@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+//! One continuation per assignment and stable duty transition, across every host.
+
+use super::{LOG_CAP, Relay, Result, decode_bytes, encode, lane::revision_key};
+use crate::{AgentName, Message, PaneId, Registration, SessionId, Target, work::WorkBinding};
+use ix_trace_rs::implements;
+use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
+
+static RECOVER: LazyLock<String> = LazyLock::new(|| {
+    super::inflight::script(
+        include_str!("lua/common.lua"),
+        concat!(
+            include_str!("lua/lane_key.lua"),
+            "\n",
+            include_str!("lua/recover.lua")
+        ),
+    )
+});
+
+/// A request is never a free-form prompt. Only the relay composes the reminder.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryRequest {
+    /// Wire protocol, currently 1.
+    pub version: u8,
+    /// Read-only rehearsal, Stop claim or post-turn reminder.
+    pub mode: RecoveryMode,
+    /// Registered program.
+    pub program: String,
+    /// Program document revision observed at evaluation.
+    pub program_revision: u64,
+    /// Full lead address.
+    pub lane: String,
+    /// Native harness session.
+    pub session: SessionId,
+    /// Verified pane.
+    pub pane: PaneId,
+    /// Native process incarnation.
+    pub process_id: u32,
+    /// Ordered ticket scope.
+    pub assigned: Vec<String>,
+    /// Original relay timestamp of this assignment.
+    pub scope_set_at_ms: i64,
+    /// Actionable member of the scope.
+    pub ticket: String,
+    /// Stable board-generated SHA-256 duty transition fingerprint.
+    pub claim: String,
+    /// Relay snapshot observation time.
+    pub observed_at_ms: i64,
+}
+
+/// Each mode consults the same budget.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RecoveryMode {
+    /// Inspect without spending the claim.
+    Observe,
+    /// Spend for a local Stop response.
+    Claim,
+    /// Spend and atomically queue one post-turn reminder.
+    Wake,
+}
+
+/// A queued reminder is not evidence of delivery.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RecoveryOutcome {
+    /// No claim consumed.
+    Eligible,
+    /// Caller may emit one Stop block.
+    Claimed,
+    /// A reminder entered the verified inbox.
+    Queued,
+    /// Already spent by this or another host.
+    Duplicate,
+    /// Invalid evidence or no longer safe to wake.
+    Refused,
+}
+
+impl Relay {
+    /// Recheck the native observation and take one shared claim. Never rebind a lane.
+    ///
+    /// # Errors
+    /// Relay or validation failure. An uncertain reply is never a reason to send manually.
+    #[implements("FR-078-AC-1", "FR-078-AC-2", "FR-078-AC-4")]
+    pub fn recover_work(
+        &mut self,
+        req: &RecoveryRequest,
+        binding: &WorkBinding,
+        idle: bool,
+    ) -> Result<RecoveryOutcome> {
+        use RecoveryOutcome::{Claimed, Duplicate, Eligible, Queued, Refused};
+        binding.validate()?;
+        let now = self.relay_now_ms()?;
+        if req.version != 1
+            || !crate::program::is_program_name(&req.program)
+            || !req.lane.eq_ignore_ascii_case(&binding.address)
+            || req.process_id != binding.process_id
+            || req.pane != binding.pane
+            || req.session != binding.session
+            || req.scope_set_at_ms <= 0
+            || req.scope_set_at_ms > req.observed_at_ms
+            || !(0..=10_000).contains(&now.saturating_sub(req.observed_at_ms))
+            || req.claim.len() != 64
+            || !req
+                .claim
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || req.ticket.parse::<crate::TicketId>().is_err()
+            || !req.assigned.contains(&req.ticket)
+            || (req.mode != RecoveryMode::Claim && !idle)
+        {
+            return Ok(Refused);
+        }
+        let address = crate::assignment::lane_address(&binding.address)?;
+        let Some((_, false)) = self.registry_lane(&address)? else {
+            return Ok(Refused);
+        };
+        let target = AgentName::for_session(&binding.machine, &binding.session);
+        let agents = self.keys.agents_key();
+        let Some(proof): Option<Vec<u8>> =
+            redis::Commands::hget(&mut self.conn, &agents, target.as_str())?
+        else {
+            return Ok(Refused);
+        };
+        let reg: Registration = decode_bytes(&agents, &proof)?;
+        if reg.name != target
+            || reg.full_address().as_ref() != Some(&address)
+            || reg.kind != binding.kind
+            || reg
+                .verified_place()
+                .and_then(|p| p.herdr_ids.as_ref())
+                .is_none_or(|ids| {
+                    ids.pane != req.pane
+                        || ids.session_id != req.session
+                        || ids.verified_at_ms > now
+                        || ids.is_stale(now)
+                })
+        {
+            return Ok(Refused);
+        }
+        let lane = self.scope_lane(&binding.address)?;
+        let message = Message {
+            from: "ix-board-recovery".parse()?,
+            to: Target::Agent(binding.address.parse()?),
+            text: format!(
+                "Recheck {} with ix-board lead check for program {} and your verified lane. Honor pauses and withdrawn work. Continue only if the current decision still permits it.",
+                req.ticket, req.program
+            ),
+            sent_at_ms: now,
+            forwarded: false,
+        };
+        Self::validate_message(&message)?;
+        let spellings = self.lane_spellings(true)?;
+        let status: i64 = redis::cmd("EVAL")
+            .arg(RECOVER.as_str())
+            .arg(13)
+            .arg(self.keys.inbox_key(&target))
+            .arg(self.keys.log_key())
+            .arg(agents)
+            .arg(self.keys.lane_pause_key())
+            .arg(self.keys.lane_scope_key())
+            .arg(self.keys.scope_versions_key())
+            .arg(self.keys.program_doc_key(&req.program))
+            .arg(
+                self.keys
+                    .work_activity_key(&binding.machine, &req.session, req.process_id),
+            )
+            .arg(self.keys.inflight_key(&target))
+            .arg(self.keys.activity_last_key(&address))
+            .arg(self.keys.health_watcher_key(&binding.machine))
+            .arg(self.keys.work_events_key())
+            .arg(self.keys.recovery_watcher_key(&binding.machine))
+            .arg(encode(req))
+            .arg(target.as_str())
+            .arg(proof)
+            .arg(&lane)
+            .arg(revision_key(&lane))
+            .arg(spellings)
+            .arg(encode(&message))
+            .arg(LOG_CAP)
+            .arg(req.program_revision)
+            .arg(self.keys.receipt_stream_key())
+            .arg(self.keys.receipt_meta_key())
+            .query(&mut self.conn)?;
+        Ok(match status {
+            1 => Eligible,
+            2 => Claimed,
+            3 => Queued,
+            4 => Duplicate,
+            _ => Refused,
+        })
+    }
+}
+
+impl Relay {
+    /// Already used duty fingerprints. A duplicate lets the board skip spent
+    /// duties in one read. No read authorizes a subsequent effect.
+    ///
+    /// # Errors
+    /// Fails on an invalid lane, invalid stored state or a relay read failure.
+    #[implements("FR-078-AC-2")]
+    pub fn recovery_spent(&mut self, lane: &str) -> Result<Vec<String>> {
+        let lane = self.scope_lane(lane)?;
+        let key = self.keys.scope_versions_key();
+        let raw: Option<Vec<u8>> = redis::Commands::hget(
+            &mut self.conn,
+            &key,
+            format!("recover:{}", revision_key(&lane)),
+        )?;
+        let Some(raw) = raw else { return Ok(vec![]) };
+        let map: std::collections::BTreeMap<String, serde_json::Value> = decode_bytes(&key, &raw)?;
+        Ok(map
+            .into_iter()
+            .filter_map(|(key, v)| (v == true).then_some(key))
+            .collect())
+    }
+}

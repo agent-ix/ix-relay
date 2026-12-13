@@ -158,12 +158,21 @@ impl Relay {
     /// # Errors
     ///
     /// [`crate::Error::Redis`] when Redis fails or times out.
+    #[implements("FR-078-AC-4")]
     pub fn write_heartbeat(&mut self, heartbeat: &WatcherHeartbeat, ttl: Duration) -> Result<()> {
+        let payload = encode(heartbeat);
         let millis = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX).max(1);
         let () = redis::pipe()
+            .atomic()
             .cmd("SET")
             .arg(self.keys.health_watcher_key(&heartbeat.machine))
-            .arg(encode(heartbeat))
+            .arg(&payload)
+            .arg("PX")
+            .arg(millis)
+            .ignore()
+            .cmd("SET")
+            .arg(self.keys.recovery_watcher_key(&heartbeat.machine))
+            .arg(&payload)
             .arg("PX")
             .arg(millis)
             .ignore()

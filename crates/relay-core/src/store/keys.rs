@@ -229,6 +229,12 @@ impl Keys {
         format!("{}health:watcher:{machine}", self.prefix)
     }
 
+    /// Version 1 recovery support, expiring with the exact heartbeat advertised.
+    #[implements("FR-078-AC-4")]
+    pub(super) fn recovery_watcher_key(&self, machine: &MachineName) -> String {
+        format!("{}recovery-v1:{machine}", self.prefix)
+    }
+
     /// What every [`Keys::health_watcher_key`] starts with, for the key scan.
     pub(super) fn health_watcher_stem(&self) -> String {
         format!("{}health:watcher:", self.prefix)
@@ -338,6 +344,7 @@ mod tests {
             ("dead_letter_stem", relay.dead_letter_stem()),
             ("inflight_seq_key", relay.inflight_seq_key()),
             ("health_watcher_key", relay.health_watcher_key(&machine)),
+            ("recovery_watcher_key", relay.recovery_watcher_key(&machine)),
             ("health_watcher_stem", relay.health_watcher_stem()),
             ("health_seen_key", relay.health_seen_key()),
             ("health_moves_key", relay.health_moves_key()),
@@ -391,6 +398,7 @@ mod tests {
             ("dead_letter_stem", "p:deadletter:"),
             ("inflight_seq_key", "p:inflight-seq"),
             ("health_watcher_key", "p:health:watcher:node-a"),
+            ("recovery_watcher_key", "p:recovery-v1:node-a"),
             ("health_watcher_stem", "p:health:watcher:"),
             ("health_seen_key", "p:health:watcher-seen"),
             ("health_moves_key", "p:health:moves"),
@@ -471,6 +479,7 @@ mod tests {
             other.dead_letter_stem(),
             other.inflight_seq_key(),
             other.health_watcher_key(&machine),
+            other.recovery_watcher_key(&machine),
             other.health_watcher_stem(),
             other.health_seen_key(),
             other.health_moves_key(),
