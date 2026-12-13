@@ -1,5 +1,15 @@
 # Release notes
 
+## 0.11.0
+
+- Lane assignments now reserve the ticket and queue the message atomically.
+  Retrying the same assignment for the same session reuses its delivery claim.
+  An operator pause or a changed session blocks delivery.
+- Rust callers must read the lane revision with `Relay::lane_scope_versioned`
+  and pass it to `assign`, `set_lane_scope` and `clear_lane_scope`.
+  A stale revision rejects the write. The former `SentScopeNotStored` error
+  is gone.
+
 ## 0.10.0
 
 - Program documents can be read and repaired one by one (FR-077): `Relay::program_names` lists the indexed names without reading documents, `Relay::program_doc_results` returns each name with its own result (`ProgramDocReadError::{InvalidName, Missing, Undecodable}`) so one corrupt record does not fail the others, and `Relay::delete_undecodable_program_doc` removes a record that does not decode (refused as `ProgramDocError::Decodable` for a valid one). `program_doc` and `program_docs` now fail on a corrupt record with `Error::ProgramDocRead { name, source }`. Additive: no reset is needed.
