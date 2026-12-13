@@ -16,6 +16,24 @@ A session queue belongs to the session. Renaming or moving a tab changes the add
 
 Interactive Codex leads in Herdr use the Rust `codex-herdr-launcher` with `--no-daemon` to preserve their genuine terminal context. Native messages reach those embedded servers through the shared durable queue. Herdr's `SessionStart` helper must run before the relay hook.
 
+## Coordination events and fixed queues
+
+The Claude and Codex lead hooks spool activity locally. The watcher resolves the session to a verified lane and publishes lifecycle changes. A dispatch or worker tool return prompts ix-board to check the native worker graph. It cannot establish a verdict, completion or ticket identity. Subagents never register on the relay.
+
+Read `<prefix>coord-events` with Redis `XREAD`. Anchor at the latest ID before taking a snapshot, coalesce affected lanes and re-read current evidence. Reconcile periodically and on reconnect. Each stream ID identifies one observation. The stream retains at most 4,096 entries and expires after one day of inactivity. It carries no transcript, tool argument, branch, ticket description or message.
+
+| Field | Meaning |
+|---|---|
+| `v`, `source` | `1`, `ix-relay` |
+| `kind`, `subject` | `activity` with `session_start`, `session_end`, `prompt`, `blocked`, `idle`, `stop`, `worker_dispatch` or `worker_update`. A `scope` change uses `set`, `clear`, `move_from` or `move_to`. A `pause` uses `pause` or `resume`. A `program` uses `set` or `delete`. |
+| `lane`, `program` | One full address or one program name. The other field is empty. |
+| `revision` | Source revision when available, otherwise empty |
+| `at_ms`, `observed_ms` | Capture and publication on the relay clock. A delayed spool entry retains its original capture time. |
+
+For an approved queue, the orchestrator checks the planner's fixed list against current scope, capacity, process identity and readiness. It calls `Relay::spent_approvals` to skip consumed tickets, then `Relay::assign_approved` with the complete proposed scope, current lane revision, program document and verified recipient. Only an ordered append is valid. An independent ticket may pass a blocked predecessor. Removing an assigned ticket does not make it available again under that approval. Revoke the queue and use a fresh approval ID to authorize a replacement list.
+
+Pass the unmodified `Relay::lane_scopes` snapshot used to expand ownership. The relay checks that the references of every lane still match, reserves the tickets, consumes them under that approval and updates the lane together. It publishes a scope change and sends no ordinary message. The [recovery service](configuration.md#roll-out-lead-recovery) rechecks the session and outstanding work before any reminder. Retry an uncertain append with the original scope revision and proposal. On conflict, refresh the evidence and recompute.
+
 ## Directory and address resolution
 
 Each watcher publishes a complete observation of its own machine's Herdr tabs to Redis. The observation lists every verified lead binding, including the empty and ambiguous cases. A sender resolves an address from Redis alone and needs no SSH access or Herdr profile for the destination machine.

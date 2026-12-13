@@ -43,6 +43,54 @@ fn event(kind: ActivityKind) -> ActivityEvent {
     ActivityEvent::new(kind, Harness::Claude, "s-1", 1_000)
 }
 
+#[trace("FR-079-AC-1", "FR-068-AC-17")]
+#[test]
+fn only_redacted_lifecycle_invalidations_reach_coordination() {
+    let Some(mut bus) = Bus::connect("coord-activity") else {
+        return;
+    };
+    let lane = lane_of(&lead(&mut bus, true));
+    let mut tool = event(ActivityKind::PostTool);
+    tool.tool = Some("Bash".into());
+    bus.relay.record_activity(&lane, &tool).unwrap();
+    tool.tool = Some("Agent".into());
+    tool.cwd = "sensitive".into();
+    for _ in 0..2 {
+        bus.relay
+            .record_spooled_activity(&lane, &tool, 100, "worker-1")
+            .unwrap();
+    }
+    bus.relay
+        .record_activity(&lane, &event(ActivityKind::Stop))
+        .unwrap();
+    let stream = bus.key("coord-events");
+    let page: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
+        .arg(&stream)
+        .arg("-")
+        .arg("+")
+        .query(&mut bus.raw)
+        .unwrap();
+    assert_eq!(page.ids.len(), 2);
+    assert_eq!(
+        page.ids[0].get::<String>("subject").unwrap(),
+        "worker_dispatch"
+    );
+    assert_eq!(page.ids[1].get::<String>("subject").unwrap(), "stop");
+    assert_eq!(page.ids[0].get::<String>("lane").unwrap(), lane.to_string());
+    assert!(
+        page.ids[0].get::<i64>("at_ms").unwrap() < page.ids[0].get::<i64>("observed_ms").unwrap()
+    );
+    assert!(!format!("{page:?}").contains("sensitive"));
+    let ttl: i64 = redis::Commands::ttl(&mut bus.raw, &stream).unwrap();
+    assert!((1..=86400).contains(&ttl));
+    redis::Commands::set::<_, _, ()>(&mut bus.raw, &stream, "broken").unwrap();
+    assert!(
+        bus.relay
+            .record_activity(&lane, &event(ActivityKind::Idle))
+            .unwrap()
+    );
+}
+
 #[test]
 #[trace("FR-068-AC-17")]
 fn spooled_retry_is_idempotent_and_old_event_does_not_replace_new_last_activity() {
@@ -213,7 +261,7 @@ fn the_session_probe_carries_the_registration_of_the_cached_name() {
     assert_eq!(lane_of(&probe.registration.unwrap()), lane_of(&reg));
 }
 
-#[trace("FR-068-AC-7")]
+#[trace("FR-068-AC-7", "FR-079-AC-1")]
 #[test]
 fn the_stream_holds_at_most_20000_events_and_the_last_record_survives() {
     let Some(mut bus) = Bus::connect("activity-cap") else {
@@ -226,11 +274,19 @@ fn the_stream_holds_at_most_20000_events_and_the_last_record_survives() {
     bus.relay
         .record_activity(&lane, &event(ActivityKind::Idle))
         .unwrap();
-    for _ in 0..ACTIVITY_MAX_EVENTS {
-        bus.relay
-            .record_activity(&lane, &event(ActivityKind::PreTool))
-            .unwrap();
+    for i in 0..ACTIVITY_MAX_EVENTS {
+        let kind = if i < 4096 {
+            ActivityKind::Prompt
+        } else {
+            ActivityKind::PreTool
+        };
+        bus.relay.record_activity(&lane, &event(kind)).unwrap();
     }
+    let changes: usize = redis::cmd("XLEN")
+        .arg(bus.key("coord-events"))
+        .query(&mut bus.raw)
+        .unwrap();
+    assert_eq!(changes, 4096);
     assert_eq!(bus.relay.activity_len().unwrap(), ACTIVITY_MAX_EVENTS);
     // The stop and idle events were trimmed from the stream; the record keeps them.
     let last = bus.relay.activity_last(&lane).unwrap();

@@ -15,13 +15,15 @@ use crate::{
 };
 
 const SET_SCOPE: &str = concat!(
+    include_str!("lua/coord.lua"),
+    "\n",
     include_str!("lua/lane_key.lua"),
     "\n",
     include_str!("lua/scope_write.lua"),
     "\nreturn write_scope(ARGV[1], ARGV[2], ARGV[3], ARGV[4], cjson.decode(ARGV[5]))"
 );
 
-#[implements("FR-057-AC-11", "FR-072-AC-12")]
+#[implements("FR-057-AC-11", "FR-072-AC-12", "FR-079-AC-3", "FR-079-AC-5")]
 pub(super) fn scope_reply((status, value): (i64, String)) -> Result<Option<String>> {
     use crate::assignment::AssignError;
     match status {
@@ -30,6 +32,8 @@ pub(super) fn scope_reply((status, value): (i64, String)) -> Result<Option<Strin
         -2 => Err(AssignError::Reserved(value).into()),
         -3 => Err(AssignError::SessionChanged(value).into()),
         -4 => Err(AssignError::Paused(value).into()),
+        -5 => Err(AssignError::ApprovalChanged.into()),
+        -6 => Err(AssignError::DeliveryPending.into()),
         _ => Err(AssignError::StaleScope.into()),
     }
 }
@@ -107,9 +111,10 @@ impl Relay {
         Ok(stored)
     }
 
-    #[implements("FR-057-AC-11")]
+    #[implements("FR-057-AC-11", "FR-079-AC-2")]
     fn change_scope(&mut self, lane: &str, raw: &str, expected_revision: u64) -> Result<bool> {
         let reply = redis::Script::new(SET_SCOPE)
+            .key(self.keys.coord_events_key())
             .key(self.keys.lane_scope_key())
             .key(self.keys.scope_move_defects_key())
             .key(self.keys.scope_versions_key())
@@ -196,7 +201,7 @@ impl Relay {
     /// [`crate::LaneError`] for the writer's own lane, a lane that
     /// is not a full address, or a pause that is not valid (see [`validate_operator_pause`]);
     /// Redis failures.
-    #[implements("FR-076-AC-1", "FR-076-AC-2")]
+    #[implements("FR-076-AC-1", "FR-076-AC-2", "FR-079-AC-2")]
     pub fn pause_lane(
         &mut self,
         writer: &LaneWriter,
@@ -221,9 +226,7 @@ impl Relay {
             at_ms: now_ms,
         };
         validate_operator_pause(&pause, now_ms)?;
-        let (): () = self
-            .conn
-            .hset(self.keys.lane_pause_key(), lane, encode(&pause))?;
+        self.change_pause(&lane, &encode(&pause))?;
         Ok(pause)
     }
 
@@ -231,11 +234,32 @@ impl Relay {
     ///
     /// # Errors
     /// [`crate::LaneError::InvalidLane`] and Redis failures.
-    #[implements("FR-076-AC-3")]
+    #[implements("FR-076-AC-3", "FR-079-AC-2")]
     pub fn resume_lane(&mut self, lane: &str) -> Result<bool> {
         let lane = canonical_lane(lane)?;
-        let removed: usize = self.conn.hdel(self.keys.lane_pause_key(), lane)?;
-        Ok(removed > 0)
+        self.change_pause(&lane, "")
+    }
+
+    #[implements("FR-079-AC-2")]
+    fn change_pause(&mut self, lane: &str, raw: &str) -> Result<bool> {
+        let script = concat!(
+            include_str!("lua/coord.lua"),
+            r"
+if ARGV[2] == '' then
+    if redis.call('HDEL', KEYS[1], ARGV[1]) == 0 then return 0 end
+    invalidate(KEYS[2], 'pause', ARGV[1], '', 'resume')
+else
+    redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+    invalidate(KEYS[2], 'pause', ARGV[1], '', 'pause')
+end
+return 1"
+        );
+        Ok(redis::Script::new(script)
+            .key(self.keys.lane_pause_key())
+            .key(self.keys.coord_events_key())
+            .arg(lane)
+            .arg(raw)
+            .invoke(&mut self.conn)?)
     }
 
     /// Operator pauses in force at `now_ms`, by lane. An expired pause is not returned, and

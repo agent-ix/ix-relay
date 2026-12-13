@@ -23,6 +23,11 @@ pub(super) struct Keys {
 }
 
 impl Keys {
+    #[implements("FR-079-AC-1", "FR-079-AC-2")]
+    pub(super) fn coord_events_key(&self) -> String {
+        format!("{}coord-events", self.prefix)
+    }
+
     pub(super) fn work_activity_key(
         &self,
         machine: &MachineName,
@@ -126,7 +131,7 @@ impl Keys {
         format!("{}fleet-lanes", self.prefix)
     }
 
-    /// One program document (FR-077): fields `body`, `revision`, `updated_by`, `updated_at_ms`.
+    /// Program document (FR-077) and spent ticket sets for live approvals (FR-079).
     pub(super) fn program_doc_key(&self, name: &str) -> String {
         format!("{}program:{name}", self.prefix)
     }
@@ -311,6 +316,7 @@ mod tests {
             ("activity_last_key", relay.activity_last_key(&lane)),
             ("activity_last_stem", relay.activity_last_stem()),
             ("work_events_key", relay.work_events_key()),
+            ("coord_events_key", relay.coord_events_key()),
             ("work_events_start_key", relay.work_events_start_key()),
             ("inbox_key", relay.inbox_key(&agent)),
             ("agents_key", relay.agents_key()),
@@ -365,6 +371,7 @@ mod tests {
             ("activity_last_key", "p:activity-last:node-a:EA:code"),
             ("activity_last_stem", "p:activity-last:"),
             ("work_events_key", "p:work-events"),
+            ("coord_events_key", "p:coord-events"),
             ("work_events_start_key", "p:work-events-start"),
             ("inbox_key", "p:inbox:lead-a"),
             ("agents_key", "p:agents"),
@@ -446,6 +453,7 @@ mod tests {
             other.activity_last_key(&lane),
             other.activity_last_stem(),
             other.work_events_key(),
+            other.coord_events_key(),
             other.work_events_start_key(),
             other.inbox_key(&agent),
             other.agents_key(),

@@ -11,6 +11,239 @@ use relay_test_support::Bus;
 
 const LANE: &str = "host-c:SWM:code";
 
+fn approval(bus: &mut Bus) -> relay_core::ProgramDoc {
+    let body = serde_json::json!({
+        "program": "SWM",
+        "planner": "host-c:SWM:planner",
+        "orchestrator": "host-c:SWM:plan",
+        "lanes": [{"address":LANE},{"address":"host-c:SWM:other"}],
+        "automation": {"queues":[{
+            "name": "lane",
+            "approval_id": "id-1",
+            "approved_by": "host-c:SWM:planner",
+            "lanes": [LANE,"host-c:SWM:other"],
+            "tickets": ["A-2","A-3","A-4"]
+        }]}
+    });
+    bus.relay
+        .put_program_doc("SWM", Some(1), &body, "host-c:SWM:planner")
+        .unwrap()
+}
+
+#[trace("FR-079-AC-2", "FR-079-AC-3", "FR-079-AC-4", "FR-079-AC-5")]
+#[test]
+fn approved_append_retains_epochs_and_claims_without_queuing_mail() {
+    use relay_core::{RecoveryMode, RecoveryOutcome};
+    let Some(mut bus) = Bus::connect("append") else {
+        return;
+    };
+    let (reg, bound, mut req) = recovery::ready(&mut bus);
+    let doc = approval(&mut bus);
+    req.mode = RecoveryMode::Claim;
+    req.program_revision = doc.revision;
+    assert_eq!(
+        bus.relay.recover_work(&req, &bound, false).unwrap(),
+        RecoveryOutcome::Claimed
+    );
+    let next = scope(&["A-1", "A-3"]);
+    let observed = bus.relay.lane_scopes().unwrap();
+    let append = |bus: &mut Bus| {
+        bus.relay
+            .assign_approved(LANE, &next, &reg.name, 4, 1, &doc, "lane", &observed)
+            .unwrap()
+    };
+    let assigned = append(&mut bus);
+    assert!(assigned.recipients.is_empty());
+    assert_eq!(append(&mut bus).scope, assigned.scope);
+    assert_eq!(
+        bus.relay.lane_scope_versioned(LANE).unwrap(),
+        (Some(assigned.scope.clone()), 2)
+    );
+    assert_eq!(queued(&mut bus, &reg), 0);
+    assert_eq!(bus.relay.spent_approvals(&doc, "lane").unwrap(), ["A-3"]);
+    let versions = bus.key("lane:scope-versions");
+    let raw: String =
+        redis::Commands::hget(&mut bus.raw, versions, "epoch:host-c:swm:code").unwrap();
+    let epoch: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(epoch["tickets"]["A-1"], req.scope_set_at_ms);
+    assert_eq!(epoch["tickets"]["A-3"], assigned.scope.set_at_ms);
+    assert_eq!(epoch["revision"], "2");
+    req.scope_set_at_ms = assigned.scope.set_at_ms;
+    req.assigned.push("A-3".into());
+    req.observed_at_ms = bus.relay.relay_now_ms().unwrap();
+    assert_eq!(
+        bus.relay.recover_work(&req, &bound, false).unwrap(),
+        RecoveryOutcome::Duplicate
+    );
+    let events: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
+        .arg(bus.key("coord-events"))
+        .arg("-")
+        .arg("+")
+        .query(&mut bus.raw)
+        .unwrap();
+    let scopes: Vec<_> = events
+        .ids
+        .iter()
+        .filter(|e| e.get::<String>("kind").as_deref() == Some("scope"))
+        .collect();
+    assert_eq!(scopes.len(), 2);
+    assert_eq!(scopes[1].get::<String>("revision").unwrap(), "2");
+    bus.relay.clear_lane_scope(LANE, 2).unwrap();
+    refused(bus.relay.assign_approved(
+        LANE,
+        &scope(&["A-3"]),
+        &reg.name,
+        4,
+        3,
+        &doc,
+        "lane",
+        &Default::default(),
+    ));
+    assert_eq!(bus.relay.lane_scope_versioned(LANE).unwrap(), (None, 3));
+    let refreshed = bus
+        .relay
+        .put_program_doc("SWM", Some(doc.revision), &doc.body, "planner")
+        .unwrap();
+    assert_eq!(
+        bus.relay.spent_approvals(&refreshed, "lane").unwrap(),
+        ["A-3"]
+    );
+    bus.relay
+        .put_program_doc(
+            "SWM",
+            Some(refreshed.revision),
+            &serde_json::json!({}),
+            "planner",
+        )
+        .unwrap();
+    assert!(
+        bus.relay
+            .spent_approvals(&refreshed, "lane")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[trace("FR-079-AC-2", "FR-079-AC-3", "FR-079-AC-4")]
+#[test]
+fn append_rejects_nonmembers_edits_pauses_and_revocation() {
+    let Some(mut bus) = Bus::connect("append-refusal") else {
+        return;
+    };
+    let (reg, bound, _) = recovery::ready(&mut bus);
+    let doc = approval(&mut bus);
+    let next = scope(&["A-1", "A-2"]);
+    let observed = bus.relay.lane_scopes().unwrap();
+    let mut forged_doc = doc.clone();
+    forged_doc.body["automation"]["queues"][0]["tickets"] = serde_json::json!(["A-99"]);
+    refused(bus.relay.assign_approved(
+        LANE,
+        &scope(&["A-1", "A-99"]),
+        &reg.name,
+        4,
+        1,
+        &forged_doc,
+        "lane",
+        &observed,
+    ));
+    refused(
+        bus.relay
+            .assign_approved(LANE, &next, &reg.name, 4, 0, &doc, "lane", &observed),
+    );
+    let try_append = |bus: &mut Bus, proposal: &LaneScope| {
+        bus.relay
+            .assign_approved(LANE, proposal, &reg.name, 4, 1, &doc, "lane", &observed)
+    };
+    let mut changed = next.clone();
+    changed.description = Some("different".into());
+    let mut forged = next.clone();
+    forged.set_by = "host-c:SWM:other".into();
+    for invalid in [
+        changed,
+        forged,
+        scope(&["A-1"]),
+        scope(&["A-2"]),
+        scope(&["A-1", "A-9"]),
+        scope(&["A-1", "A-3", "A-2"]),
+    ] {
+        assert!(matches!(
+            refused(try_append(&mut bus, &invalid)),
+            Error::Assign(AssignError::ApprovalChanged)
+        ));
+    }
+    let pause = bus
+        .relay
+        .pause_lane(
+            &relay_core::LaneWriter::new(&reg.machine, None),
+            LANE,
+            relay_core::PauseEnd::After(60000),
+            "hold",
+        )
+        .unwrap();
+    assert!(matches!(
+        refused(try_append(&mut bus, &next)),
+        Error::Assign(AssignError::Paused(_))
+    ));
+    bus.relay.resume_lane(LANE).unwrap();
+    bus.relay
+        .report_work_activity(&bound, Some(&pause))
+        .unwrap();
+    assert!(matches!(
+        refused(try_append(&mut bus, &next)),
+        Error::Assign(AssignError::Paused(_))
+    ));
+    bus.relay.report_work_activity(&bound, None).unwrap();
+    bus.relay
+        .set_lane_scope("host-c:SWM:other", &scope(&["A-100"]), 0)
+        .unwrap();
+    assert!(matches!(
+        refused(try_append(&mut bus, &next)),
+        Error::Assign(AssignError::StaleScope)
+    ));
+    bus.relay.clear_lane_scope("host-c:SWM:other", 1).unwrap();
+    bus.relay
+        .put_program_doc("SWM", Some(doc.revision), &serde_json::json!({}), "planner")
+        .unwrap();
+    assert!(matches!(
+        refused(try_append(&mut bus, &next)),
+        Error::Assign(AssignError::ApprovalChanged)
+    ));
+    assert_eq!(bus.relay.lane_scope_versioned(LANE).unwrap().1, 1);
+    assert!(bus.relay.spent_approvals(&doc, "lane").unwrap().is_empty());
+}
+
+#[trace("FR-079-AC-3", "FR-079-AC-4", "FR-057-AC-11")]
+#[test]
+fn append_and_manual_reservation_have_one_winner() {
+    let Some(mut bus) = Bus::connect("append-race") else {
+        return;
+    };
+    let (reg, _, _) = recovery::ready(&mut bus);
+    let doc = approval(&mut bus);
+    let mut other = bus.another_connection();
+    let observed = bus.relay.lane_scopes().unwrap();
+    let (manual, append) = std::thread::scope(|s| {
+        let manual = s.spawn(|| other.set_lane_scope("host-c:SWM:other", &scope(&["A-2"]), 0));
+        let append = bus.relay.assign_approved(
+            LANE,
+            &scope(&["A-1", "A-2"]),
+            &reg.name,
+            4,
+            1,
+            &doc,
+            "lane",
+            &observed,
+        );
+        (manual.join().unwrap(), append)
+    });
+    assert_ne!(manual.is_ok(), append.is_ok());
+    assert_eq!(
+        bus.relay.spent_approvals(&doc, "lane").unwrap().len(),
+        usize::from(append.is_ok())
+    );
+    assert_eq!(queued(&mut bus, &reg), 0);
+}
+
 fn scope(ids: &[&str]) -> LaneScope {
     LaneScope {
         refs: ids
@@ -689,6 +922,65 @@ mod recovery {
         assert_eq!(second.messages.len(), 1);
         assert_eq!(second.messages[0].text, "ordinary");
         assert_eq!(second.redelivered.len(), 1);
+    }
+
+    #[trace("FR-079-AC-5", "FR-078-AC-2")]
+    #[test]
+    fn approved_append_waits_for_queued_and_inflight_wake_acknowledgement() {
+        let Some(mut bus) = Bus::connect("append-pending-wake") else {
+            return;
+        };
+        let (reg, bound, mut req) = ready(&mut bus);
+        let doc = approval(&mut bus);
+        req.program_revision = doc.revision;
+        let observed = bus.relay.lane_scopes().unwrap();
+        let append = |bus: &mut Bus| {
+            bus.relay.assign_approved(
+                LANE,
+                &scope(&["A-1", "A-2"]),
+                &reg.name,
+                4,
+                1,
+                &doc,
+                "lane",
+                &observed,
+            )
+        };
+        assert_eq!(
+            bus.relay.recover_work(&req, &bound, true).unwrap(),
+            RecoveryOutcome::Queued
+        );
+        assert!(matches!(
+            refused(append(&mut bus)),
+            Error::Assign(AssignError::DeliveryPending)
+        ));
+        assert_eq!(bus.relay.lane_scope_versioned(LANE).unwrap().1, 1);
+        let wake = bus
+            .relay
+            .pop_inbox_budget(
+                &reg.name,
+                NonZeroUsize::new(1).unwrap(),
+                8192,
+                Claim::new(Popper::Watcher),
+            )
+            .unwrap();
+        assert_eq!(wake.messages.len(), 1);
+        assert!(wake.messages[0].text.contains("A-1"));
+        assert!(matches!(
+            refused(append(&mut bus)),
+            Error::Assign(AssignError::DeliveryPending)
+        ));
+        assert!(bus.relay.spent_approvals(&doc, "lane").unwrap().is_empty());
+        assert!(
+            bus.relay
+                .ack(&reg.name, wake.batch.unwrap(), Popper::Watcher)
+                .unwrap()
+        );
+        let appended = append(&mut bus).unwrap();
+        assert_eq!(appended.scope.refs.len(), 2);
+        assert_eq!(bus.relay.spent_approvals(&doc, "lane").unwrap(), ["A-2"]);
+        assert_eq!(bus.relay.recovery_spent(LANE).unwrap(), vec![req.claim]);
+        assert_eq!(queued(&mut bus, &reg), 0);
     }
 
     #[trace("FR-078-AC-3")]

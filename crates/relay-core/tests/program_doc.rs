@@ -84,7 +84,7 @@ fn a_write_needs_the_current_revision() {
     assert_eq!(bus.relay.program_docs().unwrap().len(), 1);
 }
 
-#[trace("FR-077-AC-4")]
+#[trace("FR-077-AC-4", "FR-079-AC-2")]
 #[test]
 fn a_delete_needs_the_current_revision() {
     let Some(mut bus) = Bus::connect("program-delete") else {
@@ -103,7 +103,7 @@ fn a_delete_needs_the_current_revision() {
     assert_eq!(bus.relay.program_doc("QSL").unwrap(), None);
     assert!(!bus.relay.delete_program_doc("QSL", 1).unwrap());
     assert!(bus.relay.program_docs().unwrap().is_empty());
-    assert!(bus.keys().is_empty(), "{:?}", bus.keys());
+    assert_eq!(bus.keys(), [bus.key("coord-events")]);
     // A deleted name can be created again.
     let again = bus
         .relay
@@ -297,7 +297,7 @@ fn only_an_undecodable_record_is_removed_without_a_revision() {
     );
 }
 
-#[trace("FR-077-AC-7", "FR-077-AC-8")]
+#[trace("FR-077-AC-7", "FR-077-AC-8", "FR-079-AC-2")]
 #[test]
 fn a_revision_that_is_not_canonical_decimal_is_undecodable_and_repairable() {
     let Some(mut bus) = Bus::connect("program-noncanonical") else {
@@ -330,5 +330,5 @@ fn a_revision_that_is_not_canonical_decimal_is_undecodable_and_repairable() {
         );
     }
     assert!(bus.relay.program_names().unwrap().is_empty());
-    assert!(bus.keys().is_empty(), "{:?}", bus.keys());
+    assert_eq!(bus.keys(), [bus.key("coord-events")]);
 }

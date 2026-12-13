@@ -1,5 +1,16 @@
 # Release notes
 
+## 0.13.0
+
+- Lead lifecycle, worker tools, program, scope and operator pause transitions
+  publish [bounded coordination events](docs/how-it-works.md#coordination-events-and-fixed-queues).
+  Existing hooks and watcher spooling supply the observations automatically.
+- Rust callers can use `Relay::spent_approvals` and `Relay::assign_approved`
+  to replenish a lane from a fixed list. An append preserves existing ticket
+  timestamps and recovery claims. It sends no ordinary mail.
+- Upgrade ix-board readers before writing approvals. Older versions can reject
+  program documents containing the new automation policy.
+
 ## 0.12.0
 
 - `agent-msg work recover` shares one reminder claim across Stop and post-turn

@@ -18,11 +18,14 @@ static ASSIGN: LazyLock<String> = LazyLock::new(|| {
             "local function enqueue()\n",
             include_str!("lua/receipt_send.lua"),
             "\nend\n",
+            include_str!("lua/coord.lua"),
+            "\n",
             include_str!("lua/lane_key.lua"),
             "\n",
             include_str!("lua/scope_write.lua"),
             "\n",
-            include_str!("lua/assign.lua")
+            include_str!("lua/assign.lua"),
+            "\nreturn write_scope(lane, raw, expected, key, spellings, claim, enqueue)"
         ),
     )
 });
@@ -42,6 +45,8 @@ const DEFECTS_TTL_SECS: u64 = 604_800;
 /// Replies 1 moved; 0 the old lane holds no scope; -8 the new lane holds one already (a
 /// defect is recorded, nothing else changed); 2 a `fail` was recorded.
 const MOVE_SCOPE: &str = concat!(
+    include_str!("lua/coord.lua"),
+    "\n",
     include_str!("lua/lane_key.lua"),
     r"
 local t = redis.call('TIME')
@@ -73,9 +78,12 @@ end
 redis.call('HINCRBY', KEYS[3], ARGV[5], 1)
 if ARGV[5] ~= ARGV[6] then redis.call('HINCRBY', KEYS[3], ARGV[6], 1) end
 redis.call('HDEL', KEYS[3], 'claim:' .. ARGV[5], 'claim:' .. ARGV[6])
+redis.call('HDEL', KEYS[3], 'epoch:' .. ARGV[5], 'epoch:' .. ARGV[6])
 redis.call('HSET', KEYS[1], ARGV[2], scope)
 redis.call('HDEL', KEYS[1], ARGV[1])
 redis.call('HDEL', KEYS[2], ARGV[1] .. '>' .. ARGV[2])
+invalidate(KEYS[4], 'scope', ARGV[1], '', 'move_from')
+invalidate(KEYS[4], 'scope', ARGV[2], '', 'move_to')
 return 1
 "
 );
@@ -95,7 +103,8 @@ impl Relay {
         "FR-072-AC-10",
         "FR-072-AC-11",
         "FR-072-AC-12",
-        "FR-057-AC-11"
+        "FR-057-AC-11",
+        "FR-079-AC-2"
     )]
     pub fn assign(
         &mut self,
@@ -157,11 +166,12 @@ impl Relay {
         let scope_key = self.keys.lane_scope_key();
         let reply = redis::cmd("EVAL")
             .arg(ASSIGN.as_str())
-            .arg(7)
+            .arg(8)
             .arg(self.keys.inbox_key(target))
             .arg(self.keys.log_key())
             .arg(agents)
             .arg(self.keys.lane_pause_key())
+            .arg(self.keys.coord_events_key())
             .arg(&scope_key)
             .arg(self.keys.scope_move_defects_key())
             .arg(self.keys.scope_versions_key())
@@ -253,7 +263,7 @@ impl Relay {
         })
     }
 
-    #[implements("FR-057-AC-10", "FR-057-AC-11")]
+    #[implements("FR-057-AC-10", "FR-057-AC-11", "FR-079-AC-2")]
     fn run_move(&mut self, from: &str, to: &str, mode: &str, reason: &str) -> Result<i64> {
         let from = self.scope_lane(from)?;
         if from == to && mode == "move" {
@@ -263,6 +273,7 @@ impl Relay {
             .key(self.keys.lane_scope_key())
             .key(self.keys.scope_move_defects_key())
             .key(self.keys.scope_versions_key())
+            .key(self.keys.coord_events_key())
             .arg(&from)
             .arg(to)
             .arg(mode)

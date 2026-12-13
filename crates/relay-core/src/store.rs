@@ -8,6 +8,7 @@
 //! | `<prefix>inflight:<agent>`, `deadletter:<agent>`, `inflight-seq` | list, list, integer | popped-but-unacknowledged batches and what becomes of them, see the `inflight` module |
 //! | `<prefix>agents` | hash | agent name → [`Registration`] JSON |
 //! | `<prefix>log` | stream, capped | every sent [`Message`] JSON under field `msg` |
+//! | `<prefix>coord-events` | stream, capped | redacted coordination invalidations (FR-079) |
 //! | `<prefix>esc:seq` | integer | counter [`Relay::escalate`] draws ids from |
 //! | `<prefix>esc:<id>` | hash | one [`Escalation`]: `meta` (JSON), plus plain `status`/`decision` fields a transition script mutates without touching the JSON |
 //! | `<prefix>esc:index` | sorted set | escalation id → `created_at_ms`, for [`Relay::list`] |
@@ -65,6 +66,7 @@ const SESSION_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 pub const HERDR_FAILED_TTL_SECS: u64 = 300;
 
 mod activity;
+mod approval;
 mod assignment;
 mod commit;
 mod directory;
