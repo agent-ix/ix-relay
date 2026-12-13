@@ -16,8 +16,31 @@ use crate::{
     activity::{ACTIVITY_LAST_TTL_SECS, ACTIVITY_MAX_AGE_MS, ACTIVITY_MAX_EVENTS, ActivityEvent},
 };
 
-pub(super) static WRITE: LazyLock<CachedScript> =
-    LazyLock::new(|| CachedScript::new(slim_script(include_str!("lua/activity.lua"))));
+pub(super) static WRITE: LazyLock<CachedScript> = LazyLock::new(|| {
+    CachedScript::new(slim_script(concat!(
+        include_str!("lua/coord.lua"),
+        "\n",
+        include_str!("lua/activity.lua")
+    )))
+});
+
+/// Only transitions worth re-reading native evidence. A tool return by itself
+/// proves neither a child identity nor a successful dispatch or completion.
+fn subject(event: &ActivityEvent) -> &'static str {
+    use crate::ActivityKind;
+    match event.kind {
+        ActivityKind::PreTool => "",
+        ActivityKind::PostTool => match event.tool.as_deref() {
+            Some("spawn_agent" | "Agent" | "Task") => "worker_dispatch",
+            Some(
+                "wait" | "wait_agent" | "close_agent" | "resume_agent" | "send_input"
+                | "interrupt_agent" | "followup_task" | "TaskOutput" | "TaskStop",
+            ) => "worker_update",
+            _ => "",
+        },
+        kind => kind.as_str(),
+    }
+}
 
 impl Relay {
     /// Appends `event` for the lane at `lane` to the activity stream and updates
@@ -83,8 +106,9 @@ impl Relay {
         let (activity, last_stem) = (self.keys.activity_key(), self.keys.activity_last_stem());
         let encoded = event.encode();
         let reply: i64 = WRITE.run(&mut self.conn, |cmd| {
-            cmd.arg(1)
+            cmd.arg(2)
                 .arg(&activity)
+                .arg(self.keys.coord_events_key())
                 .arg(&lane)
                 .arg(event.kind.as_str())
                 .arg(&encoded)
@@ -97,7 +121,8 @@ impl Relay {
                     String::new()
                 } else {
                     format!("{activity}:spooled:{id}")
-                });
+                })
+                .arg(subject(event));
         })?;
         Ok(reply == 1)
     }

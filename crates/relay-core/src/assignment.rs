@@ -82,6 +82,9 @@ pub enum AssignError {
     /// An operator pause is in force.
     #[error("lane_paused: {0}")]
     Paused(String),
+    /// A queue revision, authorizing lane or explicit ticket list did not match.
+    #[error("approval_changed: refresh the program, queue and lane")]
+    ApprovalChanged,
 }
 
 /// The lane as stored: a full `server:workspace:tab` address, nothing more.

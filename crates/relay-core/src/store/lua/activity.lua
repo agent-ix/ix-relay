@@ -1,10 +1,10 @@
 -- One hook activity event, written in one request.
--- KEYS[1] activity stream
+-- KEYS[1] activity stream, KEYS[2] coordination stream
 -- ARGV[1] lane address (verified by the caller), ARGV[2] kind, ARGV[3] event
 -- object (JSON, at least one field), ARGV[4] last-activity key stem,
 -- ARGV[5] max events, ARGV[6] max age ms, ARGV[7] last-activity TTL seconds,
 -- ARGV[8] capture time ms of a spooled event (empty: now), ARGV[9] spool progress key
--- (empty: not spooled).
+-- (empty: not spooled), ARGV[10] coordination subject (empty: omit).
 local written_ms = now_ms('')
 local ms = ARGV[8] ~= '' and tonumber(ARGV[8]) or written_ms
 local last = ARGV[4] .. ARGV[1]
@@ -43,6 +43,9 @@ for _, field in ipairs({'kind:' .. ARGV[2], 'any'}) do
     end
 end
 redis.call('EXPIRE', last, ARGV[7])
+if ARGV[10] ~= '' then
+    invalidate(KEYS[2], 'activity', ARGV[1], '', ARGV[10], '', ms)
+end
 -- Mark completion only after the event and the last record succeeded.
 if ARGV[9] ~= '' then redis.call('SET', ARGV[9], 'complete', 'EX', ARGV[7]) end
 return 1

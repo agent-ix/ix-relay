@@ -17,11 +17,13 @@ use crate::{
 };
 
 /// Creates or compare-and-sets one program document.
-/// KEYS: 1 the document hash, 2 the name index. ARGV: 1 name, 2 expected revision (empty to
-/// create), 3 body JSON, 4 updated_by.
+/// KEYS: 1 document, 2 name index, 3 coordination stream. ARGV: 1 name, 2 expected revision
+/// (empty to create), 3 body JSON, 4 updated_by, 5 active approval fields.
 /// Replies `{0, revision, at_ms}` when written; `{-1, current, 0}` exists; `{-2, 0, 0}` not
 /// found; `{-3, current, 0}` revision mismatch.
-const PUT_PROGRAM: &str = r"
+const PUT_PROGRAM: &str = concat!(
+    include_str!("lua/coord.lua"),
+    r"
 local current = redis.call('HGET', KEYS[1], 'revision')
 local rev
 if ARGV[2] == '' then
@@ -37,13 +39,24 @@ local ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 redis.call('HSET', KEYS[1], 'body', ARGV[3], 'revision', string.format('%d', rev),
   'updated_by', ARGV[4], 'updated_at_ms', string.format('%d', ms))
 redis.call('SADD', KEYS[2], ARGV[1])
+-- Retain spent tickets only for live, immutable approval IDs.
+local keep = cjson.decode(ARGV[5])
+for _, field in ipairs(redis.call('HKEYS', KEYS[1])) do
+  if string.sub(field, 1, 6) == 'spent:' and not keep[field] then
+    redis.call('HDEL', KEYS[1], field)
+  end
+end
+invalidate(KEYS[3], 'program', '', ARGV[1], 'set', string.format('%d', rev))
 return {0, rev, ms}
-";
+"
+);
 
 /// Deletes one program document at the expected revision.
-/// KEYS: 1 the document hash, 2 the name index. ARGV: 1 name, 2 expected revision.
+/// KEYS: 1 document, 2 name index, 3 coordination stream. ARGV: 1 name, 2 expected revision.
 /// Replies `{1, 0}` deleted; `{0, 0}` absent; `{-3, current}` revision mismatch.
-const DELETE_PROGRAM: &str = r"
+const DELETE_PROGRAM: &str = concat!(
+    include_str!("lua/coord.lua"),
+    r"
 local current = redis.call('HGET', KEYS[1], 'revision')
 if not current then
   redis.call('SREM', KEYS[2], ARGV[1])
@@ -52,8 +65,10 @@ end
 if current ~= ARGV[2] then return {-3, tonumber(current) or -1} end
 redis.call('DEL', KEYS[1])
 redis.call('SREM', KEYS[2], ARGV[1])
+invalidate(KEYS[3], 'program', '', ARGV[1], 'delete', ARGV[2])
 return {1, 0}
-";
+"
+);
 
 /// Removes one program record only while its fields equal the ones the caller read, or an
 /// index name whose record is gone.
@@ -168,7 +183,12 @@ impl Relay {
     /// [`crate::program::MAX_PROGRAM_DOC_BYTES`], [`ProgramDocError::Exists`] for a create of
     /// a present name, [`ProgramDocError::NotFound`] or
     /// [`ProgramDocError::RevisionMismatch`] for a replace; Redis failures.
-    #[implements("FR-077-AC-1", "FR-077-AC-2", "FR-077-AC-3", "FR-077-AC-6")]
+    #[implements(
+        "FR-077-AC-1",
+        "FR-077-AC-2",
+        "FR-077-AC-3",
+        "FR-077-AC-6",
+    )]
     pub fn put_program_doc(
         &mut self,
         name: &str,
@@ -177,13 +197,23 @@ impl Relay {
         updated_by: &str,
     ) -> Result<ProgramDoc> {
         let text = validate_program_write(name, body, updated_by)?;
+        let keep: BTreeMap<_, _> = body
+            .pointer("/automation/queues")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|q| q["approval_id"].as_str())
+            .map(|id| (format!("spent:{id}"), true))
+            .collect();
         let (status, rev, at_ms): (i64, i64, i64) = redis::Script::new(PUT_PROGRAM)
             .key(self.keys.program_doc_key(name))
             .key(self.keys.program_index_key())
+            .key(self.keys.coord_events_key())
             .arg(name)
             .arg(expected_revision.map_or_else(String::new, |r| r.to_string()))
             .arg(&text)
             .arg(updated_by)
+            .arg(super::encode(&keep))
             .invoke(&mut self.conn)?;
         match status {
             0 => Ok(ProgramDoc {
@@ -216,6 +246,7 @@ impl Relay {
         let (status, current): (i64, i64) = redis::Script::new(DELETE_PROGRAM)
             .key(self.keys.program_doc_key(name))
             .key(self.keys.program_index_key())
+            .key(self.keys.coord_events_key())
             .arg(name)
             .arg(expected_revision.to_string())
             .invoke(&mut self.conn)?;
