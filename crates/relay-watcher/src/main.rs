@@ -2866,7 +2866,11 @@ mod tests {
             sent_at_ms: 1,
             forwarded: false,
         };
-        assert!(relay.assign("oldhost:SWM:code", &scope, &message).is_err());
+        assert!(
+            relay
+                .assign("oldhost:SWM:code", &scope, &message, 0)
+                .is_err()
+        );
         let here: MachineName = "here".parse().unwrap();
         let view = relay_ops::find::MachineView {
             machine: here.clone(),

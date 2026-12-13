@@ -16,6 +16,7 @@
 //! | `<prefix>health:replaced:<lead>` | string, expiring | one lead's [`crate::moves::PaneReplaced`] JSON: the lead's pane now hosts another session (FR-032) |
 //! | `<prefix>health:hooks` | stream, capped | hook failure records flushed from each machine's local spool: fields `machine`, `lead`, `rec` (see [`Relay::push_hook_health`]) |
 //! | `<prefix>lane:scope` | hash, no expiry | lane address → [`crate::LaneScope`] JSON: the work the lane covers (FR-057) |
+//! | `<prefix>lane:scope-versions` | hash, no expiry | lane revisions and latest delivery claim digests |
 //! | `<prefix>lane:scope-move-defects` | hash, no expiry | `from>to` → [`crate::assignment::MoveDefect`] JSON: a scope that did not follow its lane |
 //! | `<prefix>assign-defects` | hash, expiring | host → last refused assignment time, and `count:<host>`: the probe defect of FR-072 |
 //! | `<prefix>lane:pause` | hash, no expiry | lane address → operator [`crate::LanePause`] JSON; readers ignore a pause past its `until_ms` (FR-076) |
@@ -589,6 +590,29 @@ return added
         Ok(hook_health_of(&reply))
     }
 
+    #[implements(
+        "FR-010-AC-4",
+        "FR-015-AC-1",
+        "FR-015-AC-3",
+        "FR-015-AC-4",
+        "FR-015-AC-5"
+    )]
+    fn validate_message(msg: &Message) -> Result<()> {
+        if msg.text.len() > MAX_MESSAGE_BYTES {
+            return Err(Error::MessageTooLarge {
+                len: msg.text.len(),
+                max: MAX_MESSAGE_BYTES,
+            });
+        }
+        if let Some((byte_offset, c)) = crate::text::first_unsafe(&msg.text) {
+            return Err(Error::UnsafeMessageText {
+                codepoint: u32::from(c),
+                byte_offset,
+            });
+        }
+        Ok(())
+    }
+
     /// Queues `msg` for its target and records it in the log, in one transaction.
     /// Returns the recipient queue identities. A broadcast skips the sender.
     ///
@@ -604,19 +628,15 @@ return added
     /// [`Error::UnsafeMessageText`] when `msg.text` holds a character
     /// [`crate::text::is_unsafe_char`] rejects, also checked before anything
     /// is queued.
+    #[implements(
+        "FR-010-AC-1",
+        "FR-010-AC-3",
+        "FR-010-AC-4",
+        "FR-010-AC-5",
+        "FR-015-AC-1"
+    )]
     pub fn send(&mut self, msg: &Message) -> Result<Vec<AgentName>> {
-        if msg.text.len() > MAX_MESSAGE_BYTES {
-            return Err(Error::MessageTooLarge {
-                len: msg.text.len(),
-                max: MAX_MESSAGE_BYTES,
-            });
-        }
-        if let Some((byte_offset, c)) = crate::text::first_unsafe(&msg.text) {
-            return Err(Error::UnsafeMessageText {
-                codepoint: u32::from(c),
-                byte_offset,
-            });
-        }
+        Self::validate_message(msg)?;
         let agents_key = self.keys.agents_key();
         let recipients = match &msg.to {
             Target::Agent(name) => {

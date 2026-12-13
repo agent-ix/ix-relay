@@ -7,7 +7,25 @@ use std::collections::BTreeMap;
 
 use ix_trace_rs::implements;
 
-use super::{Relay, Result};
+use super::{LOG_CAP, Relay, Result, decode, encode, lane::revision_key};
+use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
+
+static ASSIGN: LazyLock<String> = LazyLock::new(|| {
+    super::inflight::script(
+        include_str!("lua/common.lua"),
+        concat!(
+            "local function enqueue()\n",
+            include_str!("lua/receipt_send.lua"),
+            "\nend\n",
+            include_str!("lua/lane_key.lua"),
+            "\n",
+            include_str!("lua/scope_write.lua"),
+            "\n",
+            include_str!("lua/assign.lua")
+        ),
+    )
+});
 use crate::{
     Address, LaneScope, Message,
     assignment::{AssignError, Assigned, FollowOutcome, MoveDefect, ProbeDefect, lane_address},
@@ -19,11 +37,13 @@ use crate::{
 const DEFECTS_TTL_SECS: u64 = 604_800;
 
 /// Moves one lane's scope to the lane's new address, or records why it cannot.
-/// KEYS: 1 scope hash, 2 move defects hash. ARGV: 1 old lane, 2 new lane, 3 mode (`move`, or
+/// KEYS: 1 scope hash, 2 move defects hash, 3 revisions. ARGV: 1 old lane, 2 new lane, 3 mode (`move`, or
 /// `fail` to record a failure the caller saw), 4 the reason for `fail`.
 /// Replies 1 moved; 0 the old lane holds no scope; -8 the new lane holds one already (a
 /// defect is recorded, nothing else changed); 2 a `fail` was recorded.
-const MOVE_SCOPE: &str = r"
+const MOVE_SCOPE: &str = concat!(
+    include_str!("lua/lane_key.lua"),
+    r"
 local t = redis.call('TIME')
 local ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local function fail(reason)
@@ -36,32 +56,54 @@ if ARGV[3] == 'fail' then
 end
 local scope = redis.call('HGET', KEYS[1], ARGV[1])
 if not scope then return 0 end
-if redis.call('HEXISTS', KEYS[1], ARGV[2]) == 1 then
-  fail('target_occupied')
-  return -8
+local spellings = cjson.decode(ARGV[7])
+for _, lane in ipairs(redis.call('HKEYS', KEYS[1])) do
+  if lane ~= ARGV[1] and lane_key(lane, spellings) == ARGV[6] then
+    fail('target_occupied')
+    return -8
+  end
 end
+redis.call('HLEN', KEYS[2])
+local old = redis.call('HGET', KEYS[3], ARGV[5]) or '0'
+local new = redis.call('HGET', KEYS[3], ARGV[6]) or '0'
+if not string.match(old, '^%d+$') or not string.match(new, '^%d+$')
+    or tonumber(old) >= 9007199254740991 or tonumber(new) >= 9007199254740991 then
+  return redis.error_reply('invalid scope revision')
+end
+redis.call('HINCRBY', KEYS[3], ARGV[5], 1)
+if ARGV[5] ~= ARGV[6] then redis.call('HINCRBY', KEYS[3], ARGV[6], 1) end
+redis.call('HDEL', KEYS[3], 'claim:' .. ARGV[5], 'claim:' .. ARGV[6])
 redis.call('HSET', KEYS[1], ARGV[2], scope)
 redis.call('HDEL', KEYS[1], ARGV[1])
 redis.call('HDEL', KEYS[2], ARGV[1] .. '>' .. ARGV[2])
 return 1
-";
+"
+);
 
 impl Relay {
-    /// Assigns work to a lane: sends `message` through the ordinary transport, then stores
-    /// `scope` as the lane's scope ([`Relay::set_lane_scope`]). The caller addresses the
-    /// message to the lane's lead. Refused before anything is sent or written for a scope
-    /// that is not valid, a lane that no registry lists, and a lane of a host whose lease has
-    /// expired (the refusal raises the host's probe defect, see
-    /// [`Relay::assignment_probe_defects`]). When the send fails nothing is written. The scope
-    /// is stored under the lane the registry check resolved.
+    /// Atomically assign work to the verified session, using the revision from
+    /// [`Relay::lane_scope_versioned`]. Retry the same proposal with its original
+    /// revision after an uncertain transport result.
     ///
     /// # Errors
-    /// [`crate::Error::Scope`] or [`crate::Error::Assign`] with the reason; the send's errors;
-    /// [`crate::Error::Redis`] when Redis fails before the send. When the send succeeded and
-    /// storing the scope then failed, [`AssignError::SentScopeNotStored`] with the recipients:
-    /// the message went out and must not be sent again.
-    #[implements("FR-072-AC-1", "FR-072-AC-2", "FR-072-AC-9", "FR-072-AC-10")]
-    pub fn assign(&mut self, lane: &str, scope: &LaneScope, message: &Message) -> Result<Assigned> {
+    /// Invalid scope, target or message, stale ownership, conflicting reservation,
+    /// operator pause or Redis failure.
+    #[implements(
+        "FR-072-AC-1",
+        "FR-072-AC-2",
+        "FR-072-AC-9",
+        "FR-072-AC-10",
+        "FR-072-AC-11",
+        "FR-072-AC-12",
+        "FR-057-AC-11"
+    )]
+    pub fn assign(
+        &mut self,
+        lane: &str,
+        scope: &LaneScope,
+        message: &Message,
+        expected_revision: u64,
+    ) -> Result<Assigned> {
         validate_lane_scope(scope)?;
         let asked = lane_address(lane)?;
         // The registry's spelling of the address names the scope, so case never splits one.
@@ -72,22 +114,78 @@ impl Relay {
             self.raise_probe_defect(lane.server())?;
             return Err(AssignError::HostRegistryStale(lane.to_string()).into());
         }
-        let recipients = self.send(message)?;
-        let lane = lane.to_string();
-        let scope = match self.store_lane_scope(&lane, scope) {
-            Ok(scope) => scope,
-            Err(error) => {
-                return Err(AssignError::SentScopeNotStored {
-                    recipients,
-                    reason: error.to_string(),
-                }
-                .into());
-            }
+        Self::validate_message(message)?;
+        let crate::Target::Agent(target) = &message.to else {
+            return Err(AssignError::SessionChanged(lane.to_string()).into());
         };
+        // Compare exactly the bytes read. Heartbeats and place refreshes may
+        // reorder fields or preserve extensions unknown to this version.
+        let agents = self.keys.agents_key();
+        let proof: Option<Vec<u8>> =
+            redis::Commands::hget(&mut self.conn, &agents, target.as_str())?;
+        let proof = proof.ok_or_else(|| crate::Error::UnknownAgent(target.clone()))?;
+        let registration: crate::Registration = super::decode_bytes(&agents, &proof)?;
+        if registration.full_address().as_ref() != Some(&lane)
+            || registration.session_id.as_ref().is_none_or(|session| {
+                crate::AgentName::for_session(&registration.machine, session) != *target
+            })
+        {
+            return Err(AssignError::SessionChanged(lane.to_string()).into());
+        }
+        let lane = lane.to_string();
+        let claim = format!(
+            "{:x}",
+            Sha256::digest(encode(&(
+                &lane,
+                &scope.refs,
+                &scope.description,
+                &scope.set_by,
+                &message.from,
+                target,
+                &message.text,
+                message.forwarded,
+            )))
+        );
+        let stored = LaneScope {
+            set_at_ms: self.relay_time_ms()?,
+            ..scope.clone()
+        };
+        let public = Message {
+            to: crate::Target::Agent(lane.parse()?),
+            ..message.clone()
+        };
+        let scope_key = self.keys.lane_scope_key();
+        let reply = redis::cmd("EVAL")
+            .arg(ASSIGN.as_str())
+            .arg(7)
+            .arg(self.keys.inbox_key(target))
+            .arg(self.keys.log_key())
+            .arg(agents)
+            .arg(self.keys.lane_pause_key())
+            .arg(&scope_key)
+            .arg(self.keys.scope_move_defects_key())
+            .arg(self.keys.scope_versions_key())
+            .arg(0)
+            .arg(1)
+            .arg(encode(&public))
+            .arg(LOG_CAP)
+            .arg("")
+            .arg(target.as_str())
+            .arg(&lane)
+            .arg(encode(&stored))
+            .arg(expected_revision)
+            .arg(claim)
+            .arg(proof)
+            .arg(revision_key(&lane))
+            .arg(self.lane_spellings(true)?)
+            .arg(self.keys.receipt_stream_key())
+            .arg(self.keys.receipt_meta_key())
+            .query(&mut self.conn)?;
+        let body = super::lane::scope_reply(reply)?.ok_or(AssignError::StaleScope)?;
         Ok(Assigned {
             lane,
-            recipients,
-            scope,
+            recipients: vec![target.clone()],
+            scope: decode(&scope_key, &body)?,
         })
     }
 
@@ -155,14 +253,23 @@ impl Relay {
         })
     }
 
+    #[implements("FR-057-AC-10", "FR-057-AC-11")]
     fn run_move(&mut self, from: &str, to: &str, mode: &str, reason: &str) -> Result<i64> {
+        let from = self.scope_lane(from)?;
+        if from == to && mode == "move" {
+            return Ok(1);
+        }
         Ok(redis::Script::new(MOVE_SCOPE)
             .key(self.keys.lane_scope_key())
             .key(self.keys.scope_move_defects_key())
-            .arg(from)
+            .key(self.keys.scope_versions_key())
+            .arg(&from)
             .arg(to)
             .arg(mode)
             .arg(reason)
+            .arg(revision_key(&from))
+            .arg(revision_key(to))
+            .arg(self.lane_spellings(false)?)
             .invoke(&mut self.conn)?)
     }
 

@@ -43,7 +43,7 @@ fn a_scope_is_set_read_and_cleared_per_lane_in_order() {
     ]);
     let a = bus
         .relay
-        .set_lane_scope("host-a:SWM:code", &ordered)
+        .set_lane_scope("host-a:SWM:code", &ordered, 0)
         .unwrap();
     assert_eq!(ids(&a), ["SWM-2", UUID, "SWM-1"]);
     assert_eq!(a.description.as_deref(), Some("relay cleanup"));
@@ -55,14 +55,15 @@ fn a_scope_is_set_read_and_cleared_per_lane_in_order() {
         .set_lane_scope(
             "host-a:SWM:review",
             &scope(vec![r(ScopeRefKind::Project, UUID)]),
+            0,
         )
         .unwrap();
     let all = bus.relay.lane_scopes().unwrap();
     assert_eq!(all.len(), 2);
     assert_eq!(all["host-a:SWM:code"], a);
     assert_eq!(all["host-a:SWM:review"], b);
-    assert!(bus.relay.clear_lane_scope("host-a:SWM:review").unwrap());
-    assert!(!bus.relay.clear_lane_scope("host-a:SWM:review").unwrap());
+    assert!(bus.relay.clear_lane_scope("host-a:SWM:review", 1).unwrap());
+    assert!(!bus.relay.clear_lane_scope("host-a:SWM:review", 2).unwrap());
     assert_eq!(bus.relay.lane_scope("host-a:SWM:review").unwrap(), None);
     assert_eq!(bus.relay.lane_scope("host-a:SWM:code").unwrap(), Some(a));
 }
@@ -74,7 +75,10 @@ fn a_bad_scope_or_lane_is_refused_and_nothing_is_written() {
         return;
     };
     let good = scope(vec![r(ScopeRefKind::Ticket, "SWM-1")]);
-    let before = bus.relay.set_lane_scope("host-a:SWM:code", &good).unwrap();
+    let before = bus
+        .relay
+        .set_lane_scope("host-a:SWM:code", &good, 0)
+        .unwrap();
     let twice = scope(vec![
         r(ScopeRefKind::Ticket, "SWM-1"),
         r(ScopeRefKind::Ticket, "SWM-1"),
@@ -94,7 +98,10 @@ fn a_bad_scope_or_lane_is_refused_and_nothing_is_written() {
         ("host-a:SWM:code", twice),
     ] {
         assert!(
-            matches!(bus.relay.set_lane_scope(lane, &bad), Err(Error::Scope(_))),
+            matches!(
+                bus.relay.set_lane_scope(lane, &bad, 0),
+                Err(Error::Scope(_))
+            ),
             "{lane} {bad:?}"
         );
     }
@@ -143,7 +150,7 @@ fn place_of(session: &relay_core::SessionId, pane: &str, tab: &str) -> Place {
     }
 }
 
-#[trace("FR-057-AC-10")]
+#[trace("FR-057-AC-10", "FR-057-AC-11")]
 #[test]
 fn a_renamed_lane_carries_its_scope_including_a_case_only_rename() {
     let Some(mut bus) = Bus::connect("scope-rename") else {
@@ -156,6 +163,7 @@ fn a_renamed_lane_carries_its_scope_including_a_case_only_rename() {
         .set_lane_scope(
             "host-c:SWM:code",
             &scope(vec![r(ScopeRefKind::Ticket, "A-1")]),
+            0,
         )
         .unwrap();
     bus.relay
@@ -169,6 +177,15 @@ fn a_renamed_lane_carries_its_scope_including_a_case_only_rename() {
     let all = bus.relay.lane_scopes().unwrap();
     assert_eq!(all.keys().collect::<Vec<_>>(), ["host-c:SWM:REVIEW"]);
     assert_eq!(all["host-c:SWM:REVIEW"], set);
+    assert_eq!(
+        bus.relay.lane_scope_versioned("HOST-C:swm:CODE").unwrap(),
+        (None, 2)
+    );
+    assert_eq!(
+        bus.relay.lane_scope_versioned("host-c:SWM:review").unwrap(),
+        (Some(set), 2)
+    );
+    assert!(bus.relay.clear_lane_scope("host-c:SWM:review", 1).is_err());
     assert_eq!(
         bus.relay
             .lane_scope_follow("host-c:SWM:gone", "host-c:SWM:x")
@@ -186,11 +203,11 @@ fn a_move_onto_an_occupied_address_changes_no_scope_and_stands_until_settled() {
     let (from, to) = ("host-a:SWM:code", "host-a:SWM:review");
     let a = bus
         .relay
-        .set_lane_scope(from, &scope(vec![r(ScopeRefKind::Ticket, "A-1")]))
+        .set_lane_scope(from, &scope(vec![r(ScopeRefKind::Ticket, "A-1")]), 0)
         .unwrap();
     let b = bus
         .relay
-        .set_lane_scope(to, &scope(vec![r(ScopeRefKind::Ticket, "B-2")]))
+        .set_lane_scope(to, &scope(vec![r(ScopeRefKind::Ticket, "B-2")]), 0)
         .unwrap();
     assert_eq!(
         bus.relay.lane_scope_follow(from, to).unwrap(),
@@ -210,11 +227,11 @@ fn a_move_onto_an_occupied_address_changes_no_scope_and_stands_until_settled() {
     );
     assert!(defects[0].at_ms > 0);
     // Setting the scope of the lane at the new address settles it.
-    bus.relay.set_lane_scope(to, &b).unwrap();
+    bus.relay.set_lane_scope(to, &b, 1).unwrap();
     assert!(bus.relay.scope_move_defects().unwrap().is_empty());
     // So does clearing the scope left under the old address.
     bus.relay.lane_scope_follow(from, to).unwrap();
     assert_eq!(bus.relay.scope_move_defects().unwrap().len(), 1);
-    bus.relay.clear_lane_scope(from).unwrap();
+    bus.relay.clear_lane_scope(from, 1).unwrap();
     assert!(bus.relay.scope_move_defects().unwrap().is_empty());
 }

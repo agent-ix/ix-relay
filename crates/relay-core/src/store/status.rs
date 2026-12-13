@@ -285,14 +285,18 @@ mod tests {
             set_at_ms: 0,
         };
         relay
-            .set_lane_scope("host-d:SWM:a", &scope)
+            .set_lane_scope("host-d:SWM:a", &scope, 0)
             .expect("set scope");
         let scopes = relay.lane_scopes().expect("read scope");
         assert_eq!(scopes.len(), 1);
         let stored = &scopes["host-d:SWM:a"];
         assert_eq!(stored.description.as_deref(), Some("program review"));
         assert!(stored.set_at_ms > 0);
-        assert!(relay.clear_lane_scope("host-d:SWM:a").expect("clear scope"));
+        assert!(
+            relay
+                .clear_lane_scope("host-d:SWM:a", 1)
+                .expect("clear scope")
+        );
         assert!(relay.lane_scopes().expect("read cleared scope").is_empty());
 
         let machine = "host-d".parse().expect("valid machine");
