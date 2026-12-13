@@ -1,5 +1,13 @@
 # Release notes
 
+## 0.13.1
+
+- `agent-msg work recover` recognizes Herdr’s `done` status after a Codex turn.
+  Recovery still requires a verified session, closed turn and current assignment.
+- Wake reminders tell leads to check the named ticket in `candidates` even when
+  `lead check` reports `ALREADY_PROMPTED`. A claimed reminder can still have
+  work remaining.
+
 ## 0.13.0
 
 - Lead lifecycle, worker tools, program, scope and operator pause transitions
