@@ -1,5 +1,14 @@
 # Release notes
 
+## 0.12.0
+
+- `agent-msg work recover` shares one reminder claim across Stop and post-turn
+  recovery. The relay rechecks ownership, pauses and assignment changes before
+  handing a queued reminder to the recipient.
+- Recovery is opt-in. [Upgrade all receiving inbox readers and hooks first](docs/configuration.md#roll-out-lead-recovery),
+  then the receiving watcher. Verify its `recovery-v1` heartbeat before enabling
+  senders. Keep ix-board in observation mode during rollout.
+
 ## 0.11.0
 
 - Lane assignments now reserve the ticket and queue the message atomically.
