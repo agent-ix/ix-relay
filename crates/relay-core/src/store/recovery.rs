@@ -170,7 +170,11 @@ impl Relay {
             from: "ix-board-recovery".parse()?,
             to: Target::Agent(binding.address.parse()?),
             text: format!(
-                "Recheck {} with ix-board lead check for program {} and your verified lane. Honor pauses and withdrawn work. Continue only if the current decision still permits it.",
+                "Recheck {} with ix-board lead check --program {} --lane <your verified lane>. \
+                 ALREADY_PROMPTED means this reminder was claimed. Even if next is null, \
+                 find the named ticket in candidates. Only for CONTINUE or ALREADY_PROMPTED, \
+                 verify its action and subject against current evidence and carry out that duty. \
+                 Stop if absent, paused, withdrawn, blocked or uncertain.",
                 req.ticket, req.program
             ),
             sent_at_ms: now,

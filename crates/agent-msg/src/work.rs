@@ -215,6 +215,13 @@ fn operator_pause(
     Ok(())
 }
 
+// Herdr leaves Codex at "done" after a normal turn. The relay still requires
+// closed-turn activity for the same session before accepting a wake.
+#[implements("FR-078-AC-1")]
+fn recovery_idle(kind: &str, status: &str) -> bool {
+    status == "idle" || (kind == "codex" && status == "done")
+}
+
 #[implements("FR-078-AC-1")]
 pub(crate) fn run(
     args: WorkArgs,
@@ -240,8 +247,8 @@ pub(crate) fn run(
             target,
             &settings.machine.value,
         )?;
-        let outcome =
-            relay.recover_work(&request, &observation.binding, observation.status == "idle")?;
+        let idle = recovery_idle(&observation.binding.kind, &observation.status);
+        let outcome = relay.recover_work(&request, &observation.binding, idle)?;
         let spent = if outcome == relay_core::RecoveryOutcome::Duplicate {
             relay.recovery_spent(&request.lane)?
         } else {
@@ -350,6 +357,19 @@ mod tests {
     use ix_trace_rs::trace;
 
     use super::{READ_DEADLINE, SNAPSHOT_MAX_AGE, fresh_snapshot};
+
+    #[trace("FR-078-AC-1")]
+    #[test]
+    fn recovery_accepts_done_only_for_codex() {
+        assert!(super::recovery_idle("codex", "done"));
+        assert!(!super::recovery_idle("claude", "done"));
+        for kind in ["codex", "claude"] {
+            assert!(super::recovery_idle(kind, "idle"));
+            for status in ["working", "blocked", "unknown", ""] {
+                assert!(!super::recovery_idle(kind, status));
+            }
+        }
+    }
 
     const START: i64 = 1_800_000_000;
 

@@ -886,7 +886,7 @@ mod recovery {
         assert_eq!(queued(&mut bus, &reg), 1);
     }
 
-    #[trace("FR-078-AC-3")]
+    #[trace("FR-078-AC-2", "FR-078-AC-3")]
     #[test]
     fn requeued_wake_is_removed_after_a_pause_without_losing_ordinary_mail() {
         let Some(mut bus) = Bus::connect("recovery-requeue") else {
@@ -903,6 +903,10 @@ mod recovery {
             .pop_inbox_budget(&reg.name, ten, 8192, Claim::new(Popper::Watcher))
             .unwrap();
         assert_eq!(first.messages.len(), 1, "{first:?}");
+        let reminder = &first.messages[0].text;
+        assert!(reminder.contains(&req.ticket));
+        assert!(reminder.contains("ALREADY_PROMPTED"));
+        assert!(reminder.contains("candidates"));
         bus.relay
             .requeue_batch(&reg.name, first.batch.unwrap(), Popper::Watcher)
             .unwrap();
