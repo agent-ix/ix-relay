@@ -109,7 +109,7 @@ impl Relay {
     ///
     /// # Errors
     /// Refuses stale approvals, non-appends, changed occupants, paused lanes,
-    /// ownership conflicts, invalid records and Redis failures.
+    /// pending mail, ownership conflicts, invalid records and Redis failures.
     #[implements("FR-079-AC-3", "FR-079-AC-4", "FR-079-AC-5")]
     #[allow(
         clippy::too_many_arguments,
@@ -209,6 +209,8 @@ impl Relay {
             )
             .key(agents)
             .key(self.keys.lane_pause_key())
+            .key(self.keys.inbox_key(target))
+            .key(self.keys.inflight_key(target))
             .key(self.keys.coord_events_key())
             .key(&scopes)
             .key(self.keys.scope_move_defects_key())

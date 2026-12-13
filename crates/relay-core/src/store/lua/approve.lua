@@ -16,6 +16,11 @@ end
 -- Invoked only after scope revision, idempotency and competing ownership
 -- checks have passed. A stale version or retry must not spend a ticket.
 local function reserve()
+    -- A queued or requeued reminder carries the old scope revision. Advancing
+    -- it before acknowledgement would discard the wake but retain its claim.
+    if redis.call('LLEN', KEYS[5]) > 0 or redis.call('LLEN', KEYS[6]) > 0 then
+        return {-6, lane}
+    end
     local proposed = cjson.decode(raw)
     local versions = KEYS[#KEYS]
     local epoch = cjson.decode(redis.call('HGET', versions, 'epoch:' .. key) or '{}')

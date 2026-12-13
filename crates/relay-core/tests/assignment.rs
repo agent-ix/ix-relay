@@ -924,6 +924,65 @@ mod recovery {
         assert_eq!(second.redelivered.len(), 1);
     }
 
+    #[trace("FR-079-AC-5", "FR-078-AC-2")]
+    #[test]
+    fn approved_append_waits_for_queued_and_inflight_wake_acknowledgement() {
+        let Some(mut bus) = Bus::connect("append-pending-wake") else {
+            return;
+        };
+        let (reg, bound, mut req) = ready(&mut bus);
+        let doc = approval(&mut bus);
+        req.program_revision = doc.revision;
+        let observed = bus.relay.lane_scopes().unwrap();
+        let append = |bus: &mut Bus| {
+            bus.relay.assign_approved(
+                LANE,
+                &scope(&["A-1", "A-2"]),
+                &reg.name,
+                4,
+                1,
+                &doc,
+                "lane",
+                &observed,
+            )
+        };
+        assert_eq!(
+            bus.relay.recover_work(&req, &bound, true).unwrap(),
+            RecoveryOutcome::Queued
+        );
+        assert!(matches!(
+            refused(append(&mut bus)),
+            Error::Assign(AssignError::DeliveryPending)
+        ));
+        assert_eq!(bus.relay.lane_scope_versioned(LANE).unwrap().1, 1);
+        let wake = bus
+            .relay
+            .pop_inbox_budget(
+                &reg.name,
+                NonZeroUsize::new(1).unwrap(),
+                8192,
+                Claim::new(Popper::Watcher),
+            )
+            .unwrap();
+        assert_eq!(wake.messages.len(), 1);
+        assert!(wake.messages[0].text.contains("A-1"));
+        assert!(matches!(
+            refused(append(&mut bus)),
+            Error::Assign(AssignError::DeliveryPending)
+        ));
+        assert!(bus.relay.spent_approvals(&doc, "lane").unwrap().is_empty());
+        assert!(
+            bus.relay
+                .ack(&reg.name, wake.batch.unwrap(), Popper::Watcher)
+                .unwrap()
+        );
+        let appended = append(&mut bus).unwrap();
+        assert_eq!(appended.scope.refs.len(), 2);
+        assert_eq!(bus.relay.spent_approvals(&doc, "lane").unwrap(), ["A-2"]);
+        assert_eq!(bus.relay.recovery_spent(LANE).unwrap(), vec![req.claim]);
+        assert_eq!(queued(&mut bus, &reg), 0);
+    }
+
     #[trace("FR-078-AC-3")]
     #[test]
     fn plain_pop_drops_a_withdrawn_assignment() {

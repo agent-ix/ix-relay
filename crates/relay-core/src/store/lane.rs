@@ -23,7 +23,7 @@ const SET_SCOPE: &str = concat!(
     "\nreturn write_scope(ARGV[1], ARGV[2], ARGV[3], ARGV[4], cjson.decode(ARGV[5]))"
 );
 
-#[implements("FR-057-AC-11", "FR-072-AC-12", "FR-079-AC-3")]
+#[implements("FR-057-AC-11", "FR-072-AC-12", "FR-079-AC-3", "FR-079-AC-5")]
 pub(super) fn scope_reply((status, value): (i64, String)) -> Result<Option<String>> {
     use crate::assignment::AssignError;
     match status {
@@ -33,6 +33,7 @@ pub(super) fn scope_reply((status, value): (i64, String)) -> Result<Option<Strin
         -3 => Err(AssignError::SessionChanged(value).into()),
         -4 => Err(AssignError::Paused(value).into()),
         -5 => Err(AssignError::ApprovalChanged.into()),
+        -6 => Err(AssignError::DeliveryPending.into()),
         _ => Err(AssignError::StaleScope.into()),
     }
 }
