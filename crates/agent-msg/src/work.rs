@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
-//! Explicit session work reporting CLI; no message delivery or tracker writes.
+//! Explicit session work reporting and fenced continuation requests.
 
 use crate::BoxError;
 use clap::{Args, Subcommand};
@@ -59,6 +59,8 @@ enum WorkCommand {
     Show,
     /// Print verified current assignments, the lane scope and the pause (snapshot version 3).
     Snapshot,
+    /// Check or atomically claim a versioned ix-board continuation from JSON stdin.
+    Recover,
     /// Read bounded transition history as JSON, without resolving a caller pane.
     Events {
         /// Exclusive Redis stream cursor from the previous page.
@@ -213,12 +215,44 @@ fn operator_pause(
     Ok(())
 }
 
+#[implements("FR-078-AC-1")]
 pub(crate) fn run(
     args: WorkArgs,
     relay: &mut Relay,
     settings: &relay_core::config::CoreSettings,
     out: &mut impl Write,
 ) -> Result<(), BoxError> {
+    if matches!(args.command, WorkCommand::Recover) {
+        use std::io::Read;
+        if args.lead.is_some() || args.session.is_some() {
+            return Err("recover accepts only its JSON request".into());
+        }
+        let mut bytes = Vec::new();
+        std::io::stdin().take(65_537).read_to_end(&mut bytes)?;
+        if bytes.len() > 65_536 {
+            return Err("recovery request too large".into());
+        }
+        let request: relay_core::RecoveryRequest = serde_json::from_slice(&bytes)?;
+        let target =
+            (request.mode != relay_core::RecoveryMode::Claim).then_some(request.lane.as_str());
+        let observation = resolve_work_target(
+            &herdr_cli::RealProcessRunner,
+            target,
+            &settings.machine.value,
+        )?;
+        let outcome =
+            relay.recover_work(&request, &observation.binding, observation.status == "idle")?;
+        let spent = if outcome == relay_core::RecoveryOutcome::Duplicate {
+            relay.recovery_spent(&request.lane)?
+        } else {
+            vec![]
+        };
+        crate::json::write_line(
+            out,
+            &serde_json::json!({"version":1,"outcome":outcome,"spent":spent}),
+        )?;
+        return Ok(());
+    }
     if let WorkCommand::Events { after, limit } = &args.command {
         crate::json::write_line(out, &relay.work_events(after, *limit)?)?;
         return Ok(());
@@ -283,7 +317,7 @@ pub(crate) fn run(
             relay.report_work_activity(&binding, Some(&pause))?;
         }
         WorkCommand::Resume { .. } => relay.report_work_activity(&binding, None)?,
-        WorkCommand::Events { .. } => unreachable!("history returned before binding"),
+        WorkCommand::Events { .. } | WorkCommand::Recover => unreachable!("handled before binding"),
         WorkCommand::Snapshot => {
             crate::json::write_line(out, &{
                 let observed_at_ms = relay.relay_now_ms()?;

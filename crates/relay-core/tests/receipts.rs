@@ -314,6 +314,7 @@ fn claim_with_queue_counter(
         include_str!("../src/store/lua/common.lua"),
         include_str!("../src/store/lua/receipt_core.lua"),
         include_str!("../src/store/lua/receipts.lua"),
+        include_str!("../src/store/lua/recovery_pop.lua"),
         include_str!("../src/store/lua/pop.lua"),
     ]
     .join("\n");

@@ -85,3 +85,29 @@ State and spool files sit beside the config file, or beside the path in `IX_RELA
 ## Redis keys
 
 All keys start with the prefix. The Redis user of each machine can touch only `ixr:*` keys. Key families include the session inbox, `inflight:<lead>`, `deadletter:<lead>`, the message log stream, the capped `health:hooks` stream, `health:watcher:<machine>` heartbeats, the directory snapshots and the escalations.
+
+## Roll out lead recovery
+
+Upgrade `agent-msg` on every host that can read a recipient inbox, including
+hook and manual inbox readers. Then upgrade the receiving `relay-watcher`.
+Its next heartbeat advertises `recovery-v1` in a separate key with the same expiry. An older or unavailable watcher
+causes post-turn requests to be refused. Older inbox readers reject the private
+metadata carried by recovery reminders, so upgrade those readers before enabling
+a sender. Ordinary messages retain their existing format.
+
+Use `ix-board lead recover --program QSL` to observe. Enable post-turn sends
+only on a verified pilot with `--enforce`. Stop enforcement is a separate
+opt-in. To roll back, disable both effects first and let upgraded readers
+drain any queued or in-flight reminders before downgrading.
+
+The board sends version 1 JSON to `agent-msg work recover` over stdin.
+The observation includes the registered program and revision, exact session,
+pane and process, ordered ticket scope and write time, selected ticket and
+transition fingerprint. A local Stop uses `claim`. A post-turn check uses
+`observe` or `wake`. The relay rechecks identity and pauses. It will spend
+at most one claim per transition and at most 1,024 per assignment. A ten-second
+cooldown separates distinct claims. Responses distinguish `eligible`, `refused`,
+`duplicate`, `claimed` and `queued`. Use delivery receipts for actual delivery
+and acknowledgement. A new worker report or other evidence of progress is a
+separate observation. Replayed or delayed wakes expire after thirty seconds
+and are checked again when taken from the inbox.

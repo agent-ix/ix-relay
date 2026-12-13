@@ -482,3 +482,328 @@ fn unicode_aliases_cannot_bypass_a_pause_an_occupant_or_a_scope() {
     ));
     assert_eq!(bus.relay.lane_scopes().unwrap().len(), 2);
 }
+
+mod recovery {
+    use super::*;
+    use relay_core::{
+        ActivityEvent, ActivityKind, Claim, Harness, LaneWriter, PauseEnd, Popper, RecoveryMode,
+        RecoveryOutcome, RecoveryRequest, work::WorkBinding,
+    };
+
+    pub(super) fn ready(bus: &mut Bus) -> (Registration, WorkBinding, RecoveryRequest) {
+        let mut reg = lead(bus, "s-1", "w1:p1", "code");
+        let now = bus.relay.relay_now_ms().unwrap();
+        let heartbeat=serde_json::from_value(serde_json::json!({"machine":"host-c","pid":1,"version":"test","started_at_ms":1,"last_tick_ms":now,"sweep_secs":15,"herdr_ok":true,"redis_ok":true,"leads_watched":1})).unwrap();
+        bus.relay
+            .write_heartbeat(&heartbeat, std::time::Duration::from_secs(60))
+            .unwrap();
+        reg.place
+            .as_mut()
+            .unwrap()
+            .herdr_ids
+            .as_mut()
+            .unwrap()
+            .verified_at_ms = now;
+        bus.relay
+            .refresh_place(&reg.name, reg.place.as_ref().unwrap(), now, true)
+            .unwrap();
+        bus.relay
+            .put_program_doc(
+                "SWM",
+                None,
+                &serde_json::json!({"program":"SWM"}),
+                "planner",
+            )
+            .unwrap();
+        let bound = WorkBinding {
+            machine: reg.machine.clone(),
+            pane: reg.herdr_pane.clone().unwrap(),
+            session: reg.session_id.clone().unwrap(),
+            process_id: 4,
+            kind: "claude".into(),
+            address: LANE.into(),
+        };
+        let held = bus.relay.set_lane_scope(LANE, &scope(&["A-1"]), 0).unwrap();
+        bus.relay
+            .record_activity(
+                &LANE.parse().unwrap(),
+                &ActivityEvent::new(ActivityKind::Idle, Harness::Claude, "s-1", now),
+            )
+            .unwrap();
+        let req = RecoveryRequest {
+            version: 1,
+            mode: RecoveryMode::Wake,
+            program: "SWM".into(),
+            program_revision: 1,
+            lane: LANE.into(),
+            session: bound.session.clone(),
+            pane: bound.pane.clone(),
+            process_id: 4,
+            assigned: vec!["A-1".into()],
+            scope_set_at_ms: held.set_at_ms,
+            ticket: "A-1".into(),
+            claim: "a".repeat(64),
+            observed_at_ms: bus.relay.relay_now_ms().unwrap(),
+        };
+        (reg, bound, req)
+    }
+
+    #[trace("FR-078-AC-1", "FR-078-AC-2")]
+    #[test]
+    fn stop_and_post_turn_share_an_atomic_claim_and_shadow_spends_nothing() {
+        let Some(mut bus) = Bus::connect("recovery-race") else {
+            return;
+        };
+        let (reg, bound, req) = ready(&mut bus);
+        let mut other = bus.another_connection();
+        let mut local = req.clone();
+        local.mode = RecoveryMode::Observe;
+        assert_eq!(
+            other.recover_work(&local, &bound, true).unwrap(),
+            RecoveryOutcome::Eligible
+        );
+        assert_eq!(queued(&mut bus, &reg), 0);
+        local.mode = RecoveryMode::Claim;
+        let outcomes = std::thread::scope(|s| {
+            let stop = s.spawn(|| other.recover_work(&local, &bound, false).unwrap());
+            let wake = bus.relay.recover_work(&req, &bound, true).unwrap();
+            [stop.join().unwrap(), wake]
+        });
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|o| **o == RecoveryOutcome::Duplicate)
+                .count(),
+            1
+        );
+        assert!(
+            outcomes.contains(&RecoveryOutcome::Queued)
+                || outcomes.contains(&RecoveryOutcome::Claimed)
+        );
+        assert_eq!(
+            queued(&mut bus, &reg),
+            usize::from(outcomes.contains(&RecoveryOutcome::Queued))
+        );
+        assert_eq!(
+            bus.relay.recover_work(&req, &bound, true).unwrap(),
+            RecoveryOutcome::Duplicate
+        );
+        assert_eq!(bus.relay.lane_scope_versioned(LANE).unwrap().1, 1);
+    }
+
+    #[trace("FR-078-AC-1", "FR-078-AC-2")]
+    #[test]
+    fn stale_wrong_occupied_and_paused_requests_leave_the_budget_intact() {
+        let Some(mut bus) = Bus::connect("recovery-stale") else {
+            return;
+        };
+        let (reg, bound, req) = ready(&mut bus);
+        for bad in [
+            RecoveryRequest {
+                observed_at_ms: req.observed_at_ms - 11000,
+                ..req.clone()
+            },
+            RecoveryRequest {
+                program_revision: 2,
+                ..req.clone()
+            },
+            RecoveryRequest {
+                session: "replacement".parse().unwrap(),
+                ..req.clone()
+            },
+            RecoveryRequest {
+                process_id: 5,
+                ..req.clone()
+            },
+            RecoveryRequest {
+                scope_set_at_ms: req.scope_set_at_ms - 1,
+                ..req.clone()
+            },
+            RecoveryRequest {
+                assigned: vec!["A-1".into(), "A-2".into()],
+                ..req.clone()
+            },
+        ] {
+            assert_eq!(
+                bus.relay.recover_work(&bad, &bound, true).unwrap(),
+                RecoveryOutcome::Refused
+            );
+        }
+        assert_eq!(
+            bus.relay.recover_work(&req, &bound, false).unwrap(),
+            RecoveryOutcome::Refused
+        );
+        bus.relay
+            .pause_lane(
+                &LaneWriter::new(&reg.machine, None),
+                "host-c:swm:CODE",
+                PauseEnd::After(60000),
+                "hold",
+            )
+            .unwrap();
+        assert_eq!(
+            bus.relay.recover_work(&req, &bound, true).unwrap(),
+            RecoveryOutcome::Refused
+        );
+        bus.relay.resume_lane("host-c:swm:CODE").unwrap();
+        assert_eq!(
+            bus.relay.recover_work(&req, &bound, true).unwrap(),
+            RecoveryOutcome::Queued
+        );
+        assert_eq!(queued(&mut bus, &reg), 1);
+    }
+
+    #[trace("FR-078-AC-3")]
+    #[test]
+    fn requeued_wake_is_removed_after_a_pause_without_losing_ordinary_mail() {
+        let Some(mut bus) = Bus::connect("recovery-requeue") else {
+            return;
+        };
+        let (reg, bound, req) = ready(&mut bus);
+        assert_eq!(
+            bus.relay.recover_work(&req, &bound, true).unwrap(),
+            RecoveryOutcome::Queued
+        );
+        let ten = NonZeroUsize::new(10).unwrap();
+        let first = bus
+            .relay
+            .pop_inbox_budget(&reg.name, ten, 8192, Claim::new(Popper::Watcher))
+            .unwrap();
+        assert_eq!(first.messages.len(), 1, "{first:?}");
+        bus.relay
+            .requeue_batch(&reg.name, first.batch.unwrap(), Popper::Watcher)
+            .unwrap();
+        bus.relay
+            .pause_lane(
+                &LaneWriter::new(&reg.machine, None),
+                "host-c:swm:CODE",
+                PauseEnd::After(60000),
+                "hold",
+            )
+            .unwrap();
+        bus.relay.send(&message(&reg, "ordinary")).unwrap();
+        let second = bus
+            .relay
+            .pop_inbox_budget(&reg.name, ten, 8192, Claim::new(Popper::Hook))
+            .unwrap();
+        assert_eq!(second.messages.len(), 1);
+        assert_eq!(second.messages[0].text, "ordinary");
+        assert_eq!(second.redelivered.len(), 1);
+    }
+
+    #[trace("FR-078-AC-3")]
+    #[test]
+    fn plain_pop_drops_a_withdrawn_assignment() {
+        let Some(mut bus) = Bus::connect("recovery-withdrawal") else {
+            return;
+        };
+        let (reg, bound, req) = ready(&mut bus);
+        assert_eq!(
+            bus.relay.recover_work(&req, &bound, true).unwrap(),
+            RecoveryOutcome::Queued
+        );
+        bus.relay.clear_lane_scope(LANE, 1).unwrap();
+        let result = bus
+            .relay
+            .pop_inbox(&reg.name, NonZeroUsize::new(1).unwrap())
+            .unwrap();
+        assert!(result.messages.is_empty());
+        assert_eq!(queued(&mut bus, &reg), 0);
+    }
+}
+
+#[trace("FR-078-AC-4")]
+#[test]
+fn wake_refuses_a_legacy_watcher_without_affecting_stop_claims() {
+    let Some(mut bus) = Bus::connect("recovery-legacy") else {
+        return;
+    };
+    let (reg, bound, mut req) = recovery::ready(&mut bus);
+    redis::cmd("SET")
+        .arg(bus.key("health:watcher:host-c"))
+        .arg(r#"{"version":"old"}"#)
+        .exec(&mut bus.raw)
+        .unwrap();
+    assert_eq!(
+        bus.relay.recover_work(&req, &bound, true).unwrap(),
+        relay_core::RecoveryOutcome::Refused
+    );
+    assert_eq!(queued(&mut bus, &reg), 0);
+    req.mode = relay_core::RecoveryMode::Claim;
+    assert_eq!(
+        bus.relay.recover_work(&req, &bound, false).unwrap(),
+        relay_core::RecoveryOutcome::Claimed
+    );
+    assert_eq!(bus.relay.recovery_spent(LANE).unwrap(), vec![req.claim]);
+}
+
+#[trace("FR-078-AC-3")]
+#[test]
+fn intervening_worker_event_cancels_pending_wake() {
+    let Some(mut bus) = Bus::connect("recovery-worker") else {
+        return;
+    };
+    let (reg, bound, req) = recovery::ready(&mut bus);
+    assert_eq!(
+        bus.relay.recover_work(&req, &bound, true).unwrap(),
+        relay_core::RecoveryOutcome::Queued
+    );
+    bus.relay.remove_work_agent(&bound, "reviewer").unwrap();
+    let result = bus
+        .relay
+        .pop_inbox_budget(
+            &reg.name,
+            NonZeroUsize::new(1).unwrap(),
+            8192,
+            relay_core::Claim::new(relay_core::Popper::Watcher),
+        )
+        .unwrap();
+    assert!(result.messages.is_empty() && result.batch.is_none() && result.rejected.is_empty());
+}
+
+#[test]
+#[trace("FR-078-AC-3")]
+fn pop_rechecks_a_second_occupant_but_ignores_unrelated_unicode_pauses() {
+    for plain in [true, false] {
+        for ambiguous in [true, false] {
+            let Some(mut bus) = Bus::connect("recovery-ambiguity") else {
+                return;
+            };
+            let (reg, bound, req) = recovery::ready(&mut bus);
+            assert_eq!(
+                bus.relay.recover_work(&req, &bound, true).unwrap(),
+                relay_core::RecoveryOutcome::Queued
+            );
+            let operator = relay_core::LaneWriter::new(&reg.machine, None);
+            bus.relay
+                .pause_lane(
+                    &operator,
+                    "host-c:SWM:Équipe",
+                    relay_core::PauseEnd::After(60_000),
+                    "hold",
+                )
+                .unwrap();
+            if ambiguous {
+                lead(&mut bus, "s-2", "w1:p2", "CODE");
+            }
+            let one = NonZeroUsize::new(1).unwrap();
+            if plain {
+                let pop = bus.relay.pop_inbox(&reg.name, one).unwrap();
+                assert_eq!(pop.messages.len(), usize::from(!ambiguous));
+                assert!(pop.rejected.is_empty());
+            } else {
+                let pop = bus
+                    .relay
+                    .pop_inbox_budget(
+                        &reg.name,
+                        one,
+                        8192,
+                        relay_core::Claim::new(relay_core::Popper::Watcher),
+                    )
+                    .unwrap();
+                assert_eq!(pop.messages.len(), usize::from(!ambiguous));
+                assert!(pop.rejected.is_empty());
+            }
+        }
+    }
+}

@@ -45,6 +45,8 @@ struct StoredMessage {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredMetadata {
+    #[serde(default, rename = "recovery")]
+    _recovery: Option<serde::de::IgnoredAny>,
     original: String,
     recipient: String,
     #[serde(default)]
@@ -53,6 +55,7 @@ struct StoredMetadata {
     delivered: Option<DeliveryEvidence>,
 }
 
+#[implements("FR-078-AC-3")]
 pub(crate) fn decode_message(bytes: &[u8]) -> std::result::Result<Message, serde_json::Error> {
     let stored: StoredMessage = serde_json::from_slice(bytes)?;
     // Metadata belongs to persistence, never to the recipient's public payload.

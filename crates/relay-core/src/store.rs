@@ -79,6 +79,8 @@ mod moves;
 #[cfg(test)]
 mod pop_budget_tests;
 mod program;
+mod recovery;
+pub use recovery::{RecoveryMode, RecoveryOutcome, RecoveryRequest};
 pub(crate) mod receipts;
 mod scan;
 mod status;
@@ -822,6 +824,7 @@ return added
     /// One undecodable entry (someone wrote to the inbox key by hand) does not
     /// lose the rest of the batch: it is popped and reported in `rejected`, while
     /// every entry that decoded cleanly still comes back in `messages`.
+    #[implements("FR-078-AC-3")]
     pub fn pop_inbox(&mut self, agent: &AgentName, max: NonZeroUsize) -> Result<PopResult> {
         let key = self.keys.inbox_key(agent);
         // Bytes, not `String`: the server has already removed the batch when
@@ -829,7 +832,11 @@ return added
         // reported as rejected, not fail the pop and lose its neighbours.
         let body = inflight::script(
             include_str!("store/lua/common.lua"),
-            include_str!("store/lua/receipt_plain_pop.lua"),
+            concat!(
+                include_str!("store/lua/recovery_pop.lua"),
+                "\n",
+                include_str!("store/lua/receipt_plain_pop.lua")
+            ),
         );
         let raw: Vec<Vec<u8>> = redis::cmd("EVAL")
             .arg(body)

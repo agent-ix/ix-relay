@@ -177,8 +177,16 @@ impl CachedScript {
     }
 }
 
-static POP_SCRIPT: LazyLock<String> =
-    LazyLock::new(|| script(include_str!("lua/common.lua"), include_str!("lua/pop.lua")));
+static POP_SCRIPT: LazyLock<String> = LazyLock::new(|| {
+    script(
+        include_str!("lua/common.lua"),
+        concat!(
+            include_str!("lua/recovery_pop.lua"),
+            "\n",
+            include_str!("lua/pop.lua")
+        ),
+    )
+});
 static ACK_SCRIPT: LazyLock<String> =
     LazyLock::new(|| script(include_str!("lua/common.lua"), include_str!("lua/ack.lua")));
 pub(super) static REQUEUE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
@@ -444,6 +452,7 @@ impl Relay {
     ///
     /// [`Error::InflightUnreadable`] when the inbox, the in-flight list or the
     /// batch counter holds a value of the wrong type: nothing was changed.
+    #[implements("FR-078-AC-3")]
     pub fn pop_inbox_budget(
         &mut self,
         agent: &AgentName,

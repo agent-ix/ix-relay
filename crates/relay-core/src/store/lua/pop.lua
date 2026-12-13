@@ -75,19 +75,22 @@ for i = 1, n do
     local _, c = split_count(items[i])
     local entry = items[i]
     local metadata = receipt_metadata(entry)
-    if metadata then
-        metadata.attempt = 'claim/' .. ARGV[13] .. '/' .. tostring(id)
-        metadata.delivered = nil
-        entry = receipt_entry(entry, metadata)
-        receipt_append(entry, 'attempt_started', now)
-        if c > 0 then receipt_append(entry, 'redelivered', now, nil, 'lease_recovery') end
-        receipt_pending(entry, now)
-    else
-        receipt_gap(now)
+    if not expired_recovery(entry, metadata, now) then
+        if metadata then
+            metadata.attempt = 'claim/' .. ARGV[13] .. '/' .. tostring(id)
+            metadata.delivered = nil
+            entry = receipt_entry(entry, metadata)
+            receipt_append(entry, 'attempt_started', now)
+            if c > 0 then receipt_append(entry, 'redelivered', now, nil, 'lease_recovery') end
+            receipt_pending(entry, now)
+        else
+            receipt_gap(now)
+        end
+        redis.call('RPUSH', KEYS[2], make_row(id, ARGV[4], deadline, entry))
+        taken[#taken+1] = entry
+        counts[#counts+1] = c
     end
-    redis.call('RPUSH', KEYS[2], make_row(id, ARGV[4], deadline, entry))
-    taken[i] = entry
-    counts[i] = c
 end
 redis.call('LTRIM', KEYS[1], n, -1)
+if #taken == 0 then id = 0 end
 return { 0, redis.call('LLEN', KEYS[1]), id, taken, counts, stuck, evicted }
