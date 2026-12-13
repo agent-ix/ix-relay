@@ -8,6 +8,30 @@ use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
+// A new spelling can appear between enqueue and pop. Redis only folds ASCII.
+// Include every non-ASCII lowercase mapping that can participate in this
+// particular lane key, even if that spelling was absent at enqueue time.
+#[implements("FR-078-AC-3")]
+fn folds(key: &str) -> String {
+    static MAPPINGS: LazyLock<Vec<(char, String)>> = LazyLock::new(|| {
+        ('\u{80}'..=char::MAX)
+            .filter_map(|c| {
+                let mut lower = c.to_lowercase();
+                if lower.clone().eq(std::iter::once(c)) {
+                    return None;
+                }
+                Some((c, lower.by_ref().collect()))
+            })
+            .collect()
+    });
+    let relevant: std::collections::BTreeMap<_, _> = MAPPINGS
+        .iter()
+        .filter(|(_, lower)| key.contains(lower))
+        .map(|(c, lower)| (*c, lower))
+        .collect();
+    encode(&relevant)
+}
+
 static RECOVER: LazyLock<String> = LazyLock::new(|| {
     super::inflight::script(
         include_str!("lua/common.lua"),
@@ -154,6 +178,11 @@ impl Relay {
         };
         Self::validate_message(&message)?;
         let spellings = self.lane_spellings(true)?;
+        let aliases = if req.mode == RecoveryMode::Wake {
+            folds(&revision_key(&lane))
+        } else {
+            "{}".to_owned()
+        };
         let status: i64 = redis::cmd("EVAL")
             .arg(RECOVER.as_str())
             .arg(13)
@@ -182,6 +211,7 @@ impl Relay {
             .arg(encode(&message))
             .arg(LOG_CAP)
             .arg(req.program_revision)
+            .arg(aliases)
             .arg(self.keys.receipt_stream_key())
             .arg(self.keys.receipt_meta_key())
             .query(&mut self.conn)?;

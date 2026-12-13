@@ -9,6 +9,20 @@ local function current_recovery(meta, now)
         or (redis.call('GET', keys[5]) or 'null') ~= 'null'
         or redis.sha1hex(redis.call('HGET', keys[6], 'any') or '') ~= f.activity then return false end
     local registration = cjson.decode(redis.call('HGET', keys[1], meta.recipient))
+    local function same_lane(label)
+        local folded = string.gsub(label, '[\194-\244][\128-\191]*', f.folds)
+        return string.lower(folded) == f.key
+    end
+    local registrations = redis.call('HGETALL', keys[1])
+    for i = 1, #registrations, 2 do
+        if registrations[i] ~= meta.recipient then
+            local reg = cjson.decode(registrations[i+1])
+            if type(reg.place) == 'table' and type(reg.place.herdr_ids) == 'table'
+                and same_lane(reg.machine .. ':' .. reg.place.workspace .. ':' .. reg.place.tab) then
+                return false
+            end
+        end
+    end
     local changes = redis.call('XRANGE', f.events, string.format('%d-0', f.observed), '+', 'COUNT', 129)
     if #changes > 128 then return false end
     for _, event in ipairs(changes) do
@@ -25,7 +39,7 @@ local function current_recovery(meta, now)
         or registration.machine .. ':' .. place.workspace .. ':' .. place.tab ~= f.address then return false end
     local pauses = redis.call('HGETALL', keys[2])
     for i = 1, #pauses, 2 do
-        if string.lower(pauses[i]) == string.lower(f.address) or string.find(pauses[i], '[\128-\255]') then
+        if same_lane(pauses[i]) then
             local until_ms = cjson.decode(pauses[i+1]).until_ms
             if not until_ms or until_ms == cjson.null or until_ms > now then return false end
         end

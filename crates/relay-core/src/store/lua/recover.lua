@@ -66,7 +66,7 @@ if r.mode == 'wake' then
     if not readable(KEYS[2], 'stream') or not receipt_ready() then return 0 end
     local reg = cjson.decode(ARGV[3])
     local fence = {until_ms=now+30000, inbox=KEYS[1], address=reg.machine..':'..reg.place.workspace..':'..reg.place.tab, key=key, rev=revision,
-        observed=r.observed_at_ms, events=KEYS[12],
+        observed=r.observed_at_ms, events=KEYS[12], folds=cjson.decode(ARGV[10]),
         program_revision=ARGV[9], pane=r.pane, session=r.session,
         activity=redis.sha1hex(activity), keys={KEYS[3],KEYS[4],KEYS[6],KEYS[7],KEYS[8],KEYS[10]}}
     local id = redis.call('XADD', KEYS[2], 'MAXLEN', '~', ARGV[8], '*', 'msg', ARGV[7])

@@ -760,3 +760,50 @@ fn intervening_worker_event_cancels_pending_wake() {
         .unwrap();
     assert!(result.messages.is_empty() && result.batch.is_none() && result.rejected.is_empty());
 }
+
+#[test]
+#[trace("FR-078-AC-3")]
+fn pop_rechecks_a_second_occupant_but_ignores_unrelated_unicode_pauses() {
+    for plain in [true, false] {
+        for ambiguous in [true, false] {
+            let Some(mut bus) = Bus::connect("recovery-ambiguity") else {
+                return;
+            };
+            let (reg, bound, req) = recovery::ready(&mut bus);
+            assert_eq!(
+                bus.relay.recover_work(&req, &bound, true).unwrap(),
+                relay_core::RecoveryOutcome::Queued
+            );
+            let operator = relay_core::LaneWriter::new(&reg.machine, None);
+            bus.relay
+                .pause_lane(
+                    &operator,
+                    "host-c:SWM:Équipe",
+                    relay_core::PauseEnd::After(60_000),
+                    "hold",
+                )
+                .unwrap();
+            if ambiguous {
+                lead(&mut bus, "s-2", "w1:p2", "CODE");
+            }
+            let one = NonZeroUsize::new(1).unwrap();
+            if plain {
+                let pop = bus.relay.pop_inbox(&reg.name, one).unwrap();
+                assert_eq!(pop.messages.len(), usize::from(!ambiguous));
+                assert!(pop.rejected.is_empty());
+            } else {
+                let pop = bus
+                    .relay
+                    .pop_inbox_budget(
+                        &reg.name,
+                        one,
+                        8192,
+                        relay_core::Claim::new(relay_core::Popper::Watcher),
+                    )
+                    .unwrap();
+                assert_eq!(pop.messages.len(), usize::from(!ambiguous));
+                assert!(pop.rejected.is_empty());
+            }
+        }
+    }
+}
