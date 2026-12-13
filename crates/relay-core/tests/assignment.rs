@@ -86,6 +86,10 @@ fn an_assignment_sends_the_message_and_stores_the_scope() {
         return;
     };
     let reg = lead(&mut bus, "s-1", "w1:p1", "code");
+    assert!(bus.relay.touch_last_seen(&reg.name, 1, 2).unwrap());
+    let mut place = reg.place.clone().unwrap();
+    place.herdr_ids.as_mut().unwrap().verified_at_ms = 3;
+    bus.relay.refresh_place(&reg.name, &place, 3, true).unwrap();
     let done = bus
         .relay
         .assign(

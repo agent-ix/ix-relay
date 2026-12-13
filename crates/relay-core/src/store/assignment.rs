@@ -112,9 +112,13 @@ impl Relay {
         let crate::Target::Agent(target) = &message.to else {
             return Err(AssignError::SessionChanged(lane.to_string()).into());
         };
-        let registration = self
-            .agent(target)?
-            .ok_or_else(|| crate::Error::UnknownAgent(target.clone()))?;
+        // Compare exactly the bytes read. Heartbeats and place refreshes may
+        // reorder fields or preserve extensions unknown to this version.
+        let agents = self.keys.agents_key();
+        let proof: Option<Vec<u8>> =
+            redis::Commands::hget(&mut self.conn, &agents, target.as_str())?;
+        let proof = proof.ok_or_else(|| crate::Error::UnknownAgent(target.clone()))?;
+        let registration: crate::Registration = super::decode_bytes(&agents, &proof)?;
         if registration.full_address().as_ref() != Some(&lane)
             || registration.session_id.as_ref().is_none_or(|session| {
                 crate::AgentName::for_session(&registration.machine, session) != *target
@@ -150,7 +154,7 @@ impl Relay {
             .arg(7)
             .arg(self.keys.inbox_key(target))
             .arg(self.keys.log_key())
-            .arg(self.keys.agents_key())
+            .arg(agents)
             .arg(self.keys.lane_pause_key())
             .arg(&scope_key)
             .arg(self.keys.scope_move_defects_key())
@@ -165,7 +169,7 @@ impl Relay {
             .arg(encode(&stored))
             .arg(expected_revision)
             .arg(claim)
-            .arg(encode(&registration))
+            .arg(proof)
             .arg(revision_key(&lane))
             .arg(self.keys.receipt_stream_key())
             .arg(self.keys.receipt_meta_key())
