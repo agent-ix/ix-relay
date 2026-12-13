@@ -442,6 +442,7 @@ fn competing_assignments_reserve_a_ticket_and_enqueue_only_once() {
     assert_eq!(bus.relay.lane_scopes().unwrap().len(), 1);
 }
 
+#[trace("FR-057-AC-11", "FR-072-AC-12")]
 #[test]
 fn unicode_aliases_cannot_bypass_a_pause_an_occupant_or_a_scope() {
     use relay_core::lane_registry::{LaneWriter, PauseEnd};

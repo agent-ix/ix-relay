@@ -42,6 +42,7 @@ pub(super) fn revision_key(lane: &str) -> String {
 impl Relay {
     /// Lua compares the exact current labels against this spelling table. The
     /// proof covers lane identity only, so unrelated heartbeat times may change.
+    #[implements("FR-057-AC-11", "FR-072-AC-12")]
     pub(super) fn lane_spellings(&mut self, assignment: bool) -> Result<String> {
         let mut names: Vec<String> = self.conn.hkeys(self.keys.lane_scope_key())?;
         if assignment {
