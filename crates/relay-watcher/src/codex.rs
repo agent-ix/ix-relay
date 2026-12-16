@@ -454,10 +454,13 @@ impl CodexDeliverer {
         settlements
     }
 
+    /// Clears the record of a confirmed attempt once Redis answered its
+    /// acknowledgment. Zero rows moved means the batch already left flight (its
+    /// lease expired and the store reaped it for marked redelivery), so keeping
+    /// the record would only hold the lead. A failed acknowledgment keeps it.
     #[implements("FR-075-AC-3")]
     pub(crate) fn applied(&self, settlement: &Settlement, result: &Result<usize, String>) {
-        if settlement.action == SettleAction::AckQueued && matches!(result, Ok(moved) if *moved > 0)
-        {
+        if settlement.action == SettleAction::AckQueued && result.is_ok() {
             let _ = remove_attempt(&self.attempt_path(&settlement.lead, settlement.batch));
             self.forget(&client_message_id(&settlement.lead, settlement.batch));
         }
@@ -1644,5 +1647,77 @@ mod tests {
         assert!(!completed_before(&turn(Some(1_797_000_000)), recorded));
         assert!(!completed_before(&turn(Some(1_796_999_700)), recorded));
         assert!(completed_before(&turn(Some(1_796_999_699)), recorded));
+    }
+
+    /// Settles the recorded attempt of [`replay_target`] once against a daemon
+    /// whose history holds it, and applies `acknowledgment` as Redis's answer.
+    fn settle_found_attempt(
+        connections: usize,
+        acknowledgment: &Result<usize, String>,
+    ) -> (
+        tempfile::TempDir,
+        CodexDeliverer,
+        PathBuf,
+        thread::JoinHandle<Vec<Value>>,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let delivery = CodexDeliverer::at_home(directory.path().to_owned());
+        fs::create_dir_all(delivery.socket_path.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&delivery.socket_path).unwrap();
+        let session: SessionId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+        let target = replay_target(&session);
+        let client_id = client_message_id(target.lead, target.batch);
+        let marker = record_attempt_at(&delivery, &target, &session, BEFORE_FIXTURE_TURNS);
+        let daemon = replay_daemon(
+            listener,
+            connections,
+            client_id,
+            vec![TURNS_0178[2].to_owned()],
+        );
+        let settlements = delivery.settle();
+        assert_eq!(settlements.len(), 1);
+        assert_eq!(settlements[0].action, SettleAction::AckQueued);
+        delivery.applied(&settlements[0], acknowledgment);
+        (directory, delivery, marker, daemon)
+    }
+
+    #[test]
+    #[trace("FR-075-AC-3")]
+    fn a_found_attempt_whose_batch_was_reaped_releases_the_lead() {
+        // The watcher was down past the lease, so the store reaped the batch to
+        // the inbox for marked redelivery: acknowledging the old id moves 0 rows.
+        let (_directory, delivery, marker, daemon) = settle_found_attempt(2, &Ok(0));
+        assert!(!marker.exists(), "an acknowledged attempt leaves no record");
+        assert!(!delivery.holds("lead-replay", None));
+
+        let session: SessionId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+        let following = BatchTarget {
+            batch: BatchId::new(934),
+            ..replay_target(&session)
+        };
+        assert!(delivery.deliver(&following, "redelivered mail").is_ok());
+        drop(delivery);
+        let log = daemon.join().unwrap();
+        let adds: Vec<&Value> = log
+            .iter()
+            .filter(|request| request["method"] == "thread/queue/add")
+            .collect();
+        assert_eq!(adds.len(), 1, "only the following batch is submitted");
+        assert_eq!(
+            adds[0]["params"]["clientUserMessageId"],
+            client_message_id(following.lead, following.batch).as_str()
+        );
+    }
+
+    #[test]
+    #[trace("FR-075-AC-3")]
+    fn a_failed_acknowledgment_keeps_the_found_attempt_recorded() {
+        let (_directory, delivery, marker, daemon) =
+            settle_found_attempt(1, &Err("redis unavailable".to_owned()));
+        assert!(marker.exists(), "a failed acknowledgment keeps the record");
+        assert!(delivery.holds("lead-replay", None));
+        drop(delivery);
+        let log = daemon.join().unwrap();
+        assert!(!methods(&log).contains(&"thread/queue/add"));
     }
 }

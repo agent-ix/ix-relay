@@ -8,6 +8,10 @@
   watcher searches the queue and history back to the time of the attempt. A
   search that runs out of time keeps the batch and continues on the next tick,
   so long sessions are no longer refused.
+- A Codex batch whose lease expired before its delivery was confirmed no
+  longer holds its lead forever. Once the watcher confirms the old attempt,
+  it releases the lead, and the reaped mail comes back as a marked
+  redelivery.
 - Codex responses may carry fields that later Codex releases add, such as
   `itemsRevision` in Codex 0.178. Missing or malformed fields are still
   refused.
