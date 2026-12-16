@@ -1,0 +1,12 @@
+{
+  "data": [
+    {
+      "id": "queue-synthetic-1",
+      "input": [{ "type": "text", "text": "synthetic queued input", "text_elements": [] }],
+      "clientUserMessageId": "6f0c1b52-1d55-5b7e-9a51-1d2a3c4b5e60",
+      "responsesapiClientMetadata": null
+    }
+  ],
+  "nextCursor": null,
+  "itemsRevision": 7
+}

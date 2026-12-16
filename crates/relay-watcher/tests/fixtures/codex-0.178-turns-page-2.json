@@ -1,0 +1,27 @@
+{
+  "data": [
+    {
+      "id": "019b0000-0000-7000-8000-000000000004",
+      "items": [{ "type": "userMessage", "id": "item-4", "clientId": "6f0c1b52-1d55-5b7e-9a51-1d2a3c4b5e61", "content": [] }],
+      "itemsView": "summary",
+      "status": "completed",
+      "startedAt": 1797000090,
+      "completedAt": 1797000100,
+      "durationMs": 10000,
+      "error": null
+    },
+    {
+      "id": "019b0000-0000-7000-8000-000000000003",
+      "items": [],
+      "itemsView": "summary",
+      "status": "interrupted",
+      "startedAt": 1797000040,
+      "completedAt": 1797000050,
+      "durationMs": 10000,
+      "error": null
+    }
+  ],
+  "nextCursor": "page-3",
+  "backwardsCursor": "page-1",
+  "itemsRevision": 7
+}

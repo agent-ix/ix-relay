@@ -1,0 +1,27 @@
+{
+  "data": [
+    {
+      "id": "019b0000-0000-7000-8000-000000000006",
+      "items": [{ "type": "userMessage", "id": "item-6", "clientId": null, "content": [] }],
+      "itemsView": "summary",
+      "status": "completed",
+      "startedAt": 1797000290,
+      "completedAt": 1797000300,
+      "durationMs": 10000,
+      "error": null
+    },
+    {
+      "id": "019b0000-0000-7000-8000-000000000005",
+      "items": [{ "type": "agentMessage", "id": "item-5", "text": "synthetic" }],
+      "itemsView": "summary",
+      "status": "completed",
+      "startedAt": 1797000190,
+      "completedAt": 1797000200,
+      "durationMs": 10000,
+      "error": null
+    }
+  ],
+  "nextCursor": "page-2",
+  "backwardsCursor": "page-0",
+  "itemsRevision": 7
+}

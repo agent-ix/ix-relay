@@ -938,6 +938,7 @@ fn client_message_id(lead: &str, batch: BatchId) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::wire::RpcFailure;
     use super::*;
     use crate::deliver::Deliverer;
     use ix_trace_rs::trace;
@@ -1309,5 +1310,339 @@ mod tests {
             Some(CodexCode::Queued)
         );
         server.join().unwrap();
+    }
+
+    const QUEUE_0178: &str = include_str!("../tests/fixtures/codex-0.178-queue-list.json");
+    const TURNS_0178: [&str; 3] = [
+        include_str!("../tests/fixtures/codex-0.178-turns-page-1.json"),
+        include_str!("../tests/fixtures/codex-0.178-turns-page-2.json"),
+        include_str!("../tests/fixtures/codex-0.178-turns-page-3.json"),
+    ];
+    /// Before every fixture turn completed.
+    const BEFORE_FIXTURE_TURNS: u64 = 1_796_900_000;
+    /// More than the clock tolerance after every fixture turn completed.
+    const AFTER_FIXTURE_TURNS: u64 = 1_797_100_000;
+
+    /// A Codex daemon that answers from the 0.178 replay fixtures over
+    /// `connections` connections and returns every request it was sent.
+    fn replay_daemon(
+        listener: UnixListener,
+        connections: usize,
+        client_id: String,
+        pages: Vec<String>,
+    ) -> thread::JoinHandle<Vec<Value>> {
+        thread::spawn(move || {
+            let mut log = Vec::new();
+            for _ in 0..connections {
+                let (stream, _) = listener.accept().unwrap();
+                let mut socket = tungstenite::accept(stream).unwrap();
+                loop {
+                    let Ok(Message::Text(text)) = socket.read() else {
+                        break;
+                    };
+                    let value: Value = serde_json::from_str(text.as_str()).unwrap();
+                    let result = match value["method"].as_str().unwrap() {
+                        "initialize" => serde_json::from_str(include_str!(
+                            "../tests/fixtures/codex-0.174-initialize.json"
+                        ))
+                        .unwrap(),
+                        "thread/queue/list" => serde_json::from_str(QUEUE_0178).unwrap(),
+                        "thread/turns/list" => {
+                            let page = match value["params"]["cursor"].as_str() {
+                                None => 0,
+                                Some("page-2") => 1,
+                                Some("page-3") => 2,
+                                Some(other) => panic!("unexpected cursor {other}"),
+                            };
+                            serde_json::from_str(
+                                &pages[page].replace("RELAY_CLIENT_ID", &client_id),
+                            )
+                            .unwrap()
+                        }
+                        "thread/queue/add" => serde_json::json!({
+                            "queuedSubmission": {
+                                "id": "queue-2",
+                                "input": value["params"]["input"].clone(),
+                                "clientUserMessageId": value["params"]["clientUserMessageId"].clone(),
+                                "responsesapiClientMetadata": null,
+                                "addedByLaterRelease": true
+                            },
+                            "itemsRevision": 8
+                        }),
+                        _ => Value::Null,
+                    };
+                    let answers = !result.is_null();
+                    log.push(value);
+                    if answers {
+                        respond(&mut socket, 1, result);
+                    }
+                }
+            }
+            log
+        })
+    }
+
+    fn replay_target(session: &SessionId) -> BatchTarget<'_> {
+        BatchTarget {
+            lead: "lead-replay",
+            kind: "codex",
+            batch: BatchId::new(933),
+            session: Some(session),
+            senders: "sender",
+        }
+    }
+
+    fn record_attempt_at(
+        delivery: &CodexDeliverer,
+        target: &BatchTarget<'_>,
+        session: &SessionId,
+        unix_seconds: u64,
+    ) -> PathBuf {
+        let marker = delivery.attempt_path(target.lead, target.batch);
+        let client_id = client_message_id(target.lead, target.batch);
+        write_attempt(&marker, target, session, &client_id).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(unix_seconds))
+            .unwrap();
+        marker
+    }
+
+    fn methods(log: &[Value]) -> Vec<&str> {
+        log.iter()
+            .map(|request| request["method"].as_str().unwrap())
+            .collect()
+    }
+
+    fn history_cursors(log: &[Value]) -> Vec<Option<&str>> {
+        log.iter()
+            .filter(|request| request["method"] == "thread/turns/list")
+            .map(|request| request["params"]["cursor"].as_str())
+            .collect()
+    }
+
+    fn observed(delivery: &CodexDeliverer, session: &SessionId) -> Option<CodexSession> {
+        delivery
+            .observations
+            .lock()
+            .unwrap()
+            .get(session.as_str())
+            .copied()
+    }
+
+    fn fixture_pages() -> Vec<String> {
+        TURNS_0178.iter().map(|page| (*page).to_owned()).collect()
+    }
+
+    #[test]
+    #[trace("FR-075-AC-7")]
+    fn no_codex_response_type_rejects_an_added_field() {
+        fn added<T: for<'de> Deserialize<'de>>(sample: Value) {
+            let mut value = sample;
+            value.as_object_mut().unwrap().insert(
+                "addedByLaterRelease".into(),
+                serde_json::json!({"any": [1]}),
+            );
+            let parsed = serde_json::from_value::<T>(value);
+            assert!(parsed.is_ok(), "{}", std::any::type_name::<T>());
+        }
+        fn rejected<T: for<'de> Deserialize<'de>>(sample: &Value, field: &str, bad: Value) {
+            let mut missing = sample.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<T>(missing).is_err(),
+                "missing {field}"
+            );
+            let mut malformed = sample.clone();
+            malformed[field] = bad;
+            assert!(
+                serde_json::from_value::<T>(malformed).is_err(),
+                "malformed {field}"
+            );
+        }
+        let initialize: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/codex-0.174-initialize.json"
+        ))
+        .unwrap();
+        let submission = serde_json::json!({"id":"q", "clientUserMessageId":"c", "input":[]});
+        let queue_add = serde_json::json!({"queuedSubmission": submission.clone()});
+        let failure = serde_json::json!({"code": -32600, "message": "refused"});
+        let response = serde_json::json!({"id": 1, "result": {}});
+        let queue: Value = serde_json::from_str(QUEUE_0178).unwrap();
+        let turns: Value = serde_json::from_str(TURNS_0178[0]).unwrap();
+        let turn = turns["data"][0].clone();
+
+        added::<RpcResponse<Value>>(response.clone());
+        added::<RpcFailure>(failure.clone());
+        added::<InitializeResult>(initialize.clone());
+        added::<QueueAddResult>(queue_add.clone());
+        added::<QueuedSubmission>(submission.clone());
+        added::<RowsResult<QueuedSubmission>>(queue.clone());
+        added::<RowsResult<TurnRow>>(turns.clone());
+        added::<TurnRow>(turn.clone());
+
+        rejected::<RpcResponse<Value>>(&response, "id", Value::Null);
+        rejected::<RpcFailure>(&failure, "message", Value::Bool(false));
+        rejected::<InitializeResult>(&initialize, "platformOs", Value::Bool(false));
+        rejected::<QueueAddResult>(&queue_add, "queuedSubmission", Value::Null);
+        rejected::<QueuedSubmission>(&submission, "clientUserMessageId", Value::Null);
+        rejected::<RowsResult<QueuedSubmission>>(&queue, "data", Value::Null);
+        rejected::<RowsResult<TurnRow>>(&turns, "data", serde_json::json!([{"items": 5}]));
+        rejected::<TurnRow>(&turn, "items", Value::Null);
+        let mut late = turn;
+        late["completedAt"] = Value::String("yesterday".into());
+        assert!(serde_json::from_value::<TurnRow>(late).is_err());
+    }
+
+    #[test]
+    #[trace("FR-075-AC-3", "FR-075-AC-7")]
+    fn a_batch_without_an_attempt_record_is_sent_without_reading_a_long_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let delivery = CodexDeliverer::at_home(directory.path().to_owned());
+        fs::create_dir_all(delivery.socket_path.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&delivery.socket_path).unwrap();
+        let session: SessionId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+        let target = replay_target(&session);
+        let client_id = client_message_id(target.lead, target.batch);
+        let daemon = replay_daemon(listener, 1, client_id.clone(), fixture_pages());
+
+        assert!(delivery.deliver(&target, "wake up").is_ok());
+        let marker = delivery.attempt_path(target.lead, target.batch);
+        assert!(read_attempt(&marker, &target, &session, &client_id).unwrap());
+        drop(delivery);
+        let log = daemon.join().unwrap();
+        assert_eq!(
+            methods(&log),
+            ["initialize", "initialized", "thread/queue/add"],
+            "a never-submitted batch is sent without a queue or history read"
+        );
+        assert_eq!(log[2]["params"]["clientUserMessageId"], client_id.as_str());
+    }
+
+    #[test]
+    #[trace("FR-075-AC-3", "FR-075-AC-7")]
+    fn a_prior_attempt_found_on_a_late_history_page_is_not_submitted_twice() {
+        let directory = tempfile::tempdir().unwrap();
+        let delivery = CodexDeliverer::at_home(directory.path().to_owned());
+        fs::create_dir_all(delivery.socket_path.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&delivery.socket_path).unwrap();
+        let session: SessionId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+        let target = replay_target(&session);
+        let client_id = client_message_id(target.lead, target.batch);
+        let marker = record_attempt_at(&delivery, &target, &session, BEFORE_FIXTURE_TURNS);
+        let daemon = replay_daemon(listener, 1, client_id, fixture_pages());
+
+        assert!(delivery.deliver(&target, "wake up").is_ok());
+        assert!(marker.exists(), "the record stays until Redis acknowledges");
+        assert_eq!(
+            observed(&delivery, &session).map(|o| o.code),
+            Some(CodexCode::Queued)
+        );
+        drop(delivery);
+        let log = daemon.join().unwrap();
+        assert!(
+            !methods(&log).contains(&"thread/queue/add"),
+            "a recorded attempt is never submitted again"
+        );
+        assert_eq!(
+            history_cursors(&log),
+            [None, Some("page-2"), Some("page-3")]
+        );
+    }
+
+    #[test]
+    #[trace("FR-075-AC-3", "FR-075-AC-6")]
+    fn an_unfinished_search_is_retained_and_resumes_until_it_resolves() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut delivery = CodexDeliverer::at_home(directory.path().to_owned());
+        delivery.search_budget = Duration::ZERO;
+        fs::create_dir_all(delivery.socket_path.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&delivery.socket_path).unwrap();
+        let session: SessionId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+        let target = replay_target(&session);
+        let client_id = client_message_id(target.lead, target.batch);
+        let marker = record_attempt_at(&delivery, &target, &session, BEFORE_FIXTURE_TURNS);
+        let daemon = replay_daemon(listener, 3, client_id, fixture_pages());
+
+        for tick in 0..2 {
+            let settlements = delivery.settle();
+            assert!(
+                matches!(
+                    settlements.as_slice(),
+                    [Settlement {
+                        action: SettleAction::Renew(_),
+                        ..
+                    }]
+                ),
+                "tick {tick}: {settlements:?}"
+            );
+            let observation = observed(&delivery, &session).unwrap();
+            assert_eq!(observation.code, CodexCode::AcceptanceUnknown);
+            assert_eq!(observation.reason, Some(CodexReason::SearchUnfinished));
+        }
+        let settlements = delivery.settle();
+        assert_eq!(settlements.len(), 1);
+        assert_eq!(settlements[0].action, SettleAction::AckQueued);
+        delivery.applied(&settlements[0], &Ok(1));
+        assert!(!marker.exists());
+        assert!(delivery.cursors.lock().unwrap().is_empty());
+        drop(delivery);
+        let log = daemon.join().unwrap();
+        assert!(!methods(&log).contains(&"thread/queue/add"));
+        assert_eq!(
+            history_cursors(&log),
+            [None, Some("page-2"), Some("page-3")],
+            "each tick reads the next history page"
+        );
+    }
+
+    #[test]
+    #[trace("FR-075-AC-3")]
+    fn history_older_than_the_attempt_ends_the_search_and_never_matches() {
+        let directory = tempfile::tempdir().unwrap();
+        let delivery = CodexDeliverer::at_home(directory.path().to_owned());
+        fs::create_dir_all(delivery.socket_path.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&delivery.socket_path).unwrap();
+        let session: SessionId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+        let target = replay_target(&session);
+        let client_id = client_message_id(target.lead, target.batch);
+        let marker = record_attempt_at(&delivery, &target, &session, AFTER_FIXTURE_TURNS);
+        let pages = vec![TURNS_0178[2].to_owned()];
+        let daemon = replay_daemon(listener, 1, client_id, pages);
+
+        let settlements = delivery.settle();
+        assert!(matches!(
+            settlements.as_slice(),
+            [Settlement {
+                action: SettleAction::Renew(_),
+                ..
+            }]
+        ));
+        assert_eq!(
+            observed(&delivery, &session).and_then(|o| o.reason),
+            Some(CodexReason::NotFound),
+            "a turn that completed before the attempt cannot hold it"
+        );
+        assert!(marker.exists());
+        drop(delivery);
+        let log = daemon.join().unwrap();
+        assert_eq!(history_cursors(&log), [None]);
+        assert!(!methods(&log).contains(&"thread/queue/add"));
+    }
+
+    #[test]
+    #[trace("FR-075-AC-3")]
+    fn a_completed_turn_bounds_the_search_only_once_older_than_the_attempt() {
+        let turn = |completed_at: Option<i64>| TurnRow {
+            items: Vec::new(),
+            completed_at,
+        };
+        let recorded = 1_797_000_000_000;
+        assert!(!completed_before(&turn(None), recorded));
+        assert!(!completed_before(&turn(Some(1_797_000_000)), recorded));
+        assert!(!completed_before(&turn(Some(1_796_999_700)), recorded));
+        assert!(completed_before(&turn(Some(1_796_999_699)), recorded));
     }
 }

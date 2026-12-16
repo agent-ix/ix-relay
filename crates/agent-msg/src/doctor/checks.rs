@@ -2655,6 +2655,74 @@ mod tests {
         }
     }
 
+    #[test]
+    #[trace("FR-075-AC-6")]
+    fn a_recently_refused_codex_session_names_its_reason_and_fails_the_report() {
+        use relay_core::codex_status::{CodexCode, CodexReason, CodexSession, CodexStatus};
+        let session = "11111111-2222-4333-8444-555555555555";
+        let report_for = |observed: CodexSession| {
+            let mut f = healthy();
+            f.codex = SocketFacts::Socket(vec![SocketState::Read {
+                status: relay_core::socket_status::SocketStatus {
+                    pid: 42,
+                    updated_at_ms: NOW,
+                    codex: Some(CodexStatus {
+                        endpoint: "/test/codex.sock".into(),
+                        code: CodexCode::Ready,
+                        session: None,
+                        pending_attempts: 0,
+                        sessions: [(session.to_owned(), observed)].into(),
+                    }),
+                    ..Default::default()
+                },
+                pid_alive: Some(true),
+            }]);
+            let mut checks = Vec::new();
+            codex(&f, &mut checks);
+            let report = Report::new(checks, false);
+            let mut text = Vec::new();
+            report.write_text(&mut text).unwrap();
+            (report, String::from_utf8(text).unwrap())
+        };
+
+        let (report, text) = report_for(CodexSession {
+            code: CodexCode::Rejected,
+            reason: Some(CodexReason::ResponseMalformed),
+            observed_at_ms: NOW - 2_000,
+        });
+        let line = report
+            .checks
+            .iter()
+            .find(|c| c.subject.as_deref() == Some("Codex session"))
+            .unwrap();
+        assert_eq!(line.status, Status::Fail);
+        assert!(line.message.contains(session), "{}", line.message);
+        assert!(
+            line.message
+                .contains(CodexReason::ResponseMalformed.describe()),
+            "{}",
+            line.message
+        );
+        assert!(!report.ok);
+        assert!(!text.trim_end().ends_with("relay healthy"), "{text}");
+
+        let (report, text) = report_for(CodexSession {
+            code: CodexCode::Rejected,
+            reason: Some(CodexReason::RequestRefused),
+            observed_at_ms: NOW - 6 * 60 * 1000,
+        });
+        assert!(report.ok, "an old refusal no longer fails: {text}");
+        assert!(text.contains(CodexReason::RequestRefused.describe()));
+
+        let (report, text) = report_for(CodexSession {
+            code: CodexCode::AcceptanceUnknown,
+            reason: Some(CodexReason::SearchUnfinished),
+            observed_at_ms: NOW,
+        });
+        assert!(report.ok, "an unfinished search is retained, not refused");
+        assert!(text.contains(CodexReason::SearchUnfinished.describe()));
+    }
+
     fn up(f: &mut Facts) -> &mut RedisUp {
         match &mut f.redis {
             RedisFacts::Up(up) => up,
