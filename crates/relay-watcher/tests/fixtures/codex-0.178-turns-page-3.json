@@ -1,0 +1,17 @@
+{
+  "data": [
+    {
+      "id": "019b0000-0000-7000-8000-000000000002",
+      "items": [{ "type": "userMessage", "id": "item-2", "clientId": "RELAY_CLIENT_ID", "content": [] }],
+      "itemsView": "summary",
+      "status": "completed",
+      "startedAt": 1797000000,
+      "completedAt": 1797000010,
+      "durationMs": 10000,
+      "error": null
+    }
+  ],
+  "nextCursor": null,
+  "backwardsCursor": "page-2",
+  "itemsRevision": 7
+}

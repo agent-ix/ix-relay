@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Agent-IX
-//! Typed Codex 0.174 app-server wire contract, shared by adapter and its tests.
+//! Typed Codex app-server wire contract, shared by adapter and its tests.
+//!
+//! Requests are ours and stay closed. Responses come from a daemon that adds
+//! fields between releases, so response types ignore fields they do not name
+//! while still rejecting a missing required field or a malformed one.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -14,7 +18,6 @@ pub(super) struct RpcRequest<'a, P> {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RpcResponse<T> {
     #[serde(rename = "id")]
     pub(super) _id: u64,
@@ -23,7 +26,6 @@ pub(super) struct RpcResponse<T> {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct RpcFailure {
     #[serde(rename = "code")]
     pub(super) _code: Value,
@@ -33,7 +35,6 @@ pub(super) struct RpcFailure {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct InitializeResult {
     #[serde(rename = "userAgent")]
     pub(super) _user_agent: String,
@@ -87,14 +88,12 @@ pub(super) enum QueueInput<'a> {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct QueueAddResult {
     pub(super) queued_submission: QueuedSubmission,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct QueuedSubmission {
     pub(super) id: String,
@@ -118,13 +117,23 @@ pub(super) struct ThreadParams<'a> {
     pub(super) cursor: Option<&'a str>,
 }
 
+/// One page of `thread/queue/list` or `thread/turns/list`.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct RowsResult {
-    pub(super) data: Vec<Value>,
+pub(super) struct RowsResult<T> {
+    pub(super) data: Vec<T>,
     #[serde(default)]
     pub(super) next_cursor: Option<String>,
     #[serde(default, rename = "backwardsCursor")]
     pub(super) _backwards_cursor: Option<String>,
+}
+
+/// One turn of `thread/turns/list`, newest first by default.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TurnRow {
+    pub(super) items: Vec<Value>,
+    /// Unix seconds; absent while the turn runs and in older history.
+    #[serde(default)]
+    pub(super) completed_at: Option<i64>,
 }

@@ -193,12 +193,8 @@ fn codex(f: &Facts, checks: &mut Vec<Check>) {
             codex.session.as_deref().unwrap_or("none"),
             codex.pending_attempts
         );
-        for (session, code) in &codex.sessions {
-            if !matches!(code, CodexCode::Ready | CodexCode::Queued) {
-                checks.push(Check::warn(Family::Socket, Code::SocketUnavailable, Some("Codex session"),
-                    format!("{session}: {code:?}; native mail retained"), "the last native delivery to this session failed or remains unresolved",
-                    "verify the queue endpoint and original terminal server; do not load a duplicate or type a fallback"));
-            }
+        for (session, observed) in &codex.sessions {
+            codex_session(f.now_ms, session, observed, checks);
         }
         let stale = f.now_ms.saturating_sub(status.updated_at_ms) > 60_000;
         if stale || !matches!(codex.code, CodexCode::Ready | CodexCode::Queued) {
@@ -209,6 +205,54 @@ fn codex(f: &Facts, checks: &mut Vec<Check>) {
             checks.push(Check::ok(Family::Socket, Some("Codex"), message));
         }
     }
+}
+
+/// How long a refused Codex session delivery fails the report. Refused mail is
+/// retried every tick, so an older observation is a session nobody sends to now.
+const CODEX_REFUSAL_FRESH_MS: i64 = 5 * 60 * 1000;
+
+/// One session's last native delivery: a recent refusal fails the report and
+/// names its reason; an unresolved acceptance warns.
+#[implements("FR-075-AC-6")]
+fn codex_session(
+    now_ms: i64,
+    session: &str,
+    observed: &relay_core::codex_status::CodexSession,
+    checks: &mut Vec<Check>,
+) {
+    use relay_core::codex_status::CodexCode;
+    if matches!(observed.code, CodexCode::Ready | CodexCode::Queued) {
+        return;
+    }
+    let reason = observed
+        .reason
+        .map_or("no further reason recorded", |reason| reason.describe());
+    let age_s = now_ms.saturating_sub(observed.observed_at_ms) / 1000;
+    let message = format!(
+        "{session}: {:?}: {reason}; observed {age_s}s ago; native mail retained",
+        observed.code
+    );
+    let fix = "verify the queue endpoint and original terminal server; do not load a duplicate or type a fallback";
+    let fresh = now_ms.saturating_sub(observed.observed_at_ms) <= CODEX_REFUSAL_FRESH_MS;
+    checks.push(if observed.code.not_sent() && fresh {
+        Check::fail(
+            Family::Socket,
+            Code::SocketUnavailable,
+            Some("Codex session"),
+            message,
+            "the last native delivery to this session was refused, so the session is not woken",
+            fix,
+        )
+    } else {
+        Check::warn(
+            Family::Socket,
+            Code::SocketUnavailable,
+            Some("Codex session"),
+            message,
+            "the last native delivery to this session failed or remains unresolved",
+            fix,
+        )
+    });
 }
 
 /// How old a posted, unconsumed batch is before `doctor` warns about it.
@@ -2609,6 +2653,74 @@ mod tests {
                     .contains("queue acceptance is not consumption")
             );
         }
+    }
+
+    #[test]
+    #[trace("FR-075-AC-6")]
+    fn a_recently_refused_codex_session_names_its_reason_and_fails_the_report() {
+        use relay_core::codex_status::{CodexCode, CodexReason, CodexSession, CodexStatus};
+        let session = "11111111-2222-4333-8444-555555555555";
+        let report_for = |observed: CodexSession| {
+            let mut f = healthy();
+            f.codex = SocketFacts::Socket(vec![SocketState::Read {
+                status: relay_core::socket_status::SocketStatus {
+                    pid: 42,
+                    updated_at_ms: NOW,
+                    codex: Some(CodexStatus {
+                        endpoint: "/test/codex.sock".into(),
+                        code: CodexCode::Ready,
+                        session: None,
+                        pending_attempts: 0,
+                        sessions: [(session.to_owned(), observed)].into(),
+                    }),
+                    ..Default::default()
+                },
+                pid_alive: Some(true),
+            }]);
+            let mut checks = Vec::new();
+            codex(&f, &mut checks);
+            let report = Report::new(checks, false);
+            let mut text = Vec::new();
+            report.write_text(&mut text).unwrap();
+            (report, String::from_utf8(text).unwrap())
+        };
+
+        let (report, text) = report_for(CodexSession {
+            code: CodexCode::Rejected,
+            reason: Some(CodexReason::ResponseMalformed),
+            observed_at_ms: NOW - 2_000,
+        });
+        let line = report
+            .checks
+            .iter()
+            .find(|c| c.subject.as_deref() == Some("Codex session"))
+            .unwrap();
+        assert_eq!(line.status, Status::Fail);
+        assert!(line.message.contains(session), "{}", line.message);
+        assert!(
+            line.message
+                .contains(CodexReason::ResponseMalformed.describe()),
+            "{}",
+            line.message
+        );
+        assert!(!report.ok);
+        assert!(!text.trim_end().ends_with("relay healthy"), "{text}");
+
+        let (report, text) = report_for(CodexSession {
+            code: CodexCode::Rejected,
+            reason: Some(CodexReason::RequestRefused),
+            observed_at_ms: NOW - 6 * 60 * 1000,
+        });
+        assert!(report.ok, "an old refusal no longer fails: {text}");
+        assert!(text.contains(CodexReason::RequestRefused.describe()));
+
+        let (report, text) = report_for(CodexSession {
+            code: CodexCode::AcceptanceUnknown,
+            reason: Some(CodexReason::SearchUnfinished),
+            observed_at_ms: NOW,
+        });
+        assert!(report.ok, "an unfinished search is retained, not refused");
+        assert!(text.contains(CodexReason::SearchUnfinished.describe()));
     }
 
     fn up(f: &mut Facts) -> &mut RedisUp {
