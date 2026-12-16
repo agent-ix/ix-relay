@@ -1,5 +1,19 @@
 # Release notes
 
+## 0.13.2
+
+- The watcher wakes idle Codex sessions again. A batch the watcher has never
+  submitted goes straight to the Codex queue, without a history check.
+- A batch the watcher may already have submitted is never sent twice. The
+  watcher searches the queue and history back to the time of the attempt. A
+  search that runs out of time keeps the batch and continues on the next tick,
+  so long sessions are no longer refused.
+- Codex responses may carry fields that later Codex releases add, such as
+  `itemsRevision` in Codex 0.178. Missing or malformed fields are still
+  refused.
+- `agent-msg doctor` names the reason a Codex session's last delivery was
+  refused, and reports a problem while that refusal is recent.
+
 ## 0.13.1
 
 - `agent-msg work recover` recognizes Herdr’s `done` status after a Codex turn.
