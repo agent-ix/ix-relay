@@ -6,18 +6,19 @@
 //! never resumes or loads a thread; it addresses only the verified session id
 //! supplied by Herdr.
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{fs, io::Write};
 use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    sync::Arc,
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
+    sync::atomic::{AtomicI64, AtomicUsize, Ordering},
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use ix_trace_rs::implements;
-use relay_core::codex_status::{CodexCode, CodexStatus};
+use relay_core::codex_status::{CodexCode, CodexReason, CodexSession, CodexStatus};
 
 #[derive(Debug, thiserror::Error)]
 #[error("{code:?}: {source}")]
@@ -39,15 +40,23 @@ use tungstenite::{
 use uuid::Uuid;
 use wire::{
     ClientCapabilities, ClientInfo, InitializeParams, InitializeResult, QueueAddParams,
-    QueueAddResult, QueueInput, RowsResult, RpcRequest, RpcResponse, ThreadParams,
+    QueueAddResult, QueueInput, QueuedSubmission, RowsResult, RpcRequest, RpcResponse,
+    ThreadParams, TurnRow,
 };
 
 use crate::deliver::{BatchTarget, DeliverError, SettleAction, Settlement};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
-const HISTORY_LIMIT: u32 = 100;
-const HISTORY_PAGES: usize = 2;
+/// Rows requested per queue or history page.
+const PAGE_LIMIT: u32 = 100;
+/// How long one reconciliation search keeps starting requests. A request
+/// started before the budget ends may take one more [`RPC_TIMEOUT`].
+const SEARCH_BUDGET: Duration = Duration::from_secs(2);
+/// Allowance between the attempt record's write time and Codex turn
+/// timestamps, both read from this host's wall clock, for a clock step between
+/// the two.
+const CLOCK_TOLERANCE_MS: i64 = 5 * 60 * 1000;
 const MAX_PENDING_ATTEMPTS: usize = 256;
 const MAX_RECONCILE_PER_TICK: usize = 1;
 const PENDING_RENEW_LEASE: Duration = Duration::from_secs(120);
@@ -59,9 +68,59 @@ const CLIENT_NAMESPACE: Uuid = Uuid::from_u128(0x66d7_0f4d_a9d4_4d34_9dce_2d7f_1
 pub(crate) struct CodexDeliverer {
     socket_path: PathBuf,
     state_dir: PathBuf,
+    search_budget: Duration,
     next_reconcile: Arc<AtomicUsize>,
-    next_health_ms: Arc<std::sync::atomic::AtomicI64>,
-    observations: Arc<std::sync::Mutex<std::collections::BTreeMap<String, CodexCode>>>,
+    next_health_ms: Arc<AtomicI64>,
+    observations: Arc<Mutex<BTreeMap<String, CodexSession>>>,
+    /// History cursor an unfinished search resumes from, by client message id.
+    cursors: Arc<Mutex<BTreeMap<String, String>>>,
+}
+
+/// A delivery that did not reach confirmed acceptance, and the session
+/// observation it leaves for doctor.
+struct Refusal {
+    error: DeliverError,
+    observed: Option<(CodexCode, Option<CodexReason>)>,
+}
+
+impl Refusal {
+    fn new(error: DeliverError, code: CodexCode, reason: Option<CodexReason>) -> Self {
+        Self {
+            error,
+            observed: Some((code, reason)),
+        }
+    }
+
+    /// The batch may have been accepted: it stays in flight for reconciliation.
+    fn ambiguous(why: impl Into<String>, reason: CodexReason) -> Self {
+        Self::new(
+            DeliverError::Ambiguous(why.into()),
+            CodexCode::AcceptanceUnknown,
+            Some(reason),
+        )
+    }
+
+    /// The batch certainly was not accepted: its mail returns to the inbox.
+    fn refused(why: impl Into<String>, reason: CodexReason) -> Self {
+        Self::new(
+            DeliverError::NotSent(why.into()),
+            CodexCode::Rejected,
+            Some(reason),
+        )
+    }
+}
+
+/// What a search for a recorded attempt established.
+#[derive(Debug, PartialEq, Eq)]
+enum Search {
+    /// The client id is in the queue, or in a turn not older than the attempt.
+    Found,
+    /// The whole queue and every turn that could hold the attempt were read
+    /// without a match.
+    Absent,
+    /// The budget ran out first. History resumes from this cursor next time,
+    /// or from the newest turn when there is none.
+    Unfinished(Option<String>),
 }
 
 impl CodexDeliverer {
@@ -73,29 +132,27 @@ impl CodexDeliverer {
             .ok_or_else(|| "neither CODEX_HOME nor HOME is set".to_owned())?;
         let state_dir = relay_core::config::state_dir()
             .ok_or_else(|| "ix-relay state directory is unavailable".to_owned())?;
-        Ok(Self {
+        Ok(Self::with_dirs(&home, state_dir))
+    }
+
+    fn with_dirs(home: &Path, state_dir: PathBuf) -> Self {
+        Self {
             socket_path: home
                 .join("app-server-control")
                 .join("app-server-control.sock"),
             state_dir,
+            search_budget: SEARCH_BUDGET,
             next_reconcile: Arc::new(AtomicUsize::new(0)),
-            next_health_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            next_health_ms: Arc::new(AtomicI64::new(0)),
             observations: Arc::default(),
-        })
+            cursors: Arc::default(),
+        }
     }
 
     /// Creates a transport for tests and callers with a known Codex home.
     #[cfg(test)]
     fn at_home(home: PathBuf) -> Self {
-        Self {
-            socket_path: home
-                .join("app-server-control")
-                .join("app-server-control.sock"),
-            state_dir: home.join("ix-relay-state"),
-            observations: Arc::default(),
-            next_health_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-            next_reconcile: Arc::new(AtomicUsize::new(0)),
-        }
+        Self::with_dirs(&home, home.join("ix-relay-state"))
     }
 
     #[implements("FR-075-AC-6")]
@@ -117,26 +174,33 @@ impl CodexDeliverer {
         }
         match self.connect() {
             Ok(mut socket) => match initialize(&mut socket) {
-                Ok(()) => self.report(CodexCode::Ready, None),
-                Err(_) => self.report(CodexCode::ProtocolIncompatible, None),
+                Ok(()) => self.report(CodexCode::Ready, None, None),
+                Err(_) => self.report(CodexCode::ProtocolIncompatible, None, None),
             },
-            Err(error) => self.report(error.code, None),
+            Err(error) => self.report(error.code, None, None),
         }
     }
 
     #[implements("FR-075-AC-6")]
-    fn report(&self, code: CodexCode, session: Option<&SessionId>) {
+    fn report(&self, code: CodexCode, reason: Option<CodexReason>, session: Option<&SessionId>) {
         let mut observations = self
             .observations
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(session) = session {
             if observations.len() >= MAX_PENDING_ATTEMPTS
                 && !observations.contains_key(session.as_str())
             {
                 observations.pop_first();
             }
-            observations.insert(session.to_string(), code);
+            observations.insert(
+                session.to_string(),
+                CodexSession {
+                    code,
+                    reason,
+                    observed_at_ms: crate::now_ms(),
+                },
+            );
         }
         let status = relay_core::socket_status::SocketStatus {
             pid: std::process::id(),
@@ -162,119 +226,157 @@ impl CodexDeliverer {
 
     #[implements("FR-075-AC-2", "FR-075-AC-3", "FR-075-AC-4", "FR-075-AC-6")]
     pub(crate) fn deliver(&self, target: &BatchTarget<'_>, text: &str) -> Result<(), DeliverError> {
-        let result = self.submit(target, text);
-        let code = match &result {
-            Ok(()) => CodexCode::Queued,
-            Err(DeliverError::Ambiguous(_)) => CodexCode::AcceptanceUnknown,
-            Err(_) => return result,
-        };
-        self.report(code, target.session);
-        result
+        match self.submit(target, text) {
+            Ok(()) => {
+                self.report(CodexCode::Queued, None, target.session);
+                Ok(())
+            }
+            Err(Refusal { error, observed }) => {
+                if let Some((code, reason)) = observed {
+                    self.report(code, reason, target.session);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Enqueues one rendered batch on the exact Codex thread. A stable client
     /// id derived from the relay batch lets the watcher recognize an accepted
     /// copy after it has left the queue and entered thread history.
+    ///
+    /// Every `thread/queue/add` is preceded by a durable attempt record, and a
+    /// record is removed only once the daemon refused the item or Redis
+    /// acknowledged the batch, whose id is then never popped again. A batch
+    /// without a record was therefore never submitted and is sent without a
+    /// queue or history read; a batch with one is only ever searched for.
     #[implements("FR-075-AC-2", "FR-075-AC-3", "FR-075-AC-4")]
-    fn submit(&self, target: &BatchTarget<'_>, text: &str) -> Result<(), DeliverError> {
-        let session = target.session.ok_or_else(|| {
-            DeliverError::NotSent("Codex registration has no verified session id".to_owned())
+    fn submit(&self, target: &BatchTarget<'_>, text: &str) -> Result<(), Refusal> {
+        let session = target.session.ok_or_else(|| Refusal {
+            error: DeliverError::NotSent(
+                "Codex registration has no verified session id".to_owned(),
+            ),
+            observed: None,
         })?;
         let client_id = client_message_id(target.lead, target.batch);
         let marker = self.attempt_path(target.lead, target.batch);
-        let prior_attempt =
-            read_attempt(&marker, target, session, &client_id).map_err(DeliverError::Ambiguous)?;
-        if !prior_attempt
-            && self
-                .pending_attempts()
-                .iter()
-                .any(|(_, attempt)| attempt.lead == target.lead)
+        let prior_attempt = read_attempt(&marker, target, session, &client_id)
+            .map_err(|why| Refusal::ambiguous(why, CodexReason::AttemptRecord))?;
+        if prior_attempt {
+            return self.resolve_prior(session, &client_id, &marker);
+        }
+        let pending = self.pending_attempts();
+        if pending
+            .iter()
+            .any(|(_, attempt)| attempt.lead == target.lead)
         {
-            return Err(DeliverError::Ambiguous(
-                "another Codex batch for this lead still needs reconciliation".into(),
+            return Err(Refusal::ambiguous(
+                "another Codex batch for this lead still needs reconciliation",
+                CodexReason::LeadHeld,
             ));
         }
-        if !prior_attempt && self.pending_attempts().len() >= MAX_PENDING_ATTEMPTS {
-            return Err(DeliverError::NotSent(
-                "Codex reconciliation state reached its pending-batch limit".into(),
+        if pending.len() >= MAX_PENDING_ATTEMPTS {
+            return Err(Refusal::refused(
+                "Codex reconciliation state reached its pending-batch limit",
+                CodexReason::AttemptLimit,
             ));
         }
-        let mut socket = self.connect().map_err(|why| {
-            self.report(why.code, target.session);
-            if prior_attempt {
-                DeliverError::Ambiguous(format!(
-                    "Codex app-server unavailable after a prior attempt: {why}"
-                ))
-            } else {
-                DeliverError::NotSent(why.to_string())
-            }
-        })?;
+        let mut socket = self
+            .connect()
+            .map_err(|why| Refusal::new(DeliverError::NotSent(why.to_string()), why.code, None))?;
         initialize(&mut socket).map_err(|why| {
-            self.report(CodexCode::ProtocolIncompatible, target.session);
-            if prior_attempt {
-                DeliverError::Ambiguous(format!(
-                    "Codex app-server unavailable after a prior attempt: {why}"
-                ))
-            } else {
-                DeliverError::NotSent(why)
-            }
+            Refusal::new(
+                DeliverError::NotSent(why.to_string()),
+                CodexCode::ProtocolIncompatible,
+                Some(why.reason()),
+            )
         })?;
-
-        match find_existing(&mut socket, session, &client_id) {
-            Ok(true) => return Ok(()),
-            Ok(false) if prior_attempt => {
-                return Err(DeliverError::Ambiguous(
-                    "a previous Codex queue attempt is not yet visible in queue or history".into(),
-                ));
-            }
-            Ok(false) => {}
-            Err(ProbeError::BeforeSend(why)) if prior_attempt => {
-                return Err(DeliverError::Ambiguous(format!(
-                    "cannot reconcile a previous Codex queue attempt: {why}"
-                )));
-            }
-            Err(ProbeError::BeforeSend(why)) => {
-                self.report(CodexCode::Rejected, target.session);
-                return Err(DeliverError::NotSent(why));
-            }
-        }
-
         if let Err(why) = write_attempt(&marker, target, session, &client_id) {
-            return match read_attempt(&marker, target, session, &client_id) {
-                Ok(true) | Err(_) => Err(DeliverError::Ambiguous(why)),
-                Ok(false) => Err(DeliverError::NotSent(why)),
-            };
+            return Err(match read_attempt(&marker, target, session, &client_id) {
+                Ok(true) | Err(_) => Refusal::ambiguous(why, CodexReason::AttemptRecord),
+                Ok(false) => Refusal::refused(why, CodexReason::AttemptRecord),
+            });
         }
+        queue_add(&mut socket, session, &client_id, text, &marker)
+    }
 
-        let request = QueueAddParams {
-            thread_id: session.as_str(),
-            input: [QueueInput::Text {
-                text,
-                text_elements: [],
-            }],
-            client_user_message_id: &client_id,
-        };
-        match rpc::<_, QueueAddResult>(&mut socket, "thread/queue/add", &request) {
-            Ok(result)
-                if result.queued_submission.client_user_message_id == client_id
-                    && !result.queued_submission.id.is_empty() =>
-            {
-                Ok(())
-            }
-            Ok(_) => Err(DeliverError::Ambiguous(
-                "Codex app-server accepted a queue item with an unexpected client id".into(),
+    /// Settles a batch that already has an attempt record without sending it
+    /// again: confirmed acceptance succeeds, anything else stays in flight.
+    #[implements("FR-075-AC-3", "FR-075-AC-4")]
+    fn resolve_prior(
+        &self,
+        session: &SessionId,
+        client_id: &str,
+        marker: &Path,
+    ) -> Result<(), Refusal> {
+        match self.reconcile(session, client_id, marker) {
+            Ok(Search::Found) => Ok(()),
+            Ok(Search::Absent) => Err(Refusal::ambiguous(
+                "a previous Codex queue attempt is not yet visible in queue or history",
+                CodexReason::NotFound,
             )),
-            Err(RpcError::Rejected(why)) => match remove_attempt(&marker) {
-                Ok(()) => {
-                    self.report(CodexCode::Rejected, target.session);
-                    Err(DeliverError::NotSent(why))
-                }
-                Err(error) => Err(DeliverError::Ambiguous(format!(
-                    "Codex rejected the queue item but its attempt record could not be cleared: {error}"
-                ))),
-            },
-            Err(RpcError::Uncertain(why)) => Err(DeliverError::Ambiguous(why)),
+            Ok(Search::Unfinished(_)) => Err(Refusal::ambiguous(
+                "the search for a previous Codex queue attempt continues next tick",
+                CodexReason::SearchUnfinished,
+            )),
+            Err(reason) => Err(Refusal::ambiguous(
+                format!(
+                    "cannot reconcile a previous Codex queue attempt: {}",
+                    reason.describe()
+                ),
+                reason,
+            )),
         }
+    }
+
+    /// Connects and searches for one recorded attempt, resuming the history
+    /// cursor an earlier unfinished search left, and keeps the new cursor
+    /// while the search stays unfinished.
+    #[implements("FR-075-AC-3")]
+    fn reconcile(
+        &self,
+        session: &SessionId,
+        client_id: &str,
+        marker: &Path,
+    ) -> Result<Search, CodexReason> {
+        let mut socket = self.connect().map_err(|_| CodexReason::NoResponse)?;
+        initialize(&mut socket).map_err(|why| why.reason())?;
+        let resume = self
+            .cursors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(client_id)
+            .cloned();
+        let deadline = Instant::now() + self.search_budget;
+        let result = search(
+            &mut socket,
+            session,
+            client_id,
+            recorded_ms(marker),
+            resume,
+            deadline,
+        );
+        let mut cursors = self.cursors.lock().unwrap_or_else(PoisonError::into_inner);
+        match &result {
+            Ok(Search::Unfinished(Some(cursor))) => {
+                if cursors.len() >= MAX_PENDING_ATTEMPTS && !cursors.contains_key(client_id) {
+                    cursors.pop_first();
+                }
+                cursors.insert(client_id.to_owned(), cursor.clone());
+            }
+            // A transient failure keeps the progress made so far.
+            Err(RpcError::Uncertain { .. }) => {}
+            Ok(_) | Err(RpcError::Rejected(_)) => {
+                cursors.remove(client_id);
+            }
+        }
+        result.map_err(|why| why.reason())
+    }
+
+    fn forget(&self, client_id: &str) {
+        self.cursors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(client_id);
     }
 
     #[implements("FR-075-AC-3")]
@@ -287,7 +389,8 @@ impl CodexDeliverer {
                     target.lead, target.batch
                 );
             }
-            self.report(CodexCode::Queued, target.session);
+            self.forget(&client_message_id(target.lead, target.batch));
+            self.report(CodexCode::Queued, None, target.session);
         }
     }
 
@@ -297,7 +400,10 @@ impl CodexDeliverer {
             .any(|(_, attempt)| attempt.lead == lead)
     }
 
-    #[implements("FR-075-AC-3")]
+    /// Keeps every recorded attempt in flight and searches for one of them per
+    /// tick, in turn. An unfinished search renews the batch; it is never a
+    /// refusal.
+    #[implements("FR-075-AC-3", "FR-075-AC-6")]
     pub(crate) fn settle(&self) -> Vec<Settlement> {
         let attempts = self.pending_attempts();
         if attempts.is_empty() {
@@ -319,24 +425,31 @@ impl CodexDeliverer {
 
         for offset in 0..MAX_RECONCILE_PER_TICK.min(attempts.len()) {
             let index = (start + offset) % attempts.len();
-            let (_, attempt) = &attempts[index];
+            let Some((path, attempt)) = attempts.get(index) else {
+                continue;
+            };
             let Ok(session) = attempt.session.parse::<SessionId>() else {
                 continue;
             };
             let Some(settlement) = settlements.get_mut(index) else {
                 continue;
             };
-            if let Ok(mut socket) = self.connect()
-                && initialize(&mut socket).is_ok()
-                && matches!(
-                    find_existing(&mut socket, &session, &attempt.client_message_id),
-                    Ok(true)
-                )
-            {
-                self.report(CodexCode::Queued, Some(&session));
-                settlement.action = SettleAction::AckQueued;
-                settlement.why = "Codex queue/history confirms the batch was accepted".into();
-            }
+            let reason = match self.reconcile(&session, &attempt.client_message_id, path) {
+                Ok(Search::Found) => {
+                    self.report(CodexCode::Queued, None, Some(&session));
+                    settlement.action = SettleAction::AckQueued;
+                    settlement.why = "Codex queue/history confirms the batch was accepted".into();
+                    continue;
+                }
+                Ok(Search::Absent) => CodexReason::NotFound,
+                Ok(Search::Unfinished(_)) => CodexReason::SearchUnfinished,
+                Err(reason) => reason,
+            };
+            self.report(CodexCode::AcceptanceUnknown, Some(reason), Some(&session));
+            settlement.why = format!(
+                "Codex queue acceptance remains unresolved ({}); retaining the batch",
+                reason.describe()
+            );
         }
         settlements
     }
@@ -346,6 +459,7 @@ impl CodexDeliverer {
         if settlement.action == SettleAction::AckQueued && matches!(result, Ok(moved) if *moved > 0)
         {
             let _ = remove_attempt(&self.attempt_path(&settlement.lead, settlement.batch));
+            self.forget(&client_message_id(&settlement.lead, settlement.batch));
         }
     }
 
@@ -356,7 +470,7 @@ impl CodexDeliverer {
             } else {
                 CodexCode::ConnectionFailed
             };
-            self.report(code, None);
+            self.report(code, None, None);
             CodexError {
                 code,
                 source: Box::new(error),
@@ -424,6 +538,49 @@ impl CodexDeliverer {
     }
 }
 
+/// Sends the batch to the daemon queue after its attempt record is durable.
+#[implements("FR-075-AC-2", "FR-075-AC-4")]
+fn queue_add(
+    socket: &mut WebSocket<UnixStream>,
+    session: &SessionId,
+    client_id: &str,
+    text: &str,
+    marker: &Path,
+) -> Result<(), Refusal> {
+    let request = QueueAddParams {
+        thread_id: session.as_str(),
+        input: [QueueInput::Text {
+            text,
+            text_elements: [],
+        }],
+        client_user_message_id: client_id,
+    };
+    match rpc::<_, QueueAddResult>(socket, "thread/queue/add", &request) {
+        Ok(result)
+            if result.queued_submission.client_user_message_id == client_id
+                && !result.queued_submission.id.is_empty() =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err(Refusal::ambiguous(
+            "Codex app-server accepted a queue item with an unexpected client id",
+            CodexReason::ClientIdMismatch,
+        )),
+        Err(RpcError::Rejected(why)) => match remove_attempt(marker) {
+            Ok(()) => Err(Refusal::refused(why, CodexReason::RequestRefused)),
+            Err(error) => Err(Refusal::ambiguous(
+                format!(
+                    "Codex rejected the queue item but its attempt record could not be cleared: {error}"
+                ),
+                CodexReason::AttemptRecord,
+            )),
+        },
+        Err(error @ RpcError::Uncertain { .. }) => {
+            Err(Refusal::ambiguous(error.to_string(), error.reason()))
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CodexAttempt {
@@ -482,6 +639,14 @@ fn read_pending_attempt(path: &Path) -> Option<CodexAttempt> {
     (path.file_name()?.to_str()? == expected).then_some(attempt)
 }
 
+/// When the attempt record was written: it is created once and never
+/// rewritten, so its modification time is the attempt time.
+fn recorded_ms(path: &Path) -> Option<i64> {
+    let modified = fs::symlink_metadata(path).ok()?.modified().ok()?;
+    i64::try_from(modified.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
+}
+
+#[implements("FR-075-AC-3")]
 fn write_attempt(
     path: &std::path::Path,
     target: &BatchTarget<'_>,
@@ -522,6 +687,7 @@ fn write_attempt(
         .map_err(|error| format!("cannot create Codex attempt record: {error}"))?;
     file.write_all(&bytes)
         .and_then(|()| file.sync_all())
+        .and_then(|()| fs::File::open(dir)?.sync_all())
         .map_err(|error| format!("cannot persist Codex attempt record: {error}"))
 }
 
@@ -533,13 +699,8 @@ fn remove_attempt(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
-#[derive(Debug)]
-enum ProbeError {
-    BeforeSend(String),
-}
-
 #[implements("FR-075-AC-7")]
-fn initialize(socket: &mut WebSocket<UnixStream>) -> Result<(), String> {
+fn initialize(socket: &mut WebSocket<UnixStream>) -> Result<(), RpcError> {
     let params = InitializeParams {
         client_info: ClientInfo {
             name: "ix_relay",
@@ -550,66 +711,114 @@ fn initialize(socket: &mut WebSocket<UnixStream>) -> Result<(), String> {
             experimental_api: true,
         },
     };
-    rpc::<_, InitializeResult>(socket, "initialize", &params).map_err(|error| error.to_string())?;
+    rpc::<_, InitializeResult>(socket, "initialize", &params)?;
     socket
         .send(Message::Text(
             serde_json::json!({"method":"initialized"})
                 .to_string()
                 .into(),
         ))
-        .map_err(|error| format!("Codex app-server initialize notification failed: {error}"))
+        .map_err(|error| RpcError::Uncertain {
+            reason: CodexReason::NoResponse,
+            why: format!("Codex app-server initialize notification failed: {error}"),
+        })
 }
 
+/// Searches the queue, then history newest first, for `client_id`.
+///
+/// History ends at its last page or at the first turn that completed before
+/// the attempt was recorded: Codex runs one turn at a time per thread and lists
+/// turns newest first, so every turn after that one completed earlier still,
+/// and no turn that completed before the attempt can hold it. A turn without a
+/// completion time gives no bound, so the search goes on to the end of history.
+///
+/// Requests start only while `deadline` has not passed, except the first
+/// history page, which is always read so that a resumed search moves on.
 #[implements("FR-075-AC-3")]
-fn find_existing(
+fn search(
     socket: &mut WebSocket<UnixStream>,
     session: &SessionId,
     client_id: &str,
-) -> Result<bool, ProbeError> {
-    let queue: RowsResult = rpc(
-        socket,
-        "thread/queue/list",
-        &ThreadParams {
-            thread_id: session.as_str(),
-            limit: HISTORY_LIMIT,
-            items_view: None,
-            cursor: None,
-        },
-    )
-    .map_err(|error| ProbeError::BeforeSend(error.to_string()))?;
-    if queue
-        .data
-        .iter()
-        .any(|entry| has_client_message_id(entry, client_id))
-    {
-        return Ok(true);
-    }
-
+    recorded_ms: Option<i64>,
+    resume: Option<String>,
+    deadline: Instant,
+) -> Result<Search, RpcError> {
+    let mut queue_read = false;
     let mut cursor: Option<String> = None;
-    for _ in 0..HISTORY_PAGES {
+    loop {
         let params = ThreadParams {
             thread_id: session.as_str(),
-            limit: HISTORY_LIMIT,
-            items_view: Some("summary"),
+            limit: PAGE_LIMIT,
+            items_view: None,
             cursor: cursor.as_deref(),
         };
-        let page: RowsResult = rpc(socket, "thread/turns/list", &params)
-            .map_err(|error| ProbeError::BeforeSend(error.to_string()))?;
+        let page: RowsResult<QueuedSubmission> = rpc(socket, "thread/queue/list", &params)?;
         if page
             .data
             .iter()
-            .any(|entry| has_client_message_id(entry, client_id))
+            .any(|entry| entry.client_user_message_id == client_id)
         {
-            return Ok(true);
+            return Ok(Search::Found);
+        }
+        match page.next_cursor {
+            None => {
+                queue_read = true;
+                break;
+            }
+            Some(next) if Instant::now() < deadline => cursor = Some(next),
+            Some(_) => break,
+        }
+    }
+
+    let exhausted = |queue_read: bool| {
+        if queue_read {
+            Search::Absent
+        } else {
+            Search::Unfinished(None)
+        }
+    };
+    let mut cursor = resume;
+    loop {
+        let params = ThreadParams {
+            thread_id: session.as_str(),
+            limit: PAGE_LIMIT,
+            items_view: Some("summary"),
+            cursor: cursor.as_deref(),
+        };
+        let page: RowsResult<TurnRow> = rpc(socket, "thread/turns/list", &params)?;
+        for turn in &page.data {
+            if recorded_ms.is_some_and(|recorded| completed_before(turn, recorded)) {
+                return Ok(exhausted(queue_read));
+            }
+            if turn
+                .items
+                .iter()
+                .any(|item| has_client_message_id(item, client_id))
+            {
+                return Ok(Search::Found);
+            }
         }
         cursor = page.next_cursor;
         if cursor.is_none() {
-            return Ok(false);
+            return Ok(exhausted(queue_read));
+        }
+        if Instant::now() >= deadline {
+            return Ok(Search::Unfinished(cursor));
         }
     }
-    Err(ProbeError::BeforeSend(
-        "Codex history exceeded the reconciliation page limit; refusing an unverified send".into(),
-    ))
+}
+
+/// Whether `turn` completed before `recorded_ms`, allowing for the one-second
+/// resolution of Codex timestamps and [`CLOCK_TOLERANCE_MS`].
+#[implements("FR-075-AC-3")]
+fn completed_before(turn: &TurnRow, recorded_ms: i64) -> bool {
+    turn.completed_at.is_some_and(|seconds| {
+        seconds
+            .saturating_add(1)
+            .saturating_mul(1000)
+            .saturating_add(CLOCK_TOLERANCE_MS)
+            <= recorded_ms
+    })
 }
 
 #[implements("FR-075-AC-3")]
@@ -634,58 +843,65 @@ fn has_client_message_id(value: &Value, client_id: &str) -> bool {
             })
 }
 
+#[implements("FR-075-AC-7")]
 fn rpc<P: Serialize, T: for<'de> Deserialize<'de>>(
     socket: &mut WebSocket<UnixStream>,
     method: &str,
     params: &P,
 ) -> Result<T, RpcError> {
+    let no_response = |why: String| RpcError::Uncertain {
+        reason: CodexReason::NoResponse,
+        why,
+    };
+    let malformed = |why: String| RpcError::Uncertain {
+        reason: CodexReason::ResponseMalformed,
+        why,
+    };
     let body = serde_json::to_string(&RpcRequest {
         id: 1,
         method,
         params,
     })
     .map_err(|error| RpcError::Rejected(format!("cannot encode app-server request: {error}")))?;
-    socket.send(Message::Text(body.into())).map_err(|error| {
-        RpcError::Uncertain(format!("cannot write app-server request: {error}"))
-    })?;
-    let deadline = std::time::Instant::now() + RPC_TIMEOUT;
+    socket
+        .send(Message::Text(body.into()))
+        .map_err(|error| no_response(format!("cannot write app-server request: {error}")))?;
+    let deadline = Instant::now() + RPC_TIMEOUT;
     loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(RpcError::Uncertain("RPC deadline expired".into()));
+            return Err(no_response("RPC deadline expired".into()));
         }
         socket
             .get_mut()
             .set_read_timeout(Some(remaining))
-            .map_err(|error| RpcError::Uncertain(error.to_string()))?;
+            .map_err(|error| no_response(error.to_string()))?;
         let message = socket.read().map_err(|error| {
-            RpcError::Uncertain(format!("app-server response was interrupted: {error}"))
+            no_response(format!("app-server response was interrupted: {error}"))
         })?;
         match message {
             Message::Text(text) => {
                 let value: Value = serde_json::from_str(text.as_str()).map_err(|error| {
-                    RpcError::Uncertain(format!("app-server returned malformed JSON: {error}"))
+                    malformed(format!("app-server returned malformed JSON: {error}"))
                 })?;
                 if value.get("id").and_then(Value::as_u64) != Some(1) {
                     continue;
                 }
                 let response: RpcResponse<T> = serde_json::from_value(value).map_err(|error| {
-                    RpcError::Uncertain(format!("app-server response shape changed: {error}"))
+                    malformed(format!("app-server response shape changed: {error}"))
                 })?;
                 if let Some(error) = response.error {
                     return Err(RpcError::Rejected(error.message));
                 }
                 return response
                     .result
-                    .ok_or_else(|| RpcError::Uncertain("app-server omitted result".into()));
+                    .ok_or_else(|| malformed("app-server omitted result".into()));
             }
             Message::Ping(data) => socket
                 .send(Message::Pong(data))
-                .map_err(|error| RpcError::Uncertain(error.to_string()))?,
+                .map_err(|error| no_response(error.to_string()))?,
             Message::Close(_) => {
-                return Err(RpcError::Uncertain(
-                    "app-server closed the WebSocket".into(),
-                ));
+                return Err(no_response("app-server closed the WebSocket".into()));
             }
             Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
         }
@@ -694,10 +910,22 @@ fn rpc<P: Serialize, T: for<'de> Deserialize<'de>>(
 
 #[derive(Debug, thiserror::Error)]
 enum RpcError {
+    /// The daemon answered with an error, or the request could not be encoded:
+    /// nothing was accepted.
     #[error("app-server rejected request: {0}")]
     Rejected(String),
-    #[error("app-server acceptance unknown: {0}")]
-    Uncertain(String),
+    /// The request may have been acted on.
+    #[error("app-server acceptance unknown: {why}")]
+    Uncertain { reason: CodexReason, why: String },
+}
+
+impl RpcError {
+    fn reason(&self) -> CodexReason {
+        match self {
+            Self::Rejected(_) => CodexReason::RequestRefused,
+            Self::Uncertain { reason, .. } => *reason,
+        }
+    }
 }
 
 fn client_message_id(lead: &str, batch: BatchId) -> String {
@@ -822,24 +1050,6 @@ mod tests {
             let initialized = request(&mut socket);
             assert_eq!(initialized["method"], "initialized");
 
-            let queue = request(&mut socket);
-            assert_eq!(queue["method"], "thread/queue/list");
-            assert_eq!(queue["params"]["threadId"], server_session.as_str());
-            respond(
-                &mut socket,
-                1,
-                serde_json::json!({"data":[],"nextCursor":null}),
-            );
-
-            let history = request(&mut socket);
-            assert_eq!(history["method"], "thread/turns/list");
-            assert_eq!(history["params"]["itemsView"], "summary");
-            respond(
-                &mut socket,
-                1,
-                serde_json::json!({"data":[],"nextCursor":null}),
-            );
-
             let add = request(&mut socket);
             assert_eq!(add["method"], "thread/queue/add");
             assert_eq!(add["params"]["threadId"], server_session.as_str());
@@ -963,6 +1173,8 @@ mod tests {
         assert!(serde_json::from_value::<InitializeResult>(value.clone()).is_err());
         value["platformOs"] = Value::String("macos".into());
         value["unexpected"] = Value::Null;
+        assert!(serde_json::from_value::<InitializeResult>(value.clone()).is_ok());
+        value.as_object_mut().unwrap().remove("codexHome");
         assert!(serde_json::from_value::<InitializeResult>(value).is_err());
     }
     /// Real queue submission to an explicitly selected disposable receiving session.
@@ -1047,7 +1259,11 @@ mod tests {
         write_attempt(&marker, &target, &session, &client_id).unwrap();
         drop(original);
         let restarted = CodexDeliverer::at_home(dir.path().to_owned());
-        restarted.report(CodexCode::AcceptanceUnknown, Some(&session));
+        restarted.report(
+            CodexCode::AcceptanceUnknown,
+            Some(CodexReason::NoResponse),
+            Some(&session),
+        );
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut socket = tungstenite::accept(stream).unwrap();
@@ -1084,8 +1300,13 @@ mod tests {
         restarted.applied(&settlements[0], &Ok(1));
         assert!(!marker.exists());
         assert_eq!(
-            restarted.observations.lock().unwrap().get(session.as_str()),
-            Some(&CodexCode::Queued)
+            restarted
+                .observations
+                .lock()
+                .unwrap()
+                .get(session.as_str())
+                .map(|observed| observed.code),
+            Some(CodexCode::Queued)
         );
         server.join().unwrap();
     }

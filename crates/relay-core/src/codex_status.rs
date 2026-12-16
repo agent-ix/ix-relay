@@ -13,12 +13,87 @@ pub enum CodexCode {
     ConnectionFailed,
     /// The daemon does not speak the supported protocol.
     ProtocolIncompatible,
-    /// The daemon refused an operation before acceptance.
+    /// Delivery was refused before acceptance, by the daemon or by the
+    /// watcher's own limits; the mail returned to the inbox.
     Rejected,
     /// Submission may have been accepted; reconciliation is required.
     AcceptanceUnknown,
     /// Native queue acceptance was confirmed, not consumption.
     Queued,
+}
+
+impl CodexCode {
+    /// Whether mail for the session was returned unsent: the lane is not woken.
+    #[must_use]
+    pub fn not_sent(self) -> bool {
+        match self {
+            Self::EndpointMissing
+            | Self::ConnectionFailed
+            | Self::ProtocolIncompatible
+            | Self::Rejected => true,
+            Self::Ready | Self::AcceptanceUnknown | Self::Queued => false,
+        }
+    }
+}
+
+/// Why the last native delivery to a session was not confirmed. Never carries
+/// daemon or message text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexReason {
+    /// The daemon answered the request with an error, or it could not be sent.
+    RequestRefused,
+    /// The daemon did not answer in time or the connection broke.
+    NoResponse,
+    /// A response lacked a required field or carried a malformed one.
+    ResponseMalformed,
+    /// The daemon accepted a queue item under another client id.
+    ClientIdMismatch,
+    /// The local attempt record could not be written, read or cleared.
+    AttemptRecord,
+    /// Another batch for the same lead still awaits reconciliation.
+    LeadHeld,
+    /// The watcher holds its maximum number of unresolved attempts.
+    AttemptLimit,
+    /// The search for a recorded attempt has not reached its end yet; it
+    /// resumes on the next tick.
+    SearchUnfinished,
+    /// A complete search of queue and history did not find the recorded attempt.
+    NotFound,
+}
+
+impl CodexReason {
+    /// A short operator-facing description.
+    #[must_use]
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::RequestRefused => "the daemon refused the request",
+            Self::NoResponse => "the daemon did not answer in time",
+            Self::ResponseMalformed => {
+                "a daemon response lacked a required field or carried a malformed one"
+            }
+            Self::ClientIdMismatch => "the daemon queued an item under another client id",
+            Self::AttemptRecord => "the local attempt record could not be written, read or cleared",
+            Self::LeadHeld => "another batch for this lead still awaits reconciliation",
+            Self::AttemptLimit => "the watcher holds its maximum number of unresolved attempts",
+            Self::SearchUnfinished => {
+                "the queue and history search for a recorded attempt continues next tick"
+            }
+            Self::NotFound => "a recorded attempt is not yet visible in queue or history",
+        }
+    }
+}
+
+/// The last native delivery observation for one session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexSession {
+    /// Condition of the last delivery or reconciliation.
+    pub code: CodexCode,
+    /// Why it was not confirmed; absent for confirmed acceptance.
+    pub reason: Option<CodexReason>,
+    /// When it was observed, in Unix milliseconds.
+    pub observed_at_ms: i64,
 }
 
 /// One watcher's latest Codex transport observation. Contains no prompt text.
@@ -35,5 +110,5 @@ pub struct CodexStatus {
     pub pending_attempts: usize,
     /// Last delivery observation per session; endpoint probes do not erase failures.
     #[serde(default)]
-    pub sessions: std::collections::BTreeMap<String, CodexCode>,
+    pub sessions: std::collections::BTreeMap<String, CodexSession>,
 }
