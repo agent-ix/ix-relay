@@ -28,6 +28,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-git = [
     "https://github.com/agent-ix/ix-cli-kit",
+    "https://github.com/agent-ix/ix-module",
     "https://github.com/agent-ix/ix-board",
     "https://github.com/agent-ix/dev-tools",
     "https://github.com/agent-ix/ix-relay",

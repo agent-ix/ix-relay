@@ -1,5 +1,9 @@
 # Release notes
 
+## Unreleased
+
+- `agent-msg` can be packaged as the `ix relay` module with `make module-package`.
+
 ## 0.13.2
 
 - The watcher wakes idle Codex sessions again. A batch the watcher has never
