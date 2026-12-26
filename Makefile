@@ -21,6 +21,7 @@ help:
 	@echo "  make fuzz             - Property-based fuzz lanes at a raised case count (see fuzz/README.md)"
 	@echo "  make check-matrix     - Recount spec/tests.md against its summary tables"
 	@echo "  make ci               - All CI gates locally (fmt-check + lint + test-redis + deny + audit-unsafe + docs + check-matrix)"
+	@echo "  make module-package   - Package the ix relay module (VERSION=X.Y.Z)"
 
 # =============================================================================
 # Format / Lint / Test
@@ -132,3 +133,24 @@ figures:
 .PHONY: figures-check
 figures-check:
 	$(IXD) build docs/images/figures.json --out docs/images --check
+
+# =============================================================================
+# ix module
+# =============================================================================
+# `ix relay` runs the released agent-msg. The package format, digest and index come
+# from ix-module-release of quire-cli. Build one binary for each platform first.
+
+IX_MODULE_RELEASE_REV ?= 43875f49eb78bfbe218fc6be475a1fdb9847a0f2
+MODULE_BINARIES ?= dist/bin
+MODULE_OUT ?= dist/ix-module
+MODULE_TOOLS ?= $(CURDIR)/target/module-tools
+
+# make module-package VERSION=X.Y.Z
+.PHONY: module-package
+module-package:
+	@test -n "$(VERSION)" || { echo "name the version: make module-package VERSION=<X.Y.Z>"; exit 2; }
+	$(CARGO) install --locked --git https://github.com/agent-ix/quire-cli --rev $(IX_MODULE_RELEASE_REV) --root $(MODULE_TOOLS) ix-module-release
+	$(MODULE_TOOLS)/bin/ix-module-release package --version "$(VERSION)" --module module --out $(MODULE_OUT) \
+		linux/x86_64=$(MODULE_BINARIES)/x86_64-unknown-linux-gnu/agent-msg \
+		linux/aarch64=$(MODULE_BINARIES)/aarch64-unknown-linux-gnu/agent-msg \
+		macos/aarch64=$(MODULE_BINARIES)/aarch64-apple-darwin/agent-msg

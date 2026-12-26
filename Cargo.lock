@@ -22,7 +22,8 @@ dependencies = [
  "herdr-cli",
  "ix-board",
  "ix-cli-kit",
- "ix-trace-rs",
+ "ix-module",
+ "ix-trace-rs 0.1.0 (git+https://github.com/agent-ix/ix-trace-rs?tag=v0.1.1)",
  "jiff",
  "proptest",
  "redis",
@@ -1225,7 +1226,7 @@ dependencies = [
 name = "host-probe"
 version = "0.13.2"
 dependencies = [
- "ix-trace-rs",
+ "ix-trace-rs 0.1.0 (git+https://github.com/agent-ix/ix-trace-rs?tag=v0.1.1)",
  "libc",
  "tempfile",
 ]
@@ -1517,7 +1518,7 @@ dependencies = [
  "clap",
  "ix-build",
  "ix-cli-kit",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.0 (git+https://github.com/agent-ix/ix-trace-rs?tag=v0.1.1)",
  "redis",
  "relay-core 0.6.7",
  "relay-work-wire 0.6.7",
@@ -1568,9 +1569,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ix-module"
+version = "0.1.0"
+source = "git+https://github.com/agent-ix/ix-module?rev=bd0bf8202d2719db278810f4610bef95c3a28b5f#bd0bf8202d2719db278810f4610bef95c3a28b5f"
+dependencies = [
+ "ix-trace-rs 0.1.0 (git+https://github.com/agent-ix/ix-trace-rs?rev=3eebaa4fc9c3366bd0a51fdc2d993f5ebada0bd6)",
+ "semver",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml 1.1.6+spec-1.1.0",
+ "url",
+]
+
+[[package]]
 name = "ix-trace-rs"
 version = "0.1.0"
 source = "git+https://github.com/agent-ix/ix-trace-rs?tag=v0.1.1#2ce4ebf47f726b9d76388220545cd0abda8a5cfb"
+
+[[package]]
+name = "ix-trace-rs"
+version = "0.1.0"
+source = "git+https://github.com/agent-ix/ix-trace-rs?rev=3eebaa4fc9c3366bd0a51fdc2d993f5ebada0bd6#3eebaa4fc9c3366bd0a51fdc2d993f5ebada0bd6"
 
 [[package]]
 name = "jiff"
@@ -2718,7 +2738,7 @@ source = "git+https://github.com/agent-ix/ix-relay?rev=a683062047a2bcc5a17acca94
 dependencies = [
  "gethostname",
  "ix-cli-kit",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.0 (git+https://github.com/agent-ix/ix-trace-rs?tag=v0.1.1)",
  "jiff",
  "nix 0.29.0",
  "redis",
@@ -2736,7 +2756,7 @@ version = "0.13.2"
 dependencies = [
  "gethostname",
  "ix-cli-kit",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.0 (git+https://github.com/agent-ix/ix-trace-rs?tag=v0.1.1)",
  "jiff",
  "nix 0.29.0",
  "proptest",
@@ -2757,7 +2777,7 @@ version = "0.13.2"
 dependencies = [
  "herdr-cli",
  "ix-board",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.0 (git+https://github.com/agent-ix/ix-trace-rs?tag=v0.1.1)",
  "jiff",
  "redis",
  "relay-core 0.13.2",
@@ -2781,7 +2801,7 @@ name = "relay-tools"
 version = "0.13.2"
 dependencies = [
  "base64 0.22.1",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.0 (git+https://github.com/agent-ix/ix-trace-rs?tag=v0.1.1)",
  "nix 0.29.0",
  "redis",
  "relay-core 0.13.2",
@@ -2800,7 +2820,7 @@ dependencies = [
  "herdr-cli",
  "ix-board",
  "ix-cli-kit",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.0 (git+https://github.com/agent-ix/ix-trace-rs?tag=v0.1.1)",
  "ratatui",
  "redis",
  "relay-core 0.13.2",
@@ -2820,7 +2840,7 @@ dependencies = [
  "herdr-cli",
  "host-probe",
  "ix-cli-kit",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.0 (git+https://github.com/agent-ix/ix-trace-rs?tag=v0.1.1)",
  "jiff",
  "libc",
  "nix 0.29.0",
@@ -3121,6 +3141,10 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "serde"

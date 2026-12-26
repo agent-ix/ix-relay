@@ -11,6 +11,8 @@ target/
 *-target/
 target-*/
 .worktrees/
+# `make module-package` output.
+dist/
 Cargo.lock.bak
 *.swp
 .DS_Store

@@ -29,6 +29,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# The module manifest contract, at the revision the packager of `ix` uses.
+ix-module = { git = "https://github.com/agent-ix/ix-module", rev = "bd0bf8202d2719db278810f4610bef95c3a28b5f" }
 proptest.workspace = true
 redis.workspace = true
 relay-test-support.workspace = true

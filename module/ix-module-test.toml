@@ -1,0 +1,5 @@
+[[cases]]
+name = "agent-msg reports its version"
+command = ["relay"]
+arguments = ["--version"]
+expect = { exit = 0 }

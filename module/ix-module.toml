@@ -1,0 +1,16 @@
+manifest_version = 1
+id = "agent-ix/relay"
+# The release writer replaces this with the release version.
+version = "0.0.0"
+
+[compatibility]
+host = ">=0.1.0"
+platforms = ["linux/x86_64", "linux/aarch64", "macos/aarch64"]
+
+[[commands]]
+root = "relay"
+
+[[commands.routes]]
+path = []
+help = "Send messages between team leads over the relay bus"
+executable = { entrypoint = "bin/agent-msg", mode = "passthrough" }
