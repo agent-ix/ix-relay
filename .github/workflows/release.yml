@@ -1,113 +1,200 @@
 name: Release
 
 on:
-  push:
-    tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
-      version:
-        description: "SemVer version to publish (no leading v)"
+      tag:
+        description: Existing release tag (vX.Y.Z or vX.Y.Z-pre)
         required: true
         type: string
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  source:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      tag_object: ${{ steps.source.outputs.tag_object }}
+      commit: ${{ steps.source.outputs.commit }}
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - name: Require a version tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || exit 1
+
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - name: Bind the existing tag to the crate and its commit
+        id: source
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          test "$commit" = "$(git rev-parse HEAD)"
+          version=$(yq -p=toml -r '.workspace.package.version' Cargo.toml)
+          test "v$version" = "$TAG"
+          echo "tag_object=$(git rev-parse --verify "refs/tags/$TAG")" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  native:
+    needs: source
+    strategy:
+      matrix:
+        include:
+          # Keep the standalone Linux x86_64 build at the glibc 2.35 floor for WSL.
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      TAG: ${{ inputs.tag }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+
+      - name: Build the tagged native tools
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET"
+          cargo build --release --locked -j 4 --target "$TARGET" -p agent-msg -p relay-watcher
+
+      - name: Stage the command and standalone archives
+        run: |
+          set -euo pipefail
+          mkdir -p "dist/bin/$TARGET" dist/standalone
+          install -m 755 "target/$TARGET/release/agent-msg" "dist/bin/$TARGET/agent-msg"
+          tar -czf "dist/standalone/agent-msg-${TAG}-${TARGET}.tar.gz" -C "target/$TARGET/release" agent-msg -C "$GITHUB_WORKSPACE" LICENSE
+          tar -czf "dist/standalone/relay-watcher-${TAG}-${TARGET}.tar.gz" -C "target/$TARGET/release" relay-watcher -C "$GITHUB_WORKSPACE" LICENSE
+          cd dist/standalone
+          shasum -a 256 "agent-msg-${TAG}-${TARGET}.tar.gz" > "agent-msg-${TAG}-${TARGET}.tar.gz.sha256"
+          shasum -a 256 "relay-watcher-${TAG}-${TARGET}.tar.gz" > "relay-watcher-${TAG}-${TARGET}.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  package:
+    needs: [source, native]
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: dist
+          merge-multiple: true
+
+      - name: Package the three command modules with the pinned release writer
+        run: |
+          set -euo pipefail
+          chmod +x dist/bin/*/agent-msg
+          make module-package VERSION="$VERSION"
+          test -s dist/ix-module/relay-${VERSION}-linux-x86_64.tar
+          test -s dist/ix-module/relay-${VERSION}-linux-aarch64.tar
+          test -s dist/ix-module/relay-${VERSION}-macos-aarch64.tar
+          test -s dist/ix-module/ix-index.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: |
+            dist/standalone/
+            dist/ix-module/
+          if-no-files-found: error
+          compression-level: 0
+
       - uses: azure/setup-helm@v4
-
-      - name: Resolve version
-        id: ver
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
+      - name: Lint and package the dashboard from the same commit
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            VERSION="$INPUT_VERSION"
-          else
-            VERSION="${GITHUB_REF_NAME#v}"
-          fi
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]; then
-            echo "Version '$VERSION' is not SemVer (expected X.Y.Z[-pre])" >&2
-            exit 1
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          helm lint helm/agent-spend-dashboard
+          mkdir -p chart
+          helm package helm/agent-spend-dashboard --version "$VERSION" --app-version "$VERSION" --destination chart
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dashboard
+          path: chart/agent-spend-dashboard-${{ needs.source.outputs.version }}.tgz
+          if-no-files-found: error
 
-      - name: Lint dashboard chart
-        run: helm lint helm/agent-spend-dashboard
+  chart:
+    needs: [source, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - uses: azure/setup-helm@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dashboard
+          path: chart
 
-      - name: Helm registry login
-        run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" \
-            | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
-
-      - name: Package and push dashboard chart
-        run: |
-          VERSION="${{ steps.ver.outputs.version }}"
-          mkdir -p dist/charts
-          helm package helm/agent-spend-dashboard \
-            --version "$VERSION" \
-            --app-version "$VERSION" \
-            --destination dist/charts
-          helm push "dist/charts/agent-spend-dashboard-$VERSION.tgz" \
-            oci://ghcr.io/agent-ix/ix-relay
-
-      - name: Create GitHub release
-        if: github.event_name == 'push'
+      - name: Push the dashboard chart
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${GITHUB_REF_NAME}" --generate-notes
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          TAG_OBJECT: ${{ needs.source.outputs.tag_object }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" = "$TAG_OBJECT"
+          printf '%s' "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          helm push "chart/agent-spend-dashboard-$VERSION.tgz" oci://ghcr.io/agent-ix/ix-relay
 
       - name: Write summary
         run: |
-          echo "### Published agent-spend-dashboard ${{ steps.ver.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Published agent-spend-dashboard $VERSION" >> "$GITHUB_STEP_SUMMARY"
           echo "OCI: oci://ghcr.io/agent-ix/ix-relay/agent-spend-dashboard" >> "$GITHUB_STEP_SUMMARY"
 
-  linux-binaries:
-    needs: release
-    if: github.event_name == 'push'
+  publish:
+    needs: [source, package, chart]
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
-    # ubuntu-22.04 links glibc 2.35, the floor of the oldest target (WSL).
-    runs-on: ubuntu-22.04
-    env:
-      TARGET: x86_64-unknown-linux-gnu
     steps:
-      - uses: actions/checkout@v5
-
-      - name: Install pinned toolchain
-        run: rustup toolchain install
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build release binaries
-        run: cargo build --release --locked -p agent-msg -p relay-watcher
-
-      - name: Package agent-msg
-        run: |
-          mkdir -p dist/stage
-          cp target/release/agent-msg LICENSE dist/stage/
-          tar -C dist/stage -czf "dist/agent-msg-${GITHUB_REF_NAME}-${TARGET}.tar.gz" agent-msg LICENSE
-          rm -rf dist/stage
-
-      - name: Package relay-watcher
-        run: |
-          mkdir -p dist/stage
-          cp target/release/relay-watcher LICENSE dist/stage/
-          tar -C dist/stage -czf "dist/relay-watcher-${GITHUB_REF_NAME}-${TARGET}.tar.gz" relay-watcher LICENSE
-          rm -rf dist/stage
-
-      - name: Write checksums
-        working-directory: dist
-        run: |
-          sha256sum "agent-msg-${GITHUB_REF_NAME}-${TARGET}.tar.gz" > "agent-msg-${GITHUB_REF_NAME}-${TARGET}.tar.gz.sha256"
-          sha256sum "relay-watcher-${GITHUB_REF_NAME}-${TARGET}.tar.gz" > "relay-watcher-${GITHUB_REF_NAME}-${TARGET}.tar.gz.sha256"
-
-      - name: Attach to release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/download-artifact@v4
         with:
-          files: dist/*
+          name: release-assets
+          path: dist
+
+      - name: Attach the standalone and module assets to the selected tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          TAG_OBJECT: ${{ needs.source.outputs.tag_object }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" = "$TAG_OBJECT"
+          gh release view "$TAG" >/dev/null || gh release create "$TAG" --verify-tag --generate-notes
+          gh release upload "$TAG" dist/standalone/* dist/ix-module/*.tar dist/ix-module/ix-index.json
