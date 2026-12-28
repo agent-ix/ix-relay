@@ -8,9 +8,10 @@ use std::{
 };
 
 use ix_trace_rs::trace;
+use redis::Commands;
 use relay_core::{
-    AgentName, Claim, DirectoryRead, DirectoryRecipient, HerdrPlaceIds, IdentityCommit, LaneScope,
-    Message, Place, Popper, Registration, Relay, ScopeRef, ScopeRefKind, Target,
+    AgentName, Claim, DirectoryRead, DirectoryRecipient, Error, HerdrPlaceIds, IdentityCommit,
+    LaneScope, Message, Place, Popper, Registration, Relay, ScopeRef, ScopeRefKind, Target,
     handoff_grant::{
         HandoffAssignment, HandoffChallenge, HandoffExecution, HandoffExpected,
         HandoffIntent as GrantIntent, HandoffOrigin, HandoffOutcome, HandoffRecipient,
@@ -389,6 +390,132 @@ fn grant_challenge(
             },
             intent,
         },
+    }
+}
+
+fn protected_send_fixture(relay: &mut Relay) -> (Registration, Registration, HandoffChallenge) {
+    let (sender, recipient, _) = register(relay);
+    assign(relay, &sender, TICKET, 0);
+    let challenge = grant_challenge(
+        &sender,
+        &recipient,
+        &proof(relay, &sender),
+        &proof(relay, &recipient),
+        1,
+        0,
+        GrantIntent::Send {
+            ticket: TICKET.into(),
+            recipient_lane: recipient.full_address().unwrap().to_string(),
+            text: "handover facts".into(),
+        },
+        OPERATION,
+        "0123456789abcdef0123456789abcdef",
+        relay.relay_now_ms().unwrap(),
+    );
+    (sender, recipient, challenge)
+}
+
+#[test]
+#[trace("FR-067-AC-11", "FR-067-AC-13")]
+fn protected_handoff_recovers_the_original_grant_after_lost_exec_or_cleanup_reply() {
+    for command in ["EXEC", "UNWATCH"] {
+        let Some(mut fixture) = Fixture::start() else {
+            return;
+        };
+        let relay = &mut fixture.relay;
+        let (_, recipient, challenge) = protected_send_fixture(relay);
+        let request = challenge
+            .request(
+                challenge.expected.intent.clone(),
+                relay.relay_now_ms().unwrap(),
+            )
+            .unwrap();
+        let (mut proxy, worker) =
+            redis_fault::intercept(&fixture.url, &fixture.prefix, command, || true);
+        let error = proxy
+            .commit_granted_handoff(&challenge, &request)
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::HandoffOutcomeUnknown { ref operation_id, .. } if operation_id == OPERATION),
+            "{command}: {error:?}"
+        );
+        drop(proxy);
+        worker.join().unwrap();
+
+        let reply = relay.recover_granted_handoff(&challenge).unwrap();
+        assert_eq!(reply.outcome, HandoffOutcome::Queued);
+        let receipt = relay.read_granted_handoff(&challenge, &reply).unwrap();
+        assert_eq!(receipt.event_id, reply.event_id);
+        let rows = read(relay);
+        let mut queued = rows
+            .events
+            .iter()
+            .filter(|row| row.event.outcome == ReceiptOutcome::Queued);
+        assert_eq!(queued.next().map(|row| &row.event), Some(&receipt));
+        assert!(queued.next().is_none());
+        assert_eq!(relay.inbox_len(&recipient.name).unwrap(), 1);
+    }
+}
+
+#[test]
+#[trace("FR-067-AC-11", "FR-067-AC-13")]
+fn protected_handoff_watch_refuses_an_expired_reservation_or_competing_scope_at_exec() {
+    for expires in [false, true] {
+        let Some(mut fixture) = Fixture::start() else {
+            return;
+        };
+        let relay = &mut fixture.relay;
+        let (sender, recipient, mut challenge) = protected_send_fixture(relay);
+        let now = relay.relay_now_ms().unwrap();
+        if expires {
+            challenge.expires_at_ms = now + 1_500;
+        }
+        let request = challenge
+            .request(challenge.expected.intent.clone(), now)
+            .unwrap();
+        let mut alternate = Relay::connect(&fixture.url, Duration::from_secs(1))
+            .unwrap()
+            .with_prefix(&fixture.prefix);
+        let client = redis::Client::open(fixture.url.as_str()).unwrap();
+        let mut redis = client.get_connection().unwrap();
+        let key = format!("{}handoff-operation:{OPERATION}", fixture.prefix);
+        let watch_key = key.clone();
+        let expires_at_ms = challenge.expires_at_ms;
+        let expected_marker = format!("pending:{}", challenge.challenge);
+        let (mut proxy, worker) =
+            redis_fault::intercept(&fixture.url, &fixture.prefix, "EXEC", move || {
+                let reservation: String = redis.get(&watch_key).unwrap();
+                assert_eq!(reservation, expected_marker);
+                if expires {
+                    let remaining = expires_at_ms
+                        .saturating_add(1)
+                        .saturating_sub(alternate.relay_now_ms().unwrap());
+                    if let Ok(remaining) = u64::try_from(remaining) {
+                        std::thread::sleep(Duration::from_millis(remaining));
+                    }
+                    let marker: Option<String> = redis.get(&watch_key).unwrap();
+                    assert!(marker.is_none(), "reservation must expire before EXEC");
+                } else {
+                    assign(&mut alternate, &sender, TICKET, 1);
+                }
+                false
+            });
+        assert!(matches!(
+            proxy.commit_granted_handoff(&challenge, &request),
+            Err(Error::HandoffRejected(_))
+        ));
+        drop(proxy);
+        worker.join().unwrap();
+
+        let marker: Option<String> = client.get_connection().unwrap().get(key).unwrap();
+        if expires {
+            assert!(marker.is_none());
+        } else {
+            assert_eq!(marker, Some(format!("pending:{}", challenge.challenge)));
+        }
+        assert!(relay.recover_granted_handoff(&challenge).is_err());
+        assert_eq!(relay.inbox_len(&recipient.name).unwrap(), 0);
+        assert!(read(relay).events.is_empty());
     }
 }
 

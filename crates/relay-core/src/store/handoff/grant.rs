@@ -125,7 +125,8 @@ impl Relay {
             event_id,
             outcome,
         };
-        self.read_granted_handoff(challenge, &reply)?;
+        self.read_granted_handoff(challenge, &reply)
+            .map_err(|error| grant.outcome_unknown(error))?;
         Ok(reply)
     }
 
@@ -212,11 +213,14 @@ impl Relay {
         challenge: &HandoffChallenge,
     ) -> Result<HandoffReply> {
         challenge.validate()?;
-        let committed =
-            self.grant_record(&challenge.operation_id)?
-                .ok_or(Error::HandoffRejected(
+        let committed = self
+            .grant_record(&challenge.operation_id)
+            .and_then(|record| {
+                record.ok_or(Error::HandoffRejected(
                     "protected operation has no committed receipt",
-                ))?;
+                ))
+            })
+            .map_err(|error| outcome_unknown(challenge, error))?;
         if committed.schema != HANDOFF_SCHEMA
             || committed.operation_id != challenge.operation_id
             || committed.challenge != challenge.challenge
@@ -237,7 +241,8 @@ impl Relay {
             event_id: committed.event_id,
             outcome,
         };
-        self.read_granted_handoff(challenge, &reply)?;
+        self.read_granted_handoff(challenge, &reply)
+            .map_err(|error| outcome_unknown(challenge, error))?;
         Ok(reply)
     }
 
@@ -293,6 +298,10 @@ impl Relay {
 }
 
 impl<'a> GrantCommit<'a> {
+    pub(super) fn outcome_unknown(&self, cause: Error) -> Error {
+        outcome_unknown(self.challenge, cause)
+    }
+
     fn key(relay: &Relay, challenge: &HandoffChallenge) -> Result<String> {
         let operation = HandoffOperationId::new(&challenge.operation_id)
             .ok_or(Error::HandoffRejected("invalid protected operation ID"))?;
@@ -389,6 +398,13 @@ impl<'a> GrantCommit<'a> {
             )
             .ignore();
         Ok(())
+    }
+}
+
+fn outcome_unknown(challenge: &HandoffChallenge, cause: Error) -> Error {
+    Error::HandoffOutcomeUnknown {
+        operation_id: challenge.operation_id.clone(),
+        cause: Box::new(cause),
     }
 }
 

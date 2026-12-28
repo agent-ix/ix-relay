@@ -483,9 +483,8 @@ impl Relay {
     ) -> Result<String> {
         let sender_lane = checked_lane(sender)?;
         let recipient_lane = checked_lane(recipient)?;
-        let valid_operation_id = |value: &str| {
-            value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-        };
+        let valid_operation_id =
+            |value: &str| value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
         let valid_operation = valid_operation_id(operation_id)
             || (grant.is_some()
                 && operation_id
@@ -533,7 +532,7 @@ impl Relay {
             log.clone(),
         ]);
         keys.extend(grant.map(|grant| grant.key.clone()));
-        self.watched_handoff(&keys, |relay| {
+        self.watched_ticket_handoff(&keys, grant, |relay| {
             relay.require_delivery_session(sender)?;
             relay.require_delivery_session(recipient)?;
             let sender_scope_revision = relay.require_ticket_scope(&sender_lane, ticket)?;
@@ -603,7 +602,7 @@ impl Relay {
             if let Some(grant) = grant {
                 grant.record(&mut transaction, &event.event_id, now)?;
             }
-            relay.execute_handoff(&transaction)?;
+            relay.execute_ticket_handoff(&transaction, grant)?;
             Ok(original)
         })
     }
@@ -655,7 +654,7 @@ impl Relay {
         {
             keys.push(key);
         }
-        self.watched_handoff(&keys, |relay| {
+        self.watched_ticket_handoff(&keys, grant, |relay| {
             relay.require_delivery_session(recipient)?;
             let now = relay.relay_now_ms()?;
             let mut delivery = relay.require_handoff_event(delivery_id)?;
@@ -752,7 +751,7 @@ impl Relay {
             if let Some(grant) = grant {
                 grant.record(&mut transaction, &delivery.event_id, now)?;
             }
-            relay.execute_handoff(&transaction)?;
+            relay.execute_ticket_handoff(&transaction, grant)?;
             Ok(delivery)
         })
     }
@@ -876,6 +875,15 @@ impl Relay {
         keys: &[String],
         operation: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        self.watched_ticket_handoff(keys, None, operation)
+    }
+
+    fn watched_ticket_handoff<T>(
+        &mut self,
+        keys: &[String],
+        grant: Option<&GrantCommit<'_>>,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         redis::cmd("WATCH").arg(keys).exec(&mut self.conn)?;
         let result = operation(self);
         if result
@@ -883,13 +891,32 @@ impl Relay {
             .err()
             .is_none_or(|error| !error.is_connection())
         {
-            redis::cmd("UNWATCH").exec(&mut self.conn)?;
+            let cleanup = redis::cmd("UNWATCH").exec(&mut self.conn);
+            return match (grant, result, cleanup) {
+                (Some(grant), Ok(_), Err(error)) => Err(grant.outcome_unknown(error.into())),
+                (None, _, Err(error)) => Err(error.into()),
+                (_, result, _) => result,
+            };
         }
         result
     }
 
     pub(super) fn execute_handoff(&mut self, txn: &Pipeline) -> Result<()> {
-        txn.query::<Option<()>>(&mut self.conn)?.ok_or(CAS_CONFLICT)
+        self.execute_ticket_handoff(txn, None)
+    }
+
+    fn execute_ticket_handoff(
+        &mut self,
+        txn: &Pipeline,
+        grant: Option<&GrantCommit<'_>>,
+    ) -> Result<()> {
+        let reply = txn
+            .query::<Option<()>>(&mut self.conn)
+            .map_err(|error| match grant {
+                Some(grant) => grant.outcome_unknown(error.into()),
+                None => error.into(),
+            })?;
+        reply.ok_or(CAS_CONFLICT)
     }
 
     fn key_type(&mut self, key: &str, expected: &str) -> Result<bool> {

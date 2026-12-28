@@ -180,6 +180,27 @@ pub struct HandoffReply {
     pub outcome: HandoffOutcome,
 }
 
+/// The protected broker's response to a schema-4 handoff request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HandoffBrokerResponse {
+    /// The broker has read back the committed receipt.
+    Committed {
+        /// Exact committed operation and receipt references.
+        reply: HandoffReply,
+    },
+    /// The protected broker definitively refused before mutation.
+    Refused {
+        /// Exact protected operation ID.
+        operation_id: String,
+    },
+    /// The broker cannot determine the result without historical readback.
+    Unknown {
+        /// Exact protected operation ID.
+        operation_id: String,
+    },
+}
+
 /// The two outcomes managed handoff operations can produce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
