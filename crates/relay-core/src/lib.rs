@@ -23,6 +23,7 @@ pub mod lane_registry;
 mod message;
 pub mod moves;
 mod name;
+pub mod native_start;
 pub mod program;
 pub mod receipts;
 mod resolve;

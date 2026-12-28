@@ -187,7 +187,7 @@ static POP_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         ),
     )
 });
-static ACK_SCRIPT: LazyLock<String> =
+pub(super) static ACK_SCRIPT: LazyLock<String> =
     LazyLock::new(|| script(include_str!("lua/common.lua"), include_str!("lua/ack.lua")));
 pub(super) static REQUEUE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
     script(
@@ -494,13 +494,30 @@ impl Relay {
                 lead: agent.clone(),
             });
         }
+        let deferred = if id == 0 {
+            Default::default()
+        } else {
+            self.prepare_handoff_delivery(agent, BatchId(id), claim.popper, &raw)?
+        };
+        let (raw, counts): (Vec<_>, Vec<_>) = if deferred.is_empty() {
+            (raw, counts)
+        } else {
+            raw.into_iter()
+                .zip(counts)
+                .filter(|(entry, _)| {
+                    !super::handoff::handoff_original(entry)
+                        .is_some_and(|id| deferred.contains(&id))
+                })
+                .unzip()
+        };
+        let batch = (id != 0 && !raw.is_empty()).then_some(BatchId(id));
         let (messages, redelivered, rejected) = decode_claimed(&key, raw, &counts);
         Ok(BudgetPopResult {
             messages,
             redelivered,
             rejected,
-            pending,
-            batch: (id != 0).then_some(BatchId(id)),
+            pending: pending.saturating_add(deferred.len()),
+            batch,
             at_cap: status == 1,
             stuck,
             evicted,
@@ -531,6 +548,8 @@ impl Relay {
     ///
     /// Wrong-type in-flight or receipt keys return [`Error::InflightUnreadable`] without
     /// mutation. An entry remains in flight until its receipt writes succeed.
+    /// If some handoffs lost authority, the eligible rows are acknowledged and
+    /// the retained handoffs produce an error.
     pub fn ack_delivered(
         &mut self,
         agent: &AgentName,
@@ -548,6 +567,11 @@ impl Relay {
         popper: Popper,
         evidence: Option<crate::receipts::DeliveryEvidence>,
     ) -> Result<bool> {
+        if self.handoff_route(agent, batch, popper)? {
+            let removed = self.observe_handoff_delivery(agent, batch, popper, evidence, true)?;
+            self.handoff_batches.remove(&batch);
+            return Ok(removed > 0);
+        }
         let removed: i64 = redis::cmd("EVAL")
             .arg(ACK_SCRIPT.as_str())
             .arg(1)
@@ -563,6 +587,7 @@ impl Relay {
                 lead: agent.clone(),
             });
         }
+        self.handoff_batches.remove(&batch);
         Ok(removed > 0)
     }
 

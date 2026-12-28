@@ -10,6 +10,10 @@ pub struct Fixture {
 impl Fixture {
     pub fn new(test: &str) -> Option<Self> {
         let url = std::env::var("IX_RELAY_TEST_URL").ok()?;
+        Some(Self::with_url(test, url))
+    }
+
+    pub fn with_url(test: &str, url: String) -> Self {
         let dir = Scratch::new("ix-relay-location-");
         let script = r#"#!/bin/sh
 dir=$(dirname "$TEST_HERDR_STATE")
@@ -48,7 +52,7 @@ TEST_LOCAL_MACHINE=host-c exec "$(dirname "$0")/herdr" "$@"
             prefix: format!("test:{}:{test}:", std::process::id()),
         };
         fixture.state(false, true);
-        Some(fixture)
+        fixture
     }
     pub fn state(&self, duplicate: bool, verified: bool) {
         let agent = |sid: &str, pane: &str, tab: &str| serde_json::json!({"pane_id":pane,"tab_id":tab,"workspace_id":"w1","agent_status":"idle", "agent_session": if verified {serde_json::json!({"kind":"id","value":sid})} else {serde_json::Value::Null}});

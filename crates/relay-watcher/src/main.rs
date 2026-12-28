@@ -1518,14 +1518,7 @@ fn apply_settlements<H: Herdr + Deliverer>(
                     relay_core::receipts::DeliveryEvidence::SocketUnconfirmed
                 };
                 relay
-                    .observe_delivery(
-                        &lead,
-                        s.batch,
-                        Popper::Watcher,
-                        evidence,
-                        relay_core::Now::Server,
-                    )
-                    .and_then(|_| relay.ack(&lead, s.batch, Popper::Watcher))
+                    .ack_delivered(&lead, s.batch, Popper::Watcher, evidence)
                     .map(usize::from)
             }
             SettleAction::Requeue => relay.requeue_batch(&lead, s.batch, Popper::Watcher),
@@ -1945,21 +1938,13 @@ impl Inbox for RelayInbox<'_> {
         batch: &PoppedBatch,
         evidence: relay_core::receipts::DeliveryEvidence,
     ) -> bool {
-        if let Err(error) = self.relay.observe_delivery(
+        let result = self.relay.ack_delivered(
             self.lead,
             batch.batch,
             relay_core::Popper::Watcher,
             evidence,
-            relay_core::Now::Server,
-        ) {
-            let text = self.record(error);
-            eprintln!(
-                "relay-watcher: {}: receipt observation failed: {text}; batch left in flight",
-                self.lead
-            );
-            return false;
-        }
-        self.ack_batch(batch.batch)
+        );
+        self.report_ack(batch.batch, result)
     }
 
     fn requeue(&mut self, batch: &PoppedBatch) {
@@ -1998,10 +1983,14 @@ impl RelayInbox<'_> {
     /// again, marked, when its lease expires: logged, because the lead may see
     /// it twice.
     fn ack_batch(&mut self, batch: relay_core::BatchId) -> bool {
-        match self
+        let result = self
             .relay
-            .ack(self.lead, batch, relay_core::Popper::Watcher)
-        {
+            .ack(self.lead, batch, relay_core::Popper::Watcher);
+        self.report_ack(batch, result)
+    }
+
+    fn report_ack(&mut self, batch: relay_core::BatchId, result: relay_core::Result<bool>) -> bool {
+        match result {
             Ok(true) => true,
             Ok(false) => {
                 eprintln!(
@@ -2013,8 +2002,7 @@ impl RelayInbox<'_> {
             Err(e) => {
                 let text = self.record(e);
                 eprintln!(
-                    "relay-watcher: {}: failed to acknowledge batch {batch}: {text}; \
-                     it will be redelivered",
+                    "relay-watcher: {}: batch {batch} settlement incomplete: {text}",
                     self.lead
                 );
                 false

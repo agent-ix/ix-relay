@@ -207,6 +207,7 @@ impl ErrorKind {
             | E::ProgramDocRead { .. }
             | E::Lane(_) => Self::Rejected,
             E::DirectoryChanged
+            | E::HandoffRejected(_)
             | E::UnverifiedEnrollment { .. }
             | E::UnknownAgent(_)
             | E::InvalidAddress { .. }

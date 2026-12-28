@@ -71,6 +71,7 @@ mod assignment;
 mod commit;
 mod directory;
 mod fleet;
+mod handoff;
 mod health;
 mod inflight;
 #[cfg(test)]
@@ -125,6 +126,8 @@ type Connection = crate::test_support::ObservedConnection;
 pub struct Relay {
     conn: Connection,
     keys: Keys,
+    /// Routing hints only. A connection without a hint reads the persisted attempt.
+    handoff_batches: std::collections::BTreeMap<BatchId, bool>,
     /// The read/write timeout currently armed on `conn`, so a blocking call
     /// can widen it and put it back.
     timeout: Cell<Duration>,
@@ -154,6 +157,7 @@ impl Relay {
         Ok(Self {
             conn,
             keys: Keys::new(DEFAULT_PREFIX),
+            handoff_batches: std::collections::BTreeMap::new(),
             timeout: Cell::new(timeout),
             scan_deadline: Cell::new(None),
         })
@@ -816,7 +820,8 @@ return added
     }
 
     /// Removes and returns up to `max` pending messages for `agent`, oldest first.
-    /// The pop is one Redis command, so two consumers never get the same message.
+    /// The pop is fenced against concurrent inbox changes, so two consumers never
+    /// get the same message. Ticket handoffs remain available to a scoped claim.
     /// This is the plain pop behind `agent-msg inbox` (a human's read, and the
     /// opencode plugin's `inbox --json` delivery): it records nothing in flight, so
     /// what it pops is at-most-once. The opencode delivery needs a claim and an
@@ -826,7 +831,7 @@ return added
     /// One undecodable entry (someone wrote to the inbox key by hand) does not
     /// lose the rest of the batch: it is popped and reported in `rejected`, while
     /// every entry that decoded cleanly still comes back in `messages`.
-    #[implements("FR-078-AC-3")]
+    #[implements("FR-078-AC-3", "FR-067-AC-12")]
     pub fn pop_inbox(&mut self, agent: &AgentName, max: NonZeroUsize) -> Result<PopResult> {
         let key = self.keys.inbox_key(agent);
         // Bytes, not `String`: the server has already removed the batch when
@@ -840,14 +845,39 @@ return added
                 include_str!("store/lua/receipt_plain_pop.lua")
             ),
         );
-        let raw: Vec<Vec<u8>> = redis::cmd("EVAL")
-            .arg(body)
-            .arg(1)
-            .arg(&key)
-            .arg(max.get())
-            .arg(self.keys.receipt_stream_key())
-            .arg(self.keys.receipt_meta_key())
-            .query(&mut self.conn)?;
+        let raw = self.watched_handoff(std::slice::from_ref(&key), |relay| {
+            let stop = isize::try_from(max.get().saturating_sub(1)).unwrap_or(isize::MAX);
+            let rows: Vec<Vec<u8>> = relay.conn.lrange(&key, 0, stop)?;
+            let held: Vec<_> = rows
+                .iter()
+                .filter(|entry| handoff::handoff_original(entry).is_some())
+                .collect();
+            let count = rows.len().saturating_sub(held.len());
+            let mut txn = redis::pipe();
+            txn.atomic();
+            for row in held {
+                txn.lrem(&key, 1, row.as_slice())
+                    .ignore()
+                    .rpush(&key, row.as_slice())
+                    .ignore();
+            }
+            if count == 0 {
+                txn.cmd("PING").ignore();
+                relay.execute_handoff(&txn)?;
+                return Ok(Vec::new());
+            }
+            txn.cmd("EVAL")
+                .arg(body)
+                .arg(1)
+                .arg(&key)
+                .arg(count)
+                .arg(relay.keys.receipt_stream_key())
+                .arg(relay.keys.receipt_meta_key());
+            let (raw,): (Vec<Vec<u8>>,) = txn
+                .query::<Option<_>>(&mut relay.conn)?
+                .ok_or(Error::HandoffRejected("inbox changed before plain read"))?;
+            Ok(raw)
+        })?;
         let (messages, rejected) = decode_entries(&key, raw);
         Ok(PopResult { messages, rejected })
     }

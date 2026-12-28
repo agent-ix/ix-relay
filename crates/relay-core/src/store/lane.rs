@@ -144,10 +144,31 @@ impl Relay {
     /// Invalid lane, unreadable scope or Redis failure.
     #[implements("FR-057-AC-11")]
     pub fn lane_scope_versioned(&mut self, lane: &str) -> Result<(Option<LaneScope>, u64)> {
+        self.read_scope_versioned(lane, true)
+    }
+
+    /// Read under the caller's WATCH of both scope hashes. An inner EXEC
+    /// would consume that fence before the handoff transaction can use it.
+    #[implements("FR-067-AC-11", "FR-067-AC-13")]
+    pub(super) fn watched_scope_versioned(
+        &mut self,
+        lane: &str,
+    ) -> Result<(Option<LaneScope>, u64)> {
+        self.read_scope_versioned(lane, false)
+    }
+
+    fn read_scope_versioned(
+        &mut self,
+        lane: &str,
+        atomic: bool,
+    ) -> Result<(Option<LaneScope>, u64)> {
         let lane = self.scope_lane(lane)?;
         let key = self.keys.lane_scope_key();
-        let (raw, version): (Option<Vec<u8>>, Option<u64>) = redis::pipe()
-            .atomic()
+        let mut request = redis::pipe();
+        if atomic {
+            request.atomic();
+        }
+        let (raw, version): (Option<Vec<u8>>, Option<u64>) = request
             .hget(&key, &lane)
             .hget(self.keys.scope_versions_key(), revision_key(&lane))
             .query(&mut self.conn)?;

@@ -38,6 +38,46 @@ A Claude Code session with an inbox socket gets its mail through that socket and
 
 A send prints the recipient's state after `queued for`, for example `queued for hub:team:code (watcher heartbeat from hub (last tick 3s ago), 1 waiting)`. [How it works](docs/how-it-works.md) describes the directory leases, enrollment and the hooks.
 
+### Ticket handoffs
+
+In a protected managed launch, use `agent-msg send --managed-handoff-socket PATH
+--expect-ticket TEAM-123 server:workspace:tab "handoff details"`. The controller
+broker executes the request after authenticating the invocation from the lane
+that owns the explicit ticket reservation. The CLI reads the resulting receipt.
+The queued message and its receipt identify the exact recipient session. The
+planner's authorized scope transfer must take effect before the recipient's
+transport can deliver the handoff. A claim before transfer leaves it pending.
+Look up the delivery in `agent-msg log --json --receipts` and submit an acceptance
+with `agent-msg acted --managed-handoff-socket PATH --expect-ticket TEAM-123
+--delivery-id EVENT_ID` through the exact receiving session's protected broker.
+
+The acceptance records the matching send, delivery, scope revisions and
+recipient action in the receipt stream. Codex app-server queue admission and
+unconfirmed socket delivery do not qualify. If scope is lost during an already
+claimed transport, settlement keeps the attempt unresolved for lease recovery.
+On an uncertain enqueue, inspect the original receipts before sending again.
+
+Managed launches can configure `agent-msg hook <codex|claude>
+--managed-native-socket PATH` in their per-session hook settings. The existing
+hook forwards exact native identities to the controller for SessionStart,
+SubagentStart and fresh Stop observations. The controller must expose an
+owner-only socket, authenticate the hook client across the managed workload
+boundary and issue a one-use challenge for the current assignment. It checks
+the reply against current controller and native evidence before accepting it.
+Child receipts identify the parent session and the harness's exact agent ID,
+including when Codex sends a child `Stop` with `agent_id`.
+
+A managed launcher handling Stop or SubagentStop uses
+`agent-msg hook <codex|claude> --managed-native-socket PATH --managed-native-evidence-only`
+with the original native event on stdin followed by EOF. The input must contain
+one JSON object within the hook's size and time limits. This mode sends only the authenticated
+placement receipt through the protected socket. It leaves activity, registration,
+bootstrap and mailbox processing to the ordinary hook. When the socket send
+succeeds, the launcher gets the single stdout line
+`{"schema":1,"status":"live_placement_sent"}` followed by EOF and exit status zero.
+Failure exits nonzero. The completion line confirms the send, while the controller
+still verifies the receipt and the current assignment before accepting it.
+
 ## Delivery guarantees
 
 Delivery is at-least-once. A pop moves a batch into the lead's in-flight record under a lease. The recipient acknowledges the batch after it is written to the harness. A batch that is not acknowledged returns to the front of the inbox when its lease expires, and its signature line says `(redelivered)`.

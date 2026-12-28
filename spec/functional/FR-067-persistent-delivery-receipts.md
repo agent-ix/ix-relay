@@ -54,8 +54,9 @@ acknowledgement without reading message content.
   store SHALL NOT create an acknowledged receipt for the current attempt.
 - The relay SHALL interpret delivered as the transport observation and acknowledged
   as the relay's committed settlement, without asserting that a human or agent has
-  read or understood the message, or acted on it. No receipt asserts what the recipient
-  did after delivery.
+  read or understood the message, or acted on it. An `acted` receipt records the
+  verified recipient session's explicit acceptance of a ticket handoff. It provides
+  no evidence of a subsequent change or completion.
 - A plain inbox read of a message SHALL record `Delivered` (evidence `inbox_read`) beside
   `Removed`.
 - If delivery is failed, ambiguous, held or timed out, then the relay SHALL NOT
@@ -110,6 +111,22 @@ acknowledgement without reading message content.
 | FR-067-AC-6 | Request an interval before instrumentation, an interval with a known recording gap, a source that cannot be read, and a covered interval with no events. Only the last is complete empty history. A request with more than 1,000 matching events returns bounded pages and continuation metadata without silently dropping the remainder. | Test |
 | FR-067-AC-7 | Snapshot inbox, in-flight and receipt state, export all pages twice and compare state byte for byte. Reads leave all three unchanged, including events past their retention age that have not yet been trimmed by a writer. Exported data contains none of a seeded secret message body, transcript or credential value and no prose-derived semantic classification. | Test |
 | FR-067-AC-8 | Exercise successful delivery, definite failure, ambiguous failure, lease recovery, exhausted redelivery, stale acknowledgement and a plain-inbox pop with receipt collection enabled. Existing ordering, markings and recovery outcomes remain unchanged; ordinary message-history JSON still contains each original send once and no requeue entry. | Test |
+| FR-067-AC-9 | When a verified sender asks to hand off an explicit ticket in its current lane scope to one verified recipient session, atomically enqueue the message and record the expected ticket, sender assignment revision and exact recipient session in its queued receipt. Refuse ambiguous or unavailable authority and changes to the checked state. | Test |
+| FR-067-AC-10 | When the verified recipient accepts a ticket handoff, record `acted` only for the same original send and its delivered attempt and only while the exact recipient session and its explicit ticket assignment revision from delivery are still current. Include the delivery ID, its observation time and the explicit acceptance time. Refuse stale or missing evidence. | Test |
+| FR-067-AC-11 | An ordinary message, free-text reply, enqueue without delivery, or delivery with no verified ticket assignment cannot produce `acted` evidence. A competing change refuses the transition. A lost transaction reply remains an uncertain outcome until it is verified by readback. | Test |
+| FR-067-AC-12 | While the recipient's current scope has no explicit reservation of the ticket, keep the handoff pending and continue delivering ordinary mail. A plain inbox read does not consume a ticketed row. A later qualified claim supplies the exact recipient revision before transport. Settlement after reconnect uses the persisted attempt and revision. If a handoff loses authority during shared transport, leave it leased and acknowledge the other rows whose delivery qualified. | Test |
+| FR-067-AC-13 | A managed handoff request identifies the exact ticket and send recipient or delivered attempt. The protected controller broker authenticates the native invocation, checks its current assignment and executes the relay mutation. The relay compares that authorized scope revision again at commit. For send, the request carries a new operation ID and the receipt carries the same ID and the authorized sender session. Readback of an earlier identical send cannot confirm the current invocation. The CLI reads the matching retained receipt and cannot use ordinary sender identity or a socket reply to authorize a mutation. | Test |
+
+A deferred claim returns the undelivered row to the recipient inbox and records
+`handoff_scope_pending` for that attempt. A later claim can qualify after the
+planner transfers scope. Delivery or Acted without matching retained original
+and attempt evidence stays unavailable and requires operator reconciliation.
+On an unknown send outcome, reconcile the current operation in the retained
+receipts. A new CLI send creates a new operation ID, and the CLI never retries
+an uncertain request automatically.
+For Acted, compare the delivered receipt observation time with the current
+Redis server clock. Evidence outside the seven-day retained receipt window or
+evicted by the event cap cannot authorize current acceptance or retry.
 
 ## Dependencies
 

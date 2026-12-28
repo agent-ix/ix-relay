@@ -52,6 +52,9 @@ pub enum Error {
     /// Atomic enqueue rejected a changed or expired directory; nothing written.
     #[error("recipient directory changed or expired before enqueue; nothing queued")]
     DirectoryChanged,
+    /// A ticket handoff could not be verified from current scoped evidence.
+    #[error("ticket handoff refused: {0}")]
+    HandoffRejected(&'static str),
     /// Enrollment had no genuine session and verified placement.
     #[error("unverified enrollment: {reason}")]
     UnverifiedEnrollment {
@@ -330,6 +333,7 @@ impl Error {
             | Self::InvalidName { .. }
             | Self::UnverifiedEnrollment { .. }
             | Self::DirectoryChanged
+            | Self::HandoffRejected(_)
             | Self::UnknownAgent(_)
             | Self::InvalidAddress { .. }
             | Self::RelativeAddressNeedsLocation { .. }

@@ -34,6 +34,7 @@ enum Op {
     Book,
     Requeue,
     Push,
+    Native,
 }
 
 /// Shared state behind a [`FakeBus`], so a test can look inside afterwards.
@@ -76,6 +77,12 @@ struct World {
     /// How many pushes were made.
     pushes: usize,
     commits: Vec<IdentityCommit>,
+    native: Vec<(
+        std::path::PathBuf,
+        SessionId,
+        NativeStart,
+        Option<Registration>,
+    )>,
     /// What `derive` answers.
     identity: Option<Derived>,
     /// When set, herdr could not name the session and `derive` says so; the flag
@@ -113,6 +120,7 @@ fn new_world(clock: &Rc<FakeClock>) -> Shared {
         health: Vec::new(),
         pushes: 0,
         commits: Vec::new(),
+        native: Vec::new(),
         identity: Some(Derived::cached(name("receiver"))),
         herdr_failed: None,
         herdr_marked: BTreeSet::new(),
@@ -262,6 +270,22 @@ impl Bus for FakeBus {
         w.spend(Op::Commit)?;
         w.commits.push(commit.clone());
         Ok(CommitOutcome)
+    }
+
+    fn managed_native(
+        &mut self,
+        path: &Path,
+        _harness: relay_core::Harness,
+        (session, event): (&SessionId, NativeStart),
+        started: Option<&Registration>,
+        _budget: &Budget<'_>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut world = self.0.borrow_mut();
+        world.spend(Op::Native)?;
+        world
+            .native
+            .push((path.to_owned(), session.clone(), event, started.cloned()));
+        Ok(())
     }
 
     fn pop_inbox(&mut self, _name: &AgentName) -> relay_core::Result<BudgetPopResult> {
@@ -475,6 +499,7 @@ impl Harness {
             harness: self.kind,
             activity: Some(&self.state),
             claude_inbox: None,
+            managed_native_socket: None,
         };
         run(
             &cx,
@@ -558,6 +583,7 @@ fn socket_hooks_register_but_never_pop_or_ack() {
                 harness: relay_core::Harness::Claude,
                 activity: None,
                 claude_inbox: Some(&inbox),
+                managed_native_socket: None,
             };
             let mut stdout = Sink::default();
             run(
@@ -936,6 +962,7 @@ fn tc_n001_m_05_a_stdin_that_never_closes_records_one_timeout_and_pops_nothing()
         harness: relay_core::Harness::Claude,
         activity: None,
         claude_inbox: None,
+        managed_native_socket: None,
     };
     run(
         &cx,
@@ -995,7 +1022,11 @@ struct SlowSource {
 }
 
 impl InputSource for SlowSource {
-    fn read_input(&mut self, budget: &Budget<'_>) -> Result<Vec<u8>, InputFault> {
+    fn read_input(
+        &mut self,
+        budget: &Budget<'_>,
+        _framing: Framing,
+    ) -> Result<Vec<u8>, InputFault> {
         // Honours the read budget like the real reader: a payload due after it
         // is spent never arrives.
         match budget.remaining() {
@@ -1019,9 +1050,10 @@ struct ArrivalSource {
 }
 
 impl InputSource for ArrivalSource {
-    fn read_input(&mut self, budget: &Budget<'_>) -> Result<Vec<u8>, InputFault> {
+    fn read_input(&mut self, budget: &Budget<'_>, framing: Framing) -> Result<Vec<u8>, InputFault> {
         crate::stdin::collect(
             budget,
+            framing,
             crate::stdin::testing::arrivals(&self.clock, &self.arrivals),
         )
     }
@@ -1176,6 +1208,7 @@ fn tc_030_01_a_complete_non_hook_object_on_an_open_pipe_is_malformed_not_a_timeo
         harness: relay_core::Harness::Claude,
         activity: None,
         claude_inbox: None,
+        managed_native_socket: None,
     };
     run(
         &cx,
@@ -1407,6 +1440,7 @@ fn tc_030_08_every_stage_records_exactly_once_with_a_closed_stderr() {
         harness: relay_core::Harness::Claude,
         activity: None,
         claude_inbox: None,
+        managed_native_socket: None,
     };
     run(
         &cx,
@@ -1820,6 +1854,208 @@ fn an_acknowledgement_that_finds_its_batch_gone_is_recorded_as_such() {
 
 // ---- SessionStart: identity writes are one step, at the end ----------------
 
+#[test]
+#[trace("FR-033-AC-5", "FR-033-AC-6", "FR-033-AC-7")]
+fn managed_native_hook_uses_committed_start_and_isolates_child_mail() {
+    use relay_core::Harness::{Claude, Codex};
+
+    let socket = Path::new("/private/controller/native-read");
+    for (kind, event_name, agent) in [
+        (Claude, "SessionStart", None),
+        (Claude, "SubagentStart", Some("child-1")),
+        (Claude, "SubagentStop", Some("child-1")),
+        (Codex, "Stop", Some("child-1")),
+    ] {
+        let harness = Harness::new().with_inbox(&["lead mail"]);
+        let cx = HookCtx {
+            machine: &"hub".parse().unwrap(),
+            harness: kind,
+            activity: None,
+            claude_inbox: None,
+            managed_native_socket: Some(socket),
+        };
+        let raw = serde_json::json!({"hook_event_name": event_name, "session_id": "s1", "agent_id": agent}).to_string();
+        let mut stdout = Sink::default();
+        run(
+            &cx,
+            &*harness.clock,
+            None,
+            (&mut raw.as_bytes(), &mut stdout, &mut Sink::default()),
+            &mut |timeout| connect(&harness.world, timeout),
+        );
+        let world = harness.world.borrow();
+        let [(observed_path, session, event, registration)] = world.native.as_slice() else {
+            panic!("expected one native exchange");
+        };
+        assert_eq!(observed_path, socket);
+        assert_eq!(session.as_str(), "s1");
+        match agent {
+            None => {
+                assert_eq!(event, &NativeStart::SessionStart);
+                assert_eq!(
+                    registration.as_ref(),
+                    world.commits[0].registration.as_ref()
+                );
+                assert!(
+                    world
+                        .calls
+                        .windows(3)
+                        .any(|calls| calls == [Op::Commit, Op::Native, Op::Pop])
+                );
+            }
+            Some(id) => {
+                let expected = if event_name == "SubagentStart" {
+                    NativeStart::SubagentStart {
+                        agent_id: id.into(),
+                    }
+                } else {
+                    NativeStart::LivePlacement {
+                        agent_id: Some(id.into()),
+                    }
+                };
+                assert_eq!(event, &expected);
+                assert!(registration.is_none());
+                assert_eq!(world.calls, [Op::Connect, Op::Native]);
+                assert_eq!(world.inbox.len(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+#[trace("FR-033-AC-7")]
+fn managed_native_evidence_only_writes_one_completion_without_touching_mail() {
+    use relay_core::Harness::{Claude, Codex};
+
+    let socket = Path::new("/private/controller/native-read");
+    for (kind, event, agent) in [
+        (Claude, "Stop", None),
+        (Claude, "SubagentStop", Some("child-1")),
+        (Codex, "Stop", None),
+        (Codex, "SubagentStop", Some("child-1")),
+        (Codex, "Stop", Some("child-1")),
+    ] {
+        let h = Harness::new().with_inbox(&["queued for the genuine harness hook"]);
+        let input = serde_json::json!({"hook_event_name":event,"session_id":"s1","agent_id":agent})
+            .to_string();
+        let mut out = Sink::default();
+        managed_stop_evidence(
+            socket,
+            kind,
+            &*h.clock,
+            &mut input.as_bytes(),
+            &mut out,
+            &mut |timeout| connect(&h.world, timeout),
+        )
+        .unwrap();
+        assert_eq!(
+            out.written,
+            b"{\"schema\":1,\"status\":\"live_placement_sent\"}\n"
+        );
+        let world = h.world.borrow();
+        assert_eq!(world.calls, [Op::Connect, Op::Native]);
+        assert_eq!(world.inbox.len(), 1);
+        assert!(world.acked.is_empty() && world.commits.is_empty());
+        let [(path, sid, native, None)] = world.native.as_slice() else {
+            panic!("one placement, with no startup commit")
+        };
+        assert_eq!(path, socket);
+        assert_eq!(sid.as_str(), "s1");
+        assert_eq!(
+            native,
+            &NativeStart::LivePlacement {
+                agent_id: agent.map(Into::into)
+            }
+        );
+    }
+}
+
+#[test]
+#[trace("FR-033-AC-7")]
+fn managed_native_evidence_only_refuses_invalid_input_or_failed_exchange() {
+    let socket = Path::new("/private/controller/native-read");
+    let h = Harness::new().with_inbox(&["unread"]);
+    let stop = input("Stop");
+    let trailing = format!("{stop}{{}}");
+    for (path, raw) in [
+        (socket, input("SessionStart")),
+        (socket, input("SubagentStop")),
+        (
+            socket,
+            r#"{"hook_event_name":"Stop","agent_id":"child-1","session_id":"s1"}"#.into(),
+        ),
+        (socket, r#"{"hook_event_name":"Stop"}"#.into()),
+        (socket, trailing),
+        (Path::new("relative.sock"), stop.clone()),
+    ] {
+        let mut out = Sink::default();
+        assert!(
+            managed_stop_evidence(
+                path,
+                h.kind,
+                &*h.clock,
+                &mut raw.as_bytes(),
+                &mut out,
+                &mut |timeout| connect(&h.world, timeout)
+            )
+            .is_err()
+        );
+        assert!(out.written.is_empty());
+        assert!(h.world.borrow().calls.is_empty());
+    }
+    h.world.borrow_mut().faults.insert(Op::Native);
+    let mut out = Sink::default();
+    assert!(
+        managed_stop_evidence(
+            socket,
+            h.kind,
+            &*h.clock,
+            &mut stop.as_bytes(),
+            &mut out,
+            &mut |timeout| connect(&h.world, timeout)
+        )
+        .is_err()
+    );
+    assert!(out.written.is_empty());
+    let world = h.world.borrow();
+    assert_eq!(world.calls, [Op::Connect, Op::Native]);
+    assert_eq!(world.inbox.len(), 1);
+    assert!(world.acked.is_empty() && world.commits.is_empty());
+}
+
+#[test]
+#[trace("FR-033-AC-7")]
+fn managed_native_evidence_only_checks_later_chunks_and_requires_eof() {
+    const STOP: &[u8] = br#"{"hook_event_name":"Stop","session_id":"s1"}"#;
+    let socket = Path::new("/private/controller/native-read");
+    for (arrivals, expected) in [
+        (
+            vec![(10, STOP), (20, b" {}"), (30, b"")],
+            "trailing characters",
+        ),
+        (vec![(10, STOP)], "did not arrive before the deadline"),
+    ] {
+        let h = Harness::new();
+        let mut source = ArrivalSource {
+            clock: Rc::clone(&h.clock),
+            arrivals,
+        };
+        let mut out = Sink::default();
+        let error = managed_stop_evidence(
+            socket,
+            h.kind,
+            &*h.clock,
+            &mut source,
+            &mut out,
+            &mut |timeout| connect(&h.world, timeout),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(out.written.is_empty());
+        assert!(h.world.borrow().calls.is_empty());
+    }
+}
+
 /// Every identity write is one `commit_identity` call, after every read and
 /// before the pop (which the acknowledgement of what it delivered follows).
 #[test]
@@ -1909,6 +2145,7 @@ fn a_suppressed_session_is_committed_alone() {
         harness: relay_core::Harness::Claude,
         activity: None,
         claude_inbox: None,
+        managed_native_socket: None,
     };
     run(
         &cx,
@@ -2102,6 +2339,7 @@ impl Harness {
             harness: relay_core::Harness::Claude,
             activity: None,
             claude_inbox: None,
+            managed_native_socket: None,
         };
         run(
             &cx,
@@ -2330,6 +2568,7 @@ proptest! {
             harness: relay_core::Harness::Claude,
             activity: None,
             claude_inbox: None,
+            managed_native_socket: None,
         };
                     let mut out = Sink { fail: !matches!(output, OutputFault::Fine), ..Sink::default() };
                     run(&cx, &*clock, Some(&spool),

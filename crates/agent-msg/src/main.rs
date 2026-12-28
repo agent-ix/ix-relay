@@ -20,6 +20,7 @@ mod hook_run;
 mod identity;
 mod inbox_report;
 mod json;
+mod managed_native;
 mod render;
 mod report;
 mod retry;
@@ -104,6 +105,24 @@ enum Cmd {
         /// For stdin use a quoted heredoc delimiter to prevent shell expansion.
         #[arg(long, value_name = "PATH", conflicts_with = "text")]
         file: Option<PathBuf>,
+        /// Bind this handoff to an exact ticket in the verified sender's scope.
+        #[arg(long, value_name = "TICKET", requires = "managed_handoff_socket")]
+        expect_ticket: Option<String>,
+        /// Per-invocation protected controller endpoint for the scoped handoff.
+        #[arg(long, requires = "expect_ticket")]
+        managed_handoff_socket: Option<PathBuf>,
+    },
+    /// Record this native recipient's explicit acceptance of a delivered handoff.
+    Acted {
+        /// Exact Delivered receipt event ID from the receipt log.
+        #[arg(long, value_name = "EVENT_ID")]
+        delivery_id: String,
+        /// Exact tracker ticket for the delivered handoff.
+        #[arg(long, value_name = "TICKET")]
+        expect_ticket: String,
+        /// Per-invocation protected controller endpoint for acceptance.
+        #[arg(long)]
+        managed_handoff_socket: PathBuf,
     },
     /// Read pending messages; without `--peek`, remove them from the inbox.
     Inbox {
@@ -253,6 +272,12 @@ enum Cmd {
     Hook {
         /// Which harness is calling.
         kind: HookKind,
+        /// Owner-only controller socket configured by a managed launch.
+        #[arg(long)]
+        managed_native_socket: Option<PathBuf>,
+        /// Answer a managed Stop placement challenge without running mail or startup hooks.
+        #[arg(long, requires = "managed_native_socket")]
+        managed_native_evidence_only: bool,
     },
     /// File an escalation: a decision only the operator can make. Prints its id.
     Escalate {
@@ -374,7 +399,7 @@ enum HookKind {
 
 #[implements("FR-039-AC-5")]
 fn main() -> ExitCode {
-    // A hook must never fail an agent's turn with a nonzero exit, not even on a
+    // An ordinary hook must never fail an agent's turn with a nonzero exit, not even on a
     // bad `--as`/`AGENT_MSG_NAME` or an argv clap can't parse at all: Claude Code
     // treats exit 2 as a blocking error. `argv[1] == "hook"` is checked before
     // `Cli::parse` (which errors, and by default exits 2) runs.
@@ -383,6 +408,15 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(e) => {
             if is_hook {
+                if std::env::args_os().any(|arg| {
+                    arg.to_str().is_some_and(|arg| {
+                        arg == "--managed-native-evidence-only"
+                            || arg.starts_with("--managed-native-evidence-only=")
+                    })
+                }) {
+                    report::line(format_args!("agent-msg managed evidence hook: {e}"));
+                    return ExitCode::FAILURE;
+                }
                 hook_run::record_early(
                     Spool::in_config_dir().as_ref(),
                     &SystemClock::start(),
@@ -396,14 +430,25 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Cmd::Hook { kind } = cli.cmd {
+    if let Cmd::Hook {
+        kind,
+        ref managed_native_socket,
+        managed_native_evidence_only,
+    } = cli.cmd
+    {
         // Hooks outside Herdr are not lead hooks. Identity is established from
         // the genuine session association after the machine config is loaded.
         if std::env::var("HERDR_ENV").as_deref() != Ok("1") {
-            return ExitCode::SUCCESS;
+            return if managed_native_evidence_only {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
         }
         let clock = SystemClock::start();
-        let spool = Spool::in_config_dir();
+        let spool = (!managed_native_evidence_only)
+            .then(Spool::in_config_dir)
+            .flatten();
         // ~/.ix/relay/config.toml (AGE-2017). A hook must never break the
         // agent: a malformed file is reported on stderr and in the spool, and
         // exit stays 0, same as any other failure in `hook_run::run`.
@@ -412,9 +457,54 @@ fn main() -> ExitCode {
             Err(e) => {
                 hook_run::record_early(spool.as_ref(), &clock, Stage::Config, ErrorKind::Config);
                 report::line(format_args!("agent-msg hook: {e}"));
-                return ExitCode::SUCCESS;
+                return if managed_native_evidence_only {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                };
             }
         };
+        let harness = match kind {
+            HookKind::Claude => relay_core::Harness::Claude,
+            HookKind::Codex => relay_core::Harness::Codex,
+        };
+        let mut connect = |timeout| {
+            RelayBus::connect(
+                &settings.url.value,
+                &settings.prefix.value,
+                &settings.machine.value,
+                timeout,
+            )
+        };
+        if managed_native_evidence_only {
+            let Some(path) = managed_native_socket.as_deref() else {
+                return ExitCode::FAILURE;
+            };
+            return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook_run::managed_stop_evidence(
+                    path,
+                    harness,
+                    &clock,
+                    &mut stdin::ThreadedStdin::new(io::stdin()),
+                    &mut io::stdout().lock(),
+                    &mut connect,
+                )
+            })) {
+                Ok(Ok(())) => ExitCode::SUCCESS,
+                Ok(Err(error)) => {
+                    report::line(format_args!(
+                        "agent-msg hook: managed Stop receipt unavailable: {error}"
+                    ));
+                    ExitCode::FAILURE
+                }
+                Err(_) => {
+                    report::line(format_args!(
+                        "agent-msg hook: managed Stop receipt panicked"
+                    ));
+                    ExitCode::FAILURE
+                }
+            };
+        }
         let activity_state = activity_state::ActivityState::in_config_dir(
             &settings.url.value,
             &settings.prefix.value,
@@ -426,12 +516,10 @@ fn main() -> ExitCode {
         .then(claude_inbox::ClaudeInbox::from_env);
         let cx = HookCtx {
             machine: &settings.machine.value,
-            harness: match kind {
-                HookKind::Claude => relay_core::Harness::Claude,
-                HookKind::Codex => relay_core::Harness::Codex,
-            },
+            harness,
             activity: activity_state.as_ref(),
             claude_inbox: claude_inbox.as_ref(),
+            managed_native_socket: managed_native_socket.as_deref(),
         };
         // A panic anywhere in the hook is caught inside `run` and recorded;
         // this second net keeps even a panic in that recording from becoming a
@@ -446,14 +534,7 @@ fn main() -> ExitCode {
                     &mut io::stdout().lock(),
                     &mut io::stderr().lock(),
                 ),
-                &mut |timeout| {
-                    RelayBus::connect(
-                        &settings.url.value,
-                        &settings.prefix.value,
-                        &settings.machine.value,
-                        timeout,
-                    )
-                },
+                &mut connect,
             );
         }));
         return ExitCode::SUCCESS;
@@ -574,7 +655,43 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             to,
             text: _,
             file: _,
+            expect_ticket,
+            managed_handoff_socket,
         } => {
+            if let Some(ticket) = expect_ticket {
+                let path = managed_handoff_socket
+                    .as_deref()
+                    .ok_or("ticket handoff requires the protected controller")?;
+                let address = relay_ops::enrollment::validate_address(&to)?;
+                let operation_id = uuid::Uuid::new_v4().simple().to_string();
+                let intent = relay_core::receipts::HandoffIntent::Send {
+                    operation_id: operation_id.clone(),
+                    ticket: ticket.clone(),
+                    recipient: address.to_string(),
+                    text: body.ok_or("send body was not prepared")?,
+                };
+                let reply =
+                    managed_native::broker(path, intent.clone(), CLI_TIMEOUT).map_err(|error| {
+                        send_result::failure(
+                            send_result::Stage::Enqueue,
+                            io::Error::other(format!("handoff operation {operation_id}: {error}"))
+                                .into(),
+                        )
+                    })?;
+                let receipt = relay.handoff_readback(&intent, &reply).map_err(|error| {
+                    send_result::failure(
+                        send_result::Stage::Enqueue,
+                        io::Error::other(format!("handoff operation {operation_id}: {error}"))
+                            .into(),
+                    )
+                })?;
+                writeln!(
+                    out,
+                    "queued for {address} (handoff {}, ticket {ticket})",
+                    receipt.original_id
+                )?;
+                return Ok(());
+            }
             let mut resolved = resolve_send_target(&mut relay, &settings.machine.value, &to)
                 .map_err(|error| send_result::failure(send_result::Stage::Resolve, error))?;
             let broadcast = matches!(resolved.target, relay_core::Target::All);
@@ -633,6 +750,20 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                     writeln!(out, "queued for {}: {}", many.len(), names.join(", "))?;
                 }
             }
+        }
+        Cmd::Acted {
+            delivery_id,
+            expect_ticket,
+            managed_handoff_socket,
+        } => {
+            let intent = relay_core::receipts::HandoffIntent::Acted {
+                ticket: expect_ticket,
+                delivery_id,
+            };
+            let reply =
+                managed_native::broker(&managed_handoff_socket, intent.clone(), CLI_TIMEOUT)?;
+            let receipt = relay.handoff_readback(&intent, &reply)?;
+            json::write_line(&mut out, &receipt)?;
         }
         Cmd::Inbox {
             peek: true,

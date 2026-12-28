@@ -22,7 +22,7 @@ static SEND_SCRIPT: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-static OBSERVE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
+pub(super) static OBSERVE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
     script(
         include_str!("lua/common.lua"),
         include_str!("lua/receipt_observe.lua"),
@@ -53,6 +53,12 @@ struct StoredMetadata {
     attempt: Option<String>,
     #[serde(default)]
     delivered: Option<DeliveryEvidence>,
+    #[serde(default, rename = "ticket_handoff")]
+    _ticket_handoff: bool,
+    #[serde(default, rename = "handoff_scope_revision")]
+    _handoff_scope_revision: Option<u64>,
+    #[serde(default, rename = "handoff_scope_attempt")]
+    _handoff_scope_attempt: Option<String>,
 }
 
 #[implements("FR-078-AC-3")]
@@ -116,6 +122,9 @@ impl Relay {
         evidence: DeliveryEvidence,
         now: Now,
     ) -> Result<usize> {
+        if self.handoff_route(agent, batch, popper)? {
+            return self.observe_handoff_delivery(agent, batch, popper, Some(evidence), false);
+        }
         let count: i64 = redis::cmd("EVAL")
             .arg(OBSERVE_SCRIPT.as_str())
             .arg(1)

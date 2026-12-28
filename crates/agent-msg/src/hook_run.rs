@@ -72,6 +72,7 @@ use std::{
     fmt,
     io::{self, Write},
     panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
     time::Duration,
 };
 
@@ -80,7 +81,8 @@ use serde::Deserialize;
 
 use relay_core::{
     AddressBook, AgentName, BatchId, BudgetPopResult, Claim, CommitOutcome, HookHealthEntry,
-    IdentityCommit, MachineName, Message, Popper, Relay, SessionId, SessionProbe,
+    IdentityCommit, MachineName, Message, Popper, Registration, Relay, SessionId, SessionProbe,
+    native_start::{NativeStart, NativeStartReceipt},
 };
 
 use crate::{
@@ -91,7 +93,7 @@ use crate::{
     hook::{self, Event, HOOK_BATCH, HookInput},
     identity::{self, Derived, HookIdentity, HookRequest, IdentityError},
     spool::{ErrorKind, Spool, SpoolRecord, Stage, Subject},
-    stdin::{InputFault, InputSource},
+    stdin::{Framing, InputFault, InputSource},
 };
 
 /// The budget of a hook that never calls herdr (`UserPromptSubmit`), and the part
@@ -226,6 +228,17 @@ pub(crate) trait Bus {
     fn address_book(&mut self) -> AddressBook;
     /// Appends spool records to the `health:hooks` stream.
     fn push_hook_health(&mut self, entries: &[HookHealthEntry]) -> relay_core::Result<()>;
+    /// Report an exact native event through the managed launch channel, if configured.
+    fn managed_native(
+        &mut self,
+        _path: &Path,
+        _harness: relay_core::Harness,
+        _event: (&SessionId, NativeStart),
+        _started: Option<&Registration>,
+        _budget: &Budget<'_>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Err("managed native evidence is unavailable".into())
+    }
 }
 
 /// The real [`Bus`]: a [`Relay`] connection and this machine's name.
@@ -306,6 +319,76 @@ impl Bus for RelayBus {
     fn push_hook_health(&mut self, entries: &[HookHealthEntry]) -> relay_core::Result<()> {
         self.relay.push_hook_health(entries).map(drop)
     }
+
+    #[implements("FR-033-AC-5", "FR-033-AC-6")]
+    fn managed_native(
+        &mut self,
+        path: &Path,
+        harness: relay_core::Harness,
+        (session, event): (&SessionId, NativeStart),
+        started: Option<&Registration>,
+        budget: &Budget<'_>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let remaining = || {
+            budget
+                .remaining()
+                .ok_or("managed native evidence deadline expired")
+        };
+        let live_now;
+        let live = if let Some(started) = started {
+            started
+        } else {
+            live_now = relay_ops::enrollment::current(&self.machine, session, remaining()?)?;
+            &live_now
+        };
+        let address = live.full_address().ok_or("native placement unavailable")?;
+        let pane = live.herdr_pane.as_ref().ok_or("native pane unavailable")?;
+        let pane_state = herdr_cli::call::<relay_ops::find::AgentGetResult>(
+            &herdr_cli::RealProcessRunner,
+            "herdr",
+            &["agent", "get", pane.as_str()],
+            remaining()?,
+        )?
+        .agent;
+        if pane_state.pane_id.as_ref() != Some(pane)
+            || pane_state
+                .agent_session
+                .as_ref()
+                .and_then(|listed| listed.session_id())
+                .as_ref()
+                != Some(session)
+        {
+            return Err("live Herdr pane changed during native evidence collection".into());
+        }
+        self.relay.set_timeout(remaining()?)?;
+        let relay_core::DirectoryRead::Unique(directory) =
+            self.relay.directory_recipient(&address)?
+        else {
+            return Err("native directory observation unavailable or ambiguous".into());
+        };
+        self.relay.set_timeout(remaining()?)?;
+        let observed_here = crate::now_ms();
+        let (registered, now, until) = self
+            .relay
+            .directory_proof_times(&directory)?
+            .ok_or("native registration missing or directory lease changed")?;
+        let receipt = NativeStartReceipt::from_verified(
+            harness,
+            session,
+            event,
+            &registered,
+            live,
+            &directory,
+            (
+                pane_state.state_change_seq,
+                observed_here,
+                observed_here.saturating_add(until.saturating_sub(now)),
+            ),
+        )
+        .ok_or("native event does not match current placement")?;
+        crate::managed_native::send(path, receipt, remaining()?)?;
+        Ok(())
+    }
 }
 
 /// What a hook call was invoked with, apart from stdin.
@@ -320,6 +403,8 @@ pub(crate) struct HookCtx<'a> {
     /// session that has one keeps its mail for the watcher (FR-044). `None` leaves
     /// delivery to the hook.
     pub(crate) claude_inbox: Option<&'a ClaudeInbox>,
+    /// The optional controller socket from the protected launch configuration.
+    pub(crate) managed_native_socket: Option<&'a Path>,
 }
 
 /// Everything that can fail in a hook call. One value is one failure, and one
@@ -663,9 +748,58 @@ pub(crate) fn decode_input(raw: &[u8]) -> Result<HookInput, serde_json::Error> {
     HookInput::deserialize(&mut serde_json::Deserializer::from_slice(raw))
 }
 
+fn read_input_bytes(
+    stdin: &mut dyn InputSource,
+    budget: &Budget<'_>,
+    framing: Framing,
+) -> Result<Vec<u8>, HookError> {
+    stdin
+        .read_input(budget, framing)
+        .map_err(|fault| match fault {
+            InputFault::Io(e) => HookError::ReadInput(e),
+            InputFault::TooLarge => HookError::InputTooLarge,
+            InputFault::Timeout => HookError::InputTimeout,
+        })
+}
+
+/// Bounded placement read for a launcher that cannot deliver hook stdout to the harness.
+#[implements("FR-033-AC-7")]
+pub(crate) fn managed_stop_evidence<B: Bus>(
+    path: &Path,
+    harness: relay_core::Harness,
+    clock: &dyn Clock,
+    stdin: &mut dyn InputSource,
+    out: &mut dyn Write,
+    connect: &mut dyn FnMut(Duration) -> relay_core::Result<B>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !path.is_absolute() {
+        return Err("managed Stop requires an absolute controller socket".into());
+    }
+    let budget = Budget::starting_at(clock, clock.elapsed(), hook_deadline_budget(Event::Stop));
+    let raw = read_input_bytes(stdin, &budget, Framing::Eof)?;
+    if raw.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return Err("evidence-only mode requires one Stop or SubagentStop JSON object".into());
+    }
+    let input = serde_json::from_slice(&raw).map_err(HookError::ParseInput)?;
+    let Some((session, event @ NativeStart::LivePlacement { .. })) =
+        crate::managed_native::event(harness, &input)
+    else {
+        return Err("evidence-only mode requires an exact Stop or SubagentStop identity".into());
+    };
+    let timeout = budget.remaining().ok_or(HookError::BudgetExhausted {
+        step: "connecting for the managed Stop receipt",
+    })?;
+    connect(timeout)
+        .map_err(HookError::Connect)?
+        .managed_native(path, harness, (session, event), None, &budget)?;
+    out.write_all(b"{\"schema\":1,\"status\":\"live_placement_sent\"}\n")?;
+    out.flush()?;
+    Ok(())
+}
+
 /// One hook call. Its activity event goes to the local spool first, whatever the event,
 /// so neither the mail work nor a bus outage can lose it; the watcher publishes it.
-#[implements("FR-068-AC-17")]
+#[implements("FR-033-AC-7", "FR-068-AC-17")]
 fn try_call<B: Bus>(
     cx: &HookCtx<'_>,
     (clock, started): (&dyn Clock, Duration),
@@ -682,15 +816,24 @@ fn try_call<B: Bus>(
     // close stdin. The event's own budget then counts from the same start, so a
     // payload that arrived late leaves the event what is left of its budget.
     let read_budget = Budget::starting_at(clock, started, STDIN_TOTAL);
-    let raw = stdin
-        .read_input(&read_budget)
-        .map_err(|fault| match fault {
-            InputFault::Io(e) => HookError::ReadInput(e),
-            InputFault::TooLarge => HookError::InputTooLarge,
-            InputFault::Timeout => HookError::InputTimeout,
-        })?;
+    let raw = read_input_bytes(stdin, &read_budget, Framing::FirstObject)?;
     let input = decode_input(&raw).map_err(HookError::ParseInput)?;
     rec.subject.session_id.clone_from(&input.session_id);
+    let managed = cx.managed_native_socket.and_then(|path| {
+        crate::managed_native::event(cx.harness, &input).map(|event| (path, event))
+    });
+    if input.agent_id.is_some()
+        && let Some((path, event)) = managed
+    {
+        let budget = Budget::starting_at(clock, started, hook_deadline_budget(Event::Stop));
+        if let Some(left) = budget.remaining() {
+            let result = connect(left)
+                .map_err(|err| -> Box<dyn std::error::Error> { err.into() })
+                .and_then(|mut bus| bus.managed_native(path, cx.harness, event, None, &budget));
+            report_native(rec, result);
+        }
+        return Ok(());
+    }
     let Some(event) = Event::parse(&input.hook_event_name) else {
         return Ok(());
     };
@@ -778,6 +921,21 @@ fn try_call<B: Bus>(
         apply(&mut bus, &budget, &commit, rec)?;
     }
 
+    if let Some((path, event)) = managed
+        && (event.1 != NativeStart::SessionStart || commit.registration.is_some())
+    {
+        report_native(
+            rec,
+            bus.managed_native(
+                path,
+                cx.harness,
+                event,
+                commit.registration.as_ref(),
+                &budget,
+            ),
+        );
+    }
+
     // Mail of a session with an inbox socket is the watcher's: nothing is popped for it.
     let socket_owns_mail = event.delivers_mail()
         && cx
@@ -801,6 +959,14 @@ fn try_call<B: Bus>(
         rec.record(&error);
     }
     Ok(())
+}
+
+fn report_native(rec: &mut Recorder<'_>, result: Result<(), Box<dyn std::error::Error>>) {
+    if let Err(error) = result {
+        rec.say(format_args!(
+            "agent-msg hook: managed native evidence unavailable: {error}"
+        ));
+    }
 }
 
 /// Pops the lead's inbox and prints what the agent should see: the mail half of

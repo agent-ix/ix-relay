@@ -3,6 +3,8 @@
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
+use crate::SessionId;
+
 /// One plain inbox entry, retaining its storage identity for an explicit requeue.
 /// Serialization and dereferencing expose only the public message content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -111,6 +113,8 @@ pub enum ReceiptOutcome {
     Delivered,
     /// The relay committed settlement of a valid in-flight attempt.
     Acknowledged,
+    /// The verified recipient explicitly accepted a ticket-bound handoff.
+    Acted,
     /// An attempt's lease expired.
     TimedOut,
     /// A definitely unsent attempt returned to its inbox.
@@ -147,7 +151,90 @@ pub struct ReceiptEvent {
     pub evidence: Option<DeliveryEvidence>,
     /// Source-owned reason code, never message content or arbitrary error text.
     pub reason: Option<String>,
+    /// Ticket handoff evidence, present only on the scoped Rust transaction path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<HandoffBinding>,
 }
+
+/// The authority and delivery links identified by one ticket-bound receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffBinding {
+    /// The explicit tracker ticket in the sending lane's current scope.
+    pub expect_ticket: String,
+    /// The native sender session verified at enqueue.
+    pub sender_session: SessionId,
+    /// Sender lane scope revision at enqueue.
+    pub sender_scope_revision: u64,
+    /// One invocation's request identity, recorded at enqueue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_operation_id: Option<String>,
+    /// Exact receiver's native session, immutable across the handoff.
+    pub session: SessionId,
+    /// Full receiver lane address verified at enqueue and delivery.
+    pub recipient_lane: String,
+    /// The receiver's lane scope revision at enqueue, before any transfer.
+    pub recipient_scope_at_enqueue: u64,
+    /// Recipient scope revision observed before transport and checked at delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_scope_revision: Option<u64>,
+    /// Identity of the exact transport delivery retained for explicit acceptance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
+    /// Time transport reported delivery, in Redis server Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at_ms: Option<i64>,
+}
+
+/// A handoff intent sent to the managed controller on its invocation channel.
+/// The controller authenticates the caller and supplies its assignment separately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HandoffIntent {
+    /// Send to the exact lane resolved by the protected broker.
+    Send {
+        /// A fresh identity for this send invocation, even for identical text.
+        operation_id: String,
+        /// Exact tracker ticket.
+        ticket: String,
+        /// Full recipient lane address.
+        recipient: String,
+        /// Message to enqueue if the authorized assignment still governs.
+        text: String,
+    },
+    /// Accept one exact delivered handoff from the protected recipient invocation.
+    Acted {
+        /// Exact tracker ticket.
+        ticket: String,
+        /// Event identity of the delivered attempt being accepted.
+        delivery_id: String,
+    },
+}
+
+/// Request to the protected, per-invocation handoff broker.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffBrokerRequest {
+    /// Protocol version.
+    pub schema: u8,
+    /// Exact intent to validate against the authenticated invocation.
+    pub intent: HandoffIntent,
+}
+
+/// Controller response. An event id locates existing evidence and grants no write permission.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffBrokerReply {
+    /// Protocol version.
+    pub schema: u8,
+    /// Retained relay event id, absent if the controller refused the operation.
+    pub event_id: Option<String>,
+    /// Native caller authenticated by the controller, absent on refusal.
+    pub native_session_id: Option<SessionId>,
+}
+
+/// Version of the operation-bound broker request and response.
+pub const HANDOFF_BROKER_SCHEMA: u8 = 2;
 
 /// A receipt together with its ordering position in the retained stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
