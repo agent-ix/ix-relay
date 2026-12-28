@@ -852,6 +852,36 @@ fn protected_acted_grant_is_bound_to_the_retained_delivery_attempt() {
         "abcdef0123456789abcdef0123456789",
         now,
     );
+    for revision in 0..5 {
+        let mut changed = acted.clone();
+        changed.operation_id = format!("{revision:032x}");
+        let assignment = &mut changed.expected.assignment;
+        match revision {
+            0 => assignment.case_revision += 1,
+            1 => assignment.plan_revision.push_str("-new"),
+            2 => {
+                assignment.assignment_generation += 1;
+                changed.expected.recipient.assignment_generation = assignment.assignment_generation;
+            }
+            3 => assignment.controller_generation += 1,
+            _ => assignment.controller_session.push_str("-new"),
+        }
+        let request = changed
+            .request(changed.expected.intent.clone(), now)
+            .unwrap();
+        assert!(matches!(
+            relay.commit_granted_handoff(&changed, &request),
+            Err(Error::HandoffRejected(
+                "grant does not match the retained delivery"
+            ))
+        ));
+    }
+    assert!(
+        read(relay)
+            .events
+            .iter()
+            .all(|row| row.event.outcome != ReceiptOutcome::Acted)
+    );
     let acted_request = acted.request(acted.expected.intent.clone(), now).unwrap();
     let accepted = relay
         .commit_granted_handoff(&acted, &acted_request)
