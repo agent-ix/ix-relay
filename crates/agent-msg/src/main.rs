@@ -1204,10 +1204,23 @@ fn caller_directory(
         .agent(&caller)?
         .and_then(|r| r.full_address())
         .ok_or("caller has no verified tab address")?;
-    match relay.directory_recipient(&address)? {
-        relay_core::DirectoryRead::Unique(proof) if proof.registration.name == caller => Ok(*proof),
-        _ => Err("caller does not have a unique leased directory entry".into()),
+    let relay_core::DirectoryRead::Unique(proof) = relay.directory_recipient(&address)? else {
+        return Err("caller does not have a unique leased directory entry".into());
+    };
+    let session = proof
+        .registration
+        .session_id
+        .as_ref()
+        .ok_or("caller session unavailable")?;
+    let live = relay_ops::enrollment::current(machine, session, identity::LAZY_HERDR_BUDGET)?;
+    if proof.registration.name != caller
+        || live.name != caller
+        || live.full_address().as_ref() != Some(&address)
+        || live.herdr_pane != proof.registration.herdr_pane
+    {
+        return Err("leased directory entry does not match current caller placement".into());
     }
+    Ok(*proof)
 }
 
 /// Resolves a peek target from its exact address in the verified directory;

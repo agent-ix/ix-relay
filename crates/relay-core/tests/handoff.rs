@@ -417,3 +417,32 @@ fn handoff_native_receipt_requires_exact_live_and_durable_session() {
     );
     assert!(relay.directory_proof_times(&leased).unwrap().is_none());
 }
+
+#[test]
+#[trace("FR-067-AC-9", "FR-067-AC-11")]
+fn handoff_refuses_replaced_directory_without_queuing() {
+    let mut fixture = Fixture::start();
+    let relay = &mut fixture.relay;
+    let (sender, receiver, other) = register(relay);
+    assign(relay, &sender, TICKET, 0);
+    let sender_proof = proof(relay, &sender);
+    let receiver_proof = proof(relay, &receiver);
+    let revision = relay.begin_directory_observation(&sender.machine).unwrap();
+    assert!(
+        relay
+            .publish_directory(&sender.machine, revision, &[sender.clone(), other])
+            .unwrap()
+    );
+    assert!(
+        relay
+            .send_handoff(
+                &message(&sender, &receiver),
+                &sender_proof,
+                &receiver_proof,
+                TICKET
+            )
+            .is_err()
+    );
+    assert_eq!(relay.inbox_len(&receiver.name).unwrap(), 0);
+    assert!(read(relay).events.is_empty());
+}
