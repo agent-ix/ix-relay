@@ -342,6 +342,24 @@ impl Bus for RelayBus {
             &live_now
         };
         let address = live.full_address().ok_or("native placement unavailable")?;
+        let pane = live.herdr_pane.as_ref().ok_or("native pane unavailable")?;
+        let pane_state = herdr_cli::call::<relay_ops::find::AgentGetResult>(
+            &herdr_cli::RealProcessRunner,
+            "herdr",
+            &["agent", "get", pane.as_str()],
+            remaining()?,
+        )?
+        .agent;
+        if pane_state.pane_id.as_ref() != Some(pane)
+            || pane_state
+                .agent_session
+                .as_ref()
+                .and_then(|listed| listed.session_id())
+                .as_ref()
+                != Some(session)
+        {
+            return Err("live Herdr pane changed during native evidence collection".into());
+        }
         self.relay.set_timeout(remaining()?)?;
         let relay_core::DirectoryRead::Unique(directory) =
             self.relay.directory_recipient(&address)?
@@ -349,6 +367,7 @@ impl Bus for RelayBus {
             return Err("native directory observation unavailable or ambiguous".into());
         };
         self.relay.set_timeout(remaining()?)?;
+        let observed_here = crate::now_ms();
         let (registered, now, until) = self
             .relay
             .directory_proof_times(&directory)?
@@ -360,7 +379,11 @@ impl Bus for RelayBus {
             &registered,
             live,
             &directory,
-            (now, until),
+            (
+                pane_state.state_change_seq,
+                observed_here,
+                observed_here.saturating_add(until.saturating_sub(now)),
+            ),
         )
         .ok_or("native event does not match current placement")?;
         crate::managed_native::send(path, receipt, remaining()?)?;
@@ -855,19 +878,19 @@ fn try_call<B: Bus>(
         apply(&mut bus, &budget, &commit, rec)?;
     }
 
-    if let Some((path, event)) = managed {
-        if event.1 != NativeStart::SessionStart || commit.registration.is_some() {
-            report_native(
-                rec,
-                bus.managed_native(
-                    path,
-                    cx.harness,
-                    event,
-                    commit.registration.as_ref(),
-                    &budget,
-                ),
-            );
-        }
+    if let Some((path, event)) = managed
+        && (event.1 != NativeStart::SessionStart || commit.registration.is_some())
+    {
+        report_native(
+            rec,
+            bus.managed_native(
+                path,
+                cx.harness,
+                event,
+                commit.registration.as_ref(),
+                &budget,
+            ),
+        );
     }
 
     // Mail of a session with an inbox socket is the watcher's: nothing is popped for it.

@@ -2,6 +2,7 @@
 
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{DirectoryRecipient, Harness, PaneId, Registration, SessionId};
 
@@ -39,9 +40,13 @@ pub struct NativeStartReceipt {
     pub address: String,
     /// Revision of the current directory lease.
     pub directory_revision: u64,
+    /// Stable identity of the exact native enrollment and Herdr location.
+    pub registration_epoch: String,
+    /// Live Herdr pane state sequence from the same session observation.
+    pub herdr_state_change_seq: u64,
     /// Time in Unix milliseconds when the matching evidence was observed.
     pub observed_at_ms: i64,
-    /// Server-clock expiry of the matching directory publication.
+    /// Expiry of the matching directory publication on the controller's clock.
     pub expires_at_ms: i64,
     /// The exact native event identity.
     pub start: NativeStart,
@@ -60,7 +65,7 @@ impl NativeStartReceipt {
         registered: &Registration,
         live: &Registration,
         directory: &DirectoryRecipient,
-        (observed_at_ms, expires_at_ms): (i64, i64),
+        (herdr_state_change_seq, observed_at_ms, expires_at_ms): (u64, i64, i64),
     ) -> Option<Self> {
         if expires_at_ms <= observed_at_ms {
             return None;
@@ -97,12 +102,25 @@ impl NativeStartReceipt {
                 return None;
             }
         }
+        let mut digest = Sha256::new();
+        for id in [
+            live.machine.as_str(),
+            session_id.as_str(),
+            live_ids.workspace.as_str(),
+            live_ids.tab.as_str(),
+            pane.as_str(),
+        ] {
+            digest.update(id.as_bytes());
+            digest.update([0]);
+        }
         Some(Self {
             harness,
             session_id: session_id.clone(),
             pane: pane.clone(),
             address: address.to_string(),
             directory_revision: directory.revision(),
+            registration_epoch: format!("{:x}", digest.finalize()),
+            herdr_state_change_seq,
             observed_at_ms,
             expires_at_ms,
             start,
@@ -124,6 +142,8 @@ mod tests {
             pane: "w1:p1".parse().unwrap(),
             address: "titan:dev:delivery".into(),
             directory_revision: 17,
+            registration_epoch: "registered-parent".into(),
+            herdr_state_change_seq: 6,
             observed_at_ms: 10_000,
             expires_at_ms: 20_000,
             start,
@@ -139,7 +159,8 @@ mod tests {
                 harness: Harness::Codex,
                 lane: "titan:dev:delivery".into(),
                 target: serde_json::json!({"generation": 2}),
-                parent_native_session_id: None,
+                target_nonce: "controller-assignment".into(),
+                native_session_id: None,
                 agent_id: None,
             },
         }
@@ -167,9 +188,43 @@ mod tests {
             .reply(challenge(), "e3".into())
             .unwrap();
         assert_eq!(reply.native_session_id.as_str(), "real-parent");
-        assert_eq!(reply.registration_epoch, 17);
+        assert_eq!(reply.registration_epoch, "registered-parent");
+        assert_eq!(reply.herdr_state_change_seq, 6);
         assert_eq!(reply.event, NativeSource::SessionStart);
         assert_eq!(reply.target, serde_json::json!({"generation": 2}));
+    }
+
+    #[test]
+    #[trace("FR-033-AC-7")]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the runtime challenge fixture is well formed"
+    )]
+    fn native_placement_matches_the_controller_wire() {
+        let request: NativeChallenge = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "challenge": "fresh-read",
+            "request": "live_placement",
+            "expected": {
+                "target": {"case": "sample", "assignment_generation": 4},
+                "target_nonce": "exact-assignment",
+                "harness": "codex",
+                "lane": "titan:dev:delivery",
+                "native_session_id": "real-parent",
+                "agent_id": null
+            }
+        }))
+        .unwrap();
+        let response = observed(NativeStart::LivePlacement { agent_id: None })
+            .reply(request, "e4".into())
+            .unwrap();
+        let value = serde_json::to_value(response).unwrap();
+        assert_eq!(value["registration_epoch"], "registered-parent");
+        assert_eq!(value["herdr_state_change_seq"], 6);
+        assert_eq!(value["challenge"], "fresh-read");
+        assert_eq!(value["target_nonce"], "exact-assignment");
+        assert_eq!(value["event"], "live_placement");
+        assert!(value.get("agent_id").is_none());
     }
 
     #[test]
@@ -181,12 +236,12 @@ mod tests {
         });
         for (parent, agent) in [("other-parent", "child-a"), ("real-parent", "child-b")] {
             let mut request = challenge();
-            request.expected.parent_native_session_id = Some(parent.parse().unwrap());
+            request.expected.native_session_id = Some(parent.parse().unwrap());
             request.expected.agent_id = Some(agent.into());
             assert!(child.clone().reply(request, "refused".into()).is_none());
         }
         let mut request = challenge();
-        request.expected.parent_native_session_id = Some("real-parent".parse().unwrap());
+        request.expected.native_session_id = Some("real-parent".parse().unwrap());
         request.expected.agent_id = Some("child-a".into());
         let reply = child.reply(request, "accepted".into()).unwrap();
         assert_eq!(reply.native_session_id.as_str(), "real-parent");
@@ -229,8 +284,10 @@ pub struct NativeExpected {
     pub lane: String,
     /// Opaque assignment identity, echoed for the issuing controller to verify.
     pub target: serde_json::Value,
-    /// Exact native parent for a child, or absent for a lead.
-    pub parent_native_session_id: Option<SessionId>,
+    /// Controller-issued identity of the exact assignment reservation.
+    pub target_nonce: String,
+    /// Exact native session when already known, including the parent for a child.
+    pub native_session_id: Option<SessionId>,
     /// Exact native child ID, or absent for a lead.
     pub agent_id: Option<String>,
 }
@@ -270,14 +327,18 @@ pub struct NativeChallengeReply {
     pub lane: String,
     /// Exact live Herdr pane.
     pub herdr_pane: PaneId,
-    /// Revision of the current publication that proved the registration.
-    pub registration_epoch: u64,
-    /// Time of observation in server milliseconds.
+    /// Stable identity of the exact native enrollment and Herdr location.
+    pub registration_epoch: String,
+    /// Live Herdr pane state sequence from the same session observation.
+    pub herdr_state_change_seq: u64,
+    /// Time of observation in local Unix milliseconds.
     pub observed_at_ms: i64,
-    /// Lease expiry in server milliseconds.
+    /// Lease expiry in local Unix milliseconds.
     pub expires_at_ms: i64,
     /// The opaque assignment identity received from the controller.
     pub target: serde_json::Value,
+    /// The controller's assignment nonce, echoed without modification.
+    pub target_nonce: String,
 }
 
 impl NativeStartReceipt {
@@ -308,8 +369,11 @@ impl NativeStartReceipt {
             || expected.harness != self.harness
             || !expected.lane.eq_ignore_ascii_case(&self.address)
             || expected.agent_id != agent_id
-            || expected.parent_native_session_id.as_ref()
-                != agent_id.as_ref().map(|_| &self.session_id)
+            || expected
+                .native_session_id
+                .as_ref()
+                .is_some_and(|session| session != &self.session_id)
+            || (agent_id.is_some() && expected.native_session_id.is_none())
         {
             return None;
         }
@@ -323,10 +387,12 @@ impl NativeStartReceipt {
             agent_id,
             lane: self.address,
             herdr_pane: self.pane,
-            registration_epoch: self.directory_revision,
+            registration_epoch: self.registration_epoch,
+            herdr_state_change_seq: self.herdr_state_change_seq,
             observed_at_ms: self.observed_at_ms,
             expires_at_ms: self.expires_at_ms,
             target: expected.target,
+            target_nonce: expected.target_nonce,
         })
     }
 }
