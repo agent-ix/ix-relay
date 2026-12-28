@@ -93,7 +93,7 @@ use crate::{
     hook::{self, Event, HOOK_BATCH, HookInput},
     identity::{self, Derived, HookIdentity, HookRequest, IdentityError},
     spool::{ErrorKind, Spool, SpoolRecord, Stage, Subject},
-    stdin::{InputFault, InputSource},
+    stdin::{Framing, InputFault, InputSource},
 };
 
 /// The budget of a hook that never calls herdr (`UserPromptSubmit`), and the part
@@ -751,12 +751,15 @@ pub(crate) fn decode_input(raw: &[u8]) -> Result<HookInput, serde_json::Error> {
 fn read_input_bytes(
     stdin: &mut dyn InputSource,
     budget: &Budget<'_>,
+    framing: Framing,
 ) -> Result<Vec<u8>, HookError> {
-    stdin.read_input(budget).map_err(|fault| match fault {
-        InputFault::Io(e) => HookError::ReadInput(e),
-        InputFault::TooLarge => HookError::InputTooLarge,
-        InputFault::Timeout => HookError::InputTimeout,
-    })
+    stdin
+        .read_input(budget, framing)
+        .map_err(|fault| match fault {
+            InputFault::Io(e) => HookError::ReadInput(e),
+            InputFault::TooLarge => HookError::InputTooLarge,
+            InputFault::Timeout => HookError::InputTimeout,
+        })
 }
 
 /// Bounded placement read for a launcher that cannot deliver hook stdout to the harness.
@@ -773,7 +776,10 @@ pub(crate) fn managed_stop_evidence<B: Bus>(
         return Err("managed Stop requires an absolute controller socket".into());
     }
     let budget = Budget::starting_at(clock, clock.elapsed(), hook_deadline_budget(Event::Stop));
-    let raw = read_input_bytes(stdin, &budget)?;
+    let raw = read_input_bytes(stdin, &budget, Framing::Eof)?;
+    if raw.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return Err("evidence-only mode requires one Stop or SubagentStop JSON object".into());
+    }
     let input = serde_json::from_slice(&raw).map_err(HookError::ParseInput)?;
     let Some((session, event @ NativeStart::LivePlacement { .. })) =
         crate::managed_native::event(harness, &input)
@@ -810,7 +816,7 @@ fn try_call<B: Bus>(
     // close stdin. The event's own budget then counts from the same start, so a
     // payload that arrived late leaves the event what is left of its budget.
     let read_budget = Budget::starting_at(clock, started, STDIN_TOTAL);
-    let raw = read_input_bytes(stdin, &read_budget)?;
+    let raw = read_input_bytes(stdin, &read_budget, Framing::FirstObject)?;
     let input = decode_input(&raw).map_err(HookError::ParseInput)?;
     rec.subject.session_id.clone_from(&input.session_id);
     let managed = cx.managed_native_socket.and_then(|path| {

@@ -4,7 +4,8 @@
 //! end of file would then hold the hook outside any time budget, so the real
 //! reader ([`ThreadedStdin`]) reads on a helper thread and the caller waits on it
 //! with the remaining [`Budget`]. The wait ends at the first of: the end of the
-//! first JSON object (the harness need not close the pipe, see [`ObjectScan`]),
+//! first JSON object for ordinary hooks (the harness need not close the pipe,
+//! see [`ObjectScan`]),
 //! end of file, a read error, [`MAX_INPUT_BYTES`], an idle stall of
 //! [`IDLE_WINDOW`], or the budget. The idle window restarts whenever bytes
 //! arrive, so a large payload written slowly is not a timeout while it keeps
@@ -19,6 +20,8 @@ use std::{
     thread,
     time::Duration,
 };
+
+use ix_trace_rs::implements;
 
 use crate::budget::Budget;
 
@@ -52,12 +55,19 @@ pub(crate) enum InputFault {
     Timeout,
 }
 
+/// Where the hook's input ends.
+#[derive(Clone, Copy)]
+pub(crate) enum Framing {
+    /// Ordinary hooks can proceed while the writer still holds the pipe open.
+    FirstObject,
+    /// Evidence-only invocations must inspect every byte before proceeding.
+    Eof,
+}
+
 /// Where a hook's input bytes come from.
 pub(crate) trait InputSource {
-    /// Reads the input, giving up when `budget` is spent. A source that can stall
-    /// returns at the end of the first JSON object instead of waiting for end of
-    /// file.
-    fn read_input(&mut self, budget: &Budget<'_>) -> Result<Vec<u8>, InputFault>;
+    /// Reads the input using the requested frame boundary, bounded by `budget`.
+    fn read_input(&mut self, budget: &Budget<'_>, framing: Framing) -> Result<Vec<u8>, InputFault>;
 }
 
 /// A plain reader is read to end of file, capped. It has no deadline, so it is
@@ -65,7 +75,11 @@ pub(crate) trait InputSource {
 /// `io::stdin().lock()` stand in for [`ThreadedStdin`] again.
 #[cfg(test)]
 impl<R: Read> InputSource for R {
-    fn read_input(&mut self, _budget: &Budget<'_>) -> Result<Vec<u8>, InputFault> {
+    fn read_input(
+        &mut self,
+        _budget: &Budget<'_>,
+        _framing: Framing,
+    ) -> Result<Vec<u8>, InputFault> {
         let cap = u64::try_from(MAX_INPUT_BYTES).unwrap_or(u64::MAX);
         let mut buf = Vec::new();
         self.by_ref()
@@ -154,7 +168,8 @@ impl<R: Read + Send + 'static> ThreadedStdin<R> {
 }
 
 impl<R: Read + Send + 'static> InputSource for ThreadedStdin<R> {
-    fn read_input(&mut self, budget: &Budget<'_>) -> Result<Vec<u8>, InputFault> {
+    #[implements("FR-033-AC-7")]
+    fn read_input(&mut self, budget: &Budget<'_>, framing: Framing) -> Result<Vec<u8>, InputFault> {
         let Some(mut reader) = self.reader.take() else {
             return Err(InputFault::Io(io::Error::other("stdin was already read")));
         };
@@ -181,7 +196,7 @@ impl<R: Read + Send + 'static> InputSource for ThreadedStdin<R> {
             })
             .map_err(InputFault::Io)?;
 
-        collect(budget, |wait| match rx.recv_timeout(wait) {
+        collect(budget, framing, |wait| match rx.recv_timeout(wait) {
             Ok(chunk) => Wake::Chunk(chunk),
             Err(RecvTimeoutError::Timeout) => Wake::Quiet,
             Err(RecvTimeoutError::Disconnected) => Wake::Closed,
@@ -199,11 +214,13 @@ pub(crate) enum Wake {
     Closed,
 }
 
-/// Collects the first object from `wait`, which blocks for at most the duration
+/// Collects the framed input from `wait`, which blocks for at most the duration
 /// it is given. This is the deadline logic, apart from the thread, so a test can
 /// script arrivals against a fake clock.
+#[implements("FR-033-AC-7")]
 pub(crate) fn collect(
     budget: &Budget<'_>,
+    framing: Framing,
     mut wait: impl FnMut(Duration) -> Wake,
 ) -> Result<Vec<u8>, InputFault> {
     let mut buf = Vec::new();
@@ -225,13 +242,18 @@ pub(crate) fn collect(
                 // the window is a full 300 ms of silence.
                 last_progress = budget.now();
                 buf.extend_from_slice(&chunk);
-                if scan.feed(&chunk) {
+                if matches!(framing, Framing::FirstObject) && scan.feed(&chunk) {
                     return Ok(buf);
                 }
             }
             Wake::Chunk(Err(e)) => return Err(InputFault::Io(e)),
             Wake::Quiet => {}
-            Wake::Closed => return Ok(buf),
+            Wake::Closed if matches!(framing, Framing::FirstObject) => return Ok(buf),
+            Wake::Closed => {
+                return Err(InputFault::Io(io::Error::other(
+                    "stdin reader exited before EOF",
+                )));
+            }
         }
     }
 }
@@ -313,7 +335,7 @@ mod tests {
     fn read(stdin: &mut ThreadedStdin<PipeReader>) -> Result<Vec<u8>, InputFault> {
         let clock = TickingClock::new(Duration::from_millis(10));
         let budget = Budget::new(&clock, Duration::from_secs(3));
-        stdin.read_input(&budget)
+        stdin.read_input(&budget, Framing::FirstObject)
     }
 
     /// Tracing: TC-N001-M-05
@@ -324,7 +346,7 @@ mod tests {
         let clock = TickingClock::new(Duration::from_millis(100));
         let budget = Budget::new(&clock, Duration::from_millis(300));
         let (_keep_open, mut stdin) = pipe();
-        let fault = stdin.read_input(&budget).unwrap_err();
+        let fault = stdin.read_input(&budget, Framing::FirstObject).unwrap_err();
         assert!(matches!(fault, InputFault::Timeout), "{fault:?}");
     }
 
@@ -338,7 +360,11 @@ mod tests {
     ) -> (Result<Vec<u8>, InputFault>, Duration) {
         let clock = FakeClock::default();
         let budget = Budget::new(&clock, total);
-        let out = collect(&budget, testing::arrivals(&clock, arrivals));
+        let out = collect(
+            &budget,
+            Framing::FirstObject,
+            testing::arrivals(&clock, arrivals),
+        );
         (out, clock.elapsed())
     }
 
@@ -402,7 +428,7 @@ mod tests {
         let block = vec![b' '; CHUNK_BYTES];
         let clock = FakeClock::default();
         let budget = Budget::new(&clock, Duration::from_secs(3600));
-        let fault = collect(&budget, |_| {
+        let fault = collect(&budget, Framing::FirstObject, |_| {
             clock.advance(MS(200));
             Wake::Chunk(Ok(block.clone()))
         })
@@ -468,7 +494,7 @@ mod tests {
         let clock = TickingClock::new(Duration::from_millis(1));
         let budget = Budget::new(&clock, Duration::from_secs(3));
         let mut big = io::repeat(b' ').take(u64::try_from(MAX_INPUT_BYTES).unwrap() + 10);
-        let fault = big.read_input(&budget).unwrap_err();
+        let fault = big.read_input(&budget, Framing::FirstObject).unwrap_err();
         assert!(matches!(fault, InputFault::TooLarge), "{fault:?}");
     }
 

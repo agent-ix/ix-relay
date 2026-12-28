@@ -1022,7 +1022,11 @@ struct SlowSource {
 }
 
 impl InputSource for SlowSource {
-    fn read_input(&mut self, budget: &Budget<'_>) -> Result<Vec<u8>, InputFault> {
+    fn read_input(
+        &mut self,
+        budget: &Budget<'_>,
+        _framing: Framing,
+    ) -> Result<Vec<u8>, InputFault> {
         // Honours the read budget like the real reader: a payload due after it
         // is spent never arrives.
         match budget.remaining() {
@@ -1046,9 +1050,10 @@ struct ArrivalSource {
 }
 
 impl InputSource for ArrivalSource {
-    fn read_input(&mut self, budget: &Budget<'_>) -> Result<Vec<u8>, InputFault> {
+    fn read_input(&mut self, budget: &Budget<'_>, framing: Framing) -> Result<Vec<u8>, InputFault> {
         crate::stdin::collect(
             budget,
+            framing,
             crate::stdin::testing::arrivals(&self.clock, &self.arrivals),
         )
     }
@@ -2016,6 +2021,39 @@ fn managed_native_evidence_only_refuses_invalid_input_or_failed_exchange() {
     assert_eq!(world.calls, [Op::Connect, Op::Native]);
     assert_eq!(world.inbox.len(), 1);
     assert!(world.acked.is_empty() && world.commits.is_empty());
+}
+
+#[test]
+#[trace("FR-033-AC-7")]
+fn managed_native_evidence_only_checks_later_chunks_and_requires_eof() {
+    const STOP: &[u8] = br#"{"hook_event_name":"Stop","session_id":"s1"}"#;
+    let socket = Path::new("/private/controller/native-read");
+    for (arrivals, expected) in [
+        (
+            vec![(10, STOP), (20, b" {}"), (30, b"")],
+            "trailing characters",
+        ),
+        (vec![(10, STOP)], "did not arrive before the deadline"),
+    ] {
+        let h = Harness::new();
+        let mut source = ArrivalSource {
+            clock: Rc::clone(&h.clock),
+            arrivals,
+        };
+        let mut out = Sink::default();
+        let error = managed_stop_evidence(
+            socket,
+            h.kind,
+            &*h.clock,
+            &mut source,
+            &mut out,
+            &mut |timeout| connect(&h.world, timeout),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert!(out.written.is_empty());
+        assert!(h.world.borrow().calls.is_empty());
+    }
 }
 
 /// Every identity write is one `commit_identity` call, after every read and
