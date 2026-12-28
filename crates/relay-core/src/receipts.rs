@@ -170,6 +170,8 @@ pub struct HandoffBinding {
     pub session: SessionId,
     /// Full receiver lane address verified at enqueue and delivery.
     pub recipient_lane: String,
+    /// The receiver's lane scope revision at enqueue, before any transfer.
+    pub recipient_scope_at_enqueue: u64,
     /// Recipient scope revision observed before transport and checked at delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipient_scope_revision: Option<u64>,

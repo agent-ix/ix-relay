@@ -495,7 +495,10 @@ impl Relay {
             });
         }
         if id != 0 {
-            self.prepare_handoff_delivery(agent, BatchId(id), claim.popper, &raw)?;
+            match self.prepare_handoff_delivery(agent, BatchId(id), claim.popper, &raw) {
+                Ok(()) | Err(Error::HandoffRejected(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
         let (messages, redelivered, rejected) = decode_claimed(&key, raw, &counts);
         Ok(BudgetPopResult {
@@ -554,9 +557,14 @@ impl Relay {
         if let Some(evidence) = evidence
             && self.handoff_batches.contains(&batch)
         {
-            let removed = self.observe_handoff_delivery(agent, batch, popper, evidence, true)?;
-            self.handoff_batches.remove(&batch);
-            return Ok(removed > 0);
+            match self.observe_handoff_delivery(agent, batch, popper, evidence, true) {
+                Ok(removed) => {
+                    self.handoff_batches.remove(&batch);
+                    return Ok(removed > 0);
+                }
+                Err(Error::HandoffRejected(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
         let removed: i64 = redis::cmd("EVAL")
             .arg(ACK_SCRIPT.as_str())

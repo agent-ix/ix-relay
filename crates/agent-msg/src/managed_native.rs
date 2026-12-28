@@ -107,3 +107,40 @@ fn exchange(path: &Path, receipt: NativeStartReceipt, deadline: Instant) -> io::
     reply.push(b'\n');
     stream.write_all(&reply)
 }
+
+#[cfg(test)]
+mod tests {
+    use ix_trace_rs::trace;
+
+    use super::*;
+
+    #[test]
+    #[trace("FR-033-AC-5", "FR-033-AC-6", "FR-033-AC-7")]
+    #[expect(clippy::unwrap_used, reason = "fixture hook inputs are well formed")]
+    fn native_child_events_keep_the_exact_parent_and_child_fields() {
+        for (name, agent, expected) in [
+            ("SessionStart", None, Some(NativeStart::SessionStart)),
+            ("SessionStart", Some("child-a"), None),
+            ("SubagentStart", None, None),
+            (
+                "SubagentStart",
+                Some("child-a"),
+                Some(NativeStart::SubagentStart {
+                    agent_id: "child-a".into(),
+                }),
+            ),
+            (
+                "SubagentStop",
+                Some("child-b"),
+                Some(NativeStart::LivePlacement {
+                    agent_id: Some("child-b".into()),
+                }),
+            ),
+        ] {
+            let raw = serde_json::json!({"hook_event_name": name, "session_id": "parent-session", "agent_id": agent});
+            let parsed: HookInput = serde_json::from_value(raw).unwrap();
+            let found = event(&parsed).map(|(session, observed)| (session.as_str(), observed));
+            assert_eq!(found, expected.map(|wanted| ("parent-session", wanted)));
+        }
+    }
+}

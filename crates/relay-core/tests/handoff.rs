@@ -316,7 +316,7 @@ fn handoff_refuses_scope_change_during_transport_and_unscoped_mail() {
         .unwrap();
     let batch = claimed.batch.unwrap();
     assign(relay, &receiver, TICKET, 1);
-    assert!(
+    assert_eq!(
         relay
             .observe_delivery(
                 &receiver.name,
@@ -325,13 +325,20 @@ fn handoff_refuses_scope_change_during_transport_and_unscoped_mail() {
                 DeliveryEvidence::SocketConfirmed,
                 relay_core::Now::Server
             )
-            .is_err()
+            .unwrap(),
+        1
     );
+    let stale = read(relay)
+        .events
+        .into_iter()
+        .find(|row| row.event.outcome == ReceiptOutcome::Delivered)
+        .unwrap()
+        .event;
+    assert!(stale.handoff.is_none());
     assert!(
-        read(relay)
-            .events
-            .iter()
-            .all(|row| row.event.outcome != ReceiptOutcome::Delivered)
+        relay
+            .accept_handoff(&receiver_proof, &stale.event_id)
+            .is_err()
     );
     relay
         .send_directory(&message(&sender, &receiver), &receiver_proof)
@@ -359,7 +366,9 @@ fn handoff_refuses_scope_change_during_transport_and_unscoped_mail() {
     let ordinary_receipt = read(relay)
         .events
         .into_iter()
-        .find(|row| row.event.outcome == ReceiptOutcome::Delivered)
+        .find(|row| {
+            row.event.outcome == ReceiptOutcome::Delivered && row.event.event_id != stale.event_id
+        })
         .unwrap()
         .event;
     assert!(ordinary_receipt.handoff.is_none());
@@ -368,4 +377,43 @@ fn handoff_refuses_scope_change_during_transport_and_unscoped_mail() {
             .accept_handoff(&receiver_proof, &ordinary_receipt.event_id)
             .is_err()
     );
+}
+
+#[test]
+#[trace("FR-033-AC-5", "FR-033-AC-6", "FR-033-AC-7")]
+fn handoff_native_receipt_requires_exact_live_and_durable_session() {
+    use relay_core::{
+        Harness,
+        native_start::{NativeStart, NativeStartReceipt},
+    };
+
+    let mut fixture = Fixture::start();
+    let relay = &mut fixture.relay;
+    let (sender, receiver, _) = register(relay);
+    let leased = proof(relay, &sender);
+    let (registered, observed, expires) = relay.directory_proof_times(&leased).unwrap().unwrap();
+    let session = sender.session_id.as_ref().unwrap();
+    let make = |live: &Registration, durable: &Registration| {
+        NativeStartReceipt::from_verified(
+            Harness::Codex,
+            session,
+            NativeStart::SessionStart,
+            durable,
+            live,
+            &leased,
+            (observed, expires),
+        )
+    };
+    assert!(make(&receiver, &registered).is_none());
+    assert!(make(&sender, &receiver).is_none());
+    let current = make(&sender, &registered).unwrap();
+    assert_eq!(current.session_id, *session);
+    assert_eq!(current.pane, sender.herdr_pane.clone().unwrap());
+    let next = relay.begin_directory_observation(&sender.machine).unwrap();
+    assert!(
+        relay
+            .publish_directory(&sender.machine, next, &[sender, receiver])
+            .unwrap()
+    );
+    assert!(relay.directory_proof_times(&leased).unwrap().is_none());
 }

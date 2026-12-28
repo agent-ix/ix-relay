@@ -63,6 +63,11 @@ impl Relay {
                 }
                 let revision =
                     relay.require_ticket_scope(&binding.recipient_lane, &binding.expect_ticket)?;
+                if revision < binding.recipient_scope_at_enqueue {
+                    return Err(Error::HandoffRejected(
+                        "recipient scope revision went backwards",
+                    ));
+                }
                 txn.lset(&inbox, row.index, row.mark_scope(revision))
                     .ignore();
                 count += 1;
@@ -106,7 +111,13 @@ impl Relay {
             for row in relay.handoff_rows(&inbox, batch, popper)? {
                 let original = row.original()?.to_owned();
                 let attempt = row.attempt()?.to_owned();
-                if row.deadline <= now || row.entry["_relay"]["delivered"].is_string() {
+                if row.deadline <= now
+                    || row.entry["_relay"]["delivered"].is_string()
+                    || !matches!(
+                        evidence,
+                        DeliveryEvidence::HookStdout | DeliveryEvidence::SocketConfirmed
+                    )
+                {
                     continue;
                 }
                 let queued = relay.require_handoff_event(&format!("{original}/enqueue/queued"))?;
@@ -303,6 +314,7 @@ impl Relay {
             relay.require_delivery_session(sender)?;
             relay.require_delivery_session(recipient)?;
             let sender_scope_revision = relay.require_ticket_scope(&sender_lane, ticket)?;
+            let (_, recipient_scope_at_enqueue) = relay.lane_scope_versioned(&recipient_lane)?;
             relay.key_type(&inbox, "list")?;
             let now = relay.relay_now_ms()?;
             let log_id = relay.next_stream_cursor(&log, now)?;
@@ -335,6 +347,7 @@ impl Relay {
                     sender_scope_revision,
                     session,
                     recipient_lane,
+                    recipient_scope_at_enqueue,
                     recipient_scope_revision: None,
                     delivery_id: None,
                     delivered_at_ms: None,
@@ -386,6 +399,10 @@ impl Relay {
             let lane = checked_lane(recipient)?;
             let revision = relay.require_ticket_scope(&lane, &binding.expect_ticket)?;
             if delivery.outcome != ReceiptOutcome::Delivered
+                || !matches!(
+                    delivery.evidence,
+                    Some(DeliveryEvidence::HookStdout | DeliveryEvidence::SocketConfirmed)
+                )
                 || delivery.target != recipient.registration.name.as_str()
                 || recipient.registration.session_id.as_ref() != Some(&binding.session)
                 || !lane.eq_ignore_ascii_case(&binding.recipient_lane)
@@ -409,6 +426,7 @@ impl Relay {
                 || sent.sender_scope_revision != binding.sender_scope_revision
                 || sent.session != binding.session
                 || sent.recipient_lane != binding.recipient_lane
+                || sent.recipient_scope_at_enqueue != binding.recipient_scope_at_enqueue
                 || queued.sender != delivery.sender
                 || queued.target != delivery.target
             {
