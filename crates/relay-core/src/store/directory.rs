@@ -5,7 +5,7 @@ use ix_trace_rs::implements;
 use redis::Commands;
 use serde::{Deserialize, Serialize};
 
-use super::{MAX_MESSAGE_BYTES, Relay, encode};
+use super::{LOG_CAP, MAX_MESSAGE_BYTES, Relay, encode};
 use crate::{Address, AgentName, Error, MachineName, Message, Registration, Result, Target};
 
 /// A failed observer cannot extend this lease; successful sweeps renew it.
@@ -273,15 +273,22 @@ impl Relay {
         Ok(Some((*registration).clone()))
     }
 
-    /// Coalesce a cold resolution refresh request; the destination watcher reads
-    /// its own local Herdr and publishes the result through this same bus.
+    /// Coalesce a cold resolution refresh request and wake a blocked watcher.
+    /// Only the destination watcher refreshes its own local Herdr observation.
+    #[implements("FR-033-AC-5")]
     pub fn request_directory_refresh(&mut self, machine: &MachineName) -> Result<()> {
-        let _: Option<String> = redis::cmd("SET")
+        let _: () = redis::cmd("EVAL")
+            .arg(
+                "if redis.call('SET', KEYS[1], '1', 'EX', 30, 'NX') then \
+                   redis.call('XADD', KEYS[2], 'MAXLEN', '~', ARGV[1], '*', \
+                              'directory_refresh', ARGV[2]) \
+                 end",
+            )
+            .arg(2)
             .arg(self.keys.directory_refresh_key(machine))
-            .arg("1")
-            .arg("EX")
-            .arg(30)
-            .arg("NX")
+            .arg(self.keys.log_key())
+            .arg(LOG_CAP)
+            .arg(machine.as_str())
             .query(&mut self.conn)?;
         Ok(())
     }

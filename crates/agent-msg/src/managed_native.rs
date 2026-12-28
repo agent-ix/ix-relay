@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     #[trace("FR-033-AC-5", "FR-033-AC-6", "FR-033-AC-7")]
-    #[expect(clippy::unwrap_used, reason = "fixture hook inputs are well formed")]
+    #[allow(clippy::unwrap_used, reason = "fixture hook inputs are well formed")]
     fn native_child_events_keep_the_exact_parent_and_child_fields() {
         for (name, agent, expected) in [
             ("SessionStart", None, Some(NativeStart::SessionStart)),
@@ -198,7 +198,7 @@ mod tests {
 
     #[test]
     #[trace("FR-033-AC-7")]
-    #[expect(
+    #[allow(
         clippy::unwrap_used,
         reason = "runtime payload and controller challenge fixtures"
     )]
@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     #[trace("FR-033-AC-5", "FR-033-AC-7", "FR-067-AC-13")]
-    #[expect(clippy::unwrap_used, reason = "protected socket fixture assertions")]
+    #[allow(clippy::unwrap_used, reason = "protected socket fixture assertions")]
     fn managed_socket_returns_the_current_native_challenge_and_carries_only_broker_intent() {
         use relay_core::native_start::{NativeChallengeReply, NativeSource};
         use std::os::unix::{fs::PermissionsExt, net::UnixListener};

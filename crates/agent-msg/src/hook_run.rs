@@ -77,13 +77,13 @@ use std::{
 };
 
 use ix_trace_rs::implements;
-use serde::Deserialize;
-
 use relay_core::{
-    AddressBook, AgentName, BatchId, BudgetPopResult, Claim, CommitOutcome, HookHealthEntry,
-    IdentityCommit, MachineName, Message, Popper, Registration, Relay, SessionId, SessionProbe,
+    Address, AddressBook, AgentName, BatchId, BudgetPopResult, Claim, CommitOutcome, DirectoryRead,
+    HookHealthEntry, IdentityCommit, MachineName, Message, Popper, Registration, Relay, SessionId,
+    SessionProbe,
     native_start::{NativeStart, NativeStartReceipt},
 };
+use serde::Deserialize;
 
 use crate::{
     activity::{self, BRANCH_READ_LIMIT},
@@ -100,6 +100,9 @@ use crate::{
 /// of the others' budgets that is Redis work. A dead tunnel must cost the agent a
 /// fraction of a second, not three.
 const HOOK_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Read a requested directory refresh under the existing managed Start budget.
+const NATIVE_DIRECTORY_RECHECK: Duration = Duration::from_millis(50);
 
 /// The most a hook spends reading stdin before it knows its event: the largest
 /// budget of an event the harness kills at 2 s (`PostToolUse`, `Stop`).
@@ -261,6 +264,27 @@ impl RelayBus {
             machine: machine.clone(),
         })
     }
+
+    #[implements("FR-033-AC-5")]
+    fn wait_for_native_start_directory(
+        &mut self,
+        address: &Address,
+        remaining: impl Fn() -> Result<Duration, &'static str>,
+    ) -> Result<DirectoryRead, Box<dyn std::error::Error>> {
+        // Only the watcher can reconcile complete ownership, including live
+        // socket placements. The hook never publishes a replacement snapshot.
+        self.relay.set_timeout(remaining()?)?;
+        self.relay.request_directory_refresh(&self.machine)?;
+        loop {
+            self.relay.set_timeout(remaining()?)?;
+            match self.relay.directory_recipient(address)? {
+                DirectoryRead::Absent | DirectoryRead::Unavailable => {
+                    std::thread::sleep(remaining()?.min(NATIVE_DIRECTORY_RECHECK));
+                }
+                observed => return Ok(observed),
+            }
+        }
+    }
 }
 
 impl Bus for RelayBus {
@@ -343,6 +367,18 @@ impl Bus for RelayBus {
         };
         let address = live.full_address().ok_or("native placement unavailable")?;
         let pane = live.herdr_pane.as_ref().ok_or("native pane unavailable")?;
+        self.relay.set_timeout(remaining()?)?;
+        let directory = match self.relay.directory_recipient(&address)? {
+            DirectoryRead::Absent | DirectoryRead::Unavailable
+                if event == NativeStart::SessionStart =>
+            {
+                self.wait_for_native_start_directory(&address, remaining)?
+            }
+            directory => directory,
+        };
+        let DirectoryRead::Unique(directory) = directory else {
+            return Err("native directory observation unavailable or ambiguous".into());
+        };
         let pane_state = herdr_cli::call::<relay_ops::find::AgentGetResult>(
             &herdr_cli::RealProcessRunner,
             "herdr",
@@ -360,12 +396,6 @@ impl Bus for RelayBus {
         {
             return Err("live Herdr pane changed during native evidence collection".into());
         }
-        self.relay.set_timeout(remaining()?)?;
-        let relay_core::DirectoryRead::Unique(directory) =
-            self.relay.directory_recipient(&address)?
-        else {
-            return Err("native directory observation unavailable or ambiguous".into());
-        };
         self.relay.set_timeout(remaining()?)?;
         let observed_here = crate::now_ms();
         let (registered, now, until) = self
