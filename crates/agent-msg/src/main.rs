@@ -609,19 +609,26 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                     .as_deref()
                     .ok_or("ticket handoff requires the protected controller")?;
                 let address = relay_ops::enrollment::validate_address(&to)?;
+                let operation_id = uuid::Uuid::new_v4().simple().to_string();
                 let intent = relay_core::receipts::HandoffIntent::Send {
+                    operation_id: operation_id.clone(),
                     ticket: ticket.clone(),
                     recipient: address.to_string(),
                     text: body.ok_or("send body was not prepared")?,
                 };
-                let id =
+                let reply =
                     managed_native::broker(path, intent.clone(), CLI_TIMEOUT).map_err(|error| {
-                        send_result::failure(send_result::Stage::Enqueue, error.into())
+                        send_result::failure(
+                            send_result::Stage::Enqueue,
+                            io::Error::other(format!("handoff operation {operation_id}: {error}"))
+                                .into(),
+                        )
                     })?;
-                let receipt = relay.handoff_readback(&intent, &id).map_err(|error| {
+                let receipt = relay.handoff_readback(&intent, &reply).map_err(|error| {
                     send_result::failure(
                         send_result::Stage::Enqueue,
-                        io::Error::other(error).into(),
+                        io::Error::other(format!("handoff operation {operation_id}: {error}"))
+                            .into(),
                     )
                 })?;
                 writeln!(
@@ -699,8 +706,9 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 ticket: expect_ticket,
                 delivery_id,
             };
-            let id = managed_native::broker(&managed_handoff_socket, intent.clone(), CLI_TIMEOUT)?;
-            let receipt = relay.handoff_readback(&intent, &id)?;
+            let reply =
+                managed_native::broker(&managed_handoff_socket, intent.clone(), CLI_TIMEOUT)?;
+            let receipt = relay.handoff_readback(&intent, &reply)?;
             json::write_line(&mut out, &receipt)?;
         }
         Cmd::Inbox {

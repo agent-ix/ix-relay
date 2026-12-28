@@ -11,13 +11,25 @@ use ix_trace_rs::trace;
 use relay_core::{
     AgentName, Claim, DirectoryRead, DirectoryRecipient, HerdrPlaceIds, IdentityCommit, LaneScope,
     Message, Place, Popper, Registration, Relay, ScopeRef, ScopeRefKind, Target,
-    receipts::{DeliveryEvidence, ReceiptExport, ReceiptOutcome, ReceiptRequest},
+    receipts::{
+        DeliveryEvidence, HANDOFF_BROKER_SCHEMA, HandoffBrokerReply, HandoffIntent, ReceiptExport,
+        ReceiptOutcome, ReceiptRequest,
+    },
 };
 
 #[path = "fixtures/redis_fault.rs"]
 mod redis_fault;
 
 const TICKET: &str = "QA-42";
+const OPERATION: &str = "8dcfc114332c4c539a9048c2fbc231b0";
+
+fn broker_reply(id: &str, caller: &Registration) -> HandoffBrokerReply {
+    HandoffBrokerReply {
+        schema: HANDOFF_BROKER_SCHEMA,
+        event_id: Some(id.into()),
+        native_session_id: caller.session_id.clone(),
+    }
+}
 
 struct Fixture {
     child: Option<Child>,
@@ -109,6 +121,7 @@ fn handoff_waits_for_scope_and_survives_receiver_reconnect() {
             &receiver_proof,
             TICKET,
             1,
+            OPERATION,
         )
         .unwrap();
     let mut ordinary = message(&sender, &receiver);
@@ -322,6 +335,7 @@ fn delivered_handoff(relay: &mut Relay) -> (Registration, DirectoryRecipient, St
             &receiver_proof,
             TICKET,
             1,
+            OPERATION,
         )
         .unwrap();
     release(relay, &sender, 1);
@@ -409,7 +423,7 @@ fn handoff_commit_with_lost_exec_reply_reads_back_one_acted_event() {
     assert_eq!(
         fixture
             .relay
-            .handoff_readback(&exact, &committed.event_id)
+            .handoff_readback(&exact, &broker_reply(&committed.event_id, &receiver))
             .unwrap(),
         committed
     );
@@ -457,7 +471,8 @@ fn handoff_can_act_only_on_the_scoped_delivered_attempt() {
                 &sender_proof,
                 &receiver_proof,
                 TICKET,
-                2
+                2,
+                OPERATION,
             )
             .is_err()
     );
@@ -469,6 +484,7 @@ fn handoff_can_act_only_on_the_scoped_delivered_attempt() {
                 &receiver_proof,
                 TICKET,
                 1,
+                OPERATION,
             )
             .is_err()
     );
@@ -480,6 +496,7 @@ fn handoff_can_act_only_on_the_scoped_delivered_attempt() {
                 &receiver_proof,
                 "QA-43",
                 1,
+                OPERATION,
             )
             .is_err()
     );
@@ -490,31 +507,31 @@ fn handoff_can_act_only_on_the_scoped_delivered_attempt() {
             &receiver_proof,
             TICKET,
             1,
+            OPERATION,
         )
         .unwrap();
-    use relay_core::receipts::HandoffIntent;
     let exact = HandoffIntent::Send {
+        operation_id: OPERATION.into(),
         ticket: TICKET.into(),
         recipient: receiver.full_address().unwrap().to_string(),
         text: "handover facts".into(),
     };
     let queued_event = format!("{original}/enqueue/queued");
+    let reply = broker_reply(&queued_event, &sender);
     assert_eq!(
-        relay
-            .handoff_readback(&exact, &queued_event)
-            .unwrap()
-            .outcome,
+        relay.handoff_readback(&exact, &reply).unwrap().outcome,
         ReceiptOutcome::Queued
     );
     let altered = HandoffIntent::Send {
+        operation_id: OPERATION.into(),
         ticket: TICKET.into(),
         recipient: receiver.full_address().unwrap().to_string(),
         text: "different payload".into(),
     };
-    assert!(relay.handoff_readback(&altered, &queued_event).is_err());
+    assert!(relay.handoff_readback(&altered, &reply).is_err());
     assert!(
         relay
-            .handoff_readback(&exact, "fabricated-receipt")
+            .handoff_readback(&exact, &broker_reply("fabricated-receipt", &sender))
             .is_err()
     );
     assert_eq!(relay.inbox_len(&receiver.name).unwrap(), 1);
@@ -582,10 +599,12 @@ fn handoff_can_act_only_on_the_scoped_delivered_attempt() {
         delivery_id: delivered.event_id.clone(),
     };
     assert_eq!(
-        relay.handoff_readback(&exact_act, &acted.event_id).unwrap(),
+        relay
+            .handoff_readback(&exact_act, &broker_reply(&acted.event_id, &receiver))
+            .unwrap(),
         acted
     );
-    assert!(relay.handoff_readback(&exact_act, &queued_event).is_err());
+    assert!(relay.handoff_readback(&exact_act, &reply).is_err());
     assert_eq!(acted.outcome, ReceiptOutcome::Acted);
     assert_eq!(
         binding.delivery_id.as_deref(),
@@ -625,6 +644,7 @@ fn handoff_refuses_scope_change_during_transport_and_unscoped_mail() {
             &receiver_proof,
             TICKET,
             1,
+            OPERATION,
         )
         .unwrap();
     release(relay, &sender, 1);
@@ -691,6 +711,128 @@ fn handoff_refuses_scope_change_during_transport_and_unscoped_mail() {
             .accept_handoff(&receiver_proof, &ordinary_receipt.event_id, TICKET, 1)
             .is_err()
     );
+}
+
+#[test]
+#[trace("FR-067-AC-9", "FR-067-AC-13")]
+fn handoff_readback_distinguishes_identical_sends_and_native_callers() {
+    let Some(mut fixture) = Fixture::start() else {
+        return;
+    };
+    let relay = &mut fixture.relay;
+    let (sender, receiver, other) = register(relay);
+    assign(relay, &sender, TICKET, 0);
+    let sender_proof = proof(relay, &sender);
+    let recipient = proof(relay, &receiver);
+    let text = message(&sender, &receiver);
+    let current = "d6b6b23d21b44773ac9876565a016bef";
+    let earlier_id = relay
+        .send_handoff(&text, &sender_proof, &recipient, TICKET, 1, OPERATION)
+        .unwrap();
+    let intent = HandoffIntent::Send {
+        operation_id: current.into(),
+        ticket: TICKET.into(),
+        recipient: receiver.full_address().unwrap().to_string(),
+        text: text.text.clone(),
+    };
+    let earlier_reply = broker_reply(&format!("{earlier_id}/enqueue/queued"), &sender);
+    assert!(relay.handoff_readback(&intent, &earlier_reply).is_err());
+    let current_id = relay
+        .send_handoff(&text, &sender_proof, &recipient, TICKET, 1, current)
+        .unwrap();
+    let queued = format!("{current_id}/enqueue/queued");
+    assert!(relay.handoff_readback(&intent, &earlier_reply).is_err());
+    assert!(
+        relay
+            .handoff_readback(&intent, &broker_reply(&queued, &other))
+            .is_err()
+    );
+    assert_eq!(
+        relay
+            .handoff_readback(&intent, &broker_reply(&queued, &sender))
+            .unwrap()
+            .original_id,
+        current_id
+    );
+}
+
+#[test]
+#[trace("FR-067-AC-8", "FR-067-AC-10", "FR-067-AC-12")]
+fn handoff_mixed_batch_acknowledges_ordinary_delivery_after_ticket_scope_changes() {
+    let Some(mut fixture) = Fixture::start() else {
+        return;
+    };
+    let relay = &mut fixture.relay;
+    let (sender, receiver, _) = register(relay);
+    assign(relay, &sender, TICKET, 0);
+    let sender_proof = proof(relay, &sender);
+    let receiver_proof = proof(relay, &receiver);
+    let mut ordinary = message(&sender, &receiver);
+    ordinary.text = "ordinary first".into();
+    relay.send_directory(&ordinary, &receiver_proof).unwrap();
+    let ticketed_id = relay
+        .send_handoff(
+            &message(&sender, &receiver),
+            &sender_proof,
+            &receiver_proof,
+            TICKET,
+            1,
+            OPERATION,
+        )
+        .unwrap();
+    ordinary.text = "ordinary last".into();
+    relay.send_directory(&ordinary, &receiver_proof).unwrap();
+    release(relay, &sender, 1);
+    assign(relay, &receiver, TICKET, 0);
+    let claimed = relay
+        .pop_inbox_budget(
+            &receiver.name,
+            NonZeroUsize::new(3).unwrap(),
+            4096,
+            Claim::new(Popper::Watcher),
+        )
+        .unwrap();
+    assert_eq!(claimed.messages.len(), 3);
+    let batch = claimed.batch.unwrap();
+    assign(relay, &receiver, TICKET, 1);
+    let mut reconnected = Relay::connect(&fixture.url, Duration::from_secs(1))
+        .unwrap()
+        .with_prefix(&fixture.prefix);
+    assert!(
+        reconnected
+            .ack_delivered(
+                &receiver.name,
+                batch,
+                Popper::Watcher,
+                DeliveryEvidence::SocketConfirmed
+            )
+            .is_err()
+    );
+    assert!(
+        reconnected
+            .ack(&receiver.name, batch, Popper::Watcher)
+            .is_err()
+    );
+    let events = read(&mut reconnected).events;
+    for outcome in [ReceiptOutcome::Delivered, ReceiptOutcome::Acknowledged] {
+        let matching: Vec<_> = events
+            .iter()
+            .filter(|row| row.event.outcome == outcome)
+            .collect();
+        assert_eq!(matching.len(), 2);
+        assert!(
+            matching
+                .iter()
+                .all(|row| row.event.original_id != ticketed_id)
+        );
+    }
+    assert_eq!(
+        reconnected
+            .requeue_batch(&receiver.name, batch, Popper::Watcher)
+            .unwrap(),
+        1
+    );
+    assert_eq!(reconnected.inbox_len(&receiver.name).unwrap(), 1);
 }
 
 #[test]
@@ -773,6 +915,7 @@ fn handoff_refuses_replaced_directory_without_queuing() {
                 &receiver_proof,
                 TICKET,
                 1,
+                OPERATION,
             )
             .is_err()
     );

@@ -27,6 +27,7 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 # The module manifest contract, at the revision the packager of `ix` uses.

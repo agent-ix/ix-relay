@@ -166,6 +166,9 @@ pub struct HandoffBinding {
     pub sender_session: SessionId,
     /// Sender lane scope revision at enqueue.
     pub sender_scope_revision: u64,
+    /// One invocation's request identity, recorded at enqueue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_operation_id: Option<String>,
     /// Exact receiver's native session, immutable across the handoff.
     pub session: SessionId,
     /// Full receiver lane address verified at enqueue and delivery.
@@ -190,6 +193,8 @@ pub struct HandoffBinding {
 pub enum HandoffIntent {
     /// Send to the exact lane resolved by the protected broker.
     Send {
+        /// A fresh identity for this send invocation, even for identical text.
+        operation_id: String,
         /// Exact tracker ticket.
         ticket: String,
         /// Full recipient lane address.
@@ -224,7 +229,12 @@ pub struct HandoffBrokerReply {
     pub schema: u8,
     /// Retained relay event id, absent if the controller refused the operation.
     pub event_id: Option<String>,
+    /// Native caller authenticated by the controller, absent on refusal.
+    pub native_session_id: Option<SessionId>,
 }
+
+/// Version of the operation-bound broker request and response.
+pub const HANDOFF_BROKER_SCHEMA: u8 = 2;
 
 /// A receipt together with its ordering position in the retained stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

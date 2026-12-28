@@ -13,8 +13,8 @@ use crate::{
     AgentName, BatchId, DirectoryRead, DirectoryRecipient, Error, LaneScope, Message, Now, Popper,
     Result, Target,
     receipts::{
-        DeliveryEvidence, HandoffBinding, HandoffIntent, RECEIPT_EVENT_CAP, RECEIPT_WINDOW_MS,
-        ReceiptEvent, ReceiptOutcome,
+        DeliveryEvidence, HANDOFF_BROKER_SCHEMA, HandoffBinding, HandoffBrokerReply, HandoffIntent,
+        RECEIPT_EVENT_CAP, RECEIPT_WINDOW_MS, ReceiptEvent, ReceiptOutcome,
     },
     scope::{ScopeRefKind, is_ticket_id},
 };
@@ -176,97 +176,89 @@ impl Relay {
             return Ok(*scoped);
         }
         let rows = self.handoff_rows(&self.keys.inflight_key(agent), batch, popper)?;
-        Ok(rows.iter().any(|row| row.stamped_revision().is_some()))
+        Ok(!rows.is_empty())
     }
 
-    /// Add the bound receipt and the in-flight observation in the same Redis
-    /// transaction. The existing settlement still owns ordinary rows and lease removal.
-    #[implements("FR-067-AC-10", "FR-067-AC-11")]
+    /// Settle eligible rows and keep refused handoffs on their original lease.
+    #[implements("FR-067-AC-8", "FR-067-AC-10", "FR-067-AC-11", "FR-067-AC-12")]
     pub(super) fn observe_handoff_delivery(
         &mut self,
         agent: &AgentName,
         batch: BatchId,
         popper: Popper,
-        evidence: DeliveryEvidence,
+        evidence: Option<DeliveryEvidence>,
         acknowledge: bool,
     ) -> Result<usize> {
-        let recipient = self.handoff_recipient(agent)?;
         let inbox = self.keys.inflight_key(agent);
         let mut keys = self.handoff_keys();
-        keys.extend([inbox.clone(), self.keys.directory_key(&recipient.machine)]);
-        self.watched_handoff(&keys, |relay| {
-            relay.require_delivery_session(&recipient)?;
+        keys.push(inbox.clone());
+        let confirmed = evidence.filter(|evidence| {
+            matches!(
+                evidence,
+                DeliveryEvidence::HookStdout | DeliveryEvidence::SocketConfirmed
+            )
+        });
+        let recipient = if confirmed.is_some() {
+            match self.handoff_recipient(agent) {
+                Ok(recipient) => {
+                    keys.push(self.keys.directory_key(&recipient.machine));
+                    Some(recipient)
+                }
+                Err(Error::HandoffRejected(_)) => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let (count, refused) = self.watched_handoff(&keys, |relay| {
+            let recipient = match recipient.as_ref() {
+                Some(recipient) => match relay.require_delivery_session(recipient) {
+                    Ok(()) => Some(recipient),
+                    Err(Error::HandoffRejected(_)) => None,
+                    Err(error) => return Err(error),
+                },
+                None => None,
+            };
             let mut txn = redis::pipe();
             txn.atomic();
             let now = relay.relay_now_ms()?;
             let meta = relay.keys.receipt_meta_key();
             let mut observed = Vec::new();
+            let mut refused = Vec::new();
             for row in relay.handoff_rows(&inbox, batch, popper)? {
-                let original = row.original()?.to_owned();
-                let attempt = row.attempt()?.to_owned();
                 if row.entry["_relay"]["delivered"].is_string() {
                     continue;
                 }
-                if row.deadline <= now {
-                    return Err(Error::HandoffRejected(
-                        "scoped delivery lease expired before settlement",
-                    ));
-                }
-                if !matches!(
-                    evidence,
-                    DeliveryEvidence::HookStdout | DeliveryEvidence::SocketConfirmed
-                ) {
+                let Some((recipient, evidence)) = recipient.zip(confirmed) else {
+                    refused.push(row);
                     continue;
+                };
+                match relay.handoff_observation(&row, recipient, evidence, now) {
+                    Ok(event) => {
+                        let pending = format!("pending:{}/{}", event.original_id, row.attempt()?);
+                        txn.lset(&inbox, row.index, row.mark_delivered(evidence))
+                            .ignore()
+                            .hdel(&meta, pending)
+                            .ignore();
+                        observed.push(event);
+                    }
+                    Err(Error::HandoffRejected(_)) => refused.push(row),
+                    Err(error) => return Err(error),
                 }
-                let queued = relay.require_handoff_event(&format!("{original}/enqueue/queued"))?;
-                let mut binding = queued
-                    .handoff
-                    .ok_or(Error::HandoffRejected("queued handoff binding unavailable"))?;
-                let revision =
-                    relay.require_ticket_scope(&binding.recipient_lane, &binding.expect_ticket)?;
-                if queued.target != agent.as_str()
-                    || recipient.registration.session_id.as_ref() != Some(&binding.session)
-                    || !checked_lane(&recipient)?.eq_ignore_ascii_case(&binding.recipient_lane)
-                    || row.stamped_revision() != Some(revision)
-                {
-                    return Err(Error::HandoffRejected(
-                        "recipient epoch changed during transport",
-                    ));
-                }
-                let event_id = format!("{original}/{attempt}/delivered");
-                let start = relay
-                    .require_handoff_event(&format!("{original}/{attempt}/attempt_started"))?;
-                if start.outcome != ReceiptOutcome::AttemptStarted
-                    || start.target != queued.target
-                    || start.observed_at_ms < queued.observed_at_ms
-                    || now < start.observed_at_ms
-                {
-                    return Err(Error::HandoffRejected(
-                        "transport attempt has no current start receipt",
-                    ));
-                }
-                binding.recipient_scope_revision = Some(revision);
-                binding.delivery_id = Some(event_id.clone());
-                binding.delivered_at_ms = Some(now);
-                txn.lset(&inbox, row.index, row.mark_delivered(evidence))
-                    .ignore()
-                    .hdel(&meta, format!("pending:{original}/{attempt}"))
-                    .ignore();
-                observed.push(ReceiptEvent {
-                    event_id,
-                    original_id: original,
-                    attempt_id: Some(attempt),
-                    outcome: ReceiptOutcome::Delivered,
-                    sender: queued.sender,
-                    target: queued.target,
-                    event_time_ms: Some(now),
-                    observed_at_ms: now,
-                    evidence: Some(evidence),
-                    reason: None,
-                    handoff: Some(binding),
-                });
             }
+            relay.key_type(&meta, "hash")?;
+            relay.key_type(&relay.keys.receipt_stream_key(), "stream")?;
             relay.append_handoff_receipts(&mut txn, &observed)?;
+            // The legacy command settles the batch as a whole. Hide refused
+            // rows during that command and restore their lease and payload in
+            // the same EXEC. An ACK compacts the list, so restore at the tail.
+            for row in &refused {
+                if acknowledge {
+                    txn.lrem(&inbox, 1, &row.raw).ignore();
+                } else {
+                    txn.lset(&inbox, row.index, "").ignore();
+                }
+            }
             let script = if acknowledge {
                 super::inflight::ACK_SCRIPT.as_str()
             } else {
@@ -278,22 +270,88 @@ impl Relay {
                 .arg(&inbox)
                 .arg(batch.get())
                 .arg(popper.letter().to_string())
-                .arg(evidence.code());
+                .arg(evidence.map_or("", DeliveryEvidence::code));
             if !acknowledge {
                 txn.arg(Now::Server.arg());
             }
             txn.arg(relay.keys.receipt_stream_key()).arg(&meta);
+            for row in &refused {
+                if acknowledge {
+                    txn.rpush(&inbox, &row.raw).ignore();
+                } else {
+                    txn.lset(&inbox, row.index, &row.raw).ignore();
+                }
+            }
             let (ordinary,): (i64,) = txn
                 .query::<Option<(i64,)>>(&mut relay.conn)?
                 .ok_or(CAS_CONFLICT)?;
             let ordinary = usize::try_from(ordinary).map_err(|_| Error::InflightUnreadable {
                 lead: agent.clone(),
             })?;
-            Ok(if acknowledge {
-                ordinary
-            } else {
-                ordinary + observed.len()
-            })
+            Ok((
+                ordinary + if acknowledge { 0 } else { observed.len() },
+                !refused.is_empty(),
+            ))
+        })?;
+        if refused {
+            return Err(Error::HandoffRejected("unqualified handoffs remain leased"));
+        }
+        Ok(count)
+    }
+
+    fn handoff_observation(
+        &mut self,
+        row: &ClaimedHandoff,
+        recipient: &DirectoryRecipient,
+        evidence: DeliveryEvidence,
+        now: i64,
+    ) -> Result<ReceiptEvent> {
+        if row.deadline <= now {
+            return Err(Error::HandoffRejected("scoped delivery lease expired"));
+        }
+        let original = row.original()?;
+        let attempt = row.attempt()?;
+        let queued = self.require_handoff_event(&format!("{original}/enqueue/queued"))?;
+        let mut binding = queued
+            .handoff
+            .ok_or(Error::HandoffRejected("queued handoff binding unavailable"))?;
+        let revision =
+            self.require_ticket_scope(&binding.recipient_lane, &binding.expect_ticket)?;
+        if queued.target != recipient.registration.name.as_str()
+            || recipient.registration.session_id.as_ref() != Some(&binding.session)
+            || !checked_lane(recipient)?.eq_ignore_ascii_case(&binding.recipient_lane)
+            || row.stamped_revision() != Some(revision)
+        {
+            return Err(Error::HandoffRejected(
+                "recipient epoch changed during transport",
+            ));
+        }
+        let start = self.require_handoff_event(&format!("{original}/{attempt}/attempt_started"))?;
+        if start.outcome != ReceiptOutcome::AttemptStarted
+            || start.target != queued.target
+            || start.observed_at_ms < queued.observed_at_ms
+            || now < start.observed_at_ms
+        {
+            return Err(Error::HandoffRejected(
+                "transport attempt has no current start receipt",
+            ));
+        }
+        let event_id = format!("{original}/{attempt}/delivered");
+        binding.recipient_scope_revision = Some(revision);
+        binding.delivery_id = Some(event_id.clone());
+        binding.delivered_at_ms = Some(now);
+        Ok(ReceiptEvent {
+            event_id,
+            original_id: original.into(),
+            attempt_id: Some(attempt.into()),
+            outcome: ReceiptOutcome::Delivered,
+            sender: queued.sender,
+            target: queued.target,
+            event_time_ms: Some(now),
+            observed_at_ms: now,
+            evidence: Some(evidence),
+            reason: None,
+            handoff: Some(binding),
         })
     }
 
@@ -367,10 +425,13 @@ impl Relay {
         recipient: &DirectoryRecipient,
         ticket: &str,
         authorized_scope_revision: u64,
+        operation_id: &str,
     ) -> Result<String> {
         let sender_lane = checked_lane(sender)?;
         let recipient_lane = checked_lane(recipient)?;
         if !is_ticket_id(ticket)
+            || operation_id.len() != 32
+            || !operation_id.bytes().all(|byte| byte.is_ascii_hexdigit())
             || sender.registration.name == recipient.registration.name
             || !message.from.as_str().eq_ignore_ascii_case(&sender_lane)
             || message.to != Target::Agent(recipient.registration.name.clone())
@@ -450,6 +511,7 @@ impl Relay {
                     expect_ticket: ticket.to_owned(),
                     sender_session,
                     sender_scope_revision,
+                    send_operation_id: Some(operation_id.to_owned()),
                     session,
                     recipient_lane,
                     recipient_scope_at_enqueue,
@@ -533,6 +595,7 @@ impl Relay {
             if sent.expect_ticket != binding.expect_ticket
                 || sent.sender_session != binding.sender_session
                 || sent.sender_scope_revision != binding.sender_scope_revision
+                || sent.send_operation_id != binding.send_operation_id
                 || sent.session != binding.session
                 || sent.recipient_lane != binding.recipient_lane
                 || sent.recipient_scope_at_enqueue != binding.recipient_scope_at_enqueue
@@ -574,9 +637,15 @@ impl Relay {
     pub fn handoff_readback(
         &mut self,
         intent: &HandoffIntent,
-        event_id: &str,
+        reply: &HandoffBrokerReply,
     ) -> Result<ReceiptEvent> {
-        if event_id.is_empty()
+        let (Some(event_id), Some(session)) = (&reply.event_id, &reply.native_session_id) else {
+            return Err(Error::HandoffRejected(
+                "broker receipt identity unavailable",
+            ));
+        };
+        if reply.schema != HANDOFF_BROKER_SCHEMA
+            || event_id.is_empty()
             || event_id.len() > 1_024
             || !event_id.bytes().all(|b| b.is_ascii_graphic())
         {
@@ -589,6 +658,7 @@ impl Relay {
         let now = self.relay_now_ms()?;
         let matches = match intent {
             HandoffIntent::Send {
+                operation_id,
                 ticket,
                 recipient,
                 text,
@@ -606,6 +676,8 @@ impl Relay {
                     .map(|body| decode(&self.keys.log_key(), body))
                     .transpose()?;
                 receipt.outcome == ReceiptOutcome::Queued
+                    && binding.send_operation_id.as_ref() == Some(operation_id)
+                    && &binding.sender_session == session
                     && ticket == &binding.expect_ticket
                     && recipient.eq_ignore_ascii_case(&binding.recipient_lane)
                     && message.is_some_and(|message| message.text == *text)
@@ -615,6 +687,7 @@ impl Relay {
                 delivery_id,
             } => {
                 receipt.outcome == ReceiptOutcome::Acted
+                    && &binding.session == session
                     && ticket == &binding.expect_ticket
                     && binding.delivery_id.as_deref() == Some(delivery_id)
             }

@@ -123,7 +123,7 @@ impl Relay {
         now: Now,
     ) -> Result<usize> {
         if self.handoff_route(agent, batch, popper)? {
-            return self.observe_handoff_delivery(agent, batch, popper, evidence, false);
+            return self.observe_handoff_delivery(agent, batch, popper, Some(evidence), false);
         }
         let count: i64 = redis::cmd("EVAL")
             .arg(OBSERVE_SCRIPT.as_str())

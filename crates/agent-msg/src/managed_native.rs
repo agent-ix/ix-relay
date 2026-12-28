@@ -16,7 +16,7 @@ use ix_trace_rs::implements;
 use relay_core::{
     SessionId,
     native_start::{NativeChallenge, NativeStart, NativeStartReceipt},
-    receipts::{HandoffBrokerReply, HandoffBrokerRequest, HandoffIntent},
+    receipts::{HANDOFF_BROKER_SCHEMA, HandoffBrokerReply, HandoffBrokerRequest, HandoffIntent},
 };
 
 use crate::hook::HookInput;
@@ -51,22 +51,32 @@ pub(crate) fn send(path: &Path, receipt: NativeStartReceipt, budget: Duration) -
 /// Submit an exact intent for broker execution. The reply only supplies an id
 /// to read back from relay. This client never performs the scoped write.
 #[implements("FR-067-AC-13")]
-pub(crate) fn broker(path: &Path, intent: HandoffIntent, budget: Duration) -> io::Result<String> {
+pub(crate) fn broker(
+    path: &Path,
+    intent: HandoffIntent,
+    budget: Duration,
+) -> io::Result<HandoffBrokerReply> {
     let path = path.to_owned();
     bounded(budget, move |deadline| {
         let mut stream = private_connect(&path)?;
         stream.set_write_timeout(Some(remaining(deadline)?))?;
-        let mut frame = serde_json::to_vec(&HandoffBrokerRequest { schema: 1, intent })?;
+        let mut frame = serde_json::to_vec(&HandoffBrokerRequest {
+            schema: HANDOFF_BROKER_SCHEMA,
+            intent,
+        })?;
         frame.push(b'\n');
         stream.write_all(&frame)?;
         stream.set_read_timeout(Some(remaining(deadline)?))?;
         let reply: HandoffBrokerReply = read_frame(&mut stream)?;
-        if reply.schema != 1 {
+        if reply.schema != HANDOFF_BROKER_SCHEMA {
             return Err(io::Error::other("invalid handoff broker response"));
         }
-        reply.event_id.ok_or_else(|| {
-            io::Error::other("the protected controller did not return a committed handoff receipt")
-        })
+        if reply.event_id.is_none() || reply.native_session_id.is_none() {
+            return Err(io::Error::other(
+                "the protected controller did not return a committed handoff receipt",
+            ));
+        }
+        Ok(reply)
     })
 }
 
@@ -231,30 +241,32 @@ mod tests {
         assert_eq!(receipt.event, NativeSource::SessionStart);
 
         let (path, listener) = open("handoff");
-        let intent = HandoffIntent::Acted {
+        let intent = HandoffIntent::Send {
+            operation_id: "8dcfc114332c4c539a9048c2fbc231b0".into(),
             ticket: "QA-42".into(),
-            delivery_id: "exact-delivery".into(),
+            recipient: "hub:delivery:receiver".into(),
+            text: "handover facts".into(),
         };
         let expected = intent.clone();
         let controller = std::thread::spawn(move || {
             let (mut peer, _) = listener.accept().unwrap();
             let request: HandoffBrokerRequest = read_frame(&mut peer).unwrap();
-            assert_eq!(request.schema, 1);
+            assert_eq!(request.schema, HANDOFF_BROKER_SCHEMA);
             assert_eq!(request.intent, expected);
             serde_json::to_writer(
                 &mut peer,
                 &HandoffBrokerReply {
-                    schema: 1,
-                    event_id: Some("retained-acted-id".into()),
+                    schema: HANDOFF_BROKER_SCHEMA,
+                    event_id: Some("retained-queued-id".into()),
+                    native_session_id: Some("s1".parse().unwrap()),
                 },
             )
             .unwrap();
             peer.write_all(b"\n").unwrap();
         });
-        assert_eq!(
-            broker(&path, intent, Duration::from_secs(2)).unwrap(),
-            "retained-acted-id"
-        );
+        let reply = broker(&path, intent, Duration::from_secs(2)).unwrap();
+        assert_eq!(reply.event_id.as_deref(), Some("retained-queued-id"));
+        assert_eq!(reply.native_session_id.unwrap().as_str(), "s1");
         controller.join().unwrap();
     }
 }

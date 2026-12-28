@@ -548,6 +548,8 @@ impl Relay {
     ///
     /// Wrong-type in-flight or receipt keys return [`Error::InflightUnreadable`] without
     /// mutation. An entry remains in flight until its receipt writes succeed.
+    /// If some handoffs lost authority, the eligible rows are acknowledged and
+    /// the retained handoffs produce an error.
     pub fn ack_delivered(
         &mut self,
         agent: &AgentName,
@@ -565,9 +567,7 @@ impl Relay {
         popper: Popper,
         evidence: Option<crate::receipts::DeliveryEvidence>,
     ) -> Result<bool> {
-        if let Some(evidence) = evidence
-            && self.handoff_route(agent, batch, popper)?
-        {
+        if self.handoff_route(agent, batch, popper)? {
             let removed = self.observe_handoff_delivery(agent, batch, popper, evidence, true)?;
             self.handoff_batches.remove(&batch);
             return Ok(removed > 0);
