@@ -182,4 +182,78 @@ mod tests {
             assert_eq!(found, expected.map(|wanted| ("parent-session", wanted)));
         }
     }
+
+    #[test]
+    #[trace("FR-033-AC-5", "FR-033-AC-7", "FR-067-AC-13")]
+    #[expect(clippy::unwrap_used, reason = "protected socket fixture assertions")]
+    fn managed_socket_returns_the_current_native_challenge_and_carries_only_broker_intent() {
+        use relay_core::native_start::{NativeChallengeReply, NativeSource};
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+        let directory = tempfile::tempdir().unwrap();
+        let open = |name: &str| {
+            let path = directory.path().join(name);
+            let listener = UnixListener::bind(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            (path, listener)
+        };
+        let (path, listener) = open("native");
+        let native = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            serde_json::to_writer(&mut peer, &serde_json::json!({
+                "schema": 1, "challenge": "current-socket", "request": "bind",
+                "expected": {"target": {"revision": 5}, "target_nonce": "this-assignment", "harness": "codex", "lane": "hub:delivery:lead", "native_session_id": "s1", "agent_id": null}
+            })).unwrap();
+            peer.write_all(b"\n").unwrap();
+            read_frame::<NativeChallengeReply>(&mut peer).unwrap()
+        });
+        send(
+            &path,
+            NativeStartReceipt {
+                harness: relay_core::Harness::Codex,
+                session_id: "s1".parse().unwrap(),
+                pane: "w1:p1".parse().unwrap(),
+                address: "hub:delivery:lead".into(),
+                directory_revision: 4,
+                registration_epoch: "current-registration".into(),
+                herdr_state_change_seq: 2,
+                observed_at_ms: 100,
+                expires_at_ms: 200,
+                start: NativeStart::SessionStart,
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let receipt = native.join().unwrap();
+        assert_eq!(receipt.challenge, "current-socket");
+        assert_eq!(receipt.target_nonce, "this-assignment");
+        assert_eq!(receipt.event, NativeSource::SessionStart);
+
+        let (path, listener) = open("handoff");
+        let intent = HandoffIntent::Acted {
+            ticket: "QA-42".into(),
+            delivery_id: "exact-delivery".into(),
+        };
+        let expected = intent.clone();
+        let controller = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let request: HandoffBrokerRequest = read_frame(&mut peer).unwrap();
+            assert_eq!(request.schema, 1);
+            assert_eq!(request.intent, expected);
+            serde_json::to_writer(
+                &mut peer,
+                &HandoffBrokerReply {
+                    schema: 1,
+                    event_id: Some("retained-acted-id".into()),
+                },
+            )
+            .unwrap();
+            peer.write_all(b"\n").unwrap();
+        });
+        assert_eq!(
+            broker(&path, intent, Duration::from_secs(2)).unwrap(),
+            "retained-acted-id"
+        );
+        controller.join().unwrap();
+    }
 }
