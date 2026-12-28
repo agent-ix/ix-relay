@@ -746,7 +746,6 @@ fn protected_send_grant_fences_a_durably_relinked_recipient() {
     let relay = &mut fixture.relay;
     let (sender, receiver, _) = register(relay);
     assign(relay, &sender, TICKET, 0);
-    assign(relay, &receiver, TICKET, 0);
     let sender_proof = proof(relay, &sender);
     let receiver_proof = proof(relay, &receiver);
     let sender_lane = sender.full_address().unwrap().to_string();
@@ -777,11 +776,11 @@ fn protected_send_grant_fences_a_durably_relinked_recipient() {
         .request(challenge.expected.intent.clone(), now)
         .unwrap();
     relay.commit_granted_handoff(&challenge, &request).unwrap();
+    release(relay, &sender, sender_revision);
+    assign(relay, &receiver, TICKET, 0);
 
     let mut relinked = receiver.clone();
-    let ids = relinked.place.as_mut().unwrap().herdr_ids.as_mut().unwrap();
-    ids.workspace = "w2".parse().unwrap();
-    ids.tab = "w2:t2".parse().unwrap();
+    relinked.herdr_pane = Some("w1:p2".parse().unwrap());
     relay
         .commit_identity(&IdentityCommit {
             registration: Some(relinked),
