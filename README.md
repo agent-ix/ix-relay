@@ -53,8 +53,8 @@ with `agent-msg acted --managed-handoff-socket PATH --expect-ticket TEAM-123
 
 The acceptance records the matching send, delivery, scope revisions and
 recipient action in the receipt stream. Codex app-server queue admission and
-unconfirmed socket delivery do not qualify. If transport proceeds with missing
-or changed scope, its ordinary transport receipt cannot support an acceptance.
+unconfirmed socket delivery do not qualify. If scope is lost during an already
+claimed transport, settlement keeps the attempt unresolved for lease recovery.
 On an uncertain enqueue, inspect the original receipts before sending again.
 
 Managed launches can configure `agent-msg hook <codex|claude>

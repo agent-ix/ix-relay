@@ -568,14 +568,9 @@ impl Relay {
         if let Some(evidence) = evidence
             && self.handoff_route(agent, batch, popper)?
         {
-            match self.observe_handoff_delivery(agent, batch, popper, evidence, true) {
-                Ok(removed) => {
-                    self.handoff_batches.remove(&batch);
-                    return Ok(removed > 0);
-                }
-                Err(Error::HandoffRejected(_)) => {}
-                Err(error) => return Err(error),
-            }
+            let removed = self.observe_handoff_delivery(agent, batch, popper, evidence, true)?;
+            self.handoff_batches.remove(&batch);
+            return Ok(removed > 0);
         }
         let removed: i64 = redis::cmd("EVAL")
             .arg(ACK_SCRIPT.as_str())

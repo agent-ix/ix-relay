@@ -624,7 +624,7 @@ fn handoff_refuses_scope_change_during_transport_and_unscoped_mail() {
         .unwrap();
     let batch = claimed.batch.unwrap();
     assign(relay, &receiver, TICKET, 1);
-    assert_eq!(
+    assert!(
         relay
             .observe_delivery(
                 &receiver.name,
@@ -633,20 +633,13 @@ fn handoff_refuses_scope_change_during_transport_and_unscoped_mail() {
                 DeliveryEvidence::SocketConfirmed,
                 relay_core::Now::Server
             )
-            .unwrap(),
-        1
-    );
-    let stale = read(relay)
-        .events
-        .into_iter()
-        .find(|row| row.event.outcome == ReceiptOutcome::Delivered)
-        .unwrap()
-        .event;
-    assert!(stale.handoff.is_none());
-    assert!(
-        relay
-            .accept_handoff(&receiver_proof, &stale.event_id, TICKET, 1)
             .is_err()
+    );
+    assert!(
+        read(relay)
+            .events
+            .iter()
+            .all(|row| row.event.outcome != ReceiptOutcome::Delivered)
     );
     relay
         .send_directory(&message(&sender, &receiver), &receiver_proof)
@@ -674,9 +667,7 @@ fn handoff_refuses_scope_change_during_transport_and_unscoped_mail() {
     let ordinary_receipt = read(relay)
         .events
         .into_iter()
-        .find(|row| {
-            row.event.outcome == ReceiptOutcome::Delivered && row.event.event_id != stale.event_id
-        })
+        .find(|row| row.event.outcome == ReceiptOutcome::Delivered)
         .unwrap()
         .event;
     assert!(ordinary_receipt.handoff.is_none());

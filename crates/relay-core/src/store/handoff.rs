@@ -204,13 +204,18 @@ impl Relay {
             for row in relay.handoff_rows(&inbox, batch, popper)? {
                 let original = row.original()?.to_owned();
                 let attempt = row.attempt()?.to_owned();
-                if row.deadline <= now
-                    || row.entry["_relay"]["delivered"].is_string()
-                    || !matches!(
-                        evidence,
-                        DeliveryEvidence::HookStdout | DeliveryEvidence::SocketConfirmed
-                    )
-                {
+                if row.entry["_relay"]["delivered"].is_string() {
+                    continue;
+                }
+                if row.deadline <= now {
+                    return Err(Error::HandoffRejected(
+                        "scoped delivery lease expired before settlement",
+                    ));
+                }
+                if !matches!(
+                    evidence,
+                    DeliveryEvidence::HookStdout | DeliveryEvidence::SocketConfirmed
+                ) {
                     continue;
                 }
                 let queued = relay.require_handoff_event(&format!("{original}/enqueue/queued"))?;
