@@ -744,7 +744,7 @@ fn protected_send_grant_fences_a_durably_relinked_recipient() {
         return;
     };
     let relay = &mut fixture.relay;
-    let (sender, receiver, _) = register(relay);
+    let (sender, receiver, other) = register(relay);
     assign(relay, &sender, TICKET, 0);
     let sender_proof = proof(relay, &sender);
     let receiver_proof = proof(relay, &receiver);
@@ -783,10 +783,16 @@ fn protected_send_grant_fences_a_durably_relinked_recipient() {
     relinked.herdr_pane = Some("w1:p2".parse().unwrap());
     relay
         .commit_identity(&IdentityCommit {
-            registration: Some(relinked),
+            registration: Some(relinked.clone()),
             ..Default::default()
         })
         .unwrap();
+    let revision = relay.begin_directory_observation(&sender.machine).unwrap();
+    assert!(
+        relay
+            .publish_directory(&sender.machine, revision, &[sender.clone(), relinked, other])
+            .unwrap()
+    );
 
     let deferred = relay
         .pop_inbox_budget(
