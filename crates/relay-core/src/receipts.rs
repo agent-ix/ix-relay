@@ -183,6 +183,49 @@ pub struct HandoffBinding {
     pub delivered_at_ms: Option<i64>,
 }
 
+/// A handoff intent sent to the managed controller on its invocation channel.
+/// The controller authenticates the caller and supplies its assignment separately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HandoffIntent {
+    /// Send to the exact lane resolved by the protected broker.
+    Send {
+        /// Exact tracker ticket.
+        ticket: String,
+        /// Full recipient lane address.
+        recipient: String,
+        /// Message to enqueue if the authorized assignment still governs.
+        text: String,
+    },
+    /// Accept one exact delivered handoff from the protected recipient invocation.
+    Acted {
+        /// Exact tracker ticket.
+        ticket: String,
+        /// Event identity of the delivered attempt being accepted.
+        delivery_id: String,
+    },
+}
+
+/// Request to the protected, per-invocation handoff broker.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffBrokerRequest {
+    /// Protocol version.
+    pub schema: u8,
+    /// Exact intent to validate against the authenticated invocation.
+    pub intent: HandoffIntent,
+}
+
+/// Controller response. An event id locates existing evidence and grants no write permission.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffBrokerReply {
+    /// Protocol version.
+    pub schema: u8,
+    /// Retained relay event id, absent if the controller refused the operation.
+    pub event_id: Option<String>,
+}
+
 /// A receipt together with its ordering position in the retained stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -106,14 +106,23 @@ enum Cmd {
         #[arg(long, value_name = "PATH", conflicts_with = "text")]
         file: Option<PathBuf>,
         /// Bind this handoff to an exact ticket in the verified sender's scope.
-        #[arg(long, value_name = "TICKET")]
+        #[arg(long, value_name = "TICKET", requires = "managed_handoff_socket")]
         expect_ticket: Option<String>,
+        /// Per-invocation protected controller endpoint for the scoped handoff.
+        #[arg(long, requires = "expect_ticket")]
+        managed_handoff_socket: Option<PathBuf>,
     },
     /// Record this native recipient's explicit acceptance of a delivered handoff.
     Acted {
         /// Exact Delivered receipt event ID from the receipt log.
         #[arg(long, value_name = "EVENT_ID")]
         delivery_id: String,
+        /// Exact tracker ticket for the delivered handoff.
+        #[arg(long, value_name = "TICKET")]
+        expect_ticket: String,
+        /// Per-invocation protected controller endpoint for acceptance.
+        #[arg(long)]
+        managed_handoff_socket: PathBuf,
     },
     /// Read pending messages; without `--peek`, remove them from the inbox.
     Inbox {
@@ -593,42 +602,36 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             text: _,
             file: _,
             expect_ticket,
+            managed_handoff_socket,
         } => {
+            if let Some(ticket) = expect_ticket {
+                let path = managed_handoff_socket
+                    .as_deref()
+                    .ok_or("ticket handoff requires the protected controller")?;
+                let address = relay_ops::enrollment::validate_address(&to)?;
+                let intent = relay_core::receipts::HandoffIntent::Send {
+                    ticket: ticket.clone(),
+                    recipient: address.to_string(),
+                    text: body.ok_or("send body was not prepared")?,
+                };
+                let id =
+                    managed_native::broker(path, intent.clone(), CLI_TIMEOUT).map_err(|error| {
+                        send_result::failure(send_result::Stage::Enqueue, error.into())
+                    })?;
+                let receipt = relay.handoff_readback(&intent, &id).map_err(|error| {
+                    send_result::failure(send_result::Stage::Enqueue, error.into())
+                })?;
+                writeln!(
+                    out,
+                    "queued for {address} (handoff {}, ticket {ticket})",
+                    receipt.original_id
+                )?;
+                return Ok(());
+            }
             let mut resolved = resolve_send_target(&mut relay, &settings.machine.value, &to)
                 .map_err(|error| send_result::failure(send_result::Stage::Resolve, error))?;
             let broadcast = matches!(resolved.target, relay_core::Target::All);
             let unreadable = resolved.unreadable;
-            if let Some(ticket) = expect_ticket {
-                let sender = caller_directory(&mut relay, &settings.machine.value)
-                    .map_err(|error| send_result::failure(send_result::Stage::Sender, error))?;
-                let recipient = resolved
-                    .directory
-                    .as_ref()
-                    .ok_or("ticket handoff requires one verified recipient")?;
-                let message = Message {
-                    from: sender
-                        .registration
-                        .full_address()
-                        .ok_or("sender lane unavailable")?
-                        .to_string()
-                        .parse()?,
-                    to: resolved.target,
-                    text: body.ok_or("send body was not prepared; nothing queued")?,
-                    sent_at_ms: now_ms(),
-                    forwarded: false,
-                };
-                let id = relay
-                    .send_handoff(&message, &sender, recipient, &ticket)
-                    .map_err(|error| {
-                        send_result::failure(send_result::Stage::Enqueue, error.into())
-                    })?;
-                let address = recipient
-                    .registration
-                    .full_address()
-                    .ok_or("recipient lane unavailable")?;
-                writeln!(out, "queued for {address} (handoff {id}, ticket {ticket})")?;
-                return Ok(());
-            }
             let mut msg = Message {
                 from: (|| -> Result<AgentName, BoxError> {
                     let id = me(None, &mut relay, &settings.machine.value)?;
@@ -684,9 +687,17 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 }
             }
         }
-        Cmd::Acted { delivery_id } => {
-            let recipient = caller_directory(&mut relay, &settings.machine.value)?;
-            let receipt = relay.accept_handoff(&recipient, &delivery_id)?;
+        Cmd::Acted {
+            delivery_id,
+            expect_ticket,
+            managed_handoff_socket,
+        } => {
+            let intent = relay_core::receipts::HandoffIntent::Acted {
+                ticket: expect_ticket,
+                delivery_id,
+            };
+            let id = managed_native::broker(&managed_handoff_socket, intent.clone(), CLI_TIMEOUT)?;
+            let receipt = relay.handoff_readback(&intent, &id)?;
             json::write_line(&mut out, &receipt)?;
         }
         Cmd::Inbox {
@@ -1192,35 +1203,6 @@ fn me(
                 .into(),
         ),
     }
-}
-
-#[implements("FR-067-AC-9", "FR-067-AC-10")]
-fn caller_directory(
-    relay: &mut Relay,
-    machine: &MachineName,
-) -> Result<relay_core::DirectoryRecipient, BoxError> {
-    let caller = me(None, relay, machine)?;
-    let address = relay
-        .agent(&caller)?
-        .and_then(|r| r.full_address())
-        .ok_or("caller has no verified tab address")?;
-    let relay_core::DirectoryRead::Unique(proof) = relay.directory_recipient(&address)? else {
-        return Err("caller does not have a unique leased directory entry".into());
-    };
-    let session = proof
-        .registration
-        .session_id
-        .as_ref()
-        .ok_or("caller session unavailable")?;
-    let live = relay_ops::enrollment::current(machine, session, identity::LAZY_HERDR_BUDGET)?;
-    if proof.registration.name != caller
-        || live.name != caller
-        || live.full_address().as_ref() != Some(&address)
-        || live.herdr_pane != proof.registration.herdr_pane
-    {
-        return Err("leased directory entry does not match current caller placement".into());
-    }
-    Ok(*proof)
 }
 
 /// Resolves a peek target from its exact address in the verified directory;

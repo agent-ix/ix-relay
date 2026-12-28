@@ -13,8 +13,8 @@ use crate::{
     AgentName, BatchId, DirectoryRead, DirectoryRecipient, Error, LaneScope, Message, Now, Popper,
     Result, Target,
     receipts::{
-        DeliveryEvidence, HandoffBinding, RECEIPT_EVENT_CAP, RECEIPT_WINDOW_MS, ReceiptEvent,
-        ReceiptOutcome,
+        DeliveryEvidence, HandoffBinding, HandoffIntent, RECEIPT_EVENT_CAP, RECEIPT_WINDOW_MS,
+        ReceiptEvent, ReceiptOutcome,
     },
     scope::{ScopeRefKind, is_ticket_id},
 };
@@ -354,13 +354,14 @@ impl Relay {
     /// Queue one ticket-bound handoff and its receipt together. The sender must
     /// come from the verified caller and the recipient must be one exact native
     /// session. An uncertain Redis reply is returned without retrying the send.
-    #[implements("FR-067-AC-9", "FR-067-AC-11")]
+    #[implements("FR-067-AC-9", "FR-067-AC-11", "FR-067-AC-13")]
     pub fn send_handoff(
         &mut self,
         message: &Message,
         sender: &DirectoryRecipient,
         recipient: &DirectoryRecipient,
         ticket: &str,
+        authorized_scope_revision: u64,
     ) -> Result<String> {
         let sender_lane = checked_lane(sender)?;
         let recipient_lane = checked_lane(recipient)?;
@@ -408,6 +409,11 @@ impl Relay {
             relay.require_delivery_session(sender)?;
             relay.require_delivery_session(recipient)?;
             let sender_scope_revision = relay.require_ticket_scope(&sender_lane, ticket)?;
+            if sender_scope_revision != authorized_scope_revision {
+                return Err(Error::HandoffRejected(
+                    "sender scope changed after controller authorization",
+                ));
+            }
             let (_, recipient_scope_at_enqueue) = relay.lane_scope_versioned(&recipient_lane)?;
             relay.key_type(&inbox, "list")?;
             let now = relay.relay_now_ms()?;
@@ -469,11 +475,13 @@ impl Relay {
 
     /// Record explicit acceptance by the verified receiving native session.
     /// The caller must name the exact scoped transport receipt it accepted.
-    #[implements("FR-067-AC-10", "FR-067-AC-11")]
+    #[implements("FR-067-AC-10", "FR-067-AC-11", "FR-067-AC-13")]
     pub fn accept_handoff(
         &mut self,
         recipient: &DirectoryRecipient,
         delivery_id: &str,
+        ticket: &str,
+        authorized_scope_revision: u64,
     ) -> Result<ReceiptEvent> {
         if delivery_id.is_empty()
             || delivery_id.len() > 1_024
@@ -493,6 +501,8 @@ impl Relay {
             let lane = checked_lane(recipient)?;
             let revision = relay.require_ticket_scope(&lane, &binding.expect_ticket)?;
             if delivery.outcome != ReceiptOutcome::Delivered
+                || binding.expect_ticket != ticket
+                || revision != authorized_scope_revision
                 || !matches!(
                     delivery.evidence,
                     Some(DeliveryEvidence::HookStdout | DeliveryEvidence::SocketConfirmed)
@@ -551,6 +561,68 @@ impl Relay {
             relay.execute_handoff(&transaction)?;
             Ok(delivery)
         })
+    }
+
+    /// Read an existing scoped receipt for this exact broker intent. This is
+    /// historical readback and confers no authority to mutate relay state.
+    #[implements("FR-067-AC-13")]
+    pub fn handoff_readback(
+        &mut self,
+        intent: &HandoffIntent,
+        event_id: &str,
+    ) -> Result<ReceiptEvent> {
+        if event_id.is_empty()
+            || event_id.len() > 1_024
+            || !event_id.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(Error::HandoffRejected("invalid broker receipt id"));
+        }
+        let receipt = self.require_handoff_event(event_id)?;
+        let binding = receipt.handoff.as_ref().ok_or(Error::HandoffRejected(
+            "broker receipt carries no scoped handoff",
+        ))?;
+        let now = self.relay_now_ms()?;
+        let matches = match intent {
+            HandoffIntent::Send {
+                ticket,
+                recipient,
+                text,
+            } => {
+                let log_id = receipt
+                    .original_id
+                    .strip_suffix("/1")
+                    .ok_or(Error::HandoffRejected("queued handoff id malformed"))?;
+                let log: StreamRangeReply =
+                    self.conn
+                        .xrange_count(self.keys.log_key(), log_id, log_id, 1)?;
+                let message = log.ids.first().and_then(|row| row.get::<String>("msg"));
+                let message: Option<Message> = message
+                    .as_ref()
+                    .map(|body| decode(&self.keys.log_key(), body))
+                    .transpose()?;
+                receipt.outcome == ReceiptOutcome::Queued
+                    && ticket == &binding.expect_ticket
+                    && recipient.eq_ignore_ascii_case(&binding.recipient_lane)
+                    && message.is_some_and(|message| message.text == *text)
+            }
+            HandoffIntent::Acted {
+                ticket,
+                delivery_id,
+            } => {
+                receipt.outcome == ReceiptOutcome::Acted
+                    && ticket == &binding.expect_ticket
+                    && binding.delivery_id.as_deref() == Some(delivery_id)
+            }
+        };
+        if !matches
+            || receipt.observed_at_ms > now
+            || receipt.observed_at_ms < now.saturating_sub(RECEIPT_WINDOW_MS)
+        {
+            return Err(Error::HandoffRejected(
+                "broker receipt does not match the exact retained intent",
+            ));
+        }
+        Ok(receipt)
     }
 
     pub(super) fn handoff_keys(&self) -> Vec<String> {

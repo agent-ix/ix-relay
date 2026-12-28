@@ -16,6 +16,7 @@ use ix_trace_rs::implements;
 use relay_core::{
     SessionId,
     native_start::{NativeChallenge, NativeStart, NativeStartReceipt},
+    receipts::{HandoffBrokerReply, HandoffBrokerRequest, HandoffIntent},
 };
 
 use crate::hook::HookInput;
@@ -44,17 +45,46 @@ pub(crate) fn event(input: &HookInput) -> Option<(&SessionId, NativeStart)> {
 #[implements("FR-033-AC-5", "FR-033-AC-6")]
 pub(crate) fn send(path: &Path, receipt: NativeStartReceipt, budget: Duration) -> io::Result<()> {
     let path = path.to_owned();
+    bounded(budget, move |deadline| exchange(&path, receipt, deadline))
+}
+
+/// Submit an exact intent for broker execution. The reply only supplies an id
+/// to read back from relay. This client never performs the scoped write.
+#[implements("FR-067-AC-13")]
+pub(crate) fn broker(path: &Path, intent: HandoffIntent, budget: Duration) -> io::Result<String> {
+    let path = path.to_owned();
+    bounded(budget, move |deadline| {
+        let mut stream = private_connect(&path)?;
+        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        let mut frame = serde_json::to_vec(&HandoffBrokerRequest { schema: 1, intent })?;
+        frame.push(b'\n');
+        stream.write_all(&frame)?;
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        let reply: HandoffBrokerReply = read_frame(&mut stream)?;
+        if reply.schema != 1 {
+            return Err(io::Error::other("invalid handoff broker response"));
+        }
+        reply.event_id.ok_or_else(|| {
+            io::Error::other("the protected controller did not return a committed handoff receipt")
+        })
+    })
+}
+
+fn bounded<T: Send + 'static>(
+    budget: Duration,
+    exchange: impl FnOnce(Instant) -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
     let deadline = Instant::now() + budget;
     let (send, receive) = mpsc::sync_channel(1);
     // A saturated local listener can block connect. Keep its whole exchange
     // inside the hook deadline even on platforms without a connect timeout.
     std::thread::Builder::new().spawn(move || {
-        let _ = send.send(exchange(&path, receipt, deadline));
+        let _ = send.send(exchange(deadline));
     })?;
     receive.recv_timeout(budget).map_err(io::Error::other)?
 }
 
-fn exchange(path: &Path, receipt: NativeStartReceipt, deadline: Instant) -> io::Result<()> {
+fn private_connect(path: &Path) -> io::Result<UnixStream> {
     let denied = || io::Error::other("managed native endpoint is not private");
     if !path.is_absolute() {
         return Err(denied());
@@ -69,20 +99,29 @@ fn exchange(path: &Path, receipt: NativeStartReceipt, deadline: Instant) -> io::
     {
         return Err(denied());
     }
-    let mut stream = UnixStream::connect(path)?;
-    let left = || {
-        deadline
-            .checked_duration_since(Instant::now())
-            .filter(|duration| !duration.is_zero())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "native challenge expired"))
-    };
-    stream.set_read_timeout(Some(left()?))?;
+    UnixStream::connect(path)
+}
+
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|duration| !duration.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "managed exchange expired"))
+}
+
+fn read_frame<T: serde::de::DeserializeOwned>(stream: &mut UnixStream) -> io::Result<T> {
     let mut line = Vec::new();
-    BufReader::new((&mut stream).take(MAX_CHALLENGE_BYTES)).read_until(b'\n', &mut line)?;
+    BufReader::new(stream.take(MAX_CHALLENGE_BYTES)).read_until(b'\n', &mut line)?;
     if line.last() != Some(&b'\n') {
-        return Err(io::Error::other("invalid native challenge framing"));
+        return Err(io::Error::other("invalid managed response framing"));
     }
-    let challenge: NativeChallenge = serde_json::from_slice(&line)?;
+    Ok(serde_json::from_slice(&line)?)
+}
+
+fn exchange(path: &Path, receipt: NativeStartReceipt, deadline: Instant) -> io::Result<()> {
+    let mut stream = private_connect(path)?;
+    stream.set_read_timeout(Some(remaining(deadline)?))?;
+    let challenge: NativeChallenge = read_frame(&mut stream)?;
     if challenge.schema != 1
         || challenge.challenge.is_empty()
         || challenge.challenge.len() > 256
@@ -93,7 +132,7 @@ fn exchange(path: &Path, receipt: NativeStartReceipt, deadline: Instant) -> io::
     {
         return Err(io::Error::other("invalid native challenge"));
     }
-    stream.set_write_timeout(Some(left()?))?;
+    stream.set_write_timeout(Some(remaining(deadline)?))?;
     let event_id = format!(
         "{:x}-{:x}-{:x}",
         std::process::id(),

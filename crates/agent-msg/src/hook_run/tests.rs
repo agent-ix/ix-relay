@@ -34,6 +34,7 @@ enum Op {
     Book,
     Requeue,
     Push,
+    Native,
 }
 
 /// Shared state behind a [`FakeBus`], so a test can look inside afterwards.
@@ -76,6 +77,12 @@ struct World {
     /// How many pushes were made.
     pushes: usize,
     commits: Vec<IdentityCommit>,
+    native: Vec<(
+        std::path::PathBuf,
+        SessionId,
+        NativeStart,
+        Option<Registration>,
+    )>,
     /// What `derive` answers.
     identity: Option<Derived>,
     /// When set, herdr could not name the session and `derive` says so; the flag
@@ -113,6 +120,7 @@ fn new_world(clock: &Rc<FakeClock>) -> Shared {
         health: Vec::new(),
         pushes: 0,
         commits: Vec::new(),
+        native: Vec::new(),
         identity: Some(Derived::cached(name("receiver"))),
         herdr_failed: None,
         herdr_marked: BTreeSet::new(),
@@ -262,6 +270,22 @@ impl Bus for FakeBus {
         w.spend(Op::Commit)?;
         w.commits.push(commit.clone());
         Ok(CommitOutcome)
+    }
+
+    fn managed_native(
+        &mut self,
+        path: &Path,
+        _harness: relay_core::Harness,
+        (session, event): (&SessionId, NativeStart),
+        started: Option<&Registration>,
+        _budget: &Budget<'_>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut world = self.0.borrow_mut();
+        world.spend(Op::Native)?;
+        world
+            .native
+            .push((path.to_owned(), session.clone(), event, started.cloned()));
+        Ok(())
     }
 
     fn pop_inbox(&mut self, _name: &AgentName) -> relay_core::Result<BudgetPopResult> {
@@ -1824,6 +1848,71 @@ fn an_acknowledgement_that_finds_its_batch_gone_is_recorded_as_such() {
 }
 
 // ---- SessionStart: identity writes are one step, at the end ----------------
+
+#[test]
+#[trace("FR-033-AC-5", "FR-033-AC-6", "FR-033-AC-7")]
+fn managed_native_hook_uses_committed_start_and_isolates_child_mail() {
+    let socket = std::path::Path::new("/private/controller/native-read");
+    for (event_name, agent) in [
+        ("SessionStart", None),
+        ("SubagentStart", Some("child-1")),
+        ("SubagentStop", Some("child-1")),
+    ] {
+        let harness = Harness::new().with_inbox(&["lead mail"]);
+        let cx = HookCtx {
+            machine: &"hub".parse().unwrap(),
+            harness: harness.kind,
+            activity: None,
+            claude_inbox: None,
+            managed_native_socket: Some(socket),
+        };
+        let raw = serde_json::json!({"hook_event_name": event_name, "session_id": "s1", "agent_id": agent}).to_string();
+        let mut stdout = Sink::default();
+        run(
+            &cx,
+            &*harness.clock,
+            None,
+            (&mut raw.as_bytes(), &mut stdout, &mut Sink::default()),
+            &mut |timeout| connect(&harness.world, timeout),
+        );
+        let world = harness.world.borrow();
+        let [(observed_path, session, event, registration)] = world.native.as_slice() else {
+            panic!("expected one native exchange");
+        };
+        assert_eq!(observed_path, socket);
+        assert_eq!(session.as_str(), "s1");
+        match agent {
+            None => {
+                assert_eq!(event, &NativeStart::SessionStart);
+                assert_eq!(
+                    registration.as_ref(),
+                    world.commits[0].registration.as_ref()
+                );
+                assert!(
+                    world
+                        .calls
+                        .windows(3)
+                        .any(|calls| calls == [Op::Commit, Op::Native, Op::Pop])
+                );
+            }
+            Some(id) => {
+                let expected = if event_name == "SubagentStart" {
+                    NativeStart::SubagentStart {
+                        agent_id: id.into(),
+                    }
+                } else {
+                    NativeStart::LivePlacement {
+                        agent_id: Some(id.into()),
+                    }
+                };
+                assert_eq!(event, &expected);
+                assert!(registration.is_none());
+                assert_eq!(world.calls, [Op::Connect, Op::Native]);
+                assert_eq!(world.inbox.len(), 1);
+            }
+        }
+    }
+}
 
 /// Every identity write is one `commit_identity` call, after every read and
 /// before the pop (which the acknowledgement of what it delivered follows).

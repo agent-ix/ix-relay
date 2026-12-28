@@ -40,13 +40,16 @@ A send prints the recipient's state after `queued for`, for example `queued for 
 
 ### Ticket handoffs
 
-Use `agent-msg send --expect-ticket TEAM-123 server:workspace:tab "handoff details"`
-from the verified lane that currently holds the explicit ticket reservation.
+In a protected managed launch, use `agent-msg send --managed-handoff-socket PATH
+--expect-ticket TEAM-123 server:workspace:tab "handoff details"`. The controller
+broker executes the request after authenticating the invocation from the lane
+that owns the explicit ticket reservation. The CLI reads the resulting receipt.
 The queued message and its receipt identify the exact recipient session. The
 planner's authorized scope transfer must take effect before the recipient's
-transport claims the message. Look up the delivery in `agent-msg log --json
---receipts` and run `agent-msg acted --delivery-id EVENT_ID` from that exact
-receiving session once it accepts the assignment.
+transport can deliver the handoff. A claim before transfer leaves it pending.
+Look up the delivery in `agent-msg log --json --receipts` and submit an acceptance
+with `agent-msg acted --managed-handoff-socket PATH --expect-ticket TEAM-123
+--delivery-id EVENT_ID` through the exact receiving session's protected broker.
 
 The acceptance records the matching send, delivery, scope revisions and
 recipient action in the receipt stream. Codex app-server queue admission and
