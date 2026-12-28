@@ -619,7 +619,10 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                         send_result::failure(send_result::Stage::Enqueue, error.into())
                     })?;
                 let receipt = relay.handoff_readback(&intent, &id).map_err(|error| {
-                    send_result::failure(send_result::Stage::Enqueue, error.into())
+                    send_result::failure(
+                        send_result::Stage::Enqueue,
+                        io::Error::other(error).into(),
+                    )
                 })?;
                 writeln!(
                     out,

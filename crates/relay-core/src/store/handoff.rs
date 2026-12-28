@@ -414,7 +414,7 @@ impl Relay {
                     "sender scope changed after controller authorization",
                 ));
             }
-            let (_, recipient_scope_at_enqueue) = relay.lane_scope_versioned(&recipient_lane)?;
+            let (_, recipient_scope_at_enqueue) = relay.watched_scope_versioned(&recipient_lane)?;
             relay.key_type(&inbox, "list")?;
             let now = relay.relay_now_ms()?;
             let log_id = relay.next_stream_cursor(&log, now)?;
@@ -636,7 +636,7 @@ impl Relay {
     }
 
     pub(super) fn require_ticket_scope(&mut self, lane: &str, ticket: &str) -> Result<u64> {
-        let (scope, revision) = self.lane_scope_versioned(lane)?;
+        let (scope, revision) = self.watched_scope_versioned(lane)?;
         if revision == 0
             || !scope.is_some_and(|scope: LaneScope| {
                 scope.refs.iter().any(|reference| {

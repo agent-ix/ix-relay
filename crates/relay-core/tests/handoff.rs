@@ -14,6 +14,9 @@ use relay_core::{
     receipts::{DeliveryEvidence, ReceiptExport, ReceiptOutcome, ReceiptRequest},
 };
 
+#[path = "fixtures/redis_fault.rs"]
+mod redis_fault;
+
 const TICKET: &str = "QA-42";
 
 struct Fixture {
@@ -305,6 +308,119 @@ fn read(relay: &mut Relay) -> ReceiptExport {
             after: None,
         })
         .unwrap()
+}
+
+fn delivered_handoff(relay: &mut Relay) -> (Registration, DirectoryRecipient, String) {
+    let (sender, receiver, _) = register(relay);
+    assign(relay, &sender, TICKET, 0);
+    let sender_proof = proof(relay, &sender);
+    let receiver_proof = proof(relay, &receiver);
+    let original = relay
+        .send_handoff(
+            &message(&sender, &receiver),
+            &sender_proof,
+            &receiver_proof,
+            TICKET,
+            1,
+        )
+        .unwrap();
+    release(relay, &sender, 1);
+    assign(relay, &receiver, TICKET, 0);
+    let claimed = relay
+        .pop_inbox_budget(
+            &receiver.name,
+            NonZeroUsize::MIN,
+            4096,
+            Claim::new(Popper::Hook),
+        )
+        .unwrap()
+        .batch
+        .unwrap();
+    assert!(
+        relay
+            .ack_delivered(
+                &receiver.name,
+                claimed,
+                Popper::Hook,
+                DeliveryEvidence::HookStdout
+            )
+            .unwrap()
+    );
+    let delivery = read(relay)
+        .events
+        .into_iter()
+        .find(|row| {
+            row.event.original_id == original && row.event.outcome == ReceiptOutcome::Delivered
+        })
+        .unwrap()
+        .event;
+    (receiver, receiver_proof, delivery.event_id)
+}
+
+#[test]
+#[trace("FR-067-AC-11", "FR-067-AC-13")]
+fn handoff_watch_rejects_a_scope_change_between_read_and_exec() {
+    let Some(mut fixture) = Fixture::start() else {
+        return;
+    };
+    let (receiver, proof, delivery) = delivered_handoff(&mut fixture.relay);
+    let mut writer = Relay::connect(&fixture.url, Duration::from_secs(1))
+        .unwrap()
+        .with_prefix(&fixture.prefix);
+    let (mut proxy, worker) =
+        redis_fault::intercept(&fixture.url, &fixture.prefix, "EXEC", move || {
+            assign(&mut writer, &receiver, TICKET, 1);
+            false
+        });
+    assert!(proxy.accept_handoff(&proof, &delivery, TICKET, 1).is_err());
+    drop(proxy);
+    worker.join().unwrap();
+    assert!(
+        read(&mut fixture.relay)
+            .events
+            .iter()
+            .all(|row| row.event.outcome != ReceiptOutcome::Acted)
+    );
+}
+
+#[test]
+#[trace("FR-067-AC-11", "FR-067-AC-13")]
+fn handoff_commit_with_lost_exec_reply_reads_back_one_acted_event() {
+    let Some(mut fixture) = Fixture::start() else {
+        return;
+    };
+    let (_, proof, delivery) = delivered_handoff(&mut fixture.relay);
+    let (mut proxy, worker) =
+        redis_fault::intercept(&fixture.url, &fixture.prefix, "EXEC", || true);
+    let lost = proxy
+        .accept_handoff(&proof, &delivery, TICKET, 1)
+        .unwrap_err();
+    assert!(lost.is_connection(), "{lost:?}");
+    drop(proxy);
+    worker.join().unwrap();
+    let committed = fixture
+        .relay
+        .accept_handoff(&proof, &delivery, TICKET, 1)
+        .unwrap();
+    let exact = relay_core::receipts::HandoffIntent::Acted {
+        ticket: TICKET.into(),
+        delivery_id: delivery,
+    };
+    assert_eq!(
+        fixture
+            .relay
+            .handoff_readback(&exact, &committed.event_id)
+            .unwrap(),
+        committed
+    );
+    assert_eq!(
+        read(&mut fixture.relay)
+            .events
+            .iter()
+            .filter(|row| row.event.outcome == ReceiptOutcome::Acted)
+            .count(),
+        1
+    );
 }
 
 #[test]
