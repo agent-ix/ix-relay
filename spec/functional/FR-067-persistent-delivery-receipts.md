@@ -114,6 +114,15 @@ acknowledgement without reading message content.
 | FR-067-AC-9 | When a verified sender asks to hand off an explicit ticket in its current lane scope to one verified recipient session, atomically enqueue the message and record the expected ticket, sender assignment revision and exact recipient session in its queued receipt. Refuse ambiguous or unavailable authority and changes to the checked state. | Test |
 | FR-067-AC-10 | When the verified recipient accepts a ticket handoff, record `acted` only for the same original send and its delivered attempt and only while the exact recipient session and its explicit ticket assignment revision from delivery are still current. Include the delivery ID, its observation time and the explicit acceptance time. Refuse stale or missing evidence. | Test |
 | FR-067-AC-11 | An ordinary message, free-text reply, enqueue without delivery, or delivery with no verified ticket assignment cannot produce `acted` evidence. A competing change refuses the transition. A lost transaction reply remains an uncertain outcome until it is verified by readback. | Test |
+| FR-067-AC-12 | While the recipient's current scope has no explicit reservation of the ticket, keep the handoff pending and continue delivering ordinary mail. A plain inbox read does not consume a ticketed row. A later qualified claim supplies the exact recipient revision before transport. Settlement after reconnect uses the persisted attempt and revision. | Test |
+
+A deferred claim returns the undelivered row to the recipient inbox and records
+`handoff_scope_pending` for that attempt. A later claim can qualify after the
+planner transfers scope. Delivery or Acted without matching retained original
+and attempt evidence stays unavailable and requires operator reconciliation.
+For Acted, compare the delivered receipt observation time with the current
+Redis server clock. Evidence outside the seven-day retained receipt window or
+evicted by the event cap cannot authorize current acceptance or retry.
 
 ## Dependencies
 
