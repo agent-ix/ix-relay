@@ -2,13 +2,14 @@
 
 use ix_trace_rs::implements;
 use redis::{Commands, Pipeline};
+use serde::{Deserialize, Serialize};
 
 use super::{Relay, decode};
 use crate::{
     DirectoryRead, DirectoryRecipient, Error, Harness, Message, Result, Target,
     handoff_grant::{
-        HANDOFF_SCHEMA, HandoffChallenge, HandoffExpected, HandoffIntent, HandoffOperationId,
-        HandoffOutcome, HandoffRecipient, HandoffReply, HandoffRequest,
+        HANDOFF_SCHEMA, HandoffAuthority, HandoffChallenge, HandoffExpected, HandoffIntent,
+        HandoffOperationId, HandoffOutcome, HandoffRecipient, HandoffReply, HandoffRequest,
     },
     native_start::registration_epoch,
     receipts::{RECEIPT_WINDOW_MS, ReceiptEvent, ReceiptOutcome},
@@ -19,6 +20,17 @@ pub(super) struct GrantCommit<'a> {
     pub(super) challenge: &'a HandoffChallenge,
     pub(super) key: String,
     pending: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredGrant {
+    schema: u8,
+    operation_id: String,
+    challenge: String,
+    expires_at_ms: i64,
+    event_id: String,
+    authority: HandoffAuthority,
 }
 
 impl Relay {
@@ -85,7 +97,10 @@ impl Relay {
                     &sender,
                     &receiving,
                     ticket,
-                    (origin.scope_revision, &challenge.operation_id),
+                    (
+                        origin.scope_revision,
+                        &retained_operation_id(&challenge.operation_id),
+                    ),
                     Some(&grant),
                 )?;
                 (format!("{original}/enqueue/queued"), HandoffOutcome::Queued)
@@ -124,11 +139,21 @@ impl Relay {
     ) -> Result<ReceiptEvent> {
         challenge.validate()?;
         challenge.check_reply(reply)?;
-        let key = GrantCommit::key(self, challenge)?;
-        let committed: Option<String> = self.conn.get(&key)?;
-        if committed.as_deref() != Some(&commit_value(challenge, &reply.event_id)) {
+        let Some(committed) = self.grant_record(&challenge.operation_id)? else {
             return Err(Error::HandoffRejected(
                 "operation does not track this committed receipt",
+            ));
+        };
+        let authority = challenge.authority();
+        if committed.schema != HANDOFF_SCHEMA
+            || committed.operation_id != challenge.operation_id
+            || committed.challenge != challenge.challenge
+            || committed.expires_at_ms != challenge.expires_at_ms
+            || committed.event_id != reply.event_id
+            || committed.authority != authority
+        {
+            return Err(Error::HandoffRejected(
+                "operation does not track this exact grant and receipt",
             ));
         }
         let event = self.require_handoff_event(&reply.event_id)?;
@@ -136,7 +161,6 @@ impl Relay {
             .handoff
             .as_ref()
             .ok_or(Error::HandoffRejected("missing handoff binding"))?;
-        let authority = challenge.authority();
         let now = self.relay_now_ms()?;
         let matches = match &challenge.expected.intent {
             HandoffIntent::Send { text, .. } => {
@@ -153,14 +177,13 @@ impl Relay {
                     .map(|body| decode(&self.keys.log_key(), body))
                     .transpose()?;
                 event.outcome == ReceiptOutcome::Queued
-                    && binding.send_authority.as_ref() == Some(&authority)
-                    && binding.send_operation_id.as_deref() == Some(&challenge.operation_id)
+                    && binding.send_operation_id.as_deref()
+                        == Some(retained_operation_id(&challenge.operation_id).as_str())
                     && message.is_some_and(|message| message.text == *text)
             }
             HandoffIntent::Acted { delivery_id, .. } => {
                 let delivery = self.require_handoff_event(delivery_id)?;
                 event.outcome == ReceiptOutcome::Acted
-                    && binding.acted_authority.as_ref() == Some(&authority)
                     && binding.delivery_id.as_deref() == Some(delivery_id)
                     && delivery.outcome == ReceiptOutcome::Delivered
                     && event.original_id == delivery.original_id
@@ -179,6 +202,86 @@ impl Relay {
             ));
         }
         Ok(event)
+    }
+
+    /// Recover the committed receipt after the writer's success reply was lost.
+    /// The operation record is read-only here; the grant is never replayed.
+    #[implements("FR-067-AC-13")]
+    pub fn recover_granted_handoff(
+        &mut self,
+        challenge: &HandoffChallenge,
+    ) -> Result<HandoffReply> {
+        challenge.validate()?;
+        let committed =
+            self.grant_record(&challenge.operation_id)?
+                .ok_or(Error::HandoffRejected(
+                    "protected operation has no committed receipt",
+                ))?;
+        if committed.schema != HANDOFF_SCHEMA
+            || committed.operation_id != challenge.operation_id
+            || committed.challenge != challenge.challenge
+            || committed.expires_at_ms != challenge.expires_at_ms
+            || committed.authority != challenge.authority()
+        {
+            return Err(Error::HandoffRejected(
+                "protected operation belongs to another grant",
+            ));
+        }
+        let outcome = match challenge.expected.intent {
+            HandoffIntent::Send { .. } => HandoffOutcome::Queued,
+            HandoffIntent::Acted { .. } => HandoffOutcome::Acted,
+        };
+        let reply = HandoffReply {
+            schema: HANDOFF_SCHEMA,
+            operation_id: challenge.operation_id.clone(),
+            event_id: committed.event_id,
+            outcome,
+        };
+        self.read_granted_handoff(challenge, &reply)?;
+        Ok(reply)
+    }
+
+    pub(super) fn grant_authority_by_operation(
+        &mut self,
+        operation_id: &str,
+    ) -> Result<Option<HandoffAuthority>> {
+        let Some(raw_id) = operation_id.strip_prefix("v4-") else {
+            return Ok(None);
+        };
+        match self.grant_record(raw_id)? {
+            Some(record) => Ok(Some(record.authority)),
+            None => Err(Error::HandoffRejected(
+                "schema-4 send is missing retained grant provenance",
+            )),
+        }
+    }
+
+    pub(super) fn grant_key_for_operation(&self, operation_id: &str) -> Result<Option<String>> {
+        let Some(raw_id) = operation_id.strip_prefix("v4-") else {
+            return Ok(None);
+        };
+        let Some(operation) = HandoffOperationId::new(raw_id) else {
+            return Ok(None);
+        };
+        Ok(Some(self.keys.handoff_operation_key(&operation)))
+    }
+
+    fn grant_record(&mut self, operation_id: &str) -> Result<Option<StoredGrant>> {
+        let raw_id = operation_id.strip_prefix("v4-").unwrap_or(operation_id);
+        let Some(operation) = HandoffOperationId::new(raw_id) else {
+            return Ok(None);
+        };
+        let key = self.keys.handoff_operation_key(&operation);
+        let raw: Option<String> = self.conn.get(key)?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let record: StoredGrant = serde_json::from_str(&raw)
+            .map_err(|_| Error::HandoffRejected("stored grant provenance is malformed"))?;
+        if record.schema != HANDOFF_SCHEMA || record.operation_id != raw_id {
+            return Err(Error::HandoffRejected("stored grant identity is invalid"));
+        }
+        Ok(Some(record))
     }
 
     fn grant_directory_recipient(&mut self, lane: &str) -> Result<DirectoryRecipient> {
@@ -265,10 +368,19 @@ impl<'a> GrantCommit<'a> {
     }
 
     #[implements("FR-067-AC-13")]
-    pub(super) fn record(&self, txn: &mut Pipeline, event_id: &str, now: i64) {
+    pub(super) fn record(&self, txn: &mut Pipeline, event_id: &str, now: i64) -> Result<()> {
+        let value = serde_json::to_string(&StoredGrant {
+            schema: HANDOFF_SCHEMA,
+            operation_id: self.challenge.operation_id.clone(),
+            challenge: self.challenge.challenge.clone(),
+            expires_at_ms: self.challenge.expires_at_ms,
+            event_id: event_id.to_owned(),
+            authority: self.challenge.authority(),
+        })
+        .map_err(|_| Error::HandoffRejected("grant provenance could not be serialized"))?;
         txn.cmd("SET")
             .arg(&self.key)
-            .arg(commit_value(self.challenge, event_id))
+            .arg(value)
             .arg("PXAT")
             .arg(
                 self.challenge
@@ -276,23 +388,29 @@ impl<'a> GrantCommit<'a> {
                     .max(now.saturating_add(RECEIPT_WINDOW_MS)),
             )
             .ignore();
+        Ok(())
     }
 }
 
 /// Match the exact pinned recipient again at the delivery boundary.
 #[implements("FR-067-AC-13")]
 pub(super) fn require_recipient_epoch(
+    relay: &mut Relay,
     proof: &DirectoryRecipient,
     recipient: &HandoffRecipient,
 ) -> Result<()> {
-    if recipient.agent_id.is_some()
-        || registration_epoch(&proof.registration).as_deref() != Some(&recipient.registration_epoch)
-    {
+    if recipient.agent_id.is_some() {
         return Err(Error::HandoffRejected(
             "recipient's protected delivery binding changed",
         ));
     }
-    Ok(())
+    require_epoch(
+        relay,
+        proof,
+        &recipient.lane,
+        &recipient.native_session_id,
+        &recipient.registration_epoch,
+    )
 }
 
 fn require_epoch(
@@ -325,6 +443,6 @@ fn require_epoch(
     Ok(())
 }
 
-fn commit_value(grant: &HandoffChallenge, event_id: &str) -> String {
-    format!("{}:{}:{event_id}", grant.challenge, grant.expires_at_ms)
+fn retained_operation_id(operation_id: &str) -> String {
+    format!("v4-{operation_id}")
 }

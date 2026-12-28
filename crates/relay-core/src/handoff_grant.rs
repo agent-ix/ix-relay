@@ -270,6 +270,10 @@ impl HandoffChallenge {
             || origin.scope_revision == 0
             || !lower_hex(&assignment.candidate, &[40, 64])
             || !is_ticket_id(&assignment.ticket)
+            || assignment.case_revision == 0
+            || assignment.assignment_generation == 0
+            || assignment.controller_generation == 0
+            || assignment.assignment_generation != recipient.assignment_generation
         {
             return Err(Error::HandoffRejected("invalid handoff challenge"));
         }
@@ -334,6 +338,11 @@ impl HandoffAuthority {
         let (x, y) = (&self.recipient, &other.recipient);
         a.tenant == b.tenant
             && a.case == b.case
+            && a.case_revision == b.case_revision
+            && a.plan_revision == b.plan_revision
+            && a.assignment_generation == b.assignment_generation
+            && a.controller_session == b.controller_session
+            && a.controller_generation == b.controller_generation
             && a.issue_id == b.issue_id
             && a.ticket == b.ticket
             && a.repository_id == b.repository_id

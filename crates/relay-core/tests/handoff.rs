@@ -622,14 +622,10 @@ fn protected_ticket_grant_commits_once_and_reads_back_exact_send() {
     let receipt = relay.read_granted_handoff(&challenge, &reply).unwrap();
     assert_eq!(receipt.outcome, ReceiptOutcome::Queued);
     assert_eq!(
-        receipt
-            .handoff
-            .unwrap()
-            .send_authority
-            .unwrap()
-            .operation_id,
-        OPERATION
+        receipt.handoff.unwrap().send_operation_id.as_deref(),
+        Some(format!("v4-{OPERATION}").as_str())
     );
+    assert_eq!(relay.recover_granted_handoff(&challenge).unwrap(), reply);
     assert!(relay.commit_granted_handoff(&challenge, &request).is_err());
 }
 
@@ -732,12 +728,78 @@ fn protected_acted_grant_is_bound_to_the_retained_delivery_attempt() {
     assert_eq!(accepted.outcome, HandoffOutcome::Acted);
     let receipt = relay.read_granted_handoff(&acted, &accepted).unwrap();
     assert_eq!(receipt.outcome, ReceiptOutcome::Acted);
-    assert!(receipt.handoff.unwrap().acted_authority.is_some());
+    assert_eq!(relay.recover_granted_handoff(&acted).unwrap(), accepted);
     assert!(
         relay
             .commit_granted_handoff(&acted, &acted_request)
             .is_err()
     );
+}
+
+#[test]
+#[trace("FR-067-AC-13")]
+fn protected_send_grant_fences_a_durably_relinked_recipient() {
+    let Some(mut fixture) = Fixture::start() else {
+        return;
+    };
+    let relay = &mut fixture.relay;
+    let (sender, receiver, _) = register(relay);
+    assign(relay, &sender, TICKET, 0);
+    let sender_proof = proof(relay, &sender);
+    let receiver_proof = proof(relay, &receiver);
+    let sender_lane = sender.full_address().unwrap().to_string();
+    let recipient_lane = receiver.full_address().unwrap().to_string();
+    let (_, sender_revision) = relay.lane_scope_versioned(&sender_lane).unwrap();
+    let (_, recipient_revision) = relay.lane_scope_versioned(&recipient_lane).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let challenge = grant_challenge(
+        &sender,
+        &receiver,
+        &sender_proof,
+        &receiver_proof,
+        sender_revision,
+        recipient_revision,
+        GrantIntent::Send {
+            ticket: TICKET.into(),
+            recipient_lane,
+            text: "handover facts".into(),
+        },
+        OPERATION,
+        "0123456789abcdef0123456789abcdef",
+        now,
+    );
+    let request = challenge
+        .request(challenge.expected.intent.clone(), now)
+        .unwrap();
+    relay.commit_granted_handoff(&challenge, &request).unwrap();
+
+    let mut relinked = receiver.clone();
+    let ids = relinked.place.as_mut().unwrap().herdr_ids.as_mut().unwrap();
+    ids.workspace = "w2".parse().unwrap();
+    ids.tab = "w2:t2".parse().unwrap();
+    relay
+        .commit_identity(&IdentityCommit {
+            registration: Some(relinked),
+            ..Default::default()
+        })
+        .unwrap();
+
+    assert!(
+        relay
+            .pop_inbox_budget(
+                &receiver.name,
+                NonZeroUsize::MIN,
+                4096,
+                Claim::new(Popper::Hook),
+            )
+            .is_err()
+    );
+    assert!(!read(relay).events.iter().any(|row| {
+        row.event.outcome == ReceiptOutcome::Delivered && row.event.target == receiver.name.as_str()
+    }));
 }
 
 #[test]
