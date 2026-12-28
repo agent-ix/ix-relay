@@ -94,10 +94,21 @@ fn private_redis(dir: &std::path::Path) -> (RedisProcess, Bus) {
         }
         Err(error) => panic!("could not start isolated Redis: {error}"),
     };
+    let client = redis::Client::open(url.as_str()).unwrap();
+    let timeout = Duration::from_millis(100);
     let deadline = Instant::now() + Duration::from_secs(3);
-    let relay = loop {
-        match Relay::connect(&url, Duration::from_millis(100)) {
-            Ok(relay) => break relay,
+    let raw = loop {
+        // Docker can accept TCP connections before Redis can answer commands.
+        let ready = client
+            .get_connection_with_timeout(timeout)
+            .and_then(|mut raw| {
+                raw.set_read_timeout(Some(timeout))?;
+                raw.set_write_timeout(Some(timeout))?;
+                redis::cmd("PING").exec(&mut raw)?;
+                Ok(raw)
+            });
+        match ready {
+            Ok(raw) => break raw,
             Err(error) => assert!(
                 Instant::now() < deadline,
                 "isolated Redis unavailable: {error}"
@@ -105,10 +116,7 @@ fn private_redis(dir: &std::path::Path) -> (RedisProcess, Bus) {
         }
         thread::sleep(Duration::from_millis(10));
     };
-    let raw = redis::Client::open(url.as_str())
-        .unwrap()
-        .get_connection()
-        .unwrap();
+    let relay = Relay::connect(&url, Duration::from_secs(2)).unwrap();
     (
         process,
         Bus {
