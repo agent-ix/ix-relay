@@ -524,7 +524,7 @@ fn last_verified(
 /// registered before addresses existed its first one. Failures are logged and
 /// skipped: address freshness never blocks delivery. Only a connection-level
 /// Redis error is returned (see [`per_lead`]).
-#[implements("FR-036-AC-9")]
+#[implements("FR-033-AC-5", "FR-036-AC-9")]
 #[implements("FR-074-AC-1")]
 fn refresh_places(
     relay: &mut Relay,
@@ -534,16 +534,19 @@ fn refresh_places(
     state: &mut WatcherState,
     log: &mut impl FnMut(String),
 ) -> relay_core::Result<HashSet<AgentName>> {
-    if state
-        .last_place_refresh
-        .is_some_and(|at| at.elapsed() < PLACE_REFRESH_EVERY)
+    let observes_directory = herdr.directory_observations();
+    let requested = observes_directory && relay.take_directory_refresh(machine)?;
+    if !requested
+        && state
+            .last_place_refresh
+            .is_some_and(|at| at.elapsed() < PLACE_REFRESH_EVERY)
     {
         return Ok(HashSet::new());
     }
     state.last_place_refresh = Some(Instant::now());
     // Allocate the observation fence before asking herdr so a delayed complete
     // snapshot cannot be overtaken by a later failed-layout fallback.
-    let directory_revision = if herdr.directory_observations() {
+    let directory_revision = if observes_directory {
         Some(relay.begin_directory_observation(machine)?)
     } else {
         None
@@ -586,9 +589,6 @@ fn refresh_places(
             return Ok(HashSet::new());
         }
     };
-    if directory_revision.is_some() {
-        relay.take_directory_refresh(machine)?;
-    }
     // Entries of herdr's listings this binary could not decode: reported once per
     // episode (until a listing decodes whole again), not on every refresh.
     let dropped = herdr.dropped_entries();
@@ -2013,9 +2013,9 @@ impl RelayInbox<'_> {
 
 #[cfg(test)]
 mod tests {
-    use ix_trace_rs::trace;
     use std::collections::BTreeMap;
 
+    use ix_trace_rs::trace;
     use relay_core::{MachineName, Message, PaneId, Target};
 
     use super::*;
@@ -2200,6 +2200,70 @@ mod tests {
         fn deliver(&self, _pane: &PaneId, _text: &str) -> Result<(), DeliverError> {
             Ok(())
         }
+    }
+
+    #[test]
+    #[trace("FR-033-AC-5")]
+    fn native_start_request_refreshes_only_the_requested_watcher_inside_its_cadence() {
+        let Some(mut relay) = test_relay("native-start-directory-wake") else {
+            eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
+            return;
+        };
+        let machine: MachineName = "here".parse().unwrap();
+        let view = ViewHerdr(Some(relay_ops::find::MachineView {
+            machine: machine.clone(),
+            agents: Vec::new(),
+            workspaces: Vec::new(),
+            tabs: Vec::new(),
+            dropped: 0,
+        }));
+        let mut state = WatcherState {
+            last_place_refresh: Some(Instant::now()),
+            ..WatcherState::default()
+        };
+        let tail = relay.log_tail_id().unwrap();
+        relay
+            .request_directory_refresh(&"elsewhere".parse().unwrap())
+            .unwrap();
+        assert_ne!(
+            relay.log_tail_id().unwrap(),
+            tail,
+            "a blocked watcher must wake"
+        );
+        refresh_places(
+            &mut relay,
+            &view,
+            &mut Vec::new(),
+            &machine,
+            &mut state,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(!relay.directory_available(&machine).unwrap());
+
+        relay.request_directory_refresh(&machine).unwrap();
+        let tail = relay.log_tail_id().unwrap();
+        relay.request_directory_refresh(&machine).unwrap();
+        assert_eq!(
+            relay.log_tail_id().unwrap(),
+            tail,
+            "pending requests coalesce"
+        );
+        assert!(
+            relay.log(0, 10).unwrap().is_empty(),
+            "wake is not a message"
+        );
+        refresh_places(
+            &mut relay,
+            &view,
+            &mut Vec::new(),
+            &machine,
+            &mut state,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(relay.directory_available(&machine).unwrap());
+        assert!(!relay.take_directory_refresh(&machine).unwrap());
     }
 
     struct FailedLayoutWithLiveSocket;

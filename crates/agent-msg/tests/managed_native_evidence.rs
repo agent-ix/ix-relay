@@ -229,10 +229,11 @@ fn write_native_topology(herdr: &support::location::Fixture, agents: &[serde_jso
 #[test]
 #[trace("FR-033-AC-5")]
 fn managed_native_start_refreshes_a_missing_directory_and_refuses_ambiguity() {
-    for (case, advertised) in [
-        ("no-lease", None),
-        ("no-entry", Some(false)),
-        ("ambiguous", Some(true)),
+    for (case, advertised, watcher_ready) in [
+        ("no-lease", None, true),
+        ("no-entry", Some(false), true),
+        ("ambiguous", Some(true), false),
+        ("no-watcher", None, false),
     ] {
         let dir = support::Scratch::new("relay-native-start-");
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -273,18 +274,36 @@ fn managed_native_start_refreshes_a_missing_directory_and_refuses_ambiguity() {
         ]);
         let start = r#"{"hook_event_name":"SessionStart","source":"startup","session_id":"native-session"}"#;
 
-        if advertised == Some(true) {
+        if !watcher_ready {
+            let tail = bus.relay.log_tail_id().unwrap();
             let result = support::run(cli, start);
             assert_eq!(result.status, 0, "{}", result.stderr);
-            assert!(
-                result
-                    .stderr
-                    .contains("native directory observation unavailable or ambiguous")
-            );
-            assert!(matches!(
-                bus.relay.directory_recipient(&lane).unwrap(),
-                DirectoryRead::Ambiguous
-            ));
+            let after = bus.relay.directory_recipient(&lane).unwrap();
+            if advertised == Some(true) {
+                assert!(
+                    result
+                        .stderr
+                        .contains("native directory observation unavailable or ambiguous")
+                );
+                assert!(matches!(after, DirectoryRead::Ambiguous));
+                assert_eq!(
+                    bus.relay.log_tail_id().unwrap(),
+                    tail,
+                    "ambiguity must not trigger a refresh"
+                );
+            } else {
+                assert!(
+                    result
+                        .stderr
+                        .contains("managed native evidence deadline expired")
+                );
+                assert!(matches!(after, DirectoryRead::Unavailable));
+                assert_ne!(
+                    bus.relay.log_tail_id().unwrap(),
+                    tail,
+                    "managed Start must wake the watcher"
+                );
+            }
             listener.set_nonblocking(true).unwrap();
             assert_eq!(
                 listener.accept().unwrap_err().kind(),
@@ -293,8 +312,21 @@ fn managed_native_start_refreshes_a_missing_directory_and_refuses_ambiguity() {
             continue;
         }
 
+        let tail = bus.relay.log_tail_id().unwrap();
         let controller = thread::spawn(move || receive_native(listener, "bind", None, None));
-        let result = support::run(cli, start);
+        let result = thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut relay = herdr.relay();
+                assert!(relay.wait_for_log(&tail, Duration::from_secs(2)).unwrap());
+                assert!(
+                    relay
+                        .take_directory_refresh(&"host-a".parse().unwrap())
+                        .unwrap()
+                );
+                herdr.publish("host-a");
+            });
+            support::run(cli, start)
+        });
         assert_eq!(result.status, 0, "{case}: {}", result.stderr);
         let reply = controller
             .join()

@@ -79,8 +79,8 @@ use std::{
 use ix_trace_rs::implements;
 use relay_core::{
     Address, AddressBook, AgentName, BatchId, BudgetPopResult, Claim, CommitOutcome, DirectoryRead,
-    DirectoryRecipient, HookHealthEntry, IdentityCommit, MachineName, Message, Popper,
-    Registration, Relay, SessionId, SessionProbe,
+    HookHealthEntry, IdentityCommit, MachineName, Message, Popper, Registration, Relay, SessionId,
+    SessionProbe,
     native_start::{NativeStart, NativeStartReceipt},
 };
 use serde::Deserialize;
@@ -100,6 +100,9 @@ use crate::{
 /// of the others' budgets that is Redis work. A dead tunnel must cost the agent a
 /// fraction of a second, not three.
 const HOOK_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Read a requested directory refresh under the existing managed Start budget.
+const NATIVE_DIRECTORY_RECHECK: Duration = Duration::from_millis(50);
 
 /// The most a hook spends reading stdin before it knows its event: the largest
 /// budget of an event the harness kills at 2 s (`PostToolUse`, `Stop`).
@@ -263,27 +266,24 @@ impl RelayBus {
     }
 
     #[implements("FR-033-AC-5")]
-    fn native_start_directory(
+    fn wait_for_native_start_directory(
         &mut self,
         address: &Address,
         remaining: impl Fn() -> Result<Duration, &'static str>,
     ) -> Result<DirectoryRead, Box<dyn std::error::Error>> {
-        use relay_ops::{
-            enrollment::registrations,
-            find::{RealFindHerdr, gather_machine_view},
-        };
-
-        // The watcher may not yet have seen a new tab. Publish a complete,
-        // freshly fenced local observation, without enrolling any other lead.
+        // Only the watcher can reconcile complete ownership, including live
+        // socket placements. The hook never publishes a replacement snapshot.
         self.relay.set_timeout(remaining()?)?;
-        let revision = self.relay.begin_directory_observation(&self.machine)?;
-        let view = gather_machine_view(&RealFindHerdr::new(), None, &self.machine, remaining()?)?;
-        let observed = registrations(&view)?;
-        self.relay.set_timeout(remaining()?)?;
-        self.relay
-            .publish_directory(&self.machine, revision, &observed)?;
-        self.relay.set_timeout(remaining()?)?;
-        Ok(self.relay.directory_recipient(address)?)
+        self.relay.request_directory_refresh(&self.machine)?;
+        loop {
+            self.relay.set_timeout(remaining()?)?;
+            match self.relay.directory_recipient(address)? {
+                DirectoryRead::Absent | DirectoryRead::Unavailable => {
+                    std::thread::sleep(remaining()?.min(NATIVE_DIRECTORY_RECHECK));
+                }
+                observed => return Ok(observed),
+            }
+        }
     }
 }
 
@@ -372,7 +372,7 @@ impl Bus for RelayBus {
             DirectoryRead::Absent | DirectoryRead::Unavailable
                 if event == NativeStart::SessionStart =>
             {
-                self.native_start_directory(&address, remaining)?
+                self.wait_for_native_start_directory(&address, remaining)?
             }
             directory => directory,
         };
