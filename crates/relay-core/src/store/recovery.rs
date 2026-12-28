@@ -37,7 +37,7 @@ static RECOVER: LazyLock<String> = LazyLock::new(|| {
         include_str!("lua/common.lua"),
         concat!(
             include_str!("lua/lane_key.lua"),
-            "\nlocal wake_deadline = tonumber(ARGV[13] or '0')\n",
+            "\nlocal wake_deadline = tonumber(ARGV[11])\n",
             "if wake_deadline > 0 and now_ms('') >= wake_deadline then return 0 end",
             "\n",
             include_str!("lua/recover.lua")
@@ -239,9 +239,10 @@ impl Relay {
             .arg(LOG_CAP)
             .arg(req.program_revision)
             .arg(aliases)
+            .arg(wake_deadline_ms.unwrap_or(0))
+            // The shared receipt prelude reads its keys from the final two arguments.
             .arg(self.keys.receipt_stream_key())
-            .arg(self.keys.receipt_meta_key())
-            .arg(wake_deadline_ms.unwrap_or(0));
+            .arg(self.keys.receipt_meta_key());
         let status: i64 = if watched {
             let reply: Option<(i64,)> = redis::pipe()
                 .atomic()
