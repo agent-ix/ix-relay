@@ -64,7 +64,8 @@ SubagentStart and fresh Stop observations. The controller must expose an
 owner-only socket, authenticate the hook client across the managed workload
 boundary and issue a one-use challenge for the current assignment. It checks
 the reply against current controller and native evidence before accepting it.
-Child receipts identify the parent session and the harness's exact agent ID.
+Child receipts identify the parent session and the harness's exact agent ID,
+including when Codex sends a child `Stop` with `agent_id`.
 
 A managed launcher handling Stop or SubagentStop uses
 `agent-msg hook <codex|claude> --managed-native-socket PATH --managed-native-evidence-only`
