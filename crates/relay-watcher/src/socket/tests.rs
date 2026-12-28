@@ -1129,6 +1129,10 @@ fn tc_044_19_switched_off_or_unavailable_sockets_and_other_harnesses() {
     ));
     assert_eq!(
         unavailable.route("ea", "codex", Some(&session)),
+        Route::Wait("Codex native adapter is unavailable".into())
+    );
+    assert_eq!(
+        unavailable.route("ea", "opencode", Some(&session)),
         Route::Terminal
     );
     let target = |kind| BatchTarget {
@@ -1143,9 +1147,15 @@ fn tc_044_19_switched_off_or_unavailable_sockets_and_other_harnesses() {
         unavailable.deliver_to(&target("claude"), &pane, "claude"),
         Err(DeliverError::Deferred(_))
     ));
+    assert!(matches!(
+        unavailable
+            .deliver_to(&target("codex"), &pane, "codex"),
+        Err(DeliverError::Deferred(why)) if why == "Codex native adapter is unavailable"
+    ));
+    assert!(herdr.typed.lock().unwrap().is_empty());
     assert!(
         unavailable
-            .deliver_to(&target("codex"), &pane, "codex")
+            .deliver_to(&target("opencode"), &pane, "opencode")
             .is_ok()
     );
     // A record naming the session with a socket: no kind label gets it typed into.
@@ -1154,7 +1164,7 @@ fn tc_044_19_switched_off_or_unavailable_sockets_and_other_harnesses() {
         unavailable.deliver_to(&target("codex"), &pane, "socket session"),
         Err(DeliverError::Deferred(_))
     ));
-    assert_eq!(*herdr.typed.lock().unwrap(), ["codex"]);
+    assert_eq!(*herdr.typed.lock().unwrap(), ["opencode"]);
     drop(unavailable);
     assert!(
         !home.status().exists(),
@@ -4264,13 +4274,21 @@ fn tc_044_04_a_receiver_that_records_at_once_into_an_existing_transcript_is_neve
         }
         // The transcript exists before the first post.
         fs::write(rig.home.transcript(SESSION), "{\"type\":\"summary\"}\n").unwrap();
-        let mut missed = 0;
         for round in 0..200 {
-            if rig.send(&format!("message {round}")).is_err() {
-                missed += 1;
-            }
+            assert!(
+                rig.deliverer.settle().is_empty(),
+                "no unsettled predecessor at round {round}"
+            );
+            rig.send_batch(round + 1, &format!("message {round}"))
+                .unwrap_or_else(|error| {
+                    panic!("{extra_dirs} extra project dirs, round {round}: {error}")
+                });
         }
-        assert_eq!(missed, 0, "{extra_dirs} extra project dirs");
+        assert_eq!(
+            rig.claude.received().len(),
+            200,
+            "{extra_dirs} extra project dirs"
+        );
     }
 }
 
@@ -5309,8 +5327,8 @@ fn route_as(
 /// ACs: FR-054-AC-1, FR-075-AC-5
 ///
 /// A `codex` and an `opencode` lead each have a session id that no Claude Code record
-/// names: herdr types their batches, and the status file holds no note and no lead
-/// entry for them.
+/// names: Codex waits for its native adapter, opencode uses herdr, and neither has a
+/// Claude socket status note or lead entry.
 #[test]
 #[trace("FR-054-AC-1", "FR-075-AC-5")]
 fn codex_without_native_adapter_waits_while_opencode_uses_herdr() {
@@ -5418,8 +5436,14 @@ fn tc_054_01_a_lead_that_stopped_having_a_socket_loses_its_status_entry() {
     route_as(&routed, "claude", &session, "one").unwrap();
     assert_eq!(SocketStatus::read(&home.status()).unwrap().leads.len(), 1);
     let other: SessionId = "cccccccc-3333-4333-8333-cccccccccccc".parse().unwrap();
-    route_as(&routed, "codex", &other, "two").unwrap();
+    assert_eq!(
+        route_as(&routed, "codex", &other, "two").unwrap_err(),
+        "Codex native adapter is unavailable"
+    );
+    assert!(herdr.typed.lock().unwrap().is_empty());
     assert!(SocketStatus::read(&home.status()).unwrap().leads.is_empty());
+    route_as(&routed, "opencode", &other, "two").unwrap();
+    assert_eq!(*herdr.typed.lock().unwrap(), ["two"]);
 }
 
 // ---- FR-055: the status file lists only registered leads whose process is alive ----
