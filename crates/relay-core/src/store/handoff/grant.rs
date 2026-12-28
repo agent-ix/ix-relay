@@ -1,7 +1,7 @@
 //! Protected schema-4 mutations and independent receipt readback.
 
 use ix_trace_rs::implements;
-use redis::{Commands, Pipeline};
+use redis::{Commands, Pipeline, streams::StreamRangeReply};
 use serde::{Deserialize, Serialize};
 
 use super::{Relay, decode};
@@ -14,7 +14,6 @@ use crate::{
     native_start::registration_epoch,
     receipts::{RECEIPT_WINDOW_MS, ReceiptEvent, ReceiptOutcome},
 };
-use redis::streams::StreamRangeReply;
 
 pub(super) struct GrantCommit<'a> {
     pub(super) challenge: &'a HandoffChallenge,

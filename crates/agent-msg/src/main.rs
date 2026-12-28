@@ -106,11 +106,19 @@ enum Cmd {
         #[arg(long, value_name = "PATH", conflicts_with = "text")]
         file: Option<PathBuf>,
         /// Bind this handoff to an exact ticket in the verified sender's scope.
-        #[arg(long, value_name = "TICKET", requires = "managed_handoff_socket")]
+        #[arg(long, value_name = "TICKET", requires = "handoff_socket")]
         expect_ticket: Option<String>,
         /// Per-invocation protected controller endpoint for the scoped handoff.
-        #[arg(long, requires = "expect_ticket")]
+        #[arg(long, requires = "expect_ticket", group = "handoff_socket")]
         managed_handoff_socket: Option<PathBuf>,
+        /// Per-invocation protected controller endpoint for a schema-4 grant.
+        #[arg(
+            long,
+            requires = "expect_ticket",
+            group = "handoff_socket",
+            conflicts_with = "managed_handoff_socket"
+        )]
+        managed_handoff_grant_socket: Option<PathBuf>,
     },
     /// Record this native recipient's explicit acceptance of a delivered handoff.
     Acted {
@@ -121,8 +129,11 @@ enum Cmd {
         #[arg(long, value_name = "TICKET")]
         expect_ticket: String,
         /// Per-invocation protected controller endpoint for acceptance.
-        #[arg(long)]
-        managed_handoff_socket: PathBuf,
+        #[arg(long, required_unless_present = "managed_handoff_grant_socket")]
+        managed_handoff_socket: Option<PathBuf>,
+        /// Per-invocation protected controller endpoint for a schema-4 grant.
+        #[arg(long, conflicts_with = "managed_handoff_socket")]
+        managed_handoff_grant_socket: Option<PathBuf>,
     },
     /// Read pending messages; without `--peek`, remove them from the inbox.
     Inbox {
@@ -657,34 +668,49 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             file: _,
             expect_ticket,
             managed_handoff_socket,
+            managed_handoff_grant_socket,
         } => {
             if let Some(ticket) = expect_ticket {
-                let path = managed_handoff_socket
-                    .as_deref()
-                    .ok_or("ticket handoff requires the protected controller")?;
                 let address = relay_ops::enrollment::validate_address(&to)?;
-                let operation_id = uuid::Uuid::new_v4().simple().to_string();
-                let intent = relay_core::receipts::HandoffIntent::Send {
-                    operation_id: operation_id.clone(),
-                    ticket: ticket.clone(),
-                    recipient: address.to_string(),
-                    text: body.ok_or("send body was not prepared")?,
-                };
-                let reply =
-                    managed_native::broker(path, intent.clone(), CLI_TIMEOUT).map_err(|error| {
+                let text = body.ok_or("send body was not prepared")?;
+                let receipt = if let Some(path) = managed_handoff_grant_socket {
+                    let intent = relay_core::handoff_grant::HandoffIntent::Send {
+                        ticket: ticket.clone(),
+                        recipient_lane: address.to_string(),
+                        text,
+                    };
+                    managed_native::granted_receipt(&mut relay, &path, intent, CLI_TIMEOUT)
+                        .map_err(|error| send_result::failure(send_result::Stage::Enqueue, error))?
+                } else {
+                    let path = managed_handoff_socket
+                        .as_deref()
+                        .ok_or("ticket handoff requires the protected controller")?;
+                    let operation_id = uuid::Uuid::new_v4().simple().to_string();
+                    let intent = relay_core::receipts::HandoffIntent::Send {
+                        operation_id: operation_id.clone(),
+                        ticket: ticket.clone(),
+                        recipient: address.to_string(),
+                        text,
+                    };
+                    let reply = managed_native::broker(path, intent.clone(), CLI_TIMEOUT).map_err(
+                        |error| {
+                            send_result::failure(
+                                send_result::Stage::Enqueue,
+                                io::Error::other(format!(
+                                    "handoff operation {operation_id}: {error}"
+                                ))
+                                .into(),
+                            )
+                        },
+                    )?;
+                    relay.handoff_readback(&intent, &reply).map_err(|error| {
                         send_result::failure(
                             send_result::Stage::Enqueue,
                             io::Error::other(format!("handoff operation {operation_id}: {error}"))
                                 .into(),
                         )
-                    })?;
-                let receipt = relay.handoff_readback(&intent, &reply).map_err(|error| {
-                    send_result::failure(
-                        send_result::Stage::Enqueue,
-                        io::Error::other(format!("handoff operation {operation_id}: {error}"))
-                            .into(),
-                    )
-                })?;
+                    })?
+                };
                 writeln!(
                     out,
                     "queued for {address} (handoff {}, ticket {ticket})",
@@ -755,13 +781,25 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             delivery_id,
             expect_ticket,
             managed_handoff_socket,
+            managed_handoff_grant_socket,
         } => {
+            if let Some(path) = managed_handoff_grant_socket {
+                let intent = relay_core::handoff_grant::HandoffIntent::Acted {
+                    ticket: expect_ticket,
+                    delivery_id,
+                };
+                let receipt =
+                    managed_native::granted_receipt(&mut relay, &path, intent, CLI_TIMEOUT)?;
+                json::write_line(&mut out, &receipt)?;
+                return Ok(());
+            }
+            let path = managed_handoff_socket
+                .ok_or("ticket handoff acceptance requires the protected controller")?;
             let intent = relay_core::receipts::HandoffIntent::Acted {
                 ticket: expect_ticket,
                 delivery_id,
             };
-            let reply =
-                managed_native::broker(&managed_handoff_socket, intent.clone(), CLI_TIMEOUT)?;
+            let reply = managed_native::broker(&path, intent.clone(), CLI_TIMEOUT)?;
             let receipt = relay.handoff_readback(&intent, &reply)?;
             json::write_line(&mut out, &receipt)?;
         }

@@ -3,6 +3,7 @@
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
+    net::Shutdown,
     os::unix::{
         fs::{FileTypeExt, MetadataExt},
         net::UnixStream,
@@ -14,12 +15,18 @@ use std::{
 
 use ix_trace_rs::implements;
 use relay_core::{
-    Harness, SessionId,
+    Error, Harness, Relay, SessionId,
+    handoff_grant::{
+        HandoffBrokerResponse, HandoffChallenge, HandoffIntent as GrantIntent, MAX_HANDOFF_FRAME,
+    },
     native_start::{NativeChallenge, NativeStart, NativeStartReceipt},
-    receipts::{HANDOFF_BROKER_SCHEMA, HandoffBrokerReply, HandoffBrokerRequest, HandoffIntent},
+    receipts::{
+        HANDOFF_BROKER_SCHEMA, HandoffBrokerReply, HandoffBrokerRequest, HandoffIntent,
+        ReceiptEvent,
+    },
 };
 
-use crate::hook::HookInput;
+use crate::{BoxError, hook::HookInput};
 
 const MAX_CHALLENGE_BYTES: u64 = 4_096;
 
@@ -80,6 +87,108 @@ pub(crate) fn broker(
         }
         Ok(reply)
     })
+}
+
+/// Answer the protected controller's grant and verify the retained result independently.
+#[implements("FR-067-AC-13")]
+pub(crate) fn granted_receipt(
+    relay: &mut Relay,
+    path: &Path,
+    intent: GrantIntent,
+    budget: Duration,
+) -> Result<ReceiptEvent, BoxError> {
+    let now = relay.relay_now_ms()?;
+    let path = path.to_owned();
+    let (grant, response) = bounded(budget, move |deadline| {
+        grant_exchange(&path, intent, now, deadline)
+    })?;
+    match response {
+        Ok(HandoffBrokerResponse::Committed { reply }) => {
+            if let Ok(event) = relay.read_granted_handoff(&grant, &reply) {
+                return Ok(event);
+            }
+        }
+        Ok(HandoffBrokerResponse::Refused { operation_id })
+            if operation_id == grant.operation_id =>
+        {
+            return Err(Error::HandoffRejected("protected controller refused the grant").into());
+        }
+        _ => {}
+    }
+    // A missing or unusable reply cannot prove the broker did not commit.
+    let reply = relay.recover_granted_handoff(&grant)?;
+    relay.read_granted_handoff(&grant, &reply).map_err(|cause| {
+        Error::HandoffOutcomeUnknown {
+            operation_id: grant.operation_id,
+            cause: Box::new(cause),
+        }
+        .into()
+    })
+}
+
+#[implements("FR-067-AC-13")]
+fn grant_exchange(
+    path: &Path,
+    intent: GrantIntent,
+    now: i64,
+    deadline: Instant,
+) -> io::Result<(HandoffChallenge, io::Result<HandoffBrokerResponse>)> {
+    let mut stream = BufReader::new(private_connect(path)?);
+    let grant: HandoffChallenge = read_grant_frame(&mut stream, deadline)?;
+    if !stream.buffer().is_empty() {
+        return Err(io::Error::other(
+            "unexpected data after the managed handoff challenge",
+        ));
+    }
+    let request = grant.request(intent, now).map_err(io::Error::other)?;
+    let response = (|| {
+        let channel = stream.get_mut();
+        channel.set_write_timeout(Some(remaining(deadline)?))?;
+        let mut frame = serde_json::to_vec(&request)?;
+        frame.push(b'\n');
+        if frame.len() > MAX_HANDOFF_FRAME {
+            return Err(io::Error::other(
+                "managed handoff request exceeded its frame budget",
+            ));
+        }
+        channel.write_all(&frame)?;
+        channel.flush()?;
+        channel.shutdown(Shutdown::Write)?;
+        let result = read_grant_frame(&mut stream, deadline)?;
+        stream
+            .get_ref()
+            .set_read_timeout(Some(remaining(deadline)?))?;
+        if !stream.fill_buf()?.is_empty() {
+            return Err(io::Error::other("unexpected trailing managed handoff data"));
+        }
+        Ok(result)
+    })();
+    Ok((grant, response))
+}
+
+fn read_grant_frame<T: serde::de::DeserializeOwned>(
+    stream: &mut BufReader<UnixStream>,
+    deadline: Instant,
+) -> io::Result<T> {
+    let mut line = Vec::new();
+    while line.len() < MAX_HANDOFF_FRAME {
+        stream
+            .get_ref()
+            .set_read_timeout(Some(remaining(deadline)?))?;
+        let chunk = stream.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        let chunk = &chunk[..chunk.len().min(MAX_HANDOFF_FRAME - line.len())];
+        let end = chunk.iter().position(|byte| *byte == b'\n');
+        let count = end.map_or(chunk.len(), |index| index + 1);
+        line.extend_from_slice(&chunk[..count]);
+        stream.consume(count);
+        if end.is_some() {
+            return Ok(serde_json::from_slice(&line)?);
+        }
+    }
+    Err(io::Error::other("invalid managed handoff response framing"))
 }
 
 fn bounded<T: Send + 'static>(
@@ -267,8 +376,9 @@ mod tests {
     #[trace("FR-033-AC-5", "FR-033-AC-7", "FR-067-AC-13")]
     #[allow(clippy::unwrap_used, reason = "protected socket fixture assertions")]
     fn managed_socket_returns_the_current_native_challenge_and_carries_only_broker_intent() {
-        use relay_core::native_start::{NativeChallengeReply, NativeSource};
         use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+        use relay_core::native_start::{NativeChallengeReply, NativeSource};
 
         let directory = tempfile::tempdir().unwrap();
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -338,5 +448,154 @@ mod tests {
         assert_eq!(reply.event_id.as_deref(), Some("retained-queued-id"));
         assert_eq!(reply.native_session_id.unwrap().as_str(), "s1");
         controller.join().unwrap();
+    }
+
+    #[test]
+    #[trace("FR-067-AC-13")]
+    #[allow(clippy::unwrap_used, reason = "protected socket fixture assertions")]
+    fn managed_grant_socket_binds_arguments_and_half_closes_without_a_second_frame() {
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+        use relay_core::handoff_grant::{HandoffOutcome, HandoffReply, HandoffRequest};
+
+        let operation_id = "8dcfc114332c4c539a9048c2fbc231b0";
+        let grant: HandoffChallenge = serde_json::from_value(serde_json::json!({
+            "schema": 4,
+            "operation_id": operation_id,
+            "challenge": "0123456789abcdef0123456789abcdef",
+            "expires_at_ms": 3000,
+            "expected": {
+                "origin": {
+                    "harness": "codex", "native_session_id": "sender", "agent_id": null,
+                    "execution": {"kind": "codex_turn", "id": "turn-1"}, "tool_use_id": "tool-1",
+                    "binding_id": "sender-binding", "lane": "hub:delivery:sender",
+                    "registration_epoch": "sender-epoch", "scope_revision": 1
+                },
+                "assignment": {
+                    "tenant": "tenant", "case": "case", "case_revision": 1, "plan_revision": "plan",
+                    "assignment_generation": 1, "controller_session": "controller",
+                    "controller_generation": 1, "issue_id": "issue", "ticket": "QA-42",
+                    "repository_id": "repo", "pr_id": "pr",
+                    "candidate": "0123456789abcdef0123456789abcdef01234567"
+                },
+                "recipient": {
+                    "binding_id": "recipient-binding", "lane": "hub:delivery:receiver",
+                    "native_session_id": "receiver", "agent_id": null,
+                    "registration_epoch": "receiver-epoch", "assignment_generation": 1,
+                    "scope_revision": 0
+                },
+                "intent": {
+                    "operation": "send", "ticket": "QA-42", "recipient_lane": "hub:delivery:receiver",
+                    "text": "handover facts"
+                }
+            }
+        }))
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        for (name, text, trailing_data) in [
+            ("exact", "handover facts", false),
+            ("mismatched", "altered facts", false),
+            ("trailing", "handover facts", true),
+        ] {
+            let path = directory.path().join(name);
+            let listener = UnixListener::bind(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            let offered = grant.clone();
+            let server = std::thread::spawn(move || {
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                serde_json::to_writer(&mut peer, &offered).unwrap();
+                peer.write_all(b"\n").unwrap();
+                let mut supplied = String::new();
+                peer.read_to_string(&mut supplied).unwrap();
+                if text != "handover facts" {
+                    assert!(supplied.is_empty(), "a mismatched intent cannot answer");
+                    return;
+                }
+                assert_eq!(supplied.lines().count(), 1);
+                assert_eq!(
+                    serde_json::from_str::<HandoffRequest>(&supplied).unwrap(),
+                    offered
+                        .request(offered.expected.intent.clone(), 1_000)
+                        .unwrap(),
+                );
+                serde_json::to_writer(
+                    &mut peer,
+                    &HandoffBrokerResponse::Committed {
+                        reply: HandoffReply {
+                            schema: offered.schema,
+                            operation_id: offered.operation_id,
+                            event_id: "123-1/1/enqueue/queued".into(),
+                            outcome: HandoffOutcome::Queued,
+                        },
+                    },
+                )
+                .unwrap();
+                peer.write_all(if trailing_data { b"\n{}\n" } else { b"\n" })
+                    .unwrap();
+            });
+
+            let supplied = GrantIntent::Send {
+                ticket: "QA-42".into(),
+                recipient_lane: "hub:delivery:receiver".into(),
+                text: text.into(),
+            };
+            let receipt = grant_exchange(
+                &path,
+                supplied,
+                1_000,
+                Instant::now() + Duration::from_secs(2),
+            );
+            match name {
+                "exact" => {
+                    let (challenge, response) = receipt.unwrap();
+                    assert_eq!(challenge, grant);
+                    let HandoffBrokerResponse::Committed { reply } = response.unwrap() else {
+                        panic!("the fixture returns the committed result");
+                    };
+                    challenge.check_reply(&reply).unwrap();
+                }
+                "trailing" => assert!(receipt.unwrap().1.is_err()),
+                _ => assert!(receipt.is_err()),
+            }
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    #[trace("FR-067-AC-13")]
+    fn schema_four_send_and_acted_require_one_explicit_protected_socket() {
+        use clap::Parser;
+
+        for args in [
+            vec![
+                "send",
+                "hub:delivery:receiver",
+                "--file",
+                "-",
+                "--expect-ticket",
+                "QA-42",
+                "--managed-handoff-grant-socket",
+                "/protected/socket",
+            ],
+            vec![
+                "acted",
+                "--delivery-id",
+                "old/delivered",
+                "--expect-ticket",
+                "QA-42",
+                "--managed-handoff-grant-socket",
+                "/protected/socket",
+            ],
+        ] {
+            let mut full = vec!["agent-msg"];
+            full.extend(args);
+            assert!(crate::Cli::try_parse_from(&full).is_ok());
+            full.extend(["--managed-handoff-socket", "/protected/legacy"]);
+            assert!(crate::Cli::try_parse_from(&full).is_err());
+            full.truncate(full.len() - 4);
+            assert!(crate::Cli::try_parse_from(&full).is_err());
+        }
     }
 }

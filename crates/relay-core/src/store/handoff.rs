@@ -4,6 +4,7 @@ mod grant;
 
 use std::collections::BTreeSet;
 
+use grant::{GrantCommit, require_recipient_epoch};
 use ix_trace_rs::implements;
 use redis::{
     Commands, Pipeline,
@@ -20,7 +21,6 @@ use crate::{
     },
     scope::{ScopeRefKind, is_ticket_id},
 };
-use grant::{GrantCommit, require_recipient_epoch};
 
 const CAS_CONFLICT: Error =
     Error::HandoffRejected("authority or receipt state changed before commit");
