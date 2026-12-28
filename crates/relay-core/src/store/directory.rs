@@ -61,9 +61,46 @@ pub struct DirectoryRecipient {
     pub registration: Registration,
     machine: MachineName,
     publication: String,
+    revision: u64,
+}
+
+impl DirectoryRecipient {
+    /// Revision of the leased observation that established the unique session.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 
 impl Relay {
+    /// Durable registration and server-clock bounds of this current directory lease.
+    /// Refuses a replaced or missing publication instead of extending its TTL.
+    #[implements("FR-033-AC-5", "FR-033-AC-6")]
+    pub fn directory_proof_times(
+        &mut self,
+        receipt: &DirectoryRecipient,
+    ) -> Result<Option<(Registration, i64, i64)>> {
+        let key = self.keys.directory_key(&receipt.machine);
+        let registry = self.keys.agents_key();
+        let (raw, ttl, registration, time): (Option<String>, i64, Option<String>, (i64, i64)) =
+            redis::pipe()
+                .atomic()
+                .get(&key)
+                .cmd("PTTL")
+                .arg(&key)
+                .hget(&registry, receipt.registration.name.as_str())
+                .cmd("TIME")
+                .query(&mut self.conn)?;
+        let Some(registration) =
+            registration.filter(|_| ttl > 0 && raw.as_deref() == Some(&receipt.publication))
+        else {
+            return Ok(None);
+        };
+        let registration = super::decode(&registry, &registration)?;
+        let now = time.0.saturating_mul(1_000).saturating_add(time.1 / 1_000);
+        Ok(Some((registration, now, now.saturating_add(ttl))))
+    }
+
     /// Allocate a globally ordered observation fence BEFORE querying Herdr.
     pub fn begin_directory_observation(&mut self, machine: &MachineName) -> Result<u64> {
         Ok(self
@@ -171,6 +208,7 @@ impl Relay {
             registration: (*registration).clone(),
             machine,
             publication: raw,
+            revision: publication.revision,
         })))
     }
 

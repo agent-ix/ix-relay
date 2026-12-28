@@ -36,6 +36,7 @@ most one registration per harness session id.
 | FR-033-AC-4 | Given a registration with no session id, the watcher never re-links it to another pane. | Test |
 | FR-033-AC-5 | When a protected managed launch runs its native SessionStart hook, the hook forwards a bounded start receipt only after committing the event's exact session registration and verifying the same unique live Herdr pane and full lane address against the current relay directory lease. A missing or mismatched observation produces no receipt. | Test |
 | FR-033-AC-6 | When a protected managed launch runs its native SubagentStart hook, the hook forwards the exact native agent ID under the verified parent session. The protected controller binds this identity to its current child assignment generation. Refuse a missing or mismatched parent or child identity. A child cannot enroll as a lead or inherit inbox access. | Test |
+| FR-033-AC-7 | When a managed Stop or SubagentStop hook receives a current controller challenge, return a fresh placement receipt for the exact native identity and lease. A cached observation or a receipt from a different event, lane, parent or child cannot answer the challenge. | Test |
 
 ## Dependencies
 

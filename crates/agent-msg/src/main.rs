@@ -20,6 +20,7 @@ mod hook_run;
 mod identity;
 mod inbox_report;
 mod json;
+mod managed_native;
 mod render;
 mod report;
 mod retry;
@@ -253,6 +254,9 @@ enum Cmd {
     Hook {
         /// Which harness is calling.
         kind: HookKind,
+        /// Owner-only controller socket configured by a managed launch.
+        #[arg(long)]
+        managed_native_socket: Option<PathBuf>,
     },
     /// File an escalation: a decision only the operator can make. Prints its id.
     Escalate {
@@ -396,7 +400,11 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Cmd::Hook { kind } = cli.cmd {
+    if let Cmd::Hook {
+        kind,
+        ref managed_native_socket,
+    } = cli.cmd
+    {
         // Hooks outside Herdr are not lead hooks. Identity is established from
         // the genuine session association after the machine config is loaded.
         if std::env::var("HERDR_ENV").as_deref() != Ok("1") {
@@ -432,6 +440,7 @@ fn main() -> ExitCode {
             },
             activity: activity_state.as_ref(),
             claude_inbox: claude_inbox.as_ref(),
+            managed_native_socket: managed_native_socket.as_deref(),
         };
         // A panic anywhere in the hook is caught inside `run` and recorded;
         // this second net keeps even a panic in that recording from becoming a

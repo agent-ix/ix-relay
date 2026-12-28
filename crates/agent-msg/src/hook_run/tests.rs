@@ -475,6 +475,7 @@ impl Harness {
             harness: self.kind,
             activity: Some(&self.state),
             claude_inbox: None,
+            managed_native_socket: None,
         };
         run(
             &cx,
@@ -558,6 +559,7 @@ fn socket_hooks_register_but_never_pop_or_ack() {
                 harness: relay_core::Harness::Claude,
                 activity: None,
                 claude_inbox: Some(&inbox),
+                managed_native_socket: None,
             };
             let mut stdout = Sink::default();
             run(
@@ -936,6 +938,7 @@ fn tc_n001_m_05_a_stdin_that_never_closes_records_one_timeout_and_pops_nothing()
         harness: relay_core::Harness::Claude,
         activity: None,
         claude_inbox: None,
+        managed_native_socket: None,
     };
     run(
         &cx,
@@ -1176,6 +1179,7 @@ fn tc_030_01_a_complete_non_hook_object_on_an_open_pipe_is_malformed_not_a_timeo
         harness: relay_core::Harness::Claude,
         activity: None,
         claude_inbox: None,
+        managed_native_socket: None,
     };
     run(
         &cx,
@@ -1407,6 +1411,7 @@ fn tc_030_08_every_stage_records_exactly_once_with_a_closed_stderr() {
         harness: relay_core::Harness::Claude,
         activity: None,
         claude_inbox: None,
+        managed_native_socket: None,
     };
     run(
         &cx,
@@ -1909,6 +1914,7 @@ fn a_suppressed_session_is_committed_alone() {
         harness: relay_core::Harness::Claude,
         activity: None,
         claude_inbox: None,
+        managed_native_socket: None,
     };
     run(
         &cx,
@@ -2102,6 +2108,7 @@ impl Harness {
             harness: relay_core::Harness::Claude,
             activity: None,
             claude_inbox: None,
+            managed_native_socket: None,
         };
         run(
             &cx,
@@ -2330,6 +2337,7 @@ proptest! {
             harness: relay_core::Harness::Claude,
             activity: None,
             claude_inbox: None,
+            managed_native_socket: None,
         };
                     let mut out = Sink { fail: !matches!(output, OutputFault::Fine), ..Sink::default() };
                     run(&cx, &*clock, Some(&spool),
