@@ -373,6 +373,7 @@ fn grant_challenge(
                 assignment_generation: 1,
                 controller_session: "controller-session".into(),
                 controller_generation: 1,
+                controller_binding_id: Some("case-lead-binding".into()),
                 issue_id: "issue-1".into(),
                 ticket: TICKET.into(),
                 repository_id: "repository-1".into(),
@@ -723,6 +724,7 @@ fn protected_ticket_grant_commits_once_and_reads_back_exact_send() {
                 assignment_generation: 1,
                 controller_session: "controller-session".into(),
                 controller_generation: 1,
+                controller_binding_id: None,
                 issue_id: "issue-1".into(),
                 ticket: TICKET.into(),
                 repository_id: "repository-1".into(),
@@ -761,7 +763,7 @@ fn protected_ticket_grant_commits_once_and_reads_back_exact_send() {
 }
 
 #[test]
-#[trace("FR-067-AC-10", "FR-067-AC-13")]
+#[trace("FR-067-AC-10", "FR-067-AC-13", "FR-067-AC-14")]
 fn protected_acted_grant_is_bound_to_the_retained_delivery_attempt() {
     let Some(mut fixture) = Fixture::start() else {
         return;
@@ -852,7 +854,7 @@ fn protected_acted_grant_is_bound_to_the_retained_delivery_attempt() {
         "abcdef0123456789abcdef0123456789",
         now,
     );
-    for revision in 0..5 {
+    for revision in 0..7 {
         let mut changed = acted.clone();
         changed.operation_id = format!("{revision:032x}");
         let assignment = &mut changed.expected.assignment;
@@ -864,7 +866,9 @@ fn protected_acted_grant_is_bound_to_the_retained_delivery_attempt() {
                 changed.expected.recipient.assignment_generation = assignment.assignment_generation;
             }
             3 => assignment.controller_generation += 1,
-            _ => assignment.controller_session.push_str("-new"),
+            4 => assignment.controller_session.push_str("-new"),
+            5 => assignment.controller_binding_id = Some("replacement-lead-binding".into()),
+            _ => assignment.controller_binding_id = None,
         }
         let request = changed
             .request(changed.expected.intent.clone(), now)

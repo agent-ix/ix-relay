@@ -98,6 +98,9 @@ pub struct HandoffAssignment {
     pub controller_session: String,
     /// Issuing controller generation.
     pub controller_generation: u16,
+    /// Exact case lead binding shared by separately enrolled handoff participants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_binding_id: Option<String>,
     /// Immutable tracker issue ID.
     pub issue_id: String,
     /// Display ticket identifier also reserved in relay scope.
@@ -294,6 +297,10 @@ impl HandoffChallenge {
             || assignment.case_revision == 0
             || assignment.assignment_generation == 0
             || assignment.controller_generation == 0
+            || assignment
+                .controller_binding_id
+                .as_deref()
+                .is_some_and(|id| !valid_id(id))
             || assignment.assignment_generation != recipient.assignment_generation
         {
             return Err(Error::HandoffRejected("invalid handoff challenge"));
@@ -318,6 +325,30 @@ impl HandoffChallenge {
         if !matches {
             return Err(Error::HandoffRejected(
                 "intent is outside the expected assignment",
+            ));
+        }
+        self.validate_independent_recipient()?;
+        Ok(())
+    }
+
+    #[implements("FR-067-AC-14")]
+    fn validate_independent_recipient(&self) -> Result<()> {
+        let HandoffExpected {
+            origin,
+            assignment,
+            recipient,
+            intent,
+        } = &self.expected;
+        if let Some(lead_binding) = &assignment.controller_binding_id
+            && (recipient.agent_id.is_some()
+                || &recipient.binding_id == lead_binding
+                || (matches!(intent, HandoffIntent::Send { .. })
+                    && (origin.lane.eq_ignore_ascii_case(&recipient.lane)
+                        || origin.native_session_id == recipient.native_session_id
+                        || origin.binding_id == recipient.binding_id)))
+        {
+            return Err(Error::HandoffRejected(
+                "handoff requires an independently enrolled recipient",
             ));
         }
         Ok(())
@@ -354,21 +385,10 @@ impl HandoffChallenge {
 
 impl HandoffAuthority {
     /// Check immutable target and recipient across the sender and receiver roles.
+    #[implements("FR-067-AC-14")]
     pub(crate) fn same_target(&self, other: &Self) -> bool {
-        let (a, b) = (&self.assignment, &other.assignment);
         let (x, y) = (&self.recipient, &other.recipient);
-        a.tenant == b.tenant
-            && a.case == b.case
-            && a.case_revision == b.case_revision
-            && a.plan_revision == b.plan_revision
-            && a.assignment_generation == b.assignment_generation
-            && a.controller_session == b.controller_session
-            && a.controller_generation == b.controller_generation
-            && a.issue_id == b.issue_id
-            && a.ticket == b.ticket
-            && a.repository_id == b.repository_id
-            && a.pr_id == b.pr_id
-            && a.candidate == b.candidate
+        self.assignment == other.assignment
             && x.binding_id == y.binding_id
             && x.lane == y.lane
             && x.native_session_id == y.native_session_id
