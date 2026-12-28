@@ -66,6 +66,16 @@ boundary and issue a one-use challenge for the current assignment. It checks
 the reply against current controller and native evidence before accepting it.
 Child receipts identify the parent session and the harness's exact agent ID.
 
+A managed launcher handling Stop or SubagentStop uses
+`agent-msg hook <codex|claude> --managed-native-socket PATH --managed-native-evidence-only`
+with the original native event on stdin. This mode sends only the authenticated
+placement receipt through the protected socket. It leaves activity, registration,
+bootstrap and mailbox processing to the ordinary hook. When the socket send
+succeeds, the launcher gets the single stdout line
+`{"schema":1,"status":"live_placement_sent"}` followed by EOF and exit status zero.
+Failure exits nonzero. The completion line confirms the send, while the controller
+still verifies the receipt and the current assignment before accepting it.
+
 ## Delivery guarantees
 
 Delivery is at-least-once. A pop moves a batch into the lead's in-flight record under a lease. The recipient acknowledges the batch after it is written to the harness. A batch that is not acknowledged returns to the front of the inbox when its lease expires, and its signature line says `(redelivered)`.

@@ -275,6 +275,9 @@ enum Cmd {
         /// Owner-only controller socket configured by a managed launch.
         #[arg(long)]
         managed_native_socket: Option<PathBuf>,
+        /// Answer a managed Stop placement challenge without running mail or startup hooks.
+        #[arg(long, requires = "managed_native_socket")]
+        managed_native_evidence_only: bool,
     },
     /// File an escalation: a decision only the operator can make. Prints its id.
     Escalate {
@@ -396,7 +399,7 @@ enum HookKind {
 
 #[implements("FR-039-AC-5")]
 fn main() -> ExitCode {
-    // A hook must never fail an agent's turn with a nonzero exit, not even on a
+    // An ordinary hook must never fail an agent's turn with a nonzero exit, not even on a
     // bad `--as`/`AGENT_MSG_NAME` or an argv clap can't parse at all: Claude Code
     // treats exit 2 as a blocking error. `argv[1] == "hook"` is checked before
     // `Cli::parse` (which errors, and by default exits 2) runs.
@@ -405,6 +408,15 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(e) => {
             if is_hook {
+                if std::env::args_os().any(|arg| {
+                    arg.to_str().is_some_and(|arg| {
+                        arg == "--managed-native-evidence-only"
+                            || arg.starts_with("--managed-native-evidence-only=")
+                    })
+                }) {
+                    report::line(format_args!("agent-msg managed evidence hook: {e}"));
+                    return ExitCode::FAILURE;
+                }
                 hook_run::record_early(
                     Spool::in_config_dir().as_ref(),
                     &SystemClock::start(),
@@ -421,15 +433,22 @@ fn main() -> ExitCode {
     if let Cmd::Hook {
         kind,
         ref managed_native_socket,
+        managed_native_evidence_only,
     } = cli.cmd
     {
         // Hooks outside Herdr are not lead hooks. Identity is established from
         // the genuine session association after the machine config is loaded.
         if std::env::var("HERDR_ENV").as_deref() != Ok("1") {
-            return ExitCode::SUCCESS;
+            return if managed_native_evidence_only {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
         }
         let clock = SystemClock::start();
-        let spool = Spool::in_config_dir();
+        let spool = (!managed_native_evidence_only)
+            .then(Spool::in_config_dir)
+            .flatten();
         // ~/.ix/relay/config.toml (AGE-2017). A hook must never break the
         // agent: a malformed file is reported on stderr and in the spool, and
         // exit stays 0, same as any other failure in `hook_run::run`.
@@ -438,9 +457,54 @@ fn main() -> ExitCode {
             Err(e) => {
                 hook_run::record_early(spool.as_ref(), &clock, Stage::Config, ErrorKind::Config);
                 report::line(format_args!("agent-msg hook: {e}"));
-                return ExitCode::SUCCESS;
+                return if managed_native_evidence_only {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                };
             }
         };
+        let harness = match kind {
+            HookKind::Claude => relay_core::Harness::Claude,
+            HookKind::Codex => relay_core::Harness::Codex,
+        };
+        let mut connect = |timeout| {
+            RelayBus::connect(
+                &settings.url.value,
+                &settings.prefix.value,
+                &settings.machine.value,
+                timeout,
+            )
+        };
+        if managed_native_evidence_only {
+            let Some(path) = managed_native_socket.as_deref() else {
+                return ExitCode::FAILURE;
+            };
+            return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook_run::managed_stop_evidence(
+                    path,
+                    harness,
+                    &clock,
+                    &mut stdin::ThreadedStdin::new(io::stdin()),
+                    &mut io::stdout().lock(),
+                    &mut connect,
+                )
+            })) {
+                Ok(Ok(())) => ExitCode::SUCCESS,
+                Ok(Err(error)) => {
+                    report::line(format_args!(
+                        "agent-msg hook: managed Stop receipt unavailable: {error}"
+                    ));
+                    ExitCode::FAILURE
+                }
+                Err(_) => {
+                    report::line(format_args!(
+                        "agent-msg hook: managed Stop receipt panicked"
+                    ));
+                    ExitCode::FAILURE
+                }
+            };
+        }
         let activity_state = activity_state::ActivityState::in_config_dir(
             &settings.url.value,
             &settings.prefix.value,
@@ -452,10 +516,7 @@ fn main() -> ExitCode {
         .then(claude_inbox::ClaudeInbox::from_env);
         let cx = HookCtx {
             machine: &settings.machine.value,
-            harness: match kind {
-                HookKind::Claude => relay_core::Harness::Claude,
-                HookKind::Codex => relay_core::Harness::Codex,
-            },
+            harness,
             activity: activity_state.as_ref(),
             claude_inbox: claude_inbox.as_ref(),
             managed_native_socket: managed_native_socket.as_deref(),
@@ -473,14 +534,7 @@ fn main() -> ExitCode {
                     &mut io::stdout().lock(),
                     &mut io::stderr().lock(),
                 ),
-                &mut |timeout| {
-                    RelayBus::connect(
-                        &settings.url.value,
-                        &settings.prefix.value,
-                        &settings.machine.value,
-                        timeout,
-                    )
-                },
+                &mut connect,
             );
         }));
         return ExitCode::SUCCESS;

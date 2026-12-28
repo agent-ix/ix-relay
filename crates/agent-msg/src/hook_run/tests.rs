@@ -1914,6 +1914,102 @@ fn managed_native_hook_uses_committed_start_and_isolates_child_mail() {
     }
 }
 
+#[test]
+#[trace("FR-033-AC-7")]
+fn managed_native_evidence_only_writes_one_completion_without_touching_mail() {
+    let socket = Path::new("/private/controller/native-read");
+    for (event, agent) in [("Stop", None), ("SubagentStop", Some("child-1"))] {
+        for kind in [relay_core::Harness::Codex, relay_core::Harness::Claude] {
+            let h = Harness::new().with_inbox(&["queued for the genuine harness hook"]);
+            let input =
+                serde_json::json!({"hook_event_name":event,"session_id":"s1","agent_id":agent})
+                    .to_string();
+            let mut out = Sink::default();
+            managed_stop_evidence(
+                socket,
+                kind,
+                &*h.clock,
+                &mut input.as_bytes(),
+                &mut out,
+                &mut |timeout| connect(&h.world, timeout),
+            )
+            .unwrap();
+            assert_eq!(
+                out.written,
+                b"{\"schema\":1,\"status\":\"live_placement_sent\"}\n"
+            );
+            let world = h.world.borrow();
+            assert_eq!(world.calls, [Op::Connect, Op::Native]);
+            assert_eq!(world.inbox.len(), 1);
+            assert!(world.acked.is_empty() && world.commits.is_empty());
+            let [(path, sid, native, None)] = world.native.as_slice() else {
+                panic!("one placement, with no startup commit")
+            };
+            assert_eq!(path, socket);
+            assert_eq!(sid.as_str(), "s1");
+            assert_eq!(
+                native,
+                &NativeStart::LivePlacement {
+                    agent_id: agent.map(Into::into)
+                }
+            );
+        }
+    }
+}
+
+#[test]
+#[trace("FR-033-AC-7")]
+fn managed_native_evidence_only_refuses_invalid_input_or_failed_exchange() {
+    let socket = Path::new("/private/controller/native-read");
+    let h = Harness::new().with_inbox(&["unread"]);
+    let stop = input("Stop");
+    let trailing = format!("{stop}{{}}");
+    for (path, raw) in [
+        (socket, input("SessionStart")),
+        (socket, input("SubagentStop")),
+        (
+            socket,
+            r#"{"hook_event_name":"Stop","agent_id":"child-1","session_id":"s1"}"#.into(),
+        ),
+        (socket, r#"{"hook_event_name":"Stop"}"#.into()),
+        (socket, trailing),
+        (Path::new("relative.sock"), stop.clone()),
+    ] {
+        let mut out = Sink::default();
+        assert!(
+            managed_stop_evidence(
+                path,
+                h.kind,
+                &*h.clock,
+                &mut raw.as_bytes(),
+                &mut out,
+                &mut |timeout| connect(&h.world, timeout)
+            )
+            .is_err()
+        );
+        assert!(out.written.is_empty());
+        assert!(h.world.borrow().calls.is_empty());
+    }
+    h.world.borrow_mut().faults.insert(Op::Native);
+    let mut out = Sink::default();
+    assert!(
+        managed_stop_evidence(
+            socket,
+            h.kind,
+            &*h.clock,
+            &mut stop.as_bytes(),
+            &mut out,
+            &mut |timeout| connect(&h.world, timeout)
+        )
+        .is_err()
+    );
+    assert!(out.written.is_empty());
+    let world = h.world.borrow();
+    assert_eq!(world.calls, [Op::Connect, Op::Native]);
+    assert_eq!(world.inbox.len(), 1);
+    assert!(world.acked.is_empty() && world.commits.is_empty());
+}
+
 /// Every identity write is one `commit_identity` call, after every read and
 /// before the pop (which the acknowledgement of what it delivered follows).
 #[test]

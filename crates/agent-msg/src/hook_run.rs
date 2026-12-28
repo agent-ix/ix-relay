@@ -748,6 +748,49 @@ pub(crate) fn decode_input(raw: &[u8]) -> Result<HookInput, serde_json::Error> {
     HookInput::deserialize(&mut serde_json::Deserializer::from_slice(raw))
 }
 
+fn read_input_bytes(
+    stdin: &mut dyn InputSource,
+    budget: &Budget<'_>,
+) -> Result<Vec<u8>, HookError> {
+    stdin.read_input(budget).map_err(|fault| match fault {
+        InputFault::Io(e) => HookError::ReadInput(e),
+        InputFault::TooLarge => HookError::InputTooLarge,
+        InputFault::Timeout => HookError::InputTimeout,
+    })
+}
+
+/// Bounded placement read for a launcher that cannot deliver hook stdout to the harness.
+#[implements("FR-033-AC-7")]
+pub(crate) fn managed_stop_evidence<B: Bus>(
+    path: &Path,
+    harness: relay_core::Harness,
+    clock: &dyn Clock,
+    stdin: &mut dyn InputSource,
+    out: &mut dyn Write,
+    connect: &mut dyn FnMut(Duration) -> relay_core::Result<B>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !path.is_absolute() {
+        return Err("managed Stop requires an absolute controller socket".into());
+    }
+    let budget = Budget::starting_at(clock, clock.elapsed(), hook_deadline_budget(Event::Stop));
+    let raw = read_input_bytes(stdin, &budget)?;
+    let input = serde_json::from_slice(&raw).map_err(HookError::ParseInput)?;
+    let Some((session, event @ NativeStart::LivePlacement { .. })) =
+        crate::managed_native::event(&input)
+    else {
+        return Err("evidence-only mode requires an exact Stop or SubagentStop identity".into());
+    };
+    let timeout = budget.remaining().ok_or(HookError::BudgetExhausted {
+        step: "connecting for the managed Stop receipt",
+    })?;
+    connect(timeout)
+        .map_err(HookError::Connect)?
+        .managed_native(path, harness, (session, event), None, &budget)?;
+    out.write_all(b"{\"schema\":1,\"status\":\"live_placement_sent\"}\n")?;
+    out.flush()?;
+    Ok(())
+}
+
 /// One hook call. Its activity event goes to the local spool first, whatever the event,
 /// so neither the mail work nor a bus outage can lose it; the watcher publishes it.
 #[implements("FR-068-AC-17")]
@@ -767,13 +810,7 @@ fn try_call<B: Bus>(
     // close stdin. The event's own budget then counts from the same start, so a
     // payload that arrived late leaves the event what is left of its budget.
     let read_budget = Budget::starting_at(clock, started, STDIN_TOTAL);
-    let raw = stdin
-        .read_input(&read_budget)
-        .map_err(|fault| match fault {
-            InputFault::Io(e) => HookError::ReadInput(e),
-            InputFault::TooLarge => HookError::InputTooLarge,
-            InputFault::Timeout => HookError::InputTimeout,
-        })?;
+    let raw = read_input_bytes(stdin, &read_budget)?;
     let input = decode_input(&raw).map_err(HookError::ParseInput)?;
     rec.subject.session_id.clone_from(&input.session_id);
     let managed = cx
