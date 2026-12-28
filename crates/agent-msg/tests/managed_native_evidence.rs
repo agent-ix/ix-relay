@@ -1,3 +1,5 @@
+//! CLI contract checks for the managed evidence-only hook.
+
 use std::process::Command;
 
 use ix_trace_rs::trace;
