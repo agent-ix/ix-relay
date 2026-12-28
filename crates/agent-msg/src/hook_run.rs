@@ -831,7 +831,7 @@ pub(crate) fn managed_stop_evidence<B: Bus>(
 
 /// One hook call. Its activity event goes to the local spool first, whatever the event,
 /// so neither the mail work nor a bus outage can lose it; the watcher publishes it.
-#[implements("FR-033-AC-7", "FR-068-AC-17")]
+#[implements("FR-033-AC-5", "FR-033-AC-7", "FR-068-AC-17")]
 fn try_call<B: Bus>(
     cx: &HookCtx<'_>,
     (clock, started): (&dyn Clock, Duration),
