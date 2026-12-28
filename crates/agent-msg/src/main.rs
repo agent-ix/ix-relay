@@ -289,6 +289,13 @@ enum Cmd {
         /// Answer a managed Stop placement challenge without running mail or startup hooks.
         #[arg(long, requires = "managed_native_socket")]
         managed_native_evidence_only: bool,
+        /// Register a managed SessionStart without consuming inbox mail.
+        #[arg(
+            long,
+            requires = "managed_native_socket",
+            conflicts_with = "managed_native_evidence_only"
+        )]
+        managed_native_start_only: bool,
     },
     /// File an escalation: a decision only the operator can make. Prints its id.
     Escalate {
@@ -445,6 +452,7 @@ fn main() -> ExitCode {
         kind,
         ref managed_native_socket,
         managed_native_evidence_only,
+        managed_native_start_only,
     } = cli.cmd
     {
         // Hooks outside Herdr are not lead hooks. Identity is established from
@@ -531,6 +539,7 @@ fn main() -> ExitCode {
             activity: activity_state.as_ref(),
             claude_inbox: claude_inbox.as_ref(),
             managed_native_socket: managed_native_socket.as_deref(),
+            managed_native_start_only,
         };
         // A panic anywhere in the hook is caught inside `run` and recorded;
         // this second net keeps even a panic in that recording from becoming a

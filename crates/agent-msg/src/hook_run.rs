@@ -435,6 +435,8 @@ pub(crate) struct HookCtx<'a> {
     pub(crate) claude_inbox: Option<&'a ClaudeInbox>,
     /// The optional controller socket from the protected launch configuration.
     pub(crate) managed_native_socket: Option<&'a Path>,
+    /// The managed caller consumes registration evidence and has no inbox sink.
+    pub(crate) managed_native_start_only: bool,
 }
 
 /// Everything that can fail in a hook call. One value is one failure, and one
@@ -849,6 +851,11 @@ fn try_call<B: Bus>(
     let raw = read_input_bytes(stdin, &read_budget, Framing::FirstObject)?;
     let input = decode_input(&raw).map_err(HookError::ParseInput)?;
     rec.subject.session_id.clone_from(&input.session_id);
+    if cx.managed_native_start_only
+        && (input.hook_event_name != "SessionStart" || input.agent_id.is_some())
+    {
+        return Ok(());
+    }
     let managed = cx.managed_native_socket.and_then(|path| {
         crate::managed_native::event(cx.harness, &input).map(|event| (path, event))
     });
@@ -971,7 +978,7 @@ fn try_call<B: Bus>(
         && cx
             .claude_inbox
             .is_some_and(|inbox| inbox.has_socket(input.session_id.as_ref()));
-    let mail = if event.delivers_mail() && !socket_owns_mail {
+    let mail = if event.delivers_mail() && !socket_owns_mail && !cx.managed_native_start_only {
         deliver_mail(&mut bus, &budget, event, (rtt, sampled), &name, rec, out)
     } else {
         Ok(false)
