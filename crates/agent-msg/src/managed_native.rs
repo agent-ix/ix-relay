@@ -191,6 +191,7 @@ mod tests {
         use std::os::unix::{fs::PermissionsExt, net::UnixListener};
 
         let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let open = |name: &str| {
             let path = directory.path().join(name);
             let listener = UnixListener::bind(&path).unwrap();
