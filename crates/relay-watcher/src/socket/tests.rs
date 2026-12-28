@@ -4286,8 +4286,11 @@ fn tc_044_04_a_receiver_that_records_at_once_into_an_existing_transcript_is_neve
                     panic!("{extra_dirs} extra project dirs, round {round}: {error:?}")
                 });
         }
+        // Transcript consumption can precede bookkeeping; dropping joins the receiver.
+        let received = Arc::clone(&rig.claude.seen);
+        drop(rig.claude);
         assert_eq!(
-            rig.claude.received().len(),
+            received.lock().unwrap().len(),
             200,
             "{extra_dirs} extra project dirs"
         );
