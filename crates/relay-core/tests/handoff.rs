@@ -746,6 +746,7 @@ fn protected_send_grant_fences_a_durably_relinked_recipient() {
     let relay = &mut fixture.relay;
     let (sender, receiver, _) = register(relay);
     assign(relay, &sender, TICKET, 0);
+    assign(relay, &receiver, TICKET, 0);
     let sender_proof = proof(relay, &sender);
     let receiver_proof = proof(relay, &receiver);
     let sender_lane = sender.full_address().unwrap().to_string();
