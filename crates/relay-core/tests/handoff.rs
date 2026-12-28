@@ -389,7 +389,7 @@ fn handoff_commit_with_lost_exec_reply_reads_back_one_acted_event() {
     let Some(mut fixture) = Fixture::start() else {
         return;
     };
-    let (_, proof, delivery) = delivered_handoff(&mut fixture.relay);
+    let (receiver, proof, delivery) = delivered_handoff(&mut fixture.relay);
     let (mut proxy, worker) =
         redis_fault::intercept(&fixture.url, &fixture.prefix, "EXEC", || true);
     let lost = proxy
@@ -404,7 +404,7 @@ fn handoff_commit_with_lost_exec_reply_reads_back_one_acted_event() {
         .unwrap();
     let exact = relay_core::receipts::HandoffIntent::Acted {
         ticket: TICKET.into(),
-        delivery_id: delivery,
+        delivery_id: delivery.clone(),
     };
     assert_eq!(
         fixture
@@ -421,6 +421,21 @@ fn handoff_commit_with_lost_exec_reply_reads_back_one_acted_event() {
             .count(),
         1
     );
+    let mut writer = Relay::connect(&fixture.url, Duration::from_secs(1))
+        .unwrap()
+        .with_prefix(&fixture.prefix);
+    let (mut readback, worker) =
+        redis_fault::intercept(&fixture.url, &fixture.prefix, "EXEC", move || {
+            assign(&mut writer, &receiver, TICKET, 1);
+            false
+        });
+    assert!(
+        readback
+            .accept_handoff(&proof, &delivery, TICKET, 1)
+            .is_err()
+    );
+    drop(readback);
+    worker.join().unwrap();
 }
 
 #[test]
