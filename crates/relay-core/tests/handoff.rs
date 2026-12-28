@@ -315,6 +315,7 @@ fn message(sender: &Registration, receiver: &Registration) -> Message {
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "keeps this test grant fixture explicit")]
 fn grant_challenge(
     origin: &Registration,
     recipient: &Registration,
@@ -787,16 +788,17 @@ fn protected_send_grant_fences_a_durably_relinked_recipient() {
         })
         .unwrap();
 
-    assert!(
-        relay
-            .pop_inbox_budget(
-                &receiver.name,
-                NonZeroUsize::MIN,
-                4096,
-                Claim::new(Popper::Hook),
-            )
-            .is_err()
-    );
+    let deferred = relay
+        .pop_inbox_budget(
+            &receiver.name,
+            NonZeroUsize::MIN,
+            4096,
+            Claim::new(Popper::Hook),
+        )
+        .unwrap();
+    assert!(deferred.messages.is_empty());
+    assert!(deferred.batch.is_none());
+    assert_eq!(relay.inbox_len(&receiver.name).unwrap(), 1);
     assert!(!read(relay).events.iter().any(|row| {
         row.event.outcome == ReceiptOutcome::Delivered && row.event.target == receiver.name.as_str()
     }));

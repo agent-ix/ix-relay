@@ -53,6 +53,16 @@ impl Relay {
         let inbox = self.keys.inbox_key(agent);
         let mut keys = self.handoff_keys();
         keys.extend([inflight.clone(), inbox.clone()]);
+        for original in &claims {
+            if let Some(binding) = self
+                .handoff_event(&format!("{original}/enqueue/queued"))?
+                .and_then(|event| event.handoff)
+                && let Some(operation_id) = binding.send_operation_id.as_deref()
+                && let Some(key) = self.grant_key_for_operation(operation_id)?
+            {
+                keys.push(key);
+            }
+        }
         if let Some(proof) = &recipient {
             keys.push(self.keys.directory_key(&proof.machine));
         }
@@ -200,6 +210,17 @@ impl Relay {
         let inbox = self.keys.inflight_key(agent);
         let mut keys = self.handoff_keys();
         keys.push(inbox.clone());
+        for row in self.handoff_rows(&inbox, batch, popper)? {
+            let original = row.original()?;
+            if let Some(binding) = self
+                .handoff_event(&format!("{original}/enqueue/queued"))?
+                .and_then(|event| event.handoff)
+                && let Some(operation_id) = binding.send_operation_id.as_deref()
+                && let Some(key) = self.grant_key_for_operation(operation_id)?
+            {
+                keys.push(key);
+            }
+        }
         let confirmed = evidence.filter(|evidence| {
             matches!(
                 evidence,
@@ -462,9 +483,16 @@ impl Relay {
     ) -> Result<String> {
         let sender_lane = checked_lane(sender)?;
         let recipient_lane = checked_lane(recipient)?;
+        let valid_operation_id = |value: &str| {
+            value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        };
+        let valid_operation = valid_operation_id(operation_id)
+            || (grant.is_some()
+                && operation_id
+                    .strip_prefix("v4-")
+                    .is_some_and(valid_operation_id));
         if !is_ticket_id(ticket)
-            || operation_id.len() != 32
-            || !operation_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !valid_operation
             || sender.registration.name == recipient.registration.name
             || !message.from.as_str().eq_ignore_ascii_case(&sender_lane)
             || message.to != Target::Agent(recipient.registration.name.clone())
