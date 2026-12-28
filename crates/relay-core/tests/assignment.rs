@@ -784,6 +784,7 @@ mod recovery {
     #[trace("FR-078-AC-1", "FR-078-AC-2", "FR-078-AC-4")]
     #[test]
     fn registered_codex_build_wake_shares_the_original_recovery_fence() {
+        use relay_core::receipts::{ReceiptOutcome, ReceiptRequest};
         use relay_core::{CodexWakeCompletion, CodexWakeRequest};
         use sha2::{Digest, Sha256};
 
@@ -793,6 +794,12 @@ mod recovery {
         let (mut recipient, mut binding, mut recovery) = ready(&mut bus);
         let mut coordinator = lead(&mut bus, "coordinator-session", "w1:p2", "coord");
         let now = bus.relay.relay_now_ms().unwrap();
+        bus.relay
+            .send(&message(
+                &coordinator,
+                "Initialize the existing receipt stream",
+            ))
+            .unwrap();
         recipient.kind = "codex".into();
         binding.kind = recipient.kind.clone();
         for reg in [&mut recipient, &mut coordinator] {
@@ -911,6 +918,25 @@ mod recovery {
             RecoveryOutcome::Duplicate,
         );
         assert_eq!(queued(&mut bus, &recipient), 1);
+        let observed_at_ms = bus.relay.relay_now_ms().unwrap();
+        let receipts = bus
+            .relay
+            .receipt_export(&ReceiptRequest {
+                since_ms: now,
+                until_ms: observed_at_ms,
+                now_ms: observed_at_ms,
+                page_size: 10,
+                after: None,
+            })
+            .unwrap();
+        let wakes: Vec<_> = receipts
+            .events
+            .iter()
+            .filter(|row| row.event.sender == "ix-board-recovery")
+            .collect();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].event.outcome, ReceiptOutcome::Queued);
+        assert_eq!(wakes[0].event.target, recipient.name.as_str());
         bus.relay.clear_lane_scope(LANE, 1).unwrap();
         assert!(
             bus.relay

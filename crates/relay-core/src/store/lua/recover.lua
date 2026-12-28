@@ -1,6 +1,7 @@
 -- KEYS: inbox, log, agents, operator pauses, scopes, revisions, program,
 -- session pause, in-flight, last activity, watcher, work events. ARGV: request, target, proof,
--- scope lane, folded lane, spellings, message, log cap, program revision, receipt keys.
+-- scope lane, folded lane, spellings, message, log cap, program revision,
+-- recovery folds, wake deadline, and the final two receipt keys.
 local r, target, lane, key = cjson.decode(ARGV[1]), ARGV[2], ARGV[4], ARGV[5]
 local now, spellings = now_ms(''), cjson.decode(ARGV[6])
 if now < r.observed_at_ms or now - r.observed_at_ms > 10000
