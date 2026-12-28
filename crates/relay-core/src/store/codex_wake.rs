@@ -57,6 +57,8 @@ pub struct CodexWakeLease {
     pub recipient: WorkBinding,
     /// Scope revision verified by relay.
     pub scope_revision: u64,
+    /// Ordered ticket prefix belonging to the same or an earlier assignment epoch.
+    pub retained_tickets: Vec<String>,
     /// Relay time of registration or renewal.
     pub observed_at_ms: i64,
     /// Relay-clock liveness limit.
@@ -84,6 +86,11 @@ struct TicketEpochs {
     tickets: BTreeMap<String, i64>,
 }
 
+struct WakeScope {
+    revision: u64,
+    retained_tickets: Vec<String>,
+}
+
 impl CodexWakeRequest {
     fn fresh(&self, now: i64) -> bool {
         self.version == 1
@@ -106,17 +113,28 @@ impl CodexWakeRequest {
 }
 
 impl CodexWakeLease {
-    fn claim(&self) -> String {
+    fn claim(&self, completion: &CodexWakeCompletion) -> Option<String> {
         let request = &self.request;
+        let action = if completion.terminal_state == "succeeded" {
+            "CHECK_WORK"
+        } else {
+            "CHECK_BUILD"
+        };
+        let build = format!(
+            "build-{}-{}",
+            request.attempt_sha256.get(..16)?,
+            completion.terminal_state
+        );
         let subject = encode(&(
-            "codex-build-wake-v1",
             &request.program,
-            revision_key(&request.lane),
+            request.lane.to_lowercase(),
+            &self.retained_tickets,
             request.ticket_epoch_ms,
             &request.ticket,
-            &request.attempt_sha256,
+            action,
+            Some(build),
         ));
-        format!("{:x}", Sha256::digest(subject))
+        Some(format!("{:x}", Sha256::digest(subject)))
     }
 
     fn matches_renewal(
@@ -177,8 +195,7 @@ impl Relay {
         let key = self.codex_wake_lane_key(&request.lane)?;
         let keys = self.codex_wake_watch_keys(&key, &request.program, watcher, recipient);
         self.watched_handoff(&keys, |relay| {
-            let Some(scope_revision) = relay.codex_wake_authority(request, watcher, recipient)?
-            else {
+            let Some(scope) = relay.codex_wake_authority(request, watcher, recipient)? else {
                 return Ok(None);
             };
             let now = relay.relay_now_ms()?;
@@ -186,7 +203,7 @@ impl Relay {
             let id = prior
                 .as_ref()
                 .filter(|lease| lease.expires_at_ms > now)
-                .filter(|lease| lease.matches_renewal(request, watcher, recipient, scope_revision))
+                .filter(|lease| lease.matches_renewal(request, watcher, recipient, scope.revision))
                 .map_or_else(
                     || {
                         format!(
@@ -201,7 +218,8 @@ impl Relay {
                 request: request.clone(),
                 watcher: watcher.clone(),
                 recipient: recipient.clone(),
-                scope_revision,
+                scope_revision: scope.revision,
+                retained_tickets: scope.retained_tickets,
                 observed_at_ms: now,
                 expires_at_ms: now.saturating_add(LEASE_MS),
             };
@@ -262,8 +280,12 @@ impl Relay {
         if lease.id != id
             || lease.expires_at_ms <= self.relay_now_ms()?
             || !lease.request.lane.eq_ignore_ascii_case(lane)
-            || self.codex_wake_authority(&lease.request, &lease.watcher, &lease.recipient)?
-                != Some(lease.scope_revision)
+            || !self
+                .codex_wake_authority(&lease.request, &lease.watcher, &lease.recipient)?
+                .is_some_and(|scope| {
+                    scope.revision == lease.scope_revision
+                        && scope.retained_tickets == lease.retained_tickets
+                })
         {
             return Ok(None);
         }
@@ -297,8 +319,11 @@ impl Relay {
                             relay.relay_now_ms()?,
                         ) =>
                 {
+                    let Some(claim) = lease.claim(completion) else {
+                        return Ok(RecoveryOutcome::Refused);
+                    };
                     let recovery = RecoveryRequest {
-                        claim: lease.claim(),
+                        claim,
                         ..recovery.clone()
                     };
                     relay.recover_work_inner(&recovery, recipient, idle, true)
@@ -345,7 +370,7 @@ impl Relay {
         request: &CodexWakeRequest,
         watcher: &WorkBinding,
         recipient: &WorkBinding,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<WakeScope>> {
         watcher.validate()?;
         recipient.validate()?;
         if recipient.kind != "codex" || !recipient.address.eq_ignore_ascii_case(&request.lane) {
@@ -393,10 +418,17 @@ impl Relay {
         }
     }
 
-    fn codex_wake_scope(&mut self, request: &CodexWakeRequest) -> Result<Option<u64>> {
+    fn codex_wake_scope(&mut self, request: &CodexWakeRequest) -> Result<Option<WakeScope>> {
         let (scope, revision) = self.watched_scope_versioned(&request.lane)?;
         let Some(scope) = scope else { return Ok(None) };
         if scope.set_at_ms != request.scope_set_at_ms
+            || !scope.refs.iter().all(|reference| {
+                reference.kind == ScopeRefKind::Ticket
+                    && reference
+                        .id
+                        .parse::<TicketId>()
+                        .is_ok_and(|ticket| ticket.as_str() == reference.id)
+            })
             || !scope.refs.iter().any(|reference| {
                 reference.kind == ScopeRefKind::Ticket && reference.id == request.ticket
             })
@@ -409,16 +441,86 @@ impl Relay {
             .arg(&key)
             .arg(format!("epoch:{}", revision_key(&lane)))
             .query(&mut self.conn)?;
-        let epoch = match raw {
+        let tickets: Vec<_> = scope
+            .refs
+            .into_iter()
+            .map(|reference| reference.id)
+            .collect();
+        let retained_tickets = match raw {
             Some(bytes) => {
                 let epochs: TicketEpochs = decode_bytes(&key, &bytes)?;
-                if epochs.revision != revision.to_string() || epochs.set_at_ms != scope.set_at_ms {
+                if epochs.revision != revision.to_string()
+                    || epochs.set_at_ms != scope.set_at_ms
+                    || epochs.tickets.len() != tickets.len()
+                    || epochs.tickets.get(&request.ticket).copied() != Some(request.ticket_epoch_ms)
+                {
                     return Ok(None);
                 }
-                epochs.tickets.get(&request.ticket).copied()
+                let mut previous = 0;
+                let mut retained = Vec::new();
+                for ticket in tickets {
+                    let Some(&epoch) = epochs.tickets.get(&ticket) else {
+                        return Ok(None);
+                    };
+                    if epoch < previous || !(1..=scope.set_at_ms).contains(&epoch) {
+                        return Ok(None);
+                    }
+                    previous = epoch;
+                    if epoch <= request.ticket_epoch_ms {
+                        retained.push(ticket);
+                    }
+                }
+                if previous != scope.set_at_ms {
+                    return Ok(None);
+                }
+                retained
             }
-            None => Some(scope.set_at_ms),
+            None if request.ticket_epoch_ms == scope.set_at_ms => tickets,
+            None => return Ok(None),
         };
-        Ok((epoch == Some(request.ticket_epoch_ms)).then_some(revision))
+        Ok(Some(WakeScope {
+            revision,
+            retained_tickets,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ix_trace_rs::trace;
+
+    #[trace("FR-078-AC-1", "FR-078-AC-4")]
+    #[test]
+    fn a_queued_or_stale_observation_cannot_register_a_wake() {
+        let request = CodexWakeRequest {
+            version: 1,
+            program: "SWM".into(),
+            program_revision: 3,
+            lane: "host:SWM:code".into(),
+            scope_set_at_ms: 10_000,
+            ticket: "SWM-1".into(),
+            ticket_epoch_ms: 8_000,
+            attempt_sha256: "a".repeat(64),
+            queued_at_ms: 9_000,
+            running_at_ms: 11_000,
+            observed_at_ms: 12_000,
+        };
+        assert!(request.fresh(12_001));
+        assert!(!request.fresh(12_000 + SOURCE_AGE_MS + 1));
+        assert!(
+            !CodexWakeRequest {
+                running_at_ms: 0,
+                ..request.clone()
+            }
+            .fresh(12_001)
+        );
+        assert!(
+            !CodexWakeRequest {
+                ticket_epoch_ms: 9_001,
+                ..request
+            }
+            .fresh(12_001)
+        );
     }
 }

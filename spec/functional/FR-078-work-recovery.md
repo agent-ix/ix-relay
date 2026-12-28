@@ -16,6 +16,12 @@ The relay SHALL verify the intended recipient and arbitrate one claim per
 assignment and obligation transition across Stop, watcher and tick callers.
 The board evaluates actionable evidence. A reminder only requests a fresh check.
 
+An explicitly enabled Codex recovery watcher can register an independently
+observed running build with an expiring lease for one recipient, ticket and
+attempt. Relay verifies the coordinator, recipient, program and assignment
+before issuing the lease. A wake requires terminal evidence for that same
+attempt and spends the existing recovery claim in the guarded enqueue.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |

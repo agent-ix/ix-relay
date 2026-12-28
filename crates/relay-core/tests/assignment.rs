@@ -781,6 +781,145 @@ mod recovery {
         (reg, bound, req)
     }
 
+    #[trace("FR-078-AC-1", "FR-078-AC-2", "FR-078-AC-4")]
+    #[test]
+    fn registered_codex_build_wake_shares_the_original_recovery_fence() {
+        use relay_core::{CodexWakeCompletion, CodexWakeRequest};
+        use sha2::{Digest, Sha256};
+
+        let Some(mut bus) = Bus::connect("registered-codex-wake") else {
+            return;
+        };
+        let (mut recipient, mut binding, mut recovery) = ready(&mut bus);
+        let mut coordinator = lead(&mut bus, "coordinator-session", "w1:p2", "coord");
+        let now = bus.relay.relay_now_ms().unwrap();
+        recipient.kind = "codex".into();
+        binding.kind = recipient.kind.clone();
+        for reg in [&mut recipient, &mut coordinator] {
+            reg.place
+                .as_mut()
+                .unwrap()
+                .herdr_ids
+                .as_mut()
+                .unwrap()
+                .verified_at_ms = now;
+            bus.relay.register(reg).unwrap();
+        }
+        let revision = bus
+            .relay
+            .begin_directory_observation(&recipient.machine)
+            .unwrap();
+        bus.relay
+            .publish_directory(
+                &recipient.machine,
+                revision,
+                &[recipient.clone(), coordinator.clone()],
+            )
+            .unwrap();
+        let coordinator_lane = "host-c:SWM:coord";
+        let watcher = WorkBinding {
+            machine: coordinator.machine,
+            pane: coordinator.herdr_pane.unwrap(),
+            session: coordinator.session_id.unwrap(),
+            process_id: 9,
+            kind: coordinator.kind,
+            address: coordinator_lane.into(),
+        };
+        let program = bus
+            .relay
+            .put_program_doc(
+                "SWM",
+                Some(recovery.program_revision),
+                &serde_json::json!({
+                    "program":"SWM",
+                    "coordinator":coordinator_lane,
+                    "lanes":[{"address":LANE}]
+                }),
+                coordinator_lane,
+            )
+            .unwrap();
+        recovery.program_revision = program.revision;
+        recovery.observed_at_ms = bus.relay.relay_now_ms().unwrap();
+        let request = CodexWakeRequest {
+            version: 1,
+            program: "SWM".into(),
+            program_revision: program.revision,
+            lane: LANE.into(),
+            scope_set_at_ms: recovery.scope_set_at_ms,
+            ticket: "A-1".into(),
+            ticket_epoch_ms: recovery.scope_set_at_ms,
+            attempt_sha256: "a".repeat(64),
+            queued_at_ms: recovery.scope_set_at_ms,
+            running_at_ms: now,
+            observed_at_ms: recovery.observed_at_ms,
+        };
+        let lease = bus
+            .relay
+            .register_codex_wake(&request, &watcher, &binding)
+            .unwrap()
+            .unwrap();
+        let renewed = bus
+            .relay
+            .register_codex_wake(&request, &watcher, &binding)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.id, renewed.id);
+        assert_eq!(
+            bus.relay.read_codex_wake(LANE, &lease.id).unwrap(),
+            Some(renewed)
+        );
+        let mut completion = CodexWakeCompletion {
+            lease_id: lease.id,
+            attempt_sha256: "b".repeat(64),
+            finished_at_ms: now,
+            terminal_state: "succeeded".into(),
+        };
+        assert_eq!(
+            bus.relay
+                .recover_codex_wake(&recovery, &watcher, &binding, true, &completion)
+                .unwrap(),
+            RecoveryOutcome::Refused,
+        );
+        assert_eq!(queued(&mut bus, &recipient), 0);
+        completion.attempt_sha256 = request.attempt_sha256;
+        let ordinary_claim = serde_json::to_vec(&(
+            "SWM",
+            LANE.to_lowercase(),
+            ["A-1"],
+            recovery.scope_set_at_ms,
+            "A-1",
+            "CHECK_WORK",
+            Some("build-aaaaaaaaaaaaaaaa-succeeded"),
+        ))
+        .unwrap();
+        assert_eq!(
+            bus.relay
+                .recover_codex_wake(&recovery, &watcher, &binding, true, &completion)
+                .unwrap(),
+            RecoveryOutcome::Queued,
+        );
+        recovery.claim = format!("{:x}", Sha256::digest(ordinary_claim));
+        assert_eq!(
+            bus.relay.recover_work(&recovery, &binding, true).unwrap(),
+            RecoveryOutcome::Duplicate,
+        );
+        assert_eq!(queued(&mut bus, &recipient), 1);
+        bus.relay.clear_lane_scope(LANE, 1).unwrap();
+        assert!(
+            bus.relay
+                .read_codex_wake(LANE, &completion.lease_id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            bus.relay
+                .recover_codex_wake(&recovery, &watcher, &binding, true, &completion)
+                .unwrap(),
+            RecoveryOutcome::Refused,
+        );
+        assert_eq!(queued(&mut bus, &recipient), 1);
+    }
+
     #[trace("FR-078-AC-1", "FR-078-AC-2")]
     #[test]
     fn stop_and_post_turn_share_an_atomic_claim_and_shadow_spends_nothing() {
