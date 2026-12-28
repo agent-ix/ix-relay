@@ -57,6 +57,8 @@ struct StoredMetadata {
     _ticket_handoff: bool,
     #[serde(default, rename = "handoff_scope_revision")]
     _handoff_scope_revision: Option<u64>,
+    #[serde(default, rename = "handoff_scope_attempt")]
+    _handoff_scope_attempt: Option<String>,
 }
 
 #[implements("FR-078-AC-3")]
@@ -120,7 +122,7 @@ impl Relay {
         evidence: DeliveryEvidence,
         now: Now,
     ) -> Result<usize> {
-        if self.handoff_batches.contains(&batch) {
+        if self.handoff_route(agent, batch, popper)? {
             match self.observe_handoff_delivery(agent, batch, popper, evidence, false) {
                 Ok(count) => return Ok(count),
                 Err(Error::HandoffRejected(_)) => {

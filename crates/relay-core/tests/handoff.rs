@@ -20,6 +20,7 @@ struct Fixture {
     child: Child,
     _dir: tempfile::TempDir,
     relay: Relay,
+    url: String,
 }
 
 impl Fixture {
@@ -66,8 +67,103 @@ impl Fixture {
             child,
             _dir: dir,
             relay,
+            url,
         })
     }
+}
+
+#[test]
+#[trace("FR-067-AC-10", "FR-067-AC-12")]
+fn handoff_waits_for_scope_and_survives_receiver_reconnect() {
+    let Some(mut fixture) = Fixture::start() else {
+        return;
+    };
+    let relay = &mut fixture.relay;
+    let (sender, receiver, _) = register(relay);
+    assign(relay, &sender, TICKET, 0);
+    let sender_proof = proof(relay, &sender);
+    let receiver_proof = proof(relay, &receiver);
+    let original = relay
+        .send_handoff(
+            &message(&sender, &receiver),
+            &sender_proof,
+            &receiver_proof,
+            TICKET,
+        )
+        .unwrap();
+    let mut ordinary = message(&sender, &receiver);
+    ordinary.text = "ordinary mail".into();
+    relay.send_directory(&ordinary, &receiver_proof).unwrap();
+    let request = || Claim::new(Popper::Watcher);
+    let first = relay
+        .pop_inbox_budget(
+            &receiver.name,
+            NonZeroUsize::new(2).unwrap(),
+            4096,
+            request(),
+        )
+        .unwrap();
+    assert_eq!(first.messages.len(), 1);
+    assert_eq!(first.messages[0].text, "ordinary mail");
+    relay
+        .ack_delivered(
+            &receiver.name,
+            first.batch.unwrap(),
+            Popper::Watcher,
+            DeliveryEvidence::SocketConfirmed,
+        )
+        .unwrap();
+    let still_held = relay.pop_inbox(&receiver.name, NonZeroUsize::MIN).unwrap();
+    assert!(still_held.messages.is_empty());
+    assert_eq!(relay.inbox_len(&receiver.name).unwrap(), 1);
+    assert!(
+        read(relay)
+            .events
+            .iter()
+            .any(|row| row.event.original_id == original
+                && row.event.reason.as_deref() == Some("handoff_scope_pending"))
+    );
+    release(relay, &sender, 1);
+    assign(relay, &receiver, TICKET, 0);
+    let received = relay
+        .pop_inbox_budget(&receiver.name, NonZeroUsize::MIN, 4096, request())
+        .unwrap();
+    assert_eq!(received.messages.len(), 1);
+    let batch = received.batch.unwrap();
+    let mut reconnected = Relay::connect(&fixture.url, Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        reconnected
+            .observe_delivery(
+                &receiver.name,
+                batch,
+                Popper::Watcher,
+                DeliveryEvidence::SocketConfirmed,
+                relay_core::Now::Server
+            )
+            .unwrap(),
+        1
+    );
+    assert!(
+        reconnected
+            .ack(&receiver.name, batch, Popper::Watcher)
+            .unwrap()
+    );
+    let events = read(&mut reconnected);
+    let delivery = events
+        .events
+        .iter()
+        .find(|row| {
+            row.event.original_id == original && row.event.outcome == ReceiptOutcome::Delivered
+        })
+        .unwrap();
+    assert!(delivery.event.handoff.is_some());
+    assert_eq!(
+        reconnected
+            .accept_handoff(&receiver_proof, &delivery.event.event_id)
+            .unwrap()
+            .outcome,
+        ReceiptOutcome::Acted
+    );
 }
 
 impl Drop for Fixture {

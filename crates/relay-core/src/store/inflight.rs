@@ -494,19 +494,30 @@ impl Relay {
                 lead: agent.clone(),
             });
         }
-        if id != 0 {
-            match self.prepare_handoff_delivery(agent, BatchId(id), claim.popper, &raw) {
-                Ok(()) | Err(Error::HandoffRejected(_)) => {}
-                Err(error) => return Err(error),
-            }
-        }
+        let deferred = if id == 0 {
+            Default::default()
+        } else {
+            self.prepare_handoff_delivery(agent, BatchId(id), claim.popper, &raw)?
+        };
+        let (raw, counts): (Vec<_>, Vec<_>) = if deferred.is_empty() {
+            (raw, counts)
+        } else {
+            raw.into_iter()
+                .zip(counts)
+                .filter(|(entry, _)| {
+                    !super::handoff::handoff_original(entry)
+                        .is_some_and(|id| deferred.contains(&id))
+                })
+                .unzip()
+        };
+        let batch = (id != 0 && !raw.is_empty()).then_some(BatchId(id));
         let (messages, redelivered, rejected) = decode_claimed(&key, raw, &counts);
         Ok(BudgetPopResult {
             messages,
             redelivered,
             rejected,
-            pending,
-            batch: (id != 0).then_some(BatchId(id)),
+            pending: pending.saturating_add(deferred.len()),
+            batch,
             at_cap: status == 1,
             stuck,
             evicted,
@@ -555,7 +566,7 @@ impl Relay {
         evidence: Option<crate::receipts::DeliveryEvidence>,
     ) -> Result<bool> {
         if let Some(evidence) = evidence
-            && self.handoff_batches.contains(&batch)
+            && self.handoff_route(agent, batch, popper)?
         {
             match self.observe_handoff_delivery(agent, batch, popper, evidence, true) {
                 Ok(removed) => {

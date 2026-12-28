@@ -1,5 +1,7 @@
 //! Ticket-bound handoffs share the ordinary inbox and retained receipt stream.
 
+use std::collections::BTreeSet;
+
 use ix_trace_rs::implements;
 use redis::{
     Commands, Pipeline,
@@ -23,67 +25,158 @@ const CAS_CONFLICT: Error =
 impl Relay {
     /// Stage the current recipient epoch on claimed rows before releasing them
     /// to a transport. Normal claims skip this path entirely.
-    #[implements("FR-067-AC-10", "FR-067-AC-11")]
+    #[implements("FR-067-AC-10", "FR-067-AC-11", "FR-067-AC-12")]
     pub(super) fn prepare_handoff_delivery(
         &mut self,
         agent: &AgentName,
         batch: BatchId,
         popper: Popper,
         raw: &[Vec<u8>],
-    ) -> Result<()> {
-        let mark = b"\"ticket_handoff\":true";
-        if !raw
+    ) -> Result<BTreeSet<String>> {
+        let claims: BTreeSet<_> = raw
             .iter()
-            .any(|body| body.windows(mark.len()).any(|part| part == mark))
-        {
-            return Ok(());
+            .filter_map(|body| handoff_original(body))
+            .collect();
+        if claims.is_empty() {
+            self.remember_handoff_route(batch, false);
+            return Ok(BTreeSet::new());
         }
-        let recipient = self.handoff_recipient(agent)?;
-        let inbox = self.keys.inflight_key(agent);
+        let recipient = match self.handoff_recipient(agent) {
+            Ok(proof) => Some(proof),
+            Err(Error::HandoffRejected(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let inflight = self.keys.inflight_key(agent);
+        let inbox = self.keys.inbox_key(agent);
         let mut keys = self.handoff_keys();
-        keys.extend([inbox.clone(), self.keys.directory_key(&recipient.machine)]);
-        self.watched_handoff(&keys, |relay| {
-            relay.require_delivery_session(&recipient)?;
+        keys.extend([inflight.clone(), inbox.clone()]);
+        if let Some(proof) = &recipient {
+            keys.push(self.keys.directory_key(&proof.machine));
+        }
+        let deferred = self.watched_handoff(&keys, |relay| {
+            let recipient = match recipient
+                .as_ref()
+                .map(|proof| relay.require_delivery_session(proof))
+            {
+                Some(Ok(())) => recipient.as_ref(),
+                Some(Err(Error::HandoffRejected(_))) | None => None,
+                Some(Err(error)) => return Err(error),
+            };
+            relay.key_type(&inbox, "list")?;
             let mut txn = redis::pipe();
             txn.atomic();
-            let mut count = 0;
-            for row in relay.handoff_rows(&inbox, batch, popper)? {
-                let event =
-                    relay.require_handoff_event(&format!("{}/enqueue/queued", row.original()?))?;
-                let binding = event
-                    .handoff
-                    .ok_or(Error::HandoffRejected("original handoff missing"))?;
-                if event.target != agent.as_str()
-                    || recipient.registration.session_id.as_ref() != Some(&binding.session)
-                    || !checked_lane(&recipient)?.eq_ignore_ascii_case(&binding.recipient_lane)
-                {
-                    return Err(Error::HandoffRejected(
-                        "claim is not for the handoff's native session",
-                    ));
+            let mut pending = Vec::new();
+            let mut seen = BTreeSet::new();
+            for row in relay.handoff_rows(&inflight, batch, popper)? {
+                seen.insert(row.original()?.to_owned());
+                let origin = relay.handoff_event(&format!("{}/enqueue/queued", row.original()?))?;
+                match relay.delivery_revision(agent, recipient, origin.as_ref()) {
+                    Ok(revision) => {
+                        txn.lset(&inflight, row.index, row.mark_scope(revision)?)
+                            .ignore();
+                    }
+                    Err(Error::HandoffRejected(_)) => pending.push((row, origin)),
+                    Err(error) => return Err(error),
                 }
-                let revision =
-                    relay.require_ticket_scope(&binding.recipient_lane, &binding.expect_ticket)?;
-                if revision < binding.recipient_scope_at_enqueue {
-                    return Err(Error::HandoffRejected(
-                        "recipient scope revision went backwards",
-                    ));
-                }
-                txn.lset(&inbox, row.index, row.mark_scope(revision))
-                    .ignore();
-                count += 1;
             }
-            if count == 0 {
+            if seen != claims {
                 return Err(Error::HandoffRejected(
                     "the handoff claim disappeared before transport",
                 ));
             }
-            relay.execute_handoff(&txn)
+            let now = relay.relay_now_ms()?;
+            let meta = relay.keys.receipt_meta_key();
+            let mut deferred = BTreeSet::new();
+            let mut events = Vec::new();
+            for (row, origin) in pending {
+                let original = row.original()?.to_owned();
+                let attempt = row.attempt()?.to_owned();
+                let sender = origin
+                    .as_ref()
+                    .map(|event| event.sender.clone())
+                    .or_else(|| row.entry["from"].as_str().map(str::to_owned))
+                    .ok_or(Error::HandoffRejected("queued sender unavailable"))?;
+                txn.rpush(&inbox, row.pending_entry())
+                    .ignore()
+                    .lrem(&inflight, 1, &row.raw)
+                    .ignore()
+                    .hdel(&meta, format!("pending:{original}/{attempt}"))
+                    .ignore();
+                events.push(ReceiptEvent {
+                    event_id: format!("{original}/{attempt}/requeued"),
+                    original_id: original.clone(),
+                    attempt_id: Some(attempt),
+                    outcome: ReceiptOutcome::Requeued,
+                    sender,
+                    target: agent.to_string(),
+                    event_time_ms: Some(now),
+                    observed_at_ms: now,
+                    evidence: None,
+                    reason: Some("handoff_scope_pending".into()),
+                    handoff: origin.and_then(|event| event.handoff),
+                });
+                deferred.insert(original);
+            }
+            relay.append_handoff_receipts(&mut txn, &events)?;
+            relay.execute_handoff(&txn)?;
+            Ok(deferred)
         })?;
+        self.remember_handoff_route(batch, deferred.len() != claims.len());
+        Ok(deferred)
+    }
+
+    fn delivery_revision(
+        &mut self,
+        agent: &AgentName,
+        recipient: Option<&DirectoryRecipient>,
+        origin: Option<&ReceiptEvent>,
+    ) -> Result<u64> {
+        let (Some(recipient), Some(origin)) = (recipient, origin) else {
+            return Err(Error::HandoffRejected(
+                "queued handoff or recipient unavailable",
+            ));
+        };
+        let binding = origin
+            .handoff
+            .as_ref()
+            .ok_or(Error::HandoffRejected("queued handoff binding unavailable"))?;
+        if origin.target != agent.as_str()
+            || recipient.registration.session_id.as_ref() != Some(&binding.session)
+            || !checked_lane(recipient)?.eq_ignore_ascii_case(&binding.recipient_lane)
+        {
+            return Err(Error::HandoffRejected(
+                "claim is not for the handoff's native session",
+            ));
+        }
+        let revision =
+            self.require_ticket_scope(&binding.recipient_lane, &binding.expect_ticket)?;
+        if revision < binding.recipient_scope_at_enqueue {
+            return Err(Error::HandoffRejected(
+                "recipient scope revision went backwards",
+            ));
+        }
+        Ok(revision)
+    }
+
+    fn remember_handoff_route(&mut self, batch: BatchId, scoped: bool) {
         if self.handoff_batches.len() >= RECEIPT_EVENT_CAP {
             self.handoff_batches.pop_first();
         }
-        self.handoff_batches.insert(batch);
-        Ok(())
+        self.handoff_batches.insert(batch, scoped);
+    }
+
+    #[implements("FR-067-AC-12")]
+    pub(super) fn handoff_route(
+        &mut self,
+        agent: &AgentName,
+        batch: BatchId,
+        popper: Popper,
+    ) -> Result<bool> {
+        if let Some(scoped) = self.handoff_batches.get(&batch) {
+            return Ok(*scoped);
+        }
+        let rows = self.handoff_rows(&self.keys.inflight_key(agent), batch, popper)?;
+        Ok(rows.iter().any(|row| row.stamped_revision().is_some()))
     }
 
     /// Add the bound receipt and the in-flight observation in the same Redis
@@ -129,7 +222,7 @@ impl Relay {
                 if queued.target != agent.as_str()
                     || recipient.registration.session_id.as_ref() != Some(&binding.session)
                     || !checked_lane(&recipient)?.eq_ignore_ascii_case(&binding.recipient_lane)
-                    || row.entry["_relay"]["handoff_scope_revision"].as_u64() != Some(revision)
+                    || row.stamped_revision() != Some(revision)
                 {
                     return Err(Error::HandoffRejected(
                         "recipient epoch changed during transport",
@@ -247,6 +340,7 @@ impl Relay {
             let trailing_spaces = body.iter().rev().take_while(|b| **b == b' ').count();
             handoffs.push(ClaimedHandoff {
                 index,
+                raw: row.clone(),
                 batch: batch.clone(),
                 letter: letter.clone(),
                 deadline,
@@ -437,6 +531,9 @@ impl Relay {
             let event_id = format!("{}/acted", delivery.original_id);
             if let Some(existing) = relay.handoff_event(&event_id)? {
                 return if existing.handoff == delivery.handoff {
+                    let mut readback = redis::pipe();
+                    readback.atomic().cmd("PING").ignore();
+                    relay.execute_handoff(&readback)?;
                     Ok(existing)
                 } else {
                     Err(Error::HandoffRejected(
@@ -642,6 +739,7 @@ impl Relay {
 
 struct ClaimedHandoff {
     index: isize,
+    raw: Vec<u8>,
     batch: String,
     letter: String,
     deadline: i64,
@@ -662,14 +760,35 @@ impl ClaimedHandoff {
             .ok_or(Error::HandoffRejected("delivery attempt id unavailable"))
     }
 
-    fn mark_scope(mut self, revision: u64) -> String {
+    fn mark_scope(mut self, revision: u64) -> Result<String> {
+        let attempt = self.attempt()?.to_owned();
         self.entry["_relay"]["handoff_scope_revision"] = revision.into();
-        self.encode()
+        self.entry["_relay"]["handoff_scope_attempt"] = attempt.into();
+        Ok(self.encode())
+    }
+
+    fn stamped_revision(&self) -> Option<u64> {
+        let scope = &self.entry["_relay"];
+        if scope["handoff_scope_attempt"].as_str()? != self.attempt().ok()? {
+            return None;
+        }
+        scope["handoff_scope_revision"].as_u64()
     }
 
     fn mark_delivered(mut self, evidence: DeliveryEvidence) -> String {
         self.entry["_relay"]["delivered"] = evidence.code().into();
         self.encode()
+    }
+
+    fn pending_entry(&self) -> String {
+        let mut entry = self.entry.clone();
+        if let Some(meta) = entry["_relay"].as_object_mut() {
+            meta.remove("attempt");
+            meta.remove("delivered");
+            meta.remove("handoff_scope_revision");
+            meta.remove("handoff_scope_attempt");
+        }
+        format!("{entry}{:width$}", "", width = self.trailing_spaces)
     }
 
     fn encode(&self) -> String {
@@ -683,6 +802,18 @@ impl ClaimedHandoff {
             width = self.trailing_spaces
         )
     }
+}
+
+pub(super) fn handoff_original(body: &[u8]) -> Option<String> {
+    let mark = b"\"ticket_handoff\":true";
+    if !body.windows(mark.len()).any(|part| part == mark) {
+        return None;
+    }
+    let entry = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let meta = &entry["_relay"];
+    (meta["ticket_handoff"].as_bool() == Some(true))
+        .then(|| meta["original"].as_str().map(str::to_owned))
+        .flatten()
 }
 
 fn checked_lane(proof: &DirectoryRecipient) -> Result<String> {
