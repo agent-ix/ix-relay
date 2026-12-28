@@ -68,6 +68,8 @@ pub const HERDR_FAILED_TTL_SECS: u64 = 300;
 mod activity;
 mod approval;
 mod assignment;
+mod codex_wake;
+pub use codex_wake::{CodexWakeCompletion, CodexWakeLease, CodexWakeRequest};
 mod commit;
 mod directory;
 mod fleet;

@@ -247,6 +247,10 @@ impl Keys {
         format!("{}recovery-v1:{machine}", self.prefix)
     }
 
+    pub(super) fn codex_wake_key(&self, folded_lane: &str) -> String {
+        format!("{}codex-wake:{folded_lane}", self.prefix)
+    }
+
     /// What every [`Keys::health_watcher_key`] starts with, for the key scan.
     pub(super) fn health_watcher_stem(&self) -> String {
         format!("{}health:watcher:", self.prefix)

@@ -115,6 +115,16 @@ impl Relay {
         binding: &WorkBinding,
         idle: bool,
     ) -> Result<RecoveryOutcome> {
+        self.recover_work_inner(req, binding, idle, false)
+    }
+
+    pub(super) fn recover_work_inner(
+        &mut self,
+        req: &RecoveryRequest,
+        binding: &WorkBinding,
+        idle: bool,
+        watched: bool,
+    ) -> Result<RecoveryOutcome> {
         use RecoveryOutcome::{Claimed, Duplicate, Eligible, Queued, Refused};
         binding.validate()?;
         let now = self.relay_now_ms()?;
@@ -187,7 +197,8 @@ impl Relay {
         } else {
             "{}".to_owned()
         };
-        let status: i64 = redis::cmd("EVAL")
+        let mut command = redis::cmd("EVAL");
+        command
             .arg(RECOVER.as_str())
             .arg(13)
             .arg(self.keys.inbox_key(&target))
@@ -217,8 +228,16 @@ impl Relay {
             .arg(req.program_revision)
             .arg(aliases)
             .arg(self.keys.receipt_stream_key())
-            .arg(self.keys.receipt_meta_key())
-            .query(&mut self.conn)?;
+            .arg(self.keys.receipt_meta_key());
+        let status: i64 = if watched {
+            let reply: Option<(i64,)> = redis::pipe()
+                .atomic()
+                .add_command(command)
+                .query(&mut self.conn)?;
+            reply.map_or(0, |(status,)| status)
+        } else {
+            command.query(&mut self.conn)?
+        };
         Ok(match status {
             1 => Eligible,
             2 => Claimed,
