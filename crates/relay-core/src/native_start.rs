@@ -134,7 +134,6 @@ mod tests {
 
     use super::*;
 
-    #[expect(clippy::unwrap_used, reason = "fixture ids are well formed")]
     fn observed(start: NativeStart) -> NativeStartReceipt {
         NativeStartReceipt {
             harness: Harness::Codex,
@@ -168,7 +167,6 @@ mod tests {
 
     #[test]
     #[trace("FR-033-AC-5", "FR-033-AC-7")]
-    #[expect(clippy::unwrap_used, reason = "fixture identity matches")]
     fn lead_session_start_matches_the_controller_challenge() {
         let mut wrong_lane = challenge();
         wrong_lane.expected.lane = "titan:dev:other".into();
@@ -196,10 +194,6 @@ mod tests {
 
     #[test]
     #[trace("FR-033-AC-7")]
-    #[expect(
-        clippy::unwrap_used,
-        reason = "the runtime challenge fixture is well formed"
-    )]
     fn native_placement_matches_the_controller_wire() {
         let request: NativeChallenge = serde_json::from_value(serde_json::json!({
             "schema": 1,
@@ -229,7 +223,6 @@ mod tests {
 
     #[test]
     #[trace("FR-033-AC-6")]
-    #[expect(clippy::unwrap_used, reason = "fixture ids are well formed")]
     fn child_event_cannot_supply_a_sibling_or_parent_identity() {
         let child = observed(NativeStart::SubagentStart {
             agent_id: "child-a".into(),

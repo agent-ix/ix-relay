@@ -858,11 +858,11 @@ impl Relay {
         Ok(())
     }
 
+    #[implements("FR-067-AC-10", "FR-067-AC-13")]
     pub(super) fn handoff_event(&mut self, event_id: &str) -> Result<Option<ReceiptEvent>> {
         let stream = self.keys.receipt_stream_key();
-        let cursor: Option<String> = self
-            .conn
-            .hget(self.keys.receipt_meta_key(), format!("event:{event_id}"))?;
+        let meta = self.keys.receipt_meta_key();
+        let cursor: Option<String> = self.conn.hget(meta, format!("event:{event_id}"))?;
         let Some(cursor) = cursor else {
             return Ok(None);
         };

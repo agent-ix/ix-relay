@@ -16,6 +16,11 @@ shows to have one, whatever the lead's registration `kind` says, and shall deliv
 mail of a lead of another harness whose session no record names through herdr, without a
 note about the socket and without `agent-msg doctor` warning about it.
 
+Codex native delivery follows [FR-075](./FR-075-native-app-server-delivery-for-codex.md):
+when no Claude inbox socket owns the session, the watcher selects the Codex adapter
+or waits for it to become available. The terminal cases below apply only when no
+native adapter is selected. Explicit `delivery = "herdr"` disables native delivery.
+
 ## Background
 
 The inbox socket belongs to the session and is found through Claude Code's own
@@ -54,7 +59,7 @@ it cannot be shown to have no socket, so its mail waits.
 
 | ID | Criteria | Verification |
 |----|----------|--------------|
-| FR-054-AC-1 | Given delivery = `"socket"` and a `codex` lead and an `opencode` lead each with a session id and no Claude Code record, each batch is typed through herdr and the status file holds no note and no lead entry for either; a lead that then has no record loses the entry it had. | Test |
+| FR-054-AC-1 | Given delivery = `"socket"` and an `opencode` lead with a session id and no Claude Code record, its batch is typed through herdr. A `codex` lead with no Claude Code record uses the native adapter or waits when it is unavailable, with no terminal input. Neither has a Claude socket status entry or note. A lead that then has no record loses the Claude socket entry it had. | Test |
 | FR-054-AC-2 | Given the same and a `claude` lead with a session id and no record, nothing is typed or posted, its mail stays queued and the status file holds the `no Claude Code session record names this session` note. | Test |
 | FR-054-AC-3 | Given the status files of AC-1, `agent-msg doctor` has no warning, no problem count and no note for the two leads; given AC-2's, it warns for the `claude` lead only. | Test |
 | FR-054-AC-4 | Given a session with a live record and a socket, a lead of kind `claude`, `codex`, unknown or empty is posted to and never typed into; given a record that shows a socket which cannot take mail (parked, or a process that cannot be verified), a lead of another kind waits and nothing is typed. | Test |
