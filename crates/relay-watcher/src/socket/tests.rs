@@ -4283,7 +4283,7 @@ fn tc_044_04_a_receiver_that_records_at_once_into_an_existing_transcript_is_neve
             );
             rig.send_batch(round + 1, &format!("message {round}"))
                 .unwrap_or_else(|error| {
-                    panic!("{extra_dirs} extra project dirs, round {round}: {error}")
+                    panic!("{extra_dirs} extra project dirs, round {round}: {error:?}")
                 });
         }
         assert_eq!(
