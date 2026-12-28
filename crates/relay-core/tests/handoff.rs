@@ -780,7 +780,14 @@ fn protected_send_grant_fences_a_durably_relinked_recipient() {
     assign(relay, &receiver, TICKET, 0);
 
     let mut relinked = receiver.clone();
-    relinked.herdr_pane = Some("w1:p2".parse().unwrap());
+    let pane = "w1:p4".parse().unwrap();
+    relinked.herdr_pane = Some(pane.clone());
+    relinked
+        .place
+        .as_mut()
+        .and_then(|place| place.herdr_ids.as_mut())
+        .ok_or("receiver has no verified Herdr placement")?
+        .pane = pane;
     relay
         .commit_identity(&IdentityCommit {
             registration: Some(relinked.clone()),
