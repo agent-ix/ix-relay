@@ -51,6 +51,12 @@ Look up the delivery in `agent-msg log --json --receipts` and submit an acceptan
 with `agent-msg acted --managed-handoff-socket PATH --expect-ticket TEAM-123
 --delivery-id EVENT_ID` through the exact receiving session's protected broker.
 
+For a controller that issues schema-4 handoff grants, pass
+`--managed-handoff-grant-socket PATH` on Send or Acted. The client checks the
+controller's challenge against the exact command arguments and verifies the
+retained result from relay. If the controller's result is uncertain, the client
+can read back the original grant without submitting another write.
+
 The acceptance records the matching send, delivery, scope revisions and
 recipient action in the receipt stream. Codex app-server queue admission and
 unconfirmed socket delivery do not qualify. If scope is lost during an already

@@ -16,6 +16,7 @@ mod env;
 mod error;
 mod escalation;
 pub mod fleet;
+pub mod handoff_grant;
 pub mod health;
 pub mod hook_skips;
 mod ids;

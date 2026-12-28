@@ -11,6 +11,7 @@ use ix_trace_rs::implements;
 use crate::{
     address::Address,
     escalation::EscalationId,
+    handoff_grant::HandoffOperationId,
     ids::{MachineName, SessionId},
     name::AgentName,
     status::StatusRequestId,
@@ -170,6 +171,12 @@ impl Keys {
         format!("{}receipt-meta", self.prefix)
     }
 
+    /// Expiring reservation and committed reference for one protected operation.
+    #[implements("FR-067-AC-13")]
+    pub(super) fn handoff_operation_key(&self, operation: &HandoffOperationId<'_>) -> String {
+        format!("{}handoff-operation:{}", self.prefix, operation.as_str())
+    }
+
     pub(super) fn health_hooks_key(&self) -> String {
         format!("{}health:hooks", self.prefix)
     }
@@ -282,6 +289,10 @@ mod tests {
     /// forgot `self.prefix`.
     const PREFIX: &str = "p:";
 
+    fn sample_operation() -> HandoffOperationId<'static> {
+        HandoffOperationId::new("0123456789abcdef0123456789abcdef").unwrap()
+    }
+
     /// `(builder name, the exact key it must produce)`: every key the crate can
     /// write, read or scan. A builder missing from here fails
     /// `every_builder_is_in_the_table`.
@@ -335,6 +346,10 @@ mod tests {
             ("log_key", relay.log_key()),
             ("receipt_stream_key", relay.receipt_stream_key()),
             ("receipt_meta_key", relay.receipt_meta_key()),
+            (
+                "handoff_operation_key",
+                relay.handoff_operation_key(&sample_operation()),
+            ),
             ("health_hooks_key", relay.health_hooks_key()),
             ("health_hooks_shipped_key", relay.health_hooks_shipped_key()),
             ("esc_key", relay.esc_key(&id)),
@@ -390,6 +405,10 @@ mod tests {
             ("log_key", "p:log"),
             ("receipt_stream_key", "p:receipts"),
             ("receipt_meta_key", "p:receipt-meta"),
+            (
+                "handoff_operation_key",
+                "p:handoff-operation:0123456789abcdef0123456789abcdef",
+            ),
             ("health_hooks_key", "p:health:hooks"),
             ("health_hooks_shipped_key", "p:health:hooks-shipped"),
             ("esc_key", "p:esc:e1"),
@@ -472,6 +491,7 @@ mod tests {
             other.log_key(),
             other.receipt_stream_key(),
             other.receipt_meta_key(),
+            other.handoff_operation_key(&sample_operation()),
             other.health_hooks_key(),
             other.health_hooks_shipped_key(),
             other.esc_key(&id),

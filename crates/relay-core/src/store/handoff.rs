@@ -1,7 +1,10 @@
 //! Ticket-bound handoffs share the ordinary inbox and retained receipt stream.
 
+mod grant;
+
 use std::collections::BTreeSet;
 
+use grant::{GrantCommit, require_recipient_epoch};
 use ix_trace_rs::implements;
 use redis::{
     Commands, Pipeline,
@@ -50,6 +53,16 @@ impl Relay {
         let inbox = self.keys.inbox_key(agent);
         let mut keys = self.handoff_keys();
         keys.extend([inflight.clone(), inbox.clone()]);
+        for original in &claims {
+            if let Some(binding) = self
+                .handoff_event(&format!("{original}/enqueue/queued"))?
+                .and_then(|event| event.handoff)
+                && let Some(operation_id) = binding.send_operation_id.as_deref()
+                && let Some(key) = self.grant_key_for_operation(operation_id)?
+            {
+                keys.push(key);
+            }
+        }
         if let Some(proof) = &recipient {
             keys.push(self.keys.directory_key(&proof.machine));
         }
@@ -148,6 +161,11 @@ impl Relay {
                 "claim is not for the handoff's native session",
             ));
         }
+        if let Some(operation_id) = binding.send_operation_id.as_deref()
+            && let Some(authority) = self.grant_authority_by_operation(operation_id)?
+        {
+            require_recipient_epoch(self, recipient, &authority.recipient)?;
+        }
         let revision =
             self.require_ticket_scope(&binding.recipient_lane, &binding.expect_ticket)?;
         if revision < binding.recipient_scope_at_enqueue {
@@ -192,6 +210,17 @@ impl Relay {
         let inbox = self.keys.inflight_key(agent);
         let mut keys = self.handoff_keys();
         keys.push(inbox.clone());
+        for row in self.handoff_rows(&inbox, batch, popper)? {
+            let original = row.original()?;
+            if let Some(binding) = self
+                .handoff_event(&format!("{original}/enqueue/queued"))?
+                .and_then(|event| event.handoff)
+                && let Some(operation_id) = binding.send_operation_id.as_deref()
+                && let Some(key) = self.grant_key_for_operation(operation_id)?
+            {
+                keys.push(key);
+            }
+        }
         let confirmed = evidence.filter(|evidence| {
             matches!(
                 evidence,
@@ -326,6 +355,11 @@ impl Relay {
                 "recipient epoch changed during transport",
             ));
         }
+        if let Some(operation_id) = binding.send_operation_id.as_deref()
+            && let Some(authority) = self.grant_authority_by_operation(operation_id)?
+        {
+            require_recipient_epoch(self, recipient, &authority.recipient)?;
+        }
         let start = self.require_handoff_event(&format!("{original}/{attempt}/attempt_started"))?;
         if start.outcome != ReceiptOutcome::AttemptStarted
             || start.target != queued.target
@@ -427,11 +461,37 @@ impl Relay {
         authorized_scope_revision: u64,
         operation_id: &str,
     ) -> Result<String> {
+        self.send_handoff_inner(
+            message,
+            sender,
+            recipient,
+            ticket,
+            (authorized_scope_revision, operation_id),
+            None,
+        )
+    }
+
+    #[implements("FR-067-AC-13")]
+    fn send_handoff_inner(
+        &mut self,
+        message: &Message,
+        sender: &DirectoryRecipient,
+        recipient: &DirectoryRecipient,
+        ticket: &str,
+        (authorized_scope_revision, operation_id): (u64, &str),
+        grant: Option<&GrantCommit<'_>>,
+    ) -> Result<String> {
         let sender_lane = checked_lane(sender)?;
         let recipient_lane = checked_lane(recipient)?;
+        let valid_operation_id =
+            |value: &str| value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let valid_operation = valid_operation_id(operation_id)
+            || (grant.is_some()
+                && operation_id
+                    .strip_prefix("v4-")
+                    .is_some_and(valid_operation_id));
         if !is_ticket_id(ticket)
-            || operation_id.len() != 32
-            || !operation_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !valid_operation
             || sender.registration.name == recipient.registration.name
             || !message.from.as_str().eq_ignore_ascii_case(&sender_lane)
             || message.to != Target::Agent(recipient.registration.name.clone())
@@ -471,7 +531,8 @@ impl Relay {
             inbox.clone(),
             log.clone(),
         ]);
-        self.watched_handoff(&keys, |relay| {
+        keys.extend(grant.map(|grant| grant.key.clone()));
+        self.watched_ticket_handoff(&keys, grant, |relay| {
             relay.require_delivery_session(sender)?;
             relay.require_delivery_session(recipient)?;
             let sender_scope_revision = relay.require_ticket_scope(&sender_lane, ticket)?;
@@ -483,6 +544,9 @@ impl Relay {
             let (_, recipient_scope_at_enqueue) = relay.watched_scope_versioned(&recipient_lane)?;
             relay.key_type(&inbox, "list")?;
             let now = relay.relay_now_ms()?;
+            if let Some(grant) = grant {
+                grant.verify(relay, sender, recipient, recipient_scope_at_enqueue, now)?;
+            }
             let log_id = relay.next_stream_cursor(&log, now)?;
             let original = format!("{log_id}/1");
             let stored = Message {
@@ -534,8 +598,11 @@ impl Relay {
                 .ignore()
                 .rpush(&inbox, encode(&entry))
                 .ignore();
-            relay.append_handoff_receipts(&mut transaction, &[event])?;
-            relay.execute_handoff(&transaction)?;
+            relay.append_handoff_receipts(&mut transaction, std::slice::from_ref(&event))?;
+            if let Some(grant) = grant {
+                grant.record(&mut transaction, &event.event_id, now)?;
+            }
+            relay.execute_ticket_handoff(&transaction, grant)?;
             Ok(original)
         })
     }
@@ -550,15 +617,44 @@ impl Relay {
         ticket: &str,
         authorized_scope_revision: u64,
     ) -> Result<ReceiptEvent> {
+        self.accept_handoff_inner(
+            recipient,
+            delivery_id,
+            ticket,
+            authorized_scope_revision,
+            None,
+        )
+    }
+
+    #[implements("FR-067-AC-13")]
+    fn accept_handoff_inner(
+        &mut self,
+        recipient: &DirectoryRecipient,
+        delivery_id: &str,
+        ticket: &str,
+        authorized_scope_revision: u64,
+        grant: Option<&GrantCommit<'_>>,
+    ) -> Result<ReceiptEvent> {
         if delivery_id.is_empty()
             || delivery_id.len() > 1_024
             || !delivery_id.bytes().all(|b| b.is_ascii_graphic())
         {
             return Err(Error::HandoffRejected("invalid delivery id"));
         }
+        let prior = self.require_handoff_event(delivery_id)?;
+        let prior_operation = prior
+            .handoff
+            .as_ref()
+            .and_then(|binding| binding.send_operation_id.clone());
         let mut keys = self.handoff_keys();
         keys.push(self.keys.directory_key(&recipient.machine));
-        self.watched_handoff(&keys, |relay| {
+        keys.extend(grant.map(|grant| grant.key.clone()));
+        if let Some(operation_id) = prior_operation.as_deref()
+            && let Some(key) = self.grant_key_for_operation(operation_id)?
+        {
+            keys.push(key);
+        }
+        self.watched_ticket_handoff(&keys, grant, |relay| {
             relay.require_delivery_session(recipient)?;
             let now = relay.relay_now_ms()?;
             let mut delivery = relay.require_handoff_event(delivery_id)?;
@@ -606,9 +702,35 @@ impl Relay {
                     "delivery does not match the original send",
                 ));
             }
+            let sender_authority = match sent.send_operation_id.as_deref() {
+                Some(operation_id) => relay.grant_authority_by_operation(operation_id)?,
+                None => None,
+            };
+            match (grant, sender_authority.as_ref()) {
+                (Some(grant), Some(sent)) => {
+                    grant.verify(relay, recipient, recipient, revision, now)?;
+                    let authority = grant.challenge.authority();
+                    if !sent.same_target(&authority)
+                        || delivery.attempt_id.as_ref().is_none_or(|attempt| {
+                            delivery.event_id
+                                != format!("{}/{attempt}/delivered", delivery.original_id)
+                        })
+                    {
+                        return Err(Error::HandoffRejected(
+                            "grant does not match the retained delivery",
+                        ));
+                    }
+                }
+                (None, None) => {}
+                _ => {
+                    return Err(Error::HandoffRejected(
+                        "protected send and Acted grant must match",
+                    ));
+                }
+            };
             let event_id = format!("{}/acted", delivery.original_id);
             if let Some(existing) = relay.handoff_event(&event_id)? {
-                return if existing.handoff == delivery.handoff {
+                return if grant.is_none() && existing.handoff == delivery.handoff {
                     let mut readback = redis::pipe();
                     readback.atomic().cmd("PING").ignore();
                     relay.execute_handoff(&readback)?;
@@ -626,7 +748,10 @@ impl Relay {
             let mut transaction = redis::pipe();
             transaction.atomic();
             relay.append_handoff_receipts(&mut transaction, std::slice::from_ref(&delivery))?;
-            relay.execute_handoff(&transaction)?;
+            if let Some(grant) = grant {
+                grant.record(&mut transaction, &delivery.event_id, now)?;
+            }
+            relay.execute_ticket_handoff(&transaction, grant)?;
             Ok(delivery)
         })
     }
@@ -750,6 +875,15 @@ impl Relay {
         keys: &[String],
         operation: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        self.watched_ticket_handoff(keys, None, operation)
+    }
+
+    fn watched_ticket_handoff<T>(
+        &mut self,
+        keys: &[String],
+        grant: Option<&GrantCommit<'_>>,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         redis::cmd("WATCH").arg(keys).exec(&mut self.conn)?;
         let result = operation(self);
         if result
@@ -757,13 +891,32 @@ impl Relay {
             .err()
             .is_none_or(|error| !error.is_connection())
         {
-            redis::cmd("UNWATCH").exec(&mut self.conn)?;
+            let cleanup = redis::cmd("UNWATCH").exec(&mut self.conn);
+            return match (grant, result, cleanup) {
+                (Some(grant), Ok(_), Err(error)) => Err(grant.outcome_unknown(error.into())),
+                (None, _, Err(error)) => Err(error.into()),
+                (_, result, _) => result,
+            };
         }
         result
     }
 
     pub(super) fn execute_handoff(&mut self, txn: &Pipeline) -> Result<()> {
-        txn.query::<Option<()>>(&mut self.conn)?.ok_or(CAS_CONFLICT)
+        self.execute_ticket_handoff(txn, None)
+    }
+
+    fn execute_ticket_handoff(
+        &mut self,
+        txn: &Pipeline,
+        grant: Option<&GrantCommit<'_>>,
+    ) -> Result<()> {
+        let reply = txn
+            .query::<Option<()>>(&mut self.conn)
+            .map_err(|error| match grant {
+                Some(grant) => grant.outcome_unknown(error.into()),
+                None => error.into(),
+            })?;
+        reply.ok_or(CAS_CONFLICT)
     }
 
     fn key_type(&mut self, key: &str, expected: &str) -> Result<bool> {

@@ -102,30 +102,37 @@ impl NativeStartReceipt {
                 return None;
             }
         }
-        let mut digest = Sha256::new();
-        for id in [
-            live.machine.as_str(),
-            session_id.as_str(),
-            live_ids.workspace.as_str(),
-            live_ids.tab.as_str(),
-            pane.as_str(),
-        ] {
-            digest.update(id.as_bytes());
-            digest.update([0]);
-        }
         Some(Self {
             harness,
             session_id: session_id.clone(),
             pane: pane.clone(),
             address: address.to_string(),
             directory_revision: directory.revision(),
-            registration_epoch: format!("{:x}", digest.finalize()),
+            registration_epoch: registration_epoch(live)?,
             herdr_state_change_seq,
             observed_at_ms,
             expires_at_ms,
             start,
         })
     }
+}
+
+/// Stable epoch for the verified enrollment shared by native status and handoff.
+#[implements("FR-033-AC-7", "FR-067-AC-13")]
+pub(crate) fn registration_epoch(record: &Registration) -> Option<String> {
+    let ids = record.verified_place()?.herdr_ids.as_ref()?;
+    let mut digest = Sha256::new();
+    for id in [
+        record.machine.as_str(),
+        record.session_id.as_ref()?.as_str(),
+        ids.workspace.as_str(),
+        ids.tab.as_str(),
+        record.herdr_pane.as_ref()?.as_str(),
+    ] {
+        digest.update(id.as_bytes());
+        digest.update([0]);
+    }
+    Some(format!("{:x}", digest.finalize()))
 }
 
 #[cfg(test)]

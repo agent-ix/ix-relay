@@ -195,6 +195,7 @@ impl ErrorKind {
             }
             E::Redis(_) => Self::Redis,
             E::UnexpectedScriptReply { .. } => Self::Protocol,
+            E::HandoffOutcomeUnknown { cause, .. } => Self::of(cause),
             E::Decode { .. }
             | E::CorruptEscalation { .. }
             | E::InflightUnreadable { .. }

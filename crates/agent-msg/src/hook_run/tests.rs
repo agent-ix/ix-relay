@@ -500,6 +500,7 @@ impl Harness {
             activity: Some(&self.state),
             claude_inbox: None,
             managed_native_socket: None,
+            managed_native_start_only: false,
         };
         run(
             &cx,
@@ -584,6 +585,7 @@ fn socket_hooks_register_but_never_pop_or_ack() {
                 activity: None,
                 claude_inbox: Some(&inbox),
                 managed_native_socket: None,
+                managed_native_start_only: false,
             };
             let mut stdout = Sink::default();
             run(
@@ -963,6 +965,7 @@ fn tc_n001_m_05_a_stdin_that_never_closes_records_one_timeout_and_pops_nothing()
         activity: None,
         claude_inbox: None,
         managed_native_socket: None,
+        managed_native_start_only: false,
     };
     run(
         &cx,
@@ -1209,6 +1212,7 @@ fn tc_030_01_a_complete_non_hook_object_on_an_open_pipe_is_malformed_not_a_timeo
         activity: None,
         claude_inbox: None,
         managed_native_socket: None,
+        managed_native_start_only: false,
     };
     run(
         &cx,
@@ -1441,6 +1445,7 @@ fn tc_030_08_every_stage_records_exactly_once_with_a_closed_stderr() {
         activity: None,
         claude_inbox: None,
         managed_native_socket: None,
+        managed_native_start_only: false,
     };
     run(
         &cx,
@@ -1873,6 +1878,7 @@ fn managed_native_hook_uses_committed_start_and_isolates_child_mail() {
             activity: None,
             claude_inbox: None,
             managed_native_socket: Some(socket),
+            managed_native_start_only: false,
         };
         let raw = serde_json::json!({"hook_event_name": event_name, "session_id": "s1", "agent_id": agent}).to_string();
         let mut stdout = Sink::default();
@@ -1920,6 +1926,40 @@ fn managed_native_hook_uses_committed_start_and_isolates_child_mail() {
             }
         }
     }
+}
+
+#[test]
+#[trace("FR-033-AC-5")]
+fn managed_start_only_registers_without_claiming_mail() {
+    let socket = Path::new("/private/controller/native-start");
+    let harness = Harness::new().with_inbox(&["wait for the receiver"]);
+    let cx = HookCtx {
+        machine: &"hub".parse().unwrap(),
+        harness: relay_core::Harness::Codex,
+        activity: None,
+        claude_inbox: None,
+        managed_native_socket: Some(socket),
+        managed_native_start_only: true,
+    };
+    let mut stdout = Sink::default();
+    for event in ["UserPromptSubmit", "SessionStart"] {
+        run(
+            &cx,
+            &*harness.clock,
+            None,
+            (&mut input(event).as_bytes(), &mut stdout, &mut Sink::default()),
+            &mut |timeout| connect(&harness.world, timeout),
+        );
+    }
+    let world = harness.world.borrow();
+    assert_eq!(world.native.len(), 1);
+    let (_, _, event, registration) = &world.native[0];
+    assert_eq!(*event, NativeStart::SessionStart);
+    assert_eq!(registration.as_ref(), world.commits[0].registration.as_ref());
+    assert!(registration.is_some());
+    assert_eq!(world.inbox.len(), 1);
+    assert!(!world.calls.contains(&Op::Pop));
+    assert!(stdout.written.is_empty());
 }
 
 #[test]
@@ -2146,6 +2186,7 @@ fn a_suppressed_session_is_committed_alone() {
         activity: None,
         claude_inbox: None,
         managed_native_socket: None,
+        managed_native_start_only: false,
     };
     run(
         &cx,
@@ -2340,6 +2381,7 @@ impl Harness {
             activity: None,
             claude_inbox: None,
             managed_native_socket: None,
+            managed_native_start_only: false,
         };
         run(
             &cx,
@@ -2569,6 +2611,7 @@ proptest! {
             activity: None,
             claude_inbox: None,
             managed_native_socket: None,
+            managed_native_start_only: false,
         };
                     let mut out = Sink { fail: !matches!(output, OutputFault::Fine), ..Sink::default() };
                     run(&cx, &*clock, Some(&spool),

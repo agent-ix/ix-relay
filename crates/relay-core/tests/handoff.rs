@@ -4,13 +4,19 @@
 use std::{
     num::NonZeroUsize,
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ix_trace_rs::trace;
+use redis::Commands;
 use relay_core::{
-    AgentName, Claim, DirectoryRead, DirectoryRecipient, HerdrPlaceIds, IdentityCommit, LaneScope,
-    Message, Place, Popper, Registration, Relay, ScopeRef, ScopeRefKind, Target,
+    AgentName, Claim, DirectoryRead, DirectoryRecipient, Error, HerdrPlaceIds, IdentityCommit,
+    LaneScope, Message, Place, Popper, Registration, Relay, ScopeRef, ScopeRefKind, Target,
+    handoff_grant::{
+        HandoffAssignment, HandoffChallenge, HandoffExecution, HandoffExpected,
+        HandoffIntent as GrantIntent, HandoffOrigin, HandoffOutcome, HandoffRecipient,
+    },
+    native_start::{NativeStart, NativeStartReceipt},
     receipts::{
         DeliveryEvidence, HANDOFF_BROKER_SCHEMA, HandoffBrokerReply, HandoffIntent, ReceiptExport,
         ReceiptOutcome, ReceiptRequest,
@@ -310,6 +316,210 @@ fn message(sender: &Registration, receiver: &Registration) -> Message {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "keeps this test grant fixture explicit"
+)]
+fn grant_challenge(
+    origin: &Registration,
+    recipient: &Registration,
+    origin_proof: &DirectoryRecipient,
+    recipient_proof: &DirectoryRecipient,
+    origin_scope_revision: u64,
+    recipient_scope_revision: u64,
+    intent: GrantIntent,
+    operation_id: &str,
+    challenge_id: &str,
+    now: i64,
+) -> HandoffChallenge {
+    let expires_at_ms = now + 30_000;
+    let enrollment = |record: &Registration, proof: &DirectoryRecipient| {
+        NativeStartReceipt::from_verified(
+            relay_core::Harness::Codex,
+            record.session_id.as_ref().unwrap(),
+            NativeStart::SessionStart,
+            record,
+            record,
+            proof,
+            (1, now, expires_at_ms),
+        )
+        .unwrap()
+        .registration_epoch
+    };
+    HandoffChallenge {
+        schema: 4,
+        operation_id: operation_id.into(),
+        challenge: challenge_id.into(),
+        expires_at_ms,
+        expected: HandoffExpected {
+            origin: HandoffOrigin {
+                harness: relay_core::Harness::Codex,
+                native_session_id: origin.session_id.as_ref().unwrap().to_string(),
+                agent_id: None,
+                execution: HandoffExecution::CodexTurn {
+                    id: "turn-1".into(),
+                },
+                tool_use_id: "tool-1".into(),
+                binding_id: format!("binding-{}", origin.session_id.as_ref().unwrap()),
+                lane: origin.full_address().unwrap().to_string(),
+                registration_epoch: enrollment(origin, origin_proof),
+                scope_revision: origin_scope_revision,
+            },
+            assignment: HandoffAssignment {
+                tenant: "tenant-1".into(),
+                case: "case-1".into(),
+                case_revision: 7,
+                plan_revision: "plan-1".into(),
+                assignment_generation: 1,
+                controller_session: "controller-session".into(),
+                controller_generation: 1,
+                controller_binding_id: Some("case-lead-binding".into()),
+                issue_id: "issue-1".into(),
+                ticket: TICKET.into(),
+                repository_id: "repository-1".into(),
+                pr_id: "pr-1".into(),
+                candidate: "0123456789abcdef0123456789abcdef01234567".into(),
+            },
+            recipient: HandoffRecipient {
+                binding_id: format!("binding-{}", recipient.session_id.as_ref().unwrap()),
+                lane: recipient.full_address().unwrap().to_string(),
+                native_session_id: recipient.session_id.as_ref().unwrap().to_string(),
+                agent_id: None,
+                registration_epoch: enrollment(recipient, recipient_proof),
+                assignment_generation: 1,
+                scope_revision: recipient_scope_revision,
+            },
+            intent,
+        },
+    }
+}
+
+fn protected_send_fixture(relay: &mut Relay) -> (Registration, Registration, HandoffChallenge) {
+    let (sender, recipient, _) = register(relay);
+    assign(relay, &sender, TICKET, 0);
+    let challenge = grant_challenge(
+        &sender,
+        &recipient,
+        &proof(relay, &sender),
+        &proof(relay, &recipient),
+        1,
+        0,
+        GrantIntent::Send {
+            ticket: TICKET.into(),
+            recipient_lane: recipient.full_address().unwrap().to_string(),
+            text: "handover facts".into(),
+        },
+        OPERATION,
+        "0123456789abcdef0123456789abcdef",
+        relay.relay_now_ms().unwrap(),
+    );
+    (sender, recipient, challenge)
+}
+
+#[test]
+#[trace("FR-067-AC-11", "FR-067-AC-13")]
+fn protected_handoff_recovers_the_original_grant_after_lost_exec_or_cleanup_reply() {
+    for command in ["EXEC", "UNWATCH"] {
+        let Some(mut fixture) = Fixture::start() else {
+            return;
+        };
+        let relay = &mut fixture.relay;
+        let (_, recipient, challenge) = protected_send_fixture(relay);
+        let request = challenge
+            .request(
+                challenge.expected.intent.clone(),
+                relay.relay_now_ms().unwrap(),
+            )
+            .unwrap();
+        let (mut proxy, worker) =
+            redis_fault::intercept(&fixture.url, &fixture.prefix, command, || true);
+        let error = proxy
+            .commit_granted_handoff(&challenge, &request)
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::HandoffOutcomeUnknown { ref operation_id, .. } if operation_id == OPERATION),
+            "{command}: {error:?}"
+        );
+        drop(proxy);
+        worker.join().unwrap();
+
+        let reply = relay.recover_granted_handoff(&challenge).unwrap();
+        assert_eq!(reply.outcome, HandoffOutcome::Queued);
+        let receipt = relay.read_granted_handoff(&challenge, &reply).unwrap();
+        assert_eq!(receipt.event_id, reply.event_id);
+        let rows = read(relay);
+        let mut queued = rows
+            .events
+            .iter()
+            .filter(|row| row.event.outcome == ReceiptOutcome::Queued);
+        assert_eq!(queued.next().map(|row| &row.event), Some(&receipt));
+        assert!(queued.next().is_none());
+        assert_eq!(relay.inbox_len(&recipient.name).unwrap(), 1);
+    }
+}
+
+#[test]
+#[trace("FR-067-AC-11", "FR-067-AC-13")]
+fn protected_handoff_watch_refuses_an_expired_reservation_or_competing_scope_at_exec() {
+    for expires in [false, true] {
+        let Some(mut fixture) = Fixture::start() else {
+            return;
+        };
+        let relay = &mut fixture.relay;
+        let (sender, recipient, mut challenge) = protected_send_fixture(relay);
+        let now = relay.relay_now_ms().unwrap();
+        if expires {
+            challenge.expires_at_ms = now + 1_500;
+        }
+        let request = challenge
+            .request(challenge.expected.intent.clone(), now)
+            .unwrap();
+        let mut alternate = Relay::connect(&fixture.url, Duration::from_secs(1))
+            .unwrap()
+            .with_prefix(&fixture.prefix);
+        let client = redis::Client::open(fixture.url.as_str()).unwrap();
+        let mut redis = client.get_connection().unwrap();
+        let key = format!("{}handoff-operation:{OPERATION}", fixture.prefix);
+        let watch_key = key.clone();
+        let expires_at_ms = challenge.expires_at_ms;
+        let expected_marker = format!("pending:{}", challenge.challenge);
+        let (mut proxy, worker) =
+            redis_fault::intercept(&fixture.url, &fixture.prefix, "EXEC", move || {
+                let reservation: String = redis.get(&watch_key).unwrap();
+                assert_eq!(reservation, expected_marker);
+                if expires {
+                    let remaining = expires_at_ms
+                        .saturating_add(1)
+                        .saturating_sub(alternate.relay_now_ms().unwrap());
+                    if let Ok(remaining) = u64::try_from(remaining) {
+                        std::thread::sleep(Duration::from_millis(remaining));
+                    }
+                    let marker: Option<String> = redis.get(&watch_key).unwrap();
+                    assert!(marker.is_none(), "reservation must expire before EXEC");
+                } else {
+                    assign(&mut alternate, &sender, TICKET, 1);
+                }
+                false
+            });
+        assert!(matches!(
+            proxy.commit_granted_handoff(&challenge, &request),
+            Err(Error::HandoffRejected(_))
+        ));
+        drop(proxy);
+        worker.join().unwrap();
+
+        let marker: Option<String> = client.get_connection().unwrap().get(key).unwrap();
+        if expires {
+            assert!(marker.is_none());
+        } else {
+            assert_eq!(marker, Some(format!("pending:{}", challenge.challenge)));
+        }
+        assert!(relay.recover_granted_handoff(&challenge).is_err());
+        assert_eq!(relay.inbox_len(&recipient.name).unwrap(), 0);
+        assert!(read(relay).events.is_empty());
+    }
+}
+
 fn read(relay: &mut Relay) -> ReceiptExport {
     let now = relay.relay_now_ms().unwrap();
     relay
@@ -450,6 +660,320 @@ fn handoff_commit_with_lost_exec_reply_reads_back_one_acted_event() {
     );
     drop(readback);
     worker.join().unwrap();
+}
+
+#[test]
+#[trace("FR-067-AC-13")]
+fn protected_ticket_grant_commits_once_and_reads_back_exact_send() {
+    let Some(mut fixture) = Fixture::start() else {
+        return;
+    };
+    let relay = &mut fixture.relay;
+    let (sender, receiver, _) = register(relay);
+    assign(relay, &sender, TICKET, 0);
+    let sender_proof = proof(relay, &sender);
+    let receiver_proof = proof(relay, &receiver);
+    let sender_lane = sender.full_address().unwrap().to_string();
+    let recipient_lane = receiver.full_address().unwrap().to_string();
+    let (_, sender_scope_revision) = relay.lane_scope_versioned(&sender_lane).unwrap();
+    let (_, recipient_scope_revision) = relay.lane_scope_versioned(&recipient_lane).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let expires_at_ms = now + 30_000;
+    let enrollment = |record: &Registration, proof: &DirectoryRecipient| {
+        NativeStartReceipt::from_verified(
+            relay_core::Harness::Codex,
+            record.session_id.as_ref().unwrap(),
+            NativeStart::SessionStart,
+            record,
+            record,
+            proof,
+            (1, now, expires_at_ms),
+        )
+        .unwrap()
+        .registration_epoch
+    };
+    let sender_epoch = enrollment(&sender, &sender_proof);
+    let receiver_epoch = enrollment(&receiver, &receiver_proof);
+    let challenge = HandoffChallenge {
+        schema: 4,
+        operation_id: OPERATION.into(),
+        challenge: "0123456789abcdef0123456789abcdef".into(),
+        expires_at_ms,
+        expected: HandoffExpected {
+            origin: HandoffOrigin {
+                harness: relay_core::Harness::Codex,
+                native_session_id: sender.session_id.as_ref().unwrap().to_string(),
+                agent_id: None,
+                execution: HandoffExecution::CodexTurn {
+                    id: "turn-1".into(),
+                },
+                tool_use_id: "tool-1".into(),
+                binding_id: "sender-binding".into(),
+                lane: sender_lane,
+                registration_epoch: sender_epoch,
+                scope_revision: sender_scope_revision,
+            },
+            assignment: HandoffAssignment {
+                tenant: "tenant-1".into(),
+                case: "case-1".into(),
+                case_revision: 7,
+                plan_revision: "plan-1".into(),
+                assignment_generation: 1,
+                controller_session: "controller-session".into(),
+                controller_generation: 1,
+                controller_binding_id: None,
+                issue_id: "issue-1".into(),
+                ticket: TICKET.into(),
+                repository_id: "repository-1".into(),
+                pr_id: "pr-1".into(),
+                candidate: "0123456789abcdef0123456789abcdef01234567".into(),
+            },
+            recipient: HandoffRecipient {
+                binding_id: "receiver-binding".into(),
+                lane: recipient_lane.clone(),
+                native_session_id: receiver.session_id.as_ref().unwrap().to_string(),
+                agent_id: None,
+                registration_epoch: receiver_epoch,
+                assignment_generation: 1,
+                scope_revision: recipient_scope_revision,
+            },
+            intent: GrantIntent::Send {
+                ticket: TICKET.into(),
+                recipient_lane,
+                text: "handover facts".into(),
+            },
+        },
+    };
+    let request = challenge
+        .request(challenge.expected.intent.clone(), now)
+        .unwrap();
+    let reply = relay.commit_granted_handoff(&challenge, &request).unwrap();
+    assert_eq!(reply.outcome, HandoffOutcome::Queued);
+    let receipt = relay.read_granted_handoff(&challenge, &reply).unwrap();
+    assert_eq!(receipt.outcome, ReceiptOutcome::Queued);
+    assert_eq!(
+        receipt.handoff.unwrap().send_operation_id.as_deref(),
+        Some(format!("v4-{OPERATION}").as_str())
+    );
+    assert_eq!(relay.recover_granted_handoff(&challenge).unwrap(), reply);
+    assert!(relay.commit_granted_handoff(&challenge, &request).is_err());
+}
+
+#[test]
+#[trace("FR-067-AC-10", "FR-067-AC-13", "FR-067-AC-14")]
+fn protected_acted_grant_is_bound_to_the_retained_delivery_attempt() {
+    let Some(mut fixture) = Fixture::start() else {
+        return;
+    };
+    let relay = &mut fixture.relay;
+    let (sender, receiver, _) = register(relay);
+    assign(relay, &sender, TICKET, 0);
+    let sender_proof = proof(relay, &sender);
+    let receiver_proof = proof(relay, &receiver);
+    let sender_lane = sender.full_address().unwrap().to_string();
+    let recipient_lane = receiver.full_address().unwrap().to_string();
+    let (_, sender_revision) = relay.lane_scope_versioned(&sender_lane).unwrap();
+    let (_, recipient_revision) = relay.lane_scope_versioned(&recipient_lane).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let send = grant_challenge(
+        &sender,
+        &receiver,
+        &sender_proof,
+        &receiver_proof,
+        sender_revision,
+        recipient_revision,
+        GrantIntent::Send {
+            ticket: TICKET.into(),
+            recipient_lane,
+            text: "handover facts".into(),
+        },
+        OPERATION,
+        "0123456789abcdef0123456789abcdef",
+        now,
+    );
+    let send_request = send.request(send.expected.intent.clone(), now).unwrap();
+    let sent = relay.commit_granted_handoff(&send, &send_request).unwrap();
+    let original = sent
+        .event_id
+        .strip_suffix("/enqueue/queued")
+        .unwrap()
+        .to_owned();
+
+    release(relay, &sender, sender_revision);
+    assign(relay, &receiver, TICKET, 0);
+    let receiver_proof = proof(relay, &receiver);
+    let claimed = relay
+        .pop_inbox_budget(
+            &receiver.name,
+            NonZeroUsize::MIN,
+            4096,
+            Claim::new(Popper::Hook),
+        )
+        .unwrap()
+        .batch
+        .unwrap();
+    assert!(
+        relay
+            .ack_delivered(
+                &receiver.name,
+                claimed,
+                Popper::Hook,
+                DeliveryEvidence::HookStdout,
+            )
+            .unwrap()
+    );
+    let delivery = read(relay)
+        .events
+        .into_iter()
+        .find(|row| {
+            row.event.original_id == original && row.event.outcome == ReceiptOutcome::Delivered
+        })
+        .unwrap()
+        .event;
+    let (_, receiver_revision) = relay
+        .lane_scope_versioned(&receiver.full_address().unwrap().to_string())
+        .unwrap();
+    let acted = grant_challenge(
+        &receiver,
+        &receiver,
+        &receiver_proof,
+        &receiver_proof,
+        receiver_revision,
+        receiver_revision,
+        GrantIntent::Acted {
+            ticket: TICKET.into(),
+            delivery_id: delivery.event_id,
+        },
+        "abcdef0123456789abcdef0123456789",
+        "abcdef0123456789abcdef0123456789",
+        now,
+    );
+    for revision in 0..7 {
+        let mut changed = acted.clone();
+        changed.operation_id = format!("{revision:032x}");
+        let assignment = &mut changed.expected.assignment;
+        match revision {
+            0 => assignment.case_revision += 1,
+            1 => assignment.plan_revision.push_str("-new"),
+            2 => {
+                assignment.assignment_generation += 1;
+                changed.expected.recipient.assignment_generation = assignment.assignment_generation;
+            }
+            3 => assignment.controller_generation += 1,
+            4 => assignment.controller_session.push_str("-new"),
+            5 => assignment.controller_binding_id = Some("replacement-lead-binding".into()),
+            _ => assignment.controller_binding_id = None,
+        }
+        let request = changed
+            .request(changed.expected.intent.clone(), now)
+            .unwrap();
+        assert!(matches!(
+            relay.commit_granted_handoff(&changed, &request),
+            Err(Error::HandoffRejected(
+                "grant does not match the retained delivery"
+            ))
+        ));
+    }
+    assert!(
+        read(relay)
+            .events
+            .iter()
+            .all(|row| row.event.outcome != ReceiptOutcome::Acted)
+    );
+    let acted_request = acted.request(acted.expected.intent.clone(), now).unwrap();
+    let accepted = relay
+        .commit_granted_handoff(&acted, &acted_request)
+        .unwrap();
+    assert_eq!(accepted.outcome, HandoffOutcome::Acted);
+    let receipt = relay.read_granted_handoff(&acted, &accepted).unwrap();
+    assert_eq!(receipt.outcome, ReceiptOutcome::Acted);
+    assert_eq!(relay.recover_granted_handoff(&acted).unwrap(), accepted);
+    assert!(
+        relay
+            .commit_granted_handoff(&acted, &acted_request)
+            .is_err()
+    );
+}
+
+#[test]
+#[trace("FR-067-AC-13")]
+fn protected_send_grant_fences_a_durably_relinked_recipient()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(mut fixture) = Fixture::start() else {
+        return Ok(());
+    };
+    let relay = &mut fixture.relay;
+    let (sender, receiver, _) = register(relay);
+    assign(relay, &sender, TICKET, 0);
+    let sender_proof = proof(relay, &sender);
+    let receiver_proof = proof(relay, &receiver);
+    let sender_lane = sender.full_address().unwrap().to_string();
+    let recipient_lane = receiver.full_address().unwrap().to_string();
+    let (_, sender_revision) = relay.lane_scope_versioned(&sender_lane).unwrap();
+    let (_, recipient_revision) = relay.lane_scope_versioned(&recipient_lane).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let challenge = grant_challenge(
+        &sender,
+        &receiver,
+        &sender_proof,
+        &receiver_proof,
+        sender_revision,
+        recipient_revision,
+        GrantIntent::Send {
+            ticket: TICKET.into(),
+            recipient_lane,
+            text: "handover facts".into(),
+        },
+        OPERATION,
+        "0123456789abcdef0123456789abcdef",
+        now,
+    );
+    let request = challenge
+        .request(challenge.expected.intent.clone(), now)
+        .unwrap();
+    relay.commit_granted_handoff(&challenge, &request).unwrap();
+    release(relay, &sender, sender_revision);
+    assign(relay, &receiver, TICKET, 0);
+
+    let mut relinked = receiver.clone();
+    let tab: relay_core::TabId = "w1:t4".parse()?;
+    relinked
+        .place
+        .as_mut()
+        .and_then(|place| place.herdr_ids.as_mut())
+        .ok_or("receiver has no verified Herdr placement")?
+        .tab = tab;
+    relay
+        .commit_identity(&IdentityCommit {
+            registration: Some(relinked),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let deferred = relay
+        .pop_inbox_budget(
+            &receiver.name,
+            NonZeroUsize::MIN,
+            4096,
+            Claim::new(Popper::Hook),
+        )
+        .unwrap();
+    assert!(deferred.messages.is_empty());
+    assert!(deferred.batch.is_none());
+    assert_eq!(relay.inbox_len(&receiver.name).unwrap(), 1);
+    assert!(!read(relay).events.iter().any(|row| {
+        row.event.outcome == ReceiptOutcome::Delivered && row.event.target == receiver.name.as_str()
+    }));
+    Ok(())
 }
 
 #[test]

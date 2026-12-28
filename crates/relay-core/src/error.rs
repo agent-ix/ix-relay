@@ -55,6 +55,17 @@ pub enum Error {
     /// A ticket handoff could not be verified from current scoped evidence.
     #[error("ticket handoff refused: {0}")]
     HandoffRejected(&'static str),
+    /// A protected handoff may have committed without independently verified readback.
+    #[error(
+        "ticket handoff {operation_id} outcome unknown; recover the original grant before retrying"
+    )]
+    HandoffOutcomeUnknown {
+        /// The protected operation to recover.
+        operation_id: String,
+        /// The underlying write or readback failure.
+        #[source]
+        cause: Box<Error>,
+    },
     /// Enrollment had no genuine session and verified placement.
     #[error("unverified enrollment: {reason}")]
     UnverifiedEnrollment {
@@ -324,6 +335,7 @@ impl Error {
     pub fn is_connection(&self) -> bool {
         match self {
             Self::Redis(e) => e.is_io_error() || e.is_unrecoverable_error(),
+            Self::HandoffOutcomeUnknown { cause, .. } => cause.is_connection(),
             Self::Work(_)
             | Self::Assign(_)
             | Self::Scope(_)
