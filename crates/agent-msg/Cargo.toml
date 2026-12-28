@@ -20,7 +20,7 @@ claude-wire.workspace = true
 relay-core.workspace = true
 relay-work-wire.workspace = true
 relay-ops.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["event"] }
 herdr-cli.workspace = true
 jiff.workspace = true
 clap.workspace = true

@@ -25,6 +25,10 @@ use relay_core::{
         ReceiptEvent,
     },
 };
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
+};
 
 use crate::{BoxError, hook::HookInput};
 
@@ -155,10 +159,7 @@ fn grant_exchange(
         channel.flush()?;
         channel.shutdown(Shutdown::Write)?;
         let result = read_grant_frame(&mut stream, deadline)?;
-        stream
-            .get_ref()
-            .set_read_timeout(Some(remaining(deadline)?))?;
-        if !stream.fill_buf()?.is_empty() {
+        if !fill_grant_buffer(&mut stream, deadline)?.is_empty() {
             return Err(io::Error::other("unexpected trailing managed handoff data"));
         }
         Ok(result)
@@ -172,10 +173,7 @@ fn read_grant_frame<T: serde::de::DeserializeOwned>(
 ) -> io::Result<T> {
     let mut line = Vec::new();
     while line.len() < MAX_HANDOFF_FRAME {
-        stream
-            .get_ref()
-            .set_read_timeout(Some(remaining(deadline)?))?;
-        let chunk = stream.fill_buf()?;
+        let chunk = fill_grant_buffer(stream, deadline)?;
         if chunk.is_empty() {
             break;
         }
@@ -189,6 +187,31 @@ fn read_grant_frame<T: serde::de::DeserializeOwned>(
         }
     }
     Err(io::Error::other("invalid managed handoff response framing"))
+}
+
+fn fill_grant_buffer(stream: &mut BufReader<UnixStream>, deadline: Instant) -> io::Result<&[u8]> {
+    if stream.buffer().is_empty() {
+        let mut ready = [PollFd::new(stream.get_ref(), PollFlags::IN)];
+        loop {
+            let budget = remaining(deadline)?;
+            let timeout = Timespec {
+                tv_sec: i64::try_from(budget.as_secs()).map_err(io::Error::other)?,
+                tv_nsec: i64::from(budget.subsec_nanos()),
+            };
+            match poll(&mut ready, Some(&timeout)) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "managed exchange expired",
+                    ));
+                }
+                Ok(_) => break,
+                Err(Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    stream.fill_buf()
 }
 
 fn bounded<T: Send + 'static>(
