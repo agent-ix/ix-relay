@@ -14,6 +14,24 @@ use std::collections::BTreeMap;
 
 const LEASE_MS: i64 = 65_000;
 const SOURCE_AGE_MS: i64 = 10_000;
+const TERMINAL_STATES: [&str; 6] = [
+    "succeeded",
+    "failed",
+    "timed_out",
+    "cancelled",
+    "refused",
+    "supervisor_lost",
+];
+
+// Check the producer deadline in Redis as part of the watched registration commit.
+const REGISTER_CURRENT: &str = r"
+local time = redis.call('TIME')
+local now = time[1] * 1000 + math.floor(time[2] / 1000)
+local seen = tonumber(ARGV[2])
+if seen > now or now - seen > tonumber(ARGV[3]) then return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'PXAT', ARGV[4])
+return 1
+";
 
 /// Source facts from the recovery watcher's attributed, running ix-build attempt.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -113,9 +131,9 @@ impl CodexWakeRequest {
 }
 
 impl CodexWakeLease {
-    fn claim(&self, completion: &CodexWakeCompletion) -> Option<String> {
+    fn claim(&self, terminal_state: &str) -> Option<String> {
         let request = &self.request;
-        let action = if completion.terminal_state == "succeeded" {
+        let action = if terminal_state == "succeeded" {
             "CHECK_WORK"
         } else {
             "CHECK_BUILD"
@@ -123,7 +141,7 @@ impl CodexWakeLease {
         let build = format!(
             "build-{}-{}",
             request.attempt_sha256.get(..16)?,
-            completion.terminal_state
+            terminal_state
         );
         let subject = encode(&(
             &request.program,
@@ -169,10 +187,7 @@ impl CodexWakeLease {
             && (self.request.running_at_ms..=recovery.observed_at_ms)
                 .contains(&completion.finished_at_ms)
             && (0..=LEASE_MS).contains(&now.saturating_sub(completion.finished_at_ms))
-            && matches!(
-                completion.terminal_state.as_str(),
-                "succeeded" | "failed" | "timed_out" | "cancelled" | "refused" | "supervisor_lost"
-            )
+            && TERMINAL_STATES.contains(&completion.terminal_state.as_str())
     }
 }
 
@@ -223,17 +238,23 @@ impl Relay {
                 observed_at_ms: now,
                 expires_at_ms: now.saturating_add(LEASE_MS),
             };
-            let committed: Option<()> = redis::pipe()
-                .atomic()
-                .cmd("SET")
-                .arg(&key)
-                .arg(encode(&lease))
-                .arg("PX")
-                .arg(LEASE_MS)
-                .ignore()
-                .query(&mut relay.conn)?;
-            Ok(committed.map(|()| lease))
+            Ok(relay.commit_codex_wake(&key, &lease)?.then_some(lease))
         })
+    }
+
+    fn commit_codex_wake(&mut self, key: &str, lease: &CodexWakeLease) -> Result<bool> {
+        let committed: Option<(i64,)> = redis::pipe()
+            .atomic()
+            .cmd("EVAL")
+            .arg(REGISTER_CURRENT)
+            .arg(1)
+            .arg(key)
+            .arg(encode(lease))
+            .arg(lease.request.observed_at_ms)
+            .arg(SOURCE_AGE_MS)
+            .arg(lease.expires_at_ms)
+            .query(&mut self.conn)?;
+        Ok(committed == Some((1,)))
     }
 
     /// Read a current registration. Reading cannot reserve or send a reminder.
@@ -319,21 +340,46 @@ impl Relay {
                             relay.relay_now_ms()?,
                         ) =>
                 {
-                    let Some(claim) = lease.claim(completion) else {
+                    let Some(claim) = lease.claim(&completion.terminal_state) else {
                         return Ok(RecoveryOutcome::Refused);
                     };
                     let recovery = RecoveryRequest {
                         claim,
                         ..recovery.clone()
                     };
-                    relay.recover_work_inner(&recovery, recipient, idle, true)
+                    let deadline = lease
+                        .expires_at_ms
+                        .min(completion.finished_at_ms.saturating_add(LEASE_MS));
+                    relay.recover_work_inner(&recovery, recipient, idle, true, Some(deadline))
                 }
                 _ => Ok(RecoveryOutcome::Refused),
             }
         })
     }
 
-    fn codex_wake_lane_key(&mut self, lane: &str) -> Result<String> {
+    pub(super) fn blocks_plain_codex_wake(
+        &mut self,
+        key: &str,
+        request: &RecoveryRequest,
+        binding: &WorkBinding,
+    ) -> Result<bool> {
+        let Some(lease) = self.codex_wake_record(key)? else {
+            return Ok(false);
+        };
+        Ok(lease.recipient == *binding
+            && lease.request.program == request.program
+            && lease.request.program_revision == request.program_revision
+            && lease.request.scope_set_at_ms == request.scope_set_at_ms
+            && lease.request.ticket == request.ticket
+            && lease.expires_at_ms > self.relay_now_ms()?
+            && TERMINAL_STATES.iter().any(|state| {
+                lease
+                    .claim(state)
+                    .is_some_and(|claim| claim == request.claim)
+            }))
+    }
+
+    pub(super) fn codex_wake_lane_key(&mut self, lane: &str) -> Result<String> {
         let lane = self.scope_lane(lane)?;
         Ok(self.keys.codex_wake_key(&revision_key(&lane)))
     }
@@ -487,13 +533,15 @@ impl Relay {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, reason = "test fixtures")]
+
     use super::*;
     use ix_trace_rs::trace;
+    use relay_test_support::Bus;
+    use std::time::Duration;
 
-    #[trace("FR-078-AC-1", "FR-078-AC-4")]
-    #[test]
-    fn a_queued_or_stale_observation_cannot_register_a_wake() {
-        let request = CodexWakeRequest {
+    fn request() -> CodexWakeRequest {
+        CodexWakeRequest {
             version: 1,
             program: "SWM".into(),
             program_revision: 3,
@@ -505,7 +553,13 @@ mod tests {
             queued_at_ms: 9_000,
             running_at_ms: 11_000,
             observed_at_ms: 12_000,
-        };
+        }
+    }
+
+    #[trace("FR-078-AC-1", "FR-078-AC-4")]
+    #[test]
+    fn a_queued_or_stale_observation_cannot_register_a_wake() {
+        let request = request();
         assert!(request.fresh(12_001));
         assert!(!request.fresh(12_000 + SOURCE_AGE_MS + 1));
         assert!(
@@ -522,5 +576,56 @@ mod tests {
             }
             .fresh(12_001)
         );
+    }
+
+    #[trace("FR-078-AC-1", "FR-078-AC-4")]
+    #[test]
+    fn redis_commit_refuses_to_create_or_renew_a_lease_from_an_expired_observation() {
+        let Some(bus) = Bus::connect("codex-wake-commit-age") else {
+            return;
+        };
+        let mut relay = Relay::connect(&bus.url, Duration::from_secs(2))
+            .unwrap()
+            .with_prefix(bus.prefix.clone());
+        let key = bus.key("codex-wake:host:swm:code");
+        let now = relay.relay_now_ms().unwrap();
+        let binding = |tab| WorkBinding {
+            machine: "host".parse().unwrap(),
+            pane: if tab == "coord" { "w1:p1" } else { "w1:p2" }
+                .parse()
+                .unwrap(),
+            session: format!("session-{tab}").parse().unwrap(),
+            process_id: 1,
+            kind: "codex".into(),
+            address: format!("host:SWM:{tab}"),
+        };
+        let mut request = request();
+        request.observed_at_ms = now;
+        let current = CodexWakeLease {
+            id: "b".repeat(64),
+            request,
+            watcher: binding("coord"),
+            recipient: binding("code"),
+            scope_revision: 1,
+            retained_tickets: vec!["SWM-1".into()],
+            observed_at_ms: now,
+            expires_at_ms: now + LEASE_MS,
+        };
+        let mut expired = current.clone();
+        expired.request.observed_at_ms = now - SOURCE_AGE_MS - 1;
+        expired.expires_at_ms += 1_000;
+
+        let commit = |relay: &mut Relay, lease: &CodexWakeLease| {
+            relay
+                .watched_handoff(std::slice::from_ref(&key), |relay| {
+                    relay.commit_codex_wake(&key, lease)
+                })
+                .unwrap()
+        };
+        assert!(!commit(&mut relay, &expired));
+        assert_eq!(relay.codex_wake_record(&key).unwrap(), None);
+        assert!(commit(&mut relay, &current));
+        assert!(!commit(&mut relay, &expired));
+        assert_eq!(relay.codex_wake_record(&key).unwrap(), Some(current));
     }
 }

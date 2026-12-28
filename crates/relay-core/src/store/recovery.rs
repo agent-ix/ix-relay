@@ -37,6 +37,8 @@ static RECOVER: LazyLock<String> = LazyLock::new(|| {
         include_str!("lua/common.lua"),
         concat!(
             include_str!("lua/lane_key.lua"),
+            "\nlocal wake_deadline = tonumber(ARGV[13] or '0')\n",
+            "if wake_deadline > 0 and now_ms('') >= wake_deadline then return 0 end",
             "\n",
             include_str!("lua/recover.lua")
         ),
@@ -115,7 +117,16 @@ impl Relay {
         binding: &WorkBinding,
         idle: bool,
     ) -> Result<RecoveryOutcome> {
-        self.recover_work_inner(req, binding, idle, false)
+        if req.mode != RecoveryMode::Wake || binding.kind != "codex" {
+            return self.recover_work_inner(req, binding, idle, false, None);
+        }
+        let key = self.codex_wake_lane_key(&req.lane)?;
+        self.watched_handoff(std::slice::from_ref(&key), |relay| {
+            if relay.blocks_plain_codex_wake(&key, req, binding)? {
+                return Ok(RecoveryOutcome::Refused);
+            }
+            relay.recover_work_inner(req, binding, idle, true, None)
+        })
     }
 
     pub(super) fn recover_work_inner(
@@ -124,6 +135,7 @@ impl Relay {
         binding: &WorkBinding,
         idle: bool,
         watched: bool,
+        wake_deadline_ms: Option<i64>,
     ) -> Result<RecoveryOutcome> {
         use RecoveryOutcome::{Claimed, Duplicate, Eligible, Queued, Refused};
         binding.validate()?;
@@ -228,7 +240,8 @@ impl Relay {
             .arg(req.program_revision)
             .arg(aliases)
             .arg(self.keys.receipt_stream_key())
-            .arg(self.keys.receipt_meta_key());
+            .arg(self.keys.receipt_meta_key())
+            .arg(wake_deadline_ms.unwrap_or(0));
         let status: i64 = if watched {
             let reply: Option<(i64,)> = redis::pipe()
                 .atomic()

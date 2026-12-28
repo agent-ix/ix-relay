@@ -892,13 +892,20 @@ mod recovery {
             Some("build-aaaaaaaaaaaaaaaa-succeeded"),
         ))
         .unwrap();
+        recovery.claim = format!("{:x}", Sha256::digest(ordinary_claim));
+        assert_eq!(
+            bus.relay.recover_work(&recovery, &binding, true).unwrap(),
+            RecoveryOutcome::Refused,
+        );
+        assert_eq!(queued(&mut bus, &recipient), 0);
         assert_eq!(
             bus.relay
                 .recover_codex_wake(&recovery, &watcher, &binding, true, &completion)
                 .unwrap(),
             RecoveryOutcome::Queued,
         );
-        recovery.claim = format!("{:x}", Sha256::digest(ordinary_claim));
+        let lease_key = bus.key("codex-wake:host-c:swm:code");
+        let (): () = redis::Commands::del(&mut bus.raw, lease_key).unwrap();
         assert_eq!(
             bus.relay.recover_work(&recovery, &binding, true).unwrap(),
             RecoveryOutcome::Duplicate,
