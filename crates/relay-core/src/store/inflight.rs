@@ -187,7 +187,7 @@ static POP_SCRIPT: LazyLock<String> = LazyLock::new(|| {
         ),
     )
 });
-static ACK_SCRIPT: LazyLock<String> =
+pub(super) static ACK_SCRIPT: LazyLock<String> =
     LazyLock::new(|| script(include_str!("lua/common.lua"), include_str!("lua/ack.lua")));
 pub(super) static REQUEUE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
     script(
@@ -494,6 +494,9 @@ impl Relay {
                 lead: agent.clone(),
             });
         }
+        if id != 0 {
+            self.prepare_handoff_delivery(agent, BatchId(id), claim.popper, &raw)?;
+        }
         let (messages, redelivered, rejected) = decode_claimed(&key, raw, &counts);
         Ok(BudgetPopResult {
             messages,
@@ -548,6 +551,13 @@ impl Relay {
         popper: Popper,
         evidence: Option<crate::receipts::DeliveryEvidence>,
     ) -> Result<bool> {
+        if let Some(evidence) = evidence
+            && self.handoff_batches.contains(&batch)
+        {
+            let removed = self.observe_handoff_delivery(agent, batch, popper, evidence, true)?;
+            self.handoff_batches.remove(&batch);
+            return Ok(removed > 0);
+        }
         let removed: i64 = redis::cmd("EVAL")
             .arg(ACK_SCRIPT.as_str())
             .arg(1)
@@ -563,6 +573,7 @@ impl Relay {
                 lead: agent.clone(),
             });
         }
+        self.handoff_batches.remove(&batch);
         Ok(removed > 0)
     }
 

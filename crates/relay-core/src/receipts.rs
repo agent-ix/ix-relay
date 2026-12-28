@@ -3,6 +3,8 @@
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
+use crate::SessionId;
+
 /// One plain inbox entry, retaining its storage identity for an explicit requeue.
 /// Serialization and dereferencing expose only the public message content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -111,6 +113,8 @@ pub enum ReceiptOutcome {
     Delivered,
     /// The relay committed settlement of a valid in-flight attempt.
     Acknowledged,
+    /// The verified recipient explicitly accepted a ticket-bound handoff.
+    Acted,
     /// An attempt's lease expired.
     TimedOut,
     /// A definitely unsent attempt returned to its inbox.
@@ -147,6 +151,34 @@ pub struct ReceiptEvent {
     pub evidence: Option<DeliveryEvidence>,
     /// Source-owned reason code, never message content or arbitrary error text.
     pub reason: Option<String>,
+    /// Ticket handoff evidence, present only on the scoped Rust transaction path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<HandoffBinding>,
+}
+
+/// The authority and delivery links identified by one ticket-bound receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffBinding {
+    /// The explicit tracker ticket in the sending lane's current scope.
+    pub expect_ticket: String,
+    /// The native sender session verified at enqueue.
+    pub sender_session: SessionId,
+    /// Sender lane scope revision at enqueue.
+    pub sender_scope_revision: u64,
+    /// Exact receiver's native session, immutable across the handoff.
+    pub session: SessionId,
+    /// Full receiver lane address verified at enqueue and delivery.
+    pub recipient_lane: String,
+    /// Recipient scope revision observed before transport and checked at delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_scope_revision: Option<u64>,
+    /// Identity of the exact transport delivery retained for explicit acceptance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
+    /// Time transport reported delivery, in Redis server Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at_ms: Option<i64>,
 }
 
 /// A receipt together with its ordering position in the retained stream.

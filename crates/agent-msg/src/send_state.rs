@@ -446,6 +446,7 @@ pub(crate) fn query(
                         }
                         ReceiptOutcome::Delivered => "transport_delivered",
                         ReceiptOutcome::Acknowledged => "transport_acknowledged",
+                        ReceiptOutcome::Acted => "ticket_handoff_accepted",
                         ReceiptOutcome::Removed => "inbox_removed",
                         ReceiptOutcome::DeadLettered => "dead_lettered",
                     }

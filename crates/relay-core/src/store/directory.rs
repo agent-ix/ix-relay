@@ -59,8 +59,8 @@ pub enum DirectoryRead {
 pub struct DirectoryRecipient {
     /// Verified session metadata for user-facing confirmation.
     pub registration: Registration,
-    machine: MachineName,
-    publication: String,
+    pub(super) machine: MachineName,
+    pub(super) publication: String,
     revision: u64,
 }
 

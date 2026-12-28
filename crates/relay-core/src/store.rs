@@ -71,6 +71,7 @@ mod assignment;
 mod commit;
 mod directory;
 mod fleet;
+mod handoff;
 mod health;
 mod inflight;
 #[cfg(test)]
@@ -125,6 +126,8 @@ type Connection = crate::test_support::ObservedConnection;
 pub struct Relay {
     conn: Connection,
     keys: Keys,
+    /// Local routing hint only. A lost hint cannot authorize a handoff receipt.
+    handoff_batches: std::collections::BTreeSet<BatchId>,
     /// The read/write timeout currently armed on `conn`, so a blocking call
     /// can widen it and put it back.
     timeout: Cell<Duration>,
@@ -154,6 +157,7 @@ impl Relay {
         Ok(Self {
             conn,
             keys: Keys::new(DEFAULT_PREFIX),
+            handoff_batches: std::collections::BTreeSet::new(),
             timeout: Cell::new(timeout),
             scan_deadline: Cell::new(None),
         })
