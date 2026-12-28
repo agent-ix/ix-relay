@@ -1,4 +1,4 @@
-//! CLI contract checks for the managed evidence-only hook.
+//! CLI contract checks for managed Start and evidence-only Stop hooks.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test assertions")]
 
@@ -16,7 +16,7 @@ use std::{
 
 use ix_trace_rs::trace;
 use relay_core::{
-    AgentName, Message, Relay, Target,
+    AgentName, DirectoryRead, Message, Relay, Target,
     native_start::{NativeChallengeReply, NativeSource},
 };
 use relay_test_support::{Bus, canonical_dump};
@@ -138,9 +138,10 @@ fn snapshot(bus: &mut Bus) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-fn receive_placement(
+fn receive_native(
     listener: UnixListener,
-    expected_parent: &str,
+    request: &str,
+    expected_parent: Option<&str>,
     expected_child: Option<&str>,
 ) -> Option<NativeChallengeReply> {
     listener.set_nonblocking(true).unwrap();
@@ -166,7 +167,7 @@ fn receive_placement(
         serde_json::json!({
             "schema": 1,
             "challenge": CHALLENGE,
-            "request": "live_placement",
+            "request": request,
             "expected": {
                 "target": {"revision": 5},
                 "target_nonce": ASSIGNMENT,
@@ -203,6 +204,114 @@ fn assert_placement(reply: NativeChallengeReply, child: Option<&str>) {
     assert!(reply.expires_at_ms > reply.observed_at_ms);
 }
 
+fn native_agent() -> serde_json::Value {
+    serde_json::json!({
+        "agent":"codex", "pane_id":PANE, "tab_id":"w1:t1", "workspace_id":"w1",
+        "agent_status":"idle", "state_change_seq":17,
+        "agent_session":{"kind":"id", "value":PARENT}
+    })
+}
+
+fn write_native_topology(herdr: &support::location::Fixture, agents: &[serde_json::Value]) {
+    herdr.write_state(&serde_json::json!({"host-a":{
+        "agents":agents,
+        "workspaces":[{"workspace_id":"w1","label":"delivery"}],
+        "tabs":[{"tab_id":"w1:t1","label":"review"}]
+    }}));
+    // The shared Herdr stand-in reads the same file for agent list and get.
+    fs::write(
+        herdr.dir.join("host-a.agent.json"),
+        serde_json::json!({"result":{"agents":agents,"agent":agents.first()}}).to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+#[trace("FR-033-AC-5")]
+fn managed_native_start_refreshes_a_missing_directory_and_refuses_ambiguity() {
+    for (case, advertised) in [
+        ("no-lease", None),
+        ("no-entry", Some(false)),
+        ("ambiguous", Some(true)),
+    ] {
+        let dir = support::Scratch::new("relay-native-start-");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let (_redis, mut bus) = private_redis(dir.path());
+        let mut herdr = support::location::Fixture::with_url(case, bus.url.clone());
+        herdr.prefix.clone_from(&bus.prefix);
+        let agent = native_agent();
+        let lane = LANE.parse().unwrap();
+        if let Some(ambiguous) = advertised {
+            let mut previously_observed = Vec::new();
+            if ambiguous {
+                let mut second = agent.clone();
+                second["pane_id"] = "w1:p2".into();
+                second["agent_session"]["value"] = "other-session".into();
+                previously_observed.extend([agent.clone(), second]);
+            }
+            write_native_topology(&herdr, &previously_observed);
+            herdr.publish("host-a");
+        }
+        let before = bus.relay.directory_recipient(&lane).unwrap();
+        assert!(
+            match advertised {
+                None => matches!(before, DirectoryRead::Unavailable),
+                Some(false) => matches!(before, DirectoryRead::Absent),
+                Some(true) => matches!(before, DirectoryRead::Ambiguous),
+            },
+            "{case}: {before:?}"
+        );
+        write_native_topology(&herdr, &[agent]);
+        let ready = dir.join("start.sock");
+        let listener = UnixListener::bind(&ready).unwrap();
+        fs::set_permissions(&ready, fs::Permissions::from_mode(0o600)).unwrap();
+        let cli = herdr.cmd(&[
+            "hook",
+            "codex",
+            "--managed-native-socket",
+            ready.to_str().unwrap(),
+        ]);
+        let start = r#"{"hook_event_name":"SessionStart","source":"startup","session_id":"native-session"}"#;
+
+        if advertised == Some(true) {
+            let result = support::run(cli, start);
+            assert_eq!(result.status, 0, "{}", result.stderr);
+            assert!(
+                result
+                    .stderr
+                    .contains("native directory observation unavailable or ambiguous")
+            );
+            assert!(matches!(
+                bus.relay.directory_recipient(&lane).unwrap(),
+                DirectoryRead::Ambiguous
+            ));
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            continue;
+        }
+
+        let controller = thread::spawn(move || receive_native(listener, "bind", None, None));
+        let result = support::run(cli, start);
+        assert_eq!(result.status, 0, "{case}: {}", result.stderr);
+        let reply = controller
+            .join()
+            .unwrap()
+            .expect("one native Start receipt");
+        assert_eq!(reply.event, NativeSource::SessionStart);
+        assert_eq!(reply.native_session_id.as_str(), PARENT);
+        assert_eq!(reply.lane, LANE);
+        assert_eq!(reply.herdr_pane.as_str(), PANE);
+        assert_eq!(reply.target_nonce, ASSIGNMENT);
+        assert!(matches!(
+            bus.relay.directory_recipient(&lane).unwrap(),
+            DirectoryRead::Unique(_)
+        ));
+    }
+}
+
 #[test]
 #[trace("FR-033-AC-7")]
 fn managed_native_evidence_only_cli_sends_one_receipt_and_preserves_relay_state() {
@@ -211,22 +320,7 @@ fn managed_native_evidence_only_cli_sends_one_receipt_and_preserves_relay_state(
     let (_redis, mut bus) = private_redis(dir.path());
     let mut herdr = support::location::Fixture::with_url("managed-native", bus.url.clone());
     herdr.prefix.clone_from(&bus.prefix);
-    let agent = serde_json::json!({
-        "agent":"codex", "pane_id":PANE, "tab_id":"w1:t1", "workspace_id":"w1",
-        "agent_status":"idle", "state_change_seq":17,
-        "agent_session":{"kind":"id", "value":PARENT}
-    });
-    herdr.write_state(&serde_json::json!({"host-a":{
-        "agents":[agent],
-        "workspaces":[{"workspace_id":"w1","label":"delivery"}],
-        "tabs":[{"tab_id":"w1:t1","label":"review"}]
-    }}));
-    // The shared Herdr stand-in reads the same file for agent list and get.
-    fs::write(
-        herdr.dir.join("host-a.agent.json"),
-        serde_json::json!({"result":{"agents":[agent],"agent":agent}}).to_string(),
-    )
-    .unwrap();
+    write_native_topology(&herdr, &[native_agent()]);
     herdr.publish("host-a");
     let queue = AgentName::for_session(&"host-a".parse().unwrap(), &PARENT.parse().unwrap());
     bus.relay
@@ -251,8 +345,14 @@ fn managed_native_evidence_only_cli_sends_one_receipt_and_preserves_relay_state(
         let ready = dir.join(format!("{case}.sock"));
         let listener = UnixListener::bind(&ready).unwrap();
         fs::set_permissions(&ready, fs::Permissions::from_mode(0o600)).unwrap();
-        let controller =
-            thread::spawn(move || receive_placement(listener, expected_parent, expected_child));
+        let controller = thread::spawn(move || {
+            receive_native(
+                listener,
+                "live_placement",
+                Some(expected_parent),
+                expected_child,
+            )
+        });
         let cli = herdr.cmd(&[
             "hook",
             "codex",

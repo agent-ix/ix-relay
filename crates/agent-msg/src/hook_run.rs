@@ -77,13 +77,13 @@ use std::{
 };
 
 use ix_trace_rs::implements;
-use serde::Deserialize;
-
 use relay_core::{
-    AddressBook, AgentName, BatchId, BudgetPopResult, Claim, CommitOutcome, HookHealthEntry,
-    IdentityCommit, MachineName, Message, Popper, Registration, Relay, SessionId, SessionProbe,
+    Address, AddressBook, AgentName, BatchId, BudgetPopResult, Claim, CommitOutcome, DirectoryRead,
+    DirectoryRecipient, HookHealthEntry, IdentityCommit, MachineName, Message, Popper,
+    Registration, Relay, SessionId, SessionProbe,
     native_start::{NativeStart, NativeStartReceipt},
 };
+use serde::Deserialize;
 
 use crate::{
     activity::{self, BRANCH_READ_LIMIT},
@@ -261,6 +261,30 @@ impl RelayBus {
             machine: machine.clone(),
         })
     }
+
+    #[implements("FR-033-AC-5")]
+    fn native_start_directory(
+        &mut self,
+        address: &Address,
+        remaining: impl Fn() -> Result<Duration, &'static str>,
+    ) -> Result<DirectoryRead, Box<dyn std::error::Error>> {
+        use relay_ops::{
+            enrollment::registrations,
+            find::{RealFindHerdr, gather_machine_view},
+        };
+
+        // The watcher may not yet have seen a new tab. Publish a complete,
+        // freshly fenced local observation, without enrolling any other lead.
+        self.relay.set_timeout(remaining()?)?;
+        let revision = self.relay.begin_directory_observation(&self.machine)?;
+        let view = gather_machine_view(&RealFindHerdr::new(), None, &self.machine, remaining()?)?;
+        let observed = registrations(&view)?;
+        self.relay.set_timeout(remaining()?)?;
+        self.relay
+            .publish_directory(&self.machine, revision, &observed)?;
+        self.relay.set_timeout(remaining()?)?;
+        Ok(self.relay.directory_recipient(address)?)
+    }
 }
 
 impl Bus for RelayBus {
@@ -343,6 +367,18 @@ impl Bus for RelayBus {
         };
         let address = live.full_address().ok_or("native placement unavailable")?;
         let pane = live.herdr_pane.as_ref().ok_or("native pane unavailable")?;
+        self.relay.set_timeout(remaining()?)?;
+        let directory = match self.relay.directory_recipient(&address)? {
+            DirectoryRead::Absent | DirectoryRead::Unavailable
+                if event == NativeStart::SessionStart =>
+            {
+                self.native_start_directory(&address, remaining)?
+            }
+            directory => directory,
+        };
+        let DirectoryRead::Unique(directory) = directory else {
+            return Err("native directory observation unavailable or ambiguous".into());
+        };
         let pane_state = herdr_cli::call::<relay_ops::find::AgentGetResult>(
             &herdr_cli::RealProcessRunner,
             "herdr",
@@ -360,12 +396,6 @@ impl Bus for RelayBus {
         {
             return Err("live Herdr pane changed during native evidence collection".into());
         }
-        self.relay.set_timeout(remaining()?)?;
-        let relay_core::DirectoryRead::Unique(directory) =
-            self.relay.directory_recipient(&address)?
-        else {
-            return Err("native directory observation unavailable or ambiguous".into());
-        };
         self.relay.set_timeout(remaining()?)?;
         let observed_here = crate::now_ms();
         let (registered, now, until) = self
