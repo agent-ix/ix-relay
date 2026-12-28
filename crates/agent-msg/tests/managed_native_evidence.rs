@@ -130,7 +130,11 @@ fn snapshot(bus: &mut Bus) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-fn receive_placement(listener: UnixListener) -> NativeChallengeReply {
+fn receive_placement(
+    listener: UnixListener,
+    expected_parent: &str,
+    expected_child: Option<&str>,
+) -> Option<NativeChallengeReply> {
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut peer = loop {
@@ -160,18 +164,35 @@ fn receive_placement(listener: UnixListener) -> NativeChallengeReply {
                 "target_nonce": ASSIGNMENT,
                 "harness": "codex",
                 "lane": LANE,
-                "native_session_id": PARENT,
-                "agent_id": null
+                "native_session_id": expected_parent,
+                "agent_id": expected_child
             }
         })
     )
     .unwrap();
     let mut reader = BufReader::new(peer);
     let mut receipt = String::new();
-    reader.read_line(&mut receipt).unwrap();
+    if reader.read_line(&mut receipt).unwrap() == 0 {
+        return None;
+    }
     assert!(receipt.ends_with('\n'), "{receipt:?}");
     assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0);
-    serde_json::from_str(&receipt).unwrap()
+    Some(serde_json::from_str(&receipt).unwrap())
+}
+
+fn assert_placement(reply: NativeChallengeReply, child: Option<&str>) {
+    assert_eq!(reply.schema, 1);
+    assert_eq!(reply.challenge, CHALLENGE);
+    assert_eq!(reply.event, NativeSource::LivePlacement);
+    assert_eq!(reply.harness, relay_core::Harness::Codex);
+    assert_eq!(reply.native_session_id.as_str(), PARENT);
+    assert_eq!(reply.agent_id.as_deref(), child);
+    assert_eq!(reply.lane, LANE);
+    assert_eq!(reply.herdr_pane.as_str(), PANE);
+    assert_eq!(reply.herdr_state_change_seq, 17);
+    assert_eq!(reply.target, serde_json::json!({"revision":5}));
+    assert_eq!(reply.target_nonce, ASSIGNMENT);
+    assert!(reply.expires_at_ms > reply.observed_at_ms);
 }
 
 #[test]
@@ -212,40 +233,55 @@ fn managed_native_evidence_only_cli_sends_one_receipt_and_preserves_relay_state(
     assert_eq!(bus.relay.inbox_len(&queue).unwrap(), 1);
     let before = snapshot(&mut bus);
 
-    let ready = dir.join("ready.sock");
-    let listener = UnixListener::bind(&ready).unwrap();
-    fs::set_permissions(&ready, fs::Permissions::from_mode(0o600)).unwrap();
-    let controller = thread::spawn(move || receive_placement(listener));
-    let cli = herdr.cmd(&[
-        "hook",
-        "codex",
-        "--managed-native-socket",
-        ready.to_str().unwrap(),
-        "--managed-native-evidence-only",
-    ]);
-    let result = support::run(
-        cli,
-        &format!(" \n{{\"hook_event_name\":\"Stop\",\"session_id\":\"{PARENT}\"}}\n\t"),
-    );
-    assert_eq!(result.status, 0, "{}", result.stderr);
-    assert_eq!(
-        result.stdout,
-        "{\"schema\":1,\"status\":\"live_placement_sent\"}\n"
-    );
-    let reply = controller.join().unwrap();
-    assert_eq!(reply.schema, 1);
-    assert_eq!(reply.challenge, CHALLENGE);
-    assert_eq!(reply.event, NativeSource::LivePlacement);
-    assert_eq!(reply.harness, relay_core::Harness::Codex);
-    assert_eq!(reply.native_session_id.as_str(), PARENT);
-    assert_eq!(reply.agent_id, None);
-    assert_eq!(reply.lane, LANE);
-    assert_eq!(reply.herdr_pane.as_str(), PANE);
-    assert_eq!(reply.herdr_state_change_seq, 17);
-    assert_eq!(reply.target, serde_json::json!({"revision":5}));
-    assert_eq!(reply.target_nonce, ASSIGNMENT);
-    assert!(reply.expires_at_ms > reply.observed_at_ms);
-    assert_eq!(snapshot(&mut bus), before);
+    let worker = Some("worker");
+    for (case, child, expected_parent, expected_child, accepted) in [
+        ("lead", None, PARENT, None, true),
+        ("child", worker, PARENT, worker, true),
+        ("wrong-parent", worker, "other-session", worker, false),
+        ("wrong-child", worker, PARENT, Some("other-worker"), false),
+    ] {
+        let ready = dir.join(format!("{case}.sock"));
+        let listener = UnixListener::bind(&ready).unwrap();
+        fs::set_permissions(&ready, fs::Permissions::from_mode(0o600)).unwrap();
+        let controller =
+            thread::spawn(move || receive_placement(listener, expected_parent, expected_child));
+        let cli = herdr.cmd(&[
+            "hook",
+            "codex",
+            "--managed-native-socket",
+            ready.to_str().unwrap(),
+            "--managed-native-evidence-only",
+        ]);
+        let mut event = serde_json::json!({"hook_event_name":"Stop", "session_id":PARENT});
+        if let Some(child) = child {
+            event["agent_id"] = child.into();
+        }
+        let result = support::run(cli, &format!(" \n{event}\n\t"));
+        if accepted {
+            assert_eq!(result.status, 0, "{case}: {}", result.stderr);
+            assert_eq!(
+                result.stdout, "{\"schema\":1,\"status\":\"live_placement_sent\"}\n",
+                "{case}"
+            );
+            let reply = controller.join().unwrap().expect("one placement receipt");
+            assert_placement(reply, child);
+        } else {
+            assert_eq!(result.status, 1, "{case}: {}", result.stderr);
+            assert!(
+                result
+                    .stderr
+                    .contains("controller challenge does not match native event"),
+                "{case}: {}",
+                result.stderr
+            );
+            assert!(result.stdout.is_empty(), "{case}: {:?}", result.stdout);
+            assert!(
+                controller.join().unwrap().is_none(),
+                "{case}: sent a receipt"
+            );
+        }
+        assert_eq!(snapshot(&mut bus), before, "{case}: relay state changed");
+    }
 }
 
 #[test]
