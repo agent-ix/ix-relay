@@ -1104,6 +1104,7 @@ fn tc_044_19_a_parked_record_is_passed_over_for_a_live_one() {
 /// Tracing: TC-044-19
 /// ACs: FR-044-AC-19
 #[test]
+#[trace("FR-044-AC-19", "FR-075-AC-1")]
 fn tc_044_19_switched_off_or_unavailable_sockets_and_other_harnesses() {
     let session: SessionId = SESSION.parse().unwrap();
     let off = Routed::herdr_only(FakeHerdr::default());
@@ -4266,6 +4267,7 @@ fn tc_044_08_the_status_file_is_kept_at_exit_only_for_a_held_batch() {
 /// already exists, is never missed, however many project directories the transcript's
 /// search has to walk: the watch's baseline is taken before the line is written.
 #[test]
+#[trace("FR-044-AC-4")]
 fn tc_044_04_a_receiver_that_records_at_once_into_an_existing_transcript_is_never_missed() {
     for extra_dirs in [0_usize, 20, 200] {
         let rig = Rig::tuned(Act::Consume, |c| c.ack_wait = Duration::from_secs(2));
@@ -5423,6 +5425,7 @@ fn tc_054_04_another_kind_waits_when_the_socket_cannot_take_its_mail() {
 /// A lead that re-registered as another harness, on a session with no record, loses what
 /// the status file said about it.
 #[test]
+#[trace("FR-054-AC-1", "FR-075-AC-1", "FR-075-AC-5")]
 fn tc_054_01_a_lead_that_stopped_having_a_socket_loses_its_status_entry() {
     let rig = Rig::new(Act::Consume);
     let Rig {

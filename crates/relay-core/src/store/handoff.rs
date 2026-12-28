@@ -858,6 +858,7 @@ impl Relay {
         Ok(())
     }
 
+    #[implements("FR-067-AC-10", "FR-067-AC-13")]
     pub(super) fn handoff_event(&mut self, event_id: &str) -> Result<Option<ReceiptEvent>> {
         let stream = self.keys.receipt_stream_key();
         let meta = self.keys.receipt_meta_key();
