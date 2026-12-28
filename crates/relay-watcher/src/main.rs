@@ -551,6 +551,14 @@ fn refresh_places(
     } else {
         None
     };
+    if requested {
+        // A message wake can reuse the registry cache. Read again after taking
+        // the observation fence so a newly verified socket claim is included,
+        // or its newer directory publication wins the race.
+        let (fresh, refused) = decodable(relay.agents()?, &mut state.skipped_reported);
+        *regs = fresh;
+        state.refused = refused;
+    }
     let layout = match herdr.layout(machine) {
         Ok(layout) => {
             if let Some(collector) = &mut state.fleet {
@@ -1219,6 +1227,13 @@ fn tick<H: Herdr + Deliverer>(
         }
     };
     apply_settlements(relay, herdr, &mut state.waits, log)?;
+    if let Some(spool) = &state.activity_spool {
+        flush_activity_spool(relay, spool, machine, &regs, now_ms(), log)?;
+    }
+    // A lead relinked by this refresh is left out of the rest of the tick (delivery,
+    // refresh, prune) and looked at from the next one, from `regs` as updated: the
+    // tick never works from the pane the lead just left.
+    let relinked = refresh_places(relay, herdr, &mut regs, machine, state, log)?;
     herdr.registry_read(
         &regs
             .iter()
@@ -1228,13 +1243,6 @@ fn tick<H: Herdr + Deliverer>(
             })
             .collect::<Vec<_>>(),
     );
-    if let Some(spool) = &state.activity_spool {
-        flush_activity_spool(relay, spool, machine, &regs, now_ms(), log)?;
-    }
-    // A lead relinked by this refresh is left out of the rest of the tick (delivery,
-    // refresh, prune) and looked at from the next one, from `regs` as updated: the
-    // tick never works from the pane the lead just left.
-    let relinked = refresh_places(relay, herdr, &mut regs, machine, state, log)?;
     // A pane is only meaningful with its machine (FR-009): a registration is this
     // watcher's to act on when its `PaneRef` is on this machine.
     let local: Vec<(&relay_core::Registration, &PaneId)> = regs
@@ -2176,6 +2184,9 @@ mod tests {
         fn directory_observations(&self) -> bool {
             true
         }
+        fn session_alive(&self, session: &SessionId) -> bool {
+            session.as_str() == "socket-session"
+        }
         fn get(&self, _pane: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
             Ok(None)
         }
@@ -2204,19 +2215,40 @@ mod tests {
 
     #[test]
     #[trace("FR-033-AC-5")]
-    fn native_start_request_refreshes_only_the_requested_watcher_inside_its_cadence() {
+    fn native_start_request_refreshes_only_its_watcher_and_keeps_a_new_socket_claim() {
         let Some(mut relay) = test_relay("native-start-directory-wake") else {
             eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
             return;
         };
         let machine: MachineName = "here".parse().unwrap();
-        let view = ViewHerdr(Some(relay_ops::find::MachineView {
+        let observed = relay_ops::find::MachineView {
             machine: machine.clone(),
-            agents: Vec::new(),
-            workspaces: Vec::new(),
-            tabs: Vec::new(),
+            agents: vec![relay_ops::find::HerdrAgent {
+                kind: "codex".into(),
+                pane_id: "w1:p1".parse().unwrap(),
+                tab_id: "w1:t1".parse().unwrap(),
+                workspace_id: "w1".parse().unwrap(),
+                status: "idle".into(),
+                session_name: None,
+                session_id: Some("previous-session".parse().unwrap()),
+            }],
+            workspaces: vec![relay_ops::find::HerdrWorkspace {
+                workspace_id: "w1".parse().unwrap(),
+                label: "delivery".into(),
+                tab_count: 1,
+            }],
+            tabs: vec![relay_ops::find::HerdrTab {
+                tab_id: "w1:t1".parse().unwrap(),
+                label: "unrelated".into(),
+            }],
             dropped: 0,
-        }));
+        };
+        let displaced = relay_ops::enrollment::registrations(&observed)
+            .unwrap()
+            .remove(0);
+        relay.register(&displaced).unwrap();
+        let mut cached = vec![displaced.clone()];
+        let view = ViewHerdr(Some(observed));
         let mut state = WatcherState {
             last_place_refresh: Some(Instant::now()),
             ..WatcherState::default()
@@ -2233,13 +2265,33 @@ mod tests {
         refresh_places(
             &mut relay,
             &view,
-            &mut Vec::new(),
+            &mut cached,
             &machine,
             &mut state,
             &mut |_| {},
         )
         .unwrap();
         assert!(!relay.directory_available(&machine).unwrap());
+
+        // The watcher cached the old owner before this live claim was committed.
+        let session: SessionId = "socket-session".parse().unwrap();
+        let mut claimed = displaced.clone();
+        claimed.name = AgentName::for_session(&machine, &session);
+        claimed.kind = relay_core::CLAUDE_OPERATOR_CLAIM_KIND.into();
+        claimed.session_id = Some(session.clone());
+        claimed
+            .place
+            .as_mut()
+            .unwrap()
+            .herdr_ids
+            .as_mut()
+            .unwrap()
+            .session_id = session;
+        relay.claim_socket_placement(&displaced, &claimed).unwrap();
+        let revision = relay.begin_directory_observation(&machine).unwrap();
+        relay
+            .publish_directory(&machine, revision, std::slice::from_ref(&claimed))
+            .unwrap();
 
         relay.request_directory_refresh(&machine).unwrap();
         let tail = relay.log_tail_id().unwrap();
@@ -2256,13 +2308,22 @@ mod tests {
         refresh_places(
             &mut relay,
             &view,
-            &mut Vec::new(),
+            &mut cached,
             &machine,
             &mut state,
             &mut |_| {},
         )
         .unwrap();
-        assert!(relay.directory_available(&machine).unwrap());
+        let lane = claimed.full_address().unwrap();
+        let relay_core::DirectoryRead::Unique(current) = relay.directory_recipient(&lane).unwrap()
+        else {
+            panic!("the refreshed directory must retain the unique socket claim");
+        };
+        assert_eq!(current.registration, claimed);
+        assert!(
+            current.revision() > revision,
+            "requested refresh ran inside the normal cadence"
+        );
         assert!(!relay.take_directory_refresh(&machine).unwrap());
     }
 
