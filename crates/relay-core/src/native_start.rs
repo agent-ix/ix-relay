@@ -20,7 +20,7 @@ pub enum NativeStart {
     },
     /// A fresh observation at the native Stop boundary.
     LivePlacement {
-        /// The exact child identity from SubagentStop, or absent for lead Stop.
+        /// The exact child identity from the native event, or absent for lead Stop.
         agent_id: Option<String>,
     },
 }

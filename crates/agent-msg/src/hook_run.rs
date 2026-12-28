@@ -776,7 +776,7 @@ pub(crate) fn managed_stop_evidence<B: Bus>(
     let raw = read_input_bytes(stdin, &budget)?;
     let input = serde_json::from_slice(&raw).map_err(HookError::ParseInput)?;
     let Some((session, event @ NativeStart::LivePlacement { .. })) =
-        crate::managed_native::event(&input)
+        crate::managed_native::event(harness, &input)
     else {
         return Err("evidence-only mode requires an exact Stop or SubagentStop identity".into());
     };
@@ -793,7 +793,7 @@ pub(crate) fn managed_stop_evidence<B: Bus>(
 
 /// One hook call. Its activity event goes to the local spool first, whatever the event,
 /// so neither the mail work nor a bus outage can lose it; the watcher publishes it.
-#[implements("FR-068-AC-17")]
+#[implements("FR-033-AC-7", "FR-068-AC-17")]
 fn try_call<B: Bus>(
     cx: &HookCtx<'_>,
     (clock, started): (&dyn Clock, Duration),
@@ -813,9 +813,9 @@ fn try_call<B: Bus>(
     let raw = read_input_bytes(stdin, &read_budget)?;
     let input = decode_input(&raw).map_err(HookError::ParseInput)?;
     rec.subject.session_id.clone_from(&input.session_id);
-    let managed = cx
-        .managed_native_socket
-        .and_then(|path| crate::managed_native::event(&input).map(|event| (path, event)));
+    let managed = cx.managed_native_socket.and_then(|path| {
+        crate::managed_native::event(cx.harness, &input).map(|event| (path, event))
+    });
     if input.agent_id.is_some()
         && let Some((path, event)) = managed
     {

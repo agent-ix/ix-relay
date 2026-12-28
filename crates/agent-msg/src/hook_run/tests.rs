@@ -1852,16 +1852,19 @@ fn an_acknowledgement_that_finds_its_batch_gone_is_recorded_as_such() {
 #[test]
 #[trace("FR-033-AC-5", "FR-033-AC-6", "FR-033-AC-7")]
 fn managed_native_hook_uses_committed_start_and_isolates_child_mail() {
-    let socket = std::path::Path::new("/private/controller/native-read");
-    for (event_name, agent) in [
-        ("SessionStart", None),
-        ("SubagentStart", Some("child-1")),
-        ("SubagentStop", Some("child-1")),
+    use relay_core::Harness::{Claude, Codex};
+
+    let socket = Path::new("/private/controller/native-read");
+    for (kind, event_name, agent) in [
+        (Claude, "SessionStart", None),
+        (Claude, "SubagentStart", Some("child-1")),
+        (Claude, "SubagentStop", Some("child-1")),
+        (Codex, "Stop", Some("child-1")),
     ] {
         let harness = Harness::new().with_inbox(&["lead mail"]);
         let cx = HookCtx {
             machine: &"hub".parse().unwrap(),
-            harness: harness.kind,
+            harness: kind,
             activity: None,
             claude_inbox: None,
             managed_native_socket: Some(socket),
@@ -1917,43 +1920,48 @@ fn managed_native_hook_uses_committed_start_and_isolates_child_mail() {
 #[test]
 #[trace("FR-033-AC-7")]
 fn managed_native_evidence_only_writes_one_completion_without_touching_mail() {
+    use relay_core::Harness::{Claude, Codex};
+
     let socket = Path::new("/private/controller/native-read");
-    for (event, agent) in [("Stop", None), ("SubagentStop", Some("child-1"))] {
-        for kind in [relay_core::Harness::Codex, relay_core::Harness::Claude] {
-            let h = Harness::new().with_inbox(&["queued for the genuine harness hook"]);
-            let input =
-                serde_json::json!({"hook_event_name":event,"session_id":"s1","agent_id":agent})
-                    .to_string();
-            let mut out = Sink::default();
-            managed_stop_evidence(
-                socket,
-                kind,
-                &*h.clock,
-                &mut input.as_bytes(),
-                &mut out,
-                &mut |timeout| connect(&h.world, timeout),
-            )
-            .unwrap();
-            assert_eq!(
-                out.written,
-                b"{\"schema\":1,\"status\":\"live_placement_sent\"}\n"
-            );
-            let world = h.world.borrow();
-            assert_eq!(world.calls, [Op::Connect, Op::Native]);
-            assert_eq!(world.inbox.len(), 1);
-            assert!(world.acked.is_empty() && world.commits.is_empty());
-            let [(path, sid, native, None)] = world.native.as_slice() else {
-                panic!("one placement, with no startup commit")
-            };
-            assert_eq!(path, socket);
-            assert_eq!(sid.as_str(), "s1");
-            assert_eq!(
-                native,
-                &NativeStart::LivePlacement {
-                    agent_id: agent.map(Into::into)
-                }
-            );
-        }
+    for (kind, event, agent) in [
+        (Claude, "Stop", None),
+        (Claude, "SubagentStop", Some("child-1")),
+        (Codex, "Stop", None),
+        (Codex, "SubagentStop", Some("child-1")),
+        (Codex, "Stop", Some("child-1")),
+    ] {
+        let h = Harness::new().with_inbox(&["queued for the genuine harness hook"]);
+        let input = serde_json::json!({"hook_event_name":event,"session_id":"s1","agent_id":agent})
+            .to_string();
+        let mut out = Sink::default();
+        managed_stop_evidence(
+            socket,
+            kind,
+            &*h.clock,
+            &mut input.as_bytes(),
+            &mut out,
+            &mut |timeout| connect(&h.world, timeout),
+        )
+        .unwrap();
+        assert_eq!(
+            out.written,
+            b"{\"schema\":1,\"status\":\"live_placement_sent\"}\n"
+        );
+        let world = h.world.borrow();
+        assert_eq!(world.calls, [Op::Connect, Op::Native]);
+        assert_eq!(world.inbox.len(), 1);
+        assert!(world.acked.is_empty() && world.commits.is_empty());
+        let [(path, sid, native, None)] = world.native.as_slice() else {
+            panic!("one placement, with no startup commit")
+        };
+        assert_eq!(path, socket);
+        assert_eq!(sid.as_str(), "s1");
+        assert_eq!(
+            native,
+            &NativeStart::LivePlacement {
+                agent_id: agent.map(Into::into)
+            }
+        );
     }
 }
 

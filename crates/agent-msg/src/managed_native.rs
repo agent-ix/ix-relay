@@ -14,7 +14,7 @@ use std::{
 
 use ix_trace_rs::implements;
 use relay_core::{
-    SessionId,
+    Harness, SessionId,
     native_start::{NativeChallenge, NativeStart, NativeStartReceipt},
     receipts::{HANDOFF_BROKER_SCHEMA, HandoffBrokerReply, HandoffBrokerRequest, HandoffIntent},
 };
@@ -23,18 +23,20 @@ use crate::hook::HookInput;
 
 const MAX_CHALLENGE_BYTES: u64 = 4_096;
 
-#[implements("FR-033-AC-5", "FR-033-AC-6")]
-pub(crate) fn event(input: &HookInput) -> Option<(&SessionId, NativeStart)> {
+#[implements("FR-033-AC-5", "FR-033-AC-6", "FR-033-AC-7")]
+pub(crate) fn event(harness: Harness, input: &HookInput) -> Option<(&SessionId, NativeStart)> {
     let session = input.session_id.as_ref()?;
-    let event = match (input.hook_event_name.as_str(), &input.agent_id) {
-        ("SessionStart", None) => NativeStart::SessionStart,
-        ("SubagentStart", Some(agent_id)) => NativeStart::SubagentStart {
+    let event = match (harness, input.hook_event_name.as_str(), &input.agent_id) {
+        (_, "SessionStart", None) => NativeStart::SessionStart,
+        (_, "SubagentStart", Some(agent_id)) => NativeStart::SubagentStart {
             agent_id: agent_id.clone(),
         },
-        ("Stop", None) => NativeStart::LivePlacement { agent_id: None },
-        ("SubagentStop", Some(agent_id)) => NativeStart::LivePlacement {
-            agent_id: Some(agent_id.clone()),
-        },
+        (_, "Stop", None) => NativeStart::LivePlacement { agent_id: None },
+        (Harness::Codex, "Stop", Some(agent_id)) | (_, "SubagentStop", Some(agent_id)) => {
+            NativeStart::LivePlacement {
+                agent_id: Some(agent_id.clone()),
+            }
+        }
         _ => return None,
     };
     Some((session, event))
@@ -188,9 +190,77 @@ mod tests {
         ] {
             let raw = serde_json::json!({"hook_event_name": name, "session_id": "parent-session", "agent_id": agent});
             let parsed: HookInput = serde_json::from_value(raw).unwrap();
-            let found = event(&parsed).map(|(session, observed)| (session.as_str(), observed));
+            let found = event(Harness::Codex, &parsed)
+                .map(|(session, observed)| (session.as_str(), observed));
             assert_eq!(found, expected.map(|wanted| ("parent-session", wanted)));
         }
+    }
+
+    #[test]
+    #[trace("FR-033-AC-7")]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "runtime payload and controller challenge fixtures"
+    )]
+    fn managed_native_codex_child_stop_requires_its_exact_parent_and_child() {
+        use relay_core::native_start::NativeSource;
+
+        let input: HookInput = serde_json::from_slice(
+            br#"{ "hook_event_name":"Stop", "session_id":"native-session", "agent_id":"worker", "turn_id":"real-turn" }"#,
+        )
+        .unwrap();
+        assert!(event(Harness::Claude, &input).is_none());
+        let (parent, start) = event(Harness::Codex, &input).unwrap();
+        let receipt = NativeStartReceipt {
+            harness: Harness::Codex,
+            session_id: parent.clone(),
+            pane: "w1:p1".parse().unwrap(),
+            address: "hub:delivery:lead".into(),
+            directory_revision: 4,
+            registration_epoch: "current-parent-registration".into(),
+            herdr_state_change_seq: 2,
+            observed_at_ms: 100,
+            expires_at_ms: 200,
+            start,
+        };
+        let challenge = |parent: Option<&str>, child: Option<&str>| {
+            serde_json::from_value(serde_json::json!({
+                "schema": 1,
+                "challenge": "current-socket",
+                "request": "live_placement",
+                "expected": {
+                    "target": {"revision": 5},
+                    "target_nonce": "this-assignment",
+                    "harness": "codex",
+                    "lane": "hub:delivery:lead",
+                    "native_session_id": parent,
+                    "agent_id": child
+                }
+            }))
+            .unwrap()
+        };
+        for (parent, child) in [
+            (Some("other-session"), Some("worker")),
+            (Some("native-session"), Some("Worker")),
+            (None, Some("worker")),
+            (Some("native-session"), None),
+        ] {
+            assert!(
+                receipt
+                    .clone()
+                    .reply(challenge(parent, child), "refused".into())
+                    .is_none()
+            );
+        }
+        let reply = receipt
+            .reply(
+                challenge(Some("native-session"), Some("worker")),
+                "accepted".into(),
+            )
+            .unwrap();
+        assert_eq!(reply.event, NativeSource::LivePlacement);
+        assert_eq!(reply.native_session_id.as_str(), "native-session");
+        assert_eq!(reply.agent_id.as_deref(), Some("worker"));
     }
 
     #[test]
