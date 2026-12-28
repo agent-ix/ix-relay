@@ -603,7 +603,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                     .map_err(|error| send_result::failure(send_result::Stage::Sender, error))?;
                 let recipient = resolved
                     .directory
-                    .as_deref()
+                    .as_ref()
                     .ok_or("ticket handoff requires one verified recipient")?;
                 let message = Message {
                     from: sender

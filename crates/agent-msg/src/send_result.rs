@@ -49,7 +49,7 @@ impl fmt::Display for Failure {
         if matches!(self.stage, Stage::Enqueue)
             && !matches!(
                 self.cause.downcast_ref::<relay_core::Error>(),
-                Some(relay_core::Error::DirectoryChanged)
+                Some(relay_core::Error::DirectoryChanged | relay_core::Error::HandoffRejected(_))
             )
         {
             write!(
