@@ -169,6 +169,12 @@ pub struct HandoffBinding {
     /// One invocation's request identity, recorded at enqueue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_operation_id: Option<String>,
+    /// Protected v4 sender invocation, retained through transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_authority: Option<crate::handoff_grant::HandoffAuthority>,
+    /// Protected v4 accepting invocation, present only for Acted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acted_authority: Option<crate::handoff_grant::HandoffAuthority>,
     /// Exact receiver's native session, immutable across the handoff.
     pub session: SessionId,
     /// Full receiver lane address verified at enqueue and delivery.
