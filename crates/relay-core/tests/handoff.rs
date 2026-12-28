@@ -315,7 +315,10 @@ fn message(sender: &Registration, receiver: &Registration) -> Message {
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "keeps this test grant fixture explicit")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "keeps this test grant fixture explicit"
+)]
 fn grant_challenge(
     origin: &Registration,
     recipient: &Registration,
@@ -739,12 +742,13 @@ fn protected_acted_grant_is_bound_to_the_retained_delivery_attempt() {
 
 #[test]
 #[trace("FR-067-AC-13")]
-fn protected_send_grant_fences_a_durably_relinked_recipient() {
+fn protected_send_grant_fences_a_durably_relinked_recipient()
+-> Result<(), Box<dyn std::error::Error>> {
     let Some(mut fixture) = Fixture::start() else {
-        return;
+        return Ok(());
     };
     let relay = &mut fixture.relay;
-    let (sender, receiver, other) = register(relay);
+    let (sender, receiver, _) = register(relay);
     assign(relay, &sender, TICKET, 0);
     let sender_proof = proof(relay, &sender);
     let receiver_proof = proof(relay, &receiver);
@@ -780,26 +784,19 @@ fn protected_send_grant_fences_a_durably_relinked_recipient() {
     assign(relay, &receiver, TICKET, 0);
 
     let mut relinked = receiver.clone();
-    let pane = "w1:p4".parse().unwrap();
-    relinked.herdr_pane = Some(pane.clone());
+    let tab: relay_core::TabId = "w1:t4".parse()?;
     relinked
         .place
         .as_mut()
         .and_then(|place| place.herdr_ids.as_mut())
         .ok_or("receiver has no verified Herdr placement")?
-        .pane = pane;
+        .tab = tab;
     relay
         .commit_identity(&IdentityCommit {
-            registration: Some(relinked.clone()),
+            registration: Some(relinked),
             ..Default::default()
         })
         .unwrap();
-    let revision = relay.begin_directory_observation(&sender.machine).unwrap();
-    assert!(
-        relay
-            .publish_directory(&sender.machine, revision, &[sender.clone(), relinked, other])
-            .unwrap()
-    );
 
     let deferred = relay
         .pop_inbox_budget(
@@ -815,6 +812,7 @@ fn protected_send_grant_fences_a_durably_relinked_recipient() {
     assert!(!read(relay).events.iter().any(|row| {
         row.event.outcome == ReceiptOutcome::Delivered && row.event.target == receiver.name.as_str()
     }));
+    Ok(())
 }
 
 #[test]
