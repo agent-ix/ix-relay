@@ -69,7 +69,8 @@ including when Codex sends a child `Stop` with `agent_id`.
 
 A managed launcher handling Stop or SubagentStop uses
 `agent-msg hook <codex|claude> --managed-native-socket PATH --managed-native-evidence-only`
-with the original native event on stdin. This mode sends only the authenticated
+with the original native event on stdin followed by EOF. The input must contain
+one JSON object within the hook's size and time limits. This mode sends only the authenticated
 placement receipt through the protected socket. It leaves activity, registration,
 bootstrap and mailbox processing to the ordinary hook. When the socket send
 succeeds, the launcher gets the single stdout line
