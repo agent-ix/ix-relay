@@ -110,7 +110,8 @@ impl Relay {
         command
             .arg(self.keys.receipt_stream_key())
             .arg(self.keys.receipt_meta_key())
-            .arg(idempotency_key.unwrap_or(""));
+            .arg(idempotency_key.unwrap_or(""))
+            .arg("ixrelay-native-reply-v1");
         let accepted: i64 = command.query(&mut self.conn)?;
         Ok(accepted == 1)
     }

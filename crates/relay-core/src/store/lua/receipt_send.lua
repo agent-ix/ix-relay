@@ -4,9 +4,10 @@
 --       optional clock override, recipient names, receipt stream, receipt metadata,
 --       optional native-reply idempotency field.
 local fences, recipients = tonumber(ARGV[1]), tonumber(ARGV[2])
-local reply_id = ARGV[fences + recipients + 8]
+local native_once = ARGV[#ARGV] == 'ixrelay-native-reply-v1'
+local reply_id = native_once and ARGV[#ARGV - 1] or nil
 local reply_key = KEYS[fences + recipients + 2]
-if reply_id and reply_id ~= '' then
+if native_once and reply_id ~= '' then
     if not readable(reply_key, 'hash') then
         return redis.error_reply('native reply idempotency key has wrong type')
     end
@@ -29,7 +30,7 @@ for i = 1, recipients do
     local marked = receipt_enqueue(entry, id .. '/' .. i, now, ARGV[fences + 5 + i])
     redis.call('RPUSH', KEYS[fences + i], marked)
 end
-if reply_id and reply_id ~= '' then
+if native_once and reply_id ~= '' then
     redis.call('HSET', reply_key, reply_id, id)
     redis.call('EXPIRE', reply_key, 604800)
 end
