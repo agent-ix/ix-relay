@@ -370,7 +370,7 @@ fn deliver_openshell_with_runner(
         if !state_output.success {
             let detail = String::from_utf8_lossy(&state_output.stderr).into_owned();
             let lower = detail.to_ascii_lowercase();
-            if lower.contains("status: notfound")
+            if (lower.contains("status: notfound") || lower.contains("code = notfound"))
                 && lower.contains("sandbox not found")
                 && lower.contains(&recipient.sandbox_name.to_ascii_lowercase())
             {
@@ -666,7 +666,7 @@ mod tests {
         let error =
             deliver_openshell_with_runner(&runner, &recipient, &[], "do not forward").unwrap_err();
         assert!(matches!(error, DeliverError::Undeliverable(_)));
-        assert_eq!(runner.calls.borrow().len(), 2);
+        assert_eq!(runner.calls.borrow().len(), 1);
     }
 
     #[test]
