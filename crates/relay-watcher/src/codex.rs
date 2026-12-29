@@ -39,6 +39,8 @@ use serde::{Deserialize, Serialize};
 mod queue_server;
 mod wire;
 use queue_server::QueueServer;
+#[cfg(target_os = "linux")]
+pub(crate) use queue_server::uses_queue_home;
 use serde_json::Value;
 use tungstenite::{
     Message, WebSocket,
@@ -323,6 +325,13 @@ impl CodexDeliverer {
                 Some(why.reason()),
             )
         })?;
+        if home.is_some_and(|home| !QueueServer::matches_home(socket.get_ref(), home)) {
+            return Err(Refusal::new(
+                DeliverError::NotSent("role app server opened a different queue database".into()),
+                CodexCode::ProtocolIncompatible,
+                None,
+            ));
+        }
         if let Err(why) = write_attempt(&marker, target, session, &client_id, home) {
             return Err(match read_attempt(&marker, target, session, &client_id) {
                 Ok(true) | Err(_) => Refusal::ambiguous(why, CodexReason::AttemptRecord),
@@ -384,6 +393,9 @@ impl CodexDeliverer {
             .connect(endpoint)
             .map_err(|_| CodexReason::NoResponse)?;
         initialize(&mut socket, home).map_err(|why| why.reason())?;
+        if home.is_some_and(|home| !QueueServer::matches_home(socket.get_ref(), home)) {
+            return Err(CodexReason::ResponseMalformed);
+        }
         let resume = self
             .cursors
             .lock()

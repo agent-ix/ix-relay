@@ -38,6 +38,9 @@ uuid.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true, features = ["socket"] }
+
 [dev-dependencies]
 relay-core = { workspace = true, features = ["test-support"] }
 ix-cli-kit.workspace = true

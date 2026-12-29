@@ -111,7 +111,6 @@ fn resolve_with(
     Ok(home)
 }
 
-#[cfg(target_os = "linux")]
 fn process_home(pid: u32) -> Result<Option<PathBuf>, DeliverError> {
     use std::{fs::File, io::Read, os::unix::ffi::OsStrExt};
     const LIMIT: u64 = 64 * 1024;
@@ -139,30 +138,12 @@ fn process_home(pid: u32) -> Result<Option<PathBuf>, DeliverError> {
     let home = home
         .canonicalize()
         .map_err(|_| deferred("Codex recovery queue home cannot be resolved"))?;
-    let descriptors = std::fs::read_dir(format!("/proc/{pid}/fd"))
-        .map_err(|_| deferred("Codex recovery could not verify the open queue"))?;
-    let mut queues = descriptors.take(256).flatten().filter_map(|entry| {
-        let path = std::fs::read_link(entry.path()).ok()?;
-        let name = path.file_name()?.to_str()?;
-        (name.starts_with("queue_") && name.ends_with(".sqlite")).then_some(path)
-    });
-    if !queues
-        .next()
-        .is_some_and(|queue| queue.parent() == Some(home.as_path()))
-        || queues.any(|queue| queue.parent() != Some(home.as_path()))
-    {
+    if !crate::codex::uses_queue_home(pid, &home) {
         return Err(deferred(
             "Codex recovery process has no verified queue in its declared home",
         ));
     }
     Ok(Some(home))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn process_home(_pid: u32) -> Result<Option<PathBuf>, DeliverError> {
-    Err(deferred(
-        "Codex recovery cannot verify the embedded queue home on this host",
-    ))
 }
 
 #[cfg(test)]

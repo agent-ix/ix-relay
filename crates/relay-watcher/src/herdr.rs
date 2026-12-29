@@ -31,6 +31,7 @@ use relay_ops::{
 
 use crate::deliver::{DeliverError, Deliverer};
 
+#[cfg(target_os = "linux")]
 mod codex_home;
 
 /// How long to wait for one `herdr` invocation before killing it and
@@ -246,6 +247,7 @@ impl Herdr for RealHerdr {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn codex_home(
         &self,
         pane: &PaneId,

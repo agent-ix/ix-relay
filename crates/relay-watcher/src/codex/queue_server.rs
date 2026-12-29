@@ -3,7 +3,7 @@
 
 use std::{
     fs, io,
-    os::unix::fs::FileTypeExt,
+    os::unix::{fs::FileTypeExt, net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -22,6 +22,7 @@ impl QueueServer {
         let socket = directory.path().join("queue.sock");
         let child = Command::new("codex")
             .env("CODEX_HOME", home)
+            .env("CODEX_SQLITE_HOME", home)
             .args([
                 "app-server",
                 "--listen",
@@ -30,6 +31,7 @@ impl QueueServer {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .process_group(0)
             .spawn()?;
         let mut app = Self {
             child,
@@ -57,10 +59,58 @@ impl QueueServer {
     pub(super) fn socket(&self) -> &Path {
         &self.socket
     }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn matches_home(socket: &UnixStream, home: &Path) -> bool {
+        use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+        getsockopt(socket, PeerCredentials).is_ok_and(|peer| {
+            peer.uid() == nix::unistd::geteuid().as_raw()
+                && u32::try_from(peer.pid()).is_ok_and(|pid| uses_queue_home(pid, home))
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn matches_home(_socket: &UnixStream, _home: &Path) -> bool {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn uses_queue_home(pid: u32, home: &Path) -> bool {
+    let Ok(descriptors) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    let mut found = false;
+    for (index, entry) in descriptors.enumerate() {
+        if index == 256 {
+            return false;
+        }
+        let Ok(path) = entry.and_then(|entry| fs::read_link(entry.path())) else {
+            continue;
+        };
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("queue_") && name.ends_with(".sqlite"))
+        {
+            if path.parent() != Some(home) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
 }
 
 impl Drop for QueueServer {
     fn drop(&mut self) {
+        use nix::{
+            sys::signal::{Signal, killpg},
+            unistd::Pid,
+        };
+        if let Ok(pid) = i32::try_from(self.child.id()) {
+            let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
