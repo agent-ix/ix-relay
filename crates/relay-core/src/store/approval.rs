@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     Relay, Result, decode_bytes, encode,
+    keys::Keys,
     lane::{revision_key, scope_reply},
 };
 use crate::{
@@ -103,7 +104,7 @@ impl Relay {
     /// proposed scope and the revision from [`Relay::lane_scope_versioned`].
     /// The trusted program orchestrator checks readiness, inventory, caller
     /// authority and process identity. No mail is enqueued. The scope event
-    /// invalidates the watcher's evidence and ordinary recovery owns delivery.
+    /// invalidates the watcher's evidence and recovery owns delivery.
     /// Pass the original [`Relay::lane_scopes`] snapshot used for membership
     /// expansion with registry spellings intact.
     ///
@@ -189,6 +190,7 @@ impl Relay {
             )))
         );
         let scopes = self.keys.lane_scope_key();
+        let scoped_keys = Keys::new(self.keys.scoped_codex_wake_prefix(&program.name));
         let membership: BTreeMap<_, _> = observed
             .iter()
             .map(|(address, held)| {
@@ -211,6 +213,8 @@ impl Relay {
             .key(self.keys.lane_pause_key())
             .key(self.keys.inbox_key(target))
             .key(self.keys.inflight_key(target))
+            .key(scoped_keys.inbox_key(target))
+            .key(scoped_keys.inflight_key(target))
             .key(self.keys.coord_events_key())
             .key(&scopes)
             .key(self.keys.scope_move_defects_key())

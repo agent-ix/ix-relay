@@ -842,7 +842,16 @@ mod recovery {
                 &serde_json::json!({
                     "program":"SWM",
                     "coordinator":coordinator_lane,
-                    "lanes":[{"address":LANE}]
+                    "planner":"host-c:SWM:planner",
+                    "orchestrator":"host-c:SWM:plan",
+                    "lanes":[{"address":LANE}],
+                    "automation":{"queues":[{
+                        "name":"lane",
+                        "approval_id":"follow-up",
+                        "approved_by":"host-c:SWM:planner",
+                        "lanes":[LANE],
+                        "tickets":["A-2"]
+                    }]}
                 }),
                 coordinator_lane,
             )
@@ -970,7 +979,7 @@ mod recovery {
         assert_eq!(queued(&mut bus, &recipient), 1);
     }
 
-    #[trace("FR-078-AC-5", "FR-078-AC-6")]
+    #[trace("FR-078-AC-5", "FR-078-AC-6", "FR-079-AC-5")]
     #[test]
     fn scoped_build_wake_uses_only_its_program_mailbox_and_preserves_the_fence() {
         // Exercise the production configuration without mutating this parallel test process.
@@ -1107,6 +1116,25 @@ mod recovery {
             assert!(pop(&mut bus.relay, normal_claim).messages.is_empty());
             assert!(pop(&mut unrelated, scoped_claim).messages.is_empty());
 
+            let program = bus.relay.program_doc("SWM").unwrap().unwrap();
+            let observed = bus.relay.lane_scopes().unwrap();
+            let append = |bus: &mut Bus| {
+                bus.relay.assign_approved(
+                    LANE,
+                    &scope(&["A-1", "A-2"]),
+                    &recipient.name,
+                    binding.process_id,
+                    1,
+                    &program,
+                    "lane",
+                    &observed,
+                )
+            };
+            assert!(matches!(
+                append(&mut bus),
+                Err(Error::Assign(AssignError::DeliveryPending))
+            ));
+
             if stale {
                 // A different route can take over only after the lease is gone. A stale head
                 // from that generation must be removed even if its replacement is legacy data.
@@ -1116,12 +1144,17 @@ mod recovery {
                     serde_json::to_string(&lease).unwrap(),
                 )
                 .unwrap();
+                assert_eq!(complete(&mut bus), RecoveryOutcome::Refused);
                 assert!(pop(&mut scoped, scoped_claim).messages.is_empty());
             } else {
                 let claimed = pop(&mut scoped, scoped_claim);
                 assert_eq!(claimed.messages.len(), 1, "{claimed:?}");
                 assert_eq!(claimed.messages[0].from.as_str(), "ix-board-recovery");
                 assert!(claimed.messages[0].text.contains("Recheck A-1"));
+                assert!(matches!(
+                    append(&mut bus),
+                    Err(Error::Assign(AssignError::DeliveryPending))
+                ));
                 assert!(
                     scoped
                         .ack_delivered(
@@ -1134,6 +1167,7 @@ mod recovery {
                 );
             }
             assert!(pop(&mut scoped, scoped_claim).messages.is_empty());
+            assert_eq!(append(&mut bus).unwrap().scope.refs.len(), 2);
 
             let now = bus.relay.relay_now_ms().unwrap();
             let receipts = ReceiptRequest {

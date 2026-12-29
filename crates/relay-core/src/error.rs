@@ -349,6 +349,7 @@ impl Error {
             | Self::UnverifiedEnrollment { .. }
             | Self::DirectoryChanged
             | Self::HandoffRejected(_)
+            | Self::InvalidCodexWakeRoute
             | Self::UnknownAgent(_)
             | Self::InvalidAddress { .. }
             | Self::RelativeAddressNeedsLocation { .. }
