@@ -3,11 +3,17 @@
 
 use std::{
     fs, io,
-    os::unix::{fs::FileTypeExt, net::UnixStream, process::CommandExt},
+    os::unix::{
+        fs::{FileTypeExt, PermissionsExt},
+        net::UnixStream,
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
+
+use ix_trace_rs::implements;
 
 /// A stock app server connected only for the lifetime of one native queue operation.
 pub(super) struct QueueServer {
@@ -17,8 +23,9 @@ pub(super) struct QueueServer {
 }
 
 impl QueueServer {
+    #[implements("FR-075-AC-10")]
     pub(super) fn start(home: &Path) -> io::Result<Self> {
-        let directory = tempfile::Builder::new().prefix("ix-codex-").tempdir()?;
+        let directory = socket_directory()?;
         let socket = directory.path().join("queue.sock");
         let child = Command::new("codex")
             .env("CODEX_HOME", home)
@@ -45,7 +52,7 @@ impl QueueServer {
                     "role app server exited before publishing its queue",
                 ));
             }
-            if fs::symlink_metadata(&app.socket).is_ok_and(|meta| meta.file_type().is_socket()) {
+            if socket_ready(&app.socket) {
                 return Ok(app);
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -73,6 +80,21 @@ impl QueueServer {
     pub(super) fn matches_home(_socket: &UnixStream, _home: &Path) -> bool {
         false
     }
+}
+
+#[implements("FR-075-AC-10")]
+fn socket_directory() -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("ix-codex-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+}
+
+#[implements("FR-075-AC-10")]
+fn socket_ready(path: &Path) -> bool {
+    // Stock Codex can publish this path as an alias to its native Unix socket.
+    // Readiness says nothing about the peer, which is checked before submission.
+    fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
 }
 
 #[cfg(target_os = "linux")]
@@ -113,5 +135,36 @@ impl Drop for QueueServer {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::{fs::symlink, net::UnixListener};
+
+    use ix_trace_rs::trace;
+
+    use super::*;
+
+    #[test]
+    #[trace("FR-075-AC-10")]
+    fn stock_codex_publishes_a_socket_alias_in_the_private_directory() {
+        let directory = socket_directory().unwrap();
+        assert_eq!(
+            directory.path().metadata().unwrap().permissions().mode() & 0o077,
+            0
+        );
+
+        let alias = directory.path().join("queue.sock");
+        let native_socket = directory.path().join("daemon.sock");
+        symlink(&native_socket, &alias).unwrap();
+        assert!(!socket_ready(&alias));
+        fs::write(&native_socket, b"not a socket").unwrap();
+        assert!(!socket_ready(&alias));
+        fs::remove_file(&native_socket).unwrap();
+
+        let _socket = UnixListener::bind(&native_socket).unwrap();
+        assert!(socket_ready(&alias));
+        assert!(socket_ready(&native_socket));
     }
 }
