@@ -52,7 +52,7 @@ fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
 
     let mut relay = Relay::connect(&url, Duration::from_secs(2))
         .unwrap()
-        .with_prefix(prefix);
+        .with_prefix(prefix.clone());
     let session = handle.thread_id.parse().unwrap();
     let name = AgentName::for_session(&"titan".parse().unwrap(), &session);
     assert_eq!(relay.openshell_recipient(&name).unwrap(), Some(handle));
