@@ -2,7 +2,10 @@
 // Copyright (C) 2026 Agent-IX
 //! One continuation per assignment and stable duty transition, across every host.
 
-use super::{LOG_CAP, Relay, Result, decode_bytes, encode, lane::revision_key};
+use super::{
+    LOG_CAP, Relay, Result, codex_wake_route::ScopedWakeReady, decode_bytes, encode, keys::Keys,
+    lane::revision_key,
+};
 use crate::{AgentName, Message, PaneId, Registration, SessionId, Target, work::WorkBinding};
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
@@ -105,6 +108,17 @@ pub enum RecoveryOutcome {
     Refused,
 }
 
+pub(super) struct WakeDelivery<'a> {
+    pub(super) deadline: i64,
+    pub(super) scoped: Option<ScopedWakeDelivery<'a>>,
+}
+
+pub(super) struct ScopedWakeDelivery<'a> {
+    pub(super) ready: &'a ScopedWakeReady,
+    pub(super) lease_key: &'a str,
+    pub(super) lease_id: &'a str,
+}
+
 impl Relay {
     /// Recheck the native observation and take one shared claim. Never rebind a lane.
     ///
@@ -135,7 +149,7 @@ impl Relay {
         binding: &WorkBinding,
         idle: bool,
         watched: bool,
-        wake_deadline_ms: Option<i64>,
+        wake_delivery: Option<WakeDelivery<'_>>,
     ) -> Result<RecoveryOutcome> {
         use RecoveryOutcome::{Claimed, Duplicate, Eligible, Queued, Refused};
         binding.validate()?;
@@ -209,12 +223,18 @@ impl Relay {
         } else {
             "{}".to_owned()
         };
+        let scoped = wake_delivery.as_ref().and_then(|wake| wake.scoped.as_ref());
+        let scoped_keys = scoped
+            .map(|_| self.scoped_codex_wake_prefix(&req.program).map(Keys::new))
+            .transpose()?;
+        let delivery_keys = scoped_keys.as_ref().unwrap_or(&self.keys);
+        let inbox = self.keys.inbox_key(&target);
         let mut command = redis::cmd("EVAL");
         command
             .arg(RECOVER.as_str())
-            .arg(13)
-            .arg(self.keys.inbox_key(&target))
-            .arg(self.keys.log_key())
+            .arg(17)
+            .arg(delivery_keys.inbox_key(&target))
+            .arg(delivery_keys.log_key())
             .arg(agents)
             .arg(self.keys.lane_pause_key())
             .arg(self.keys.lane_scope_key())
@@ -229,6 +249,10 @@ impl Relay {
             .arg(self.keys.health_watcher_key(&binding.machine))
             .arg(self.keys.work_events_key())
             .arg(self.keys.recovery_watcher_key(&binding.machine))
+            .arg(&inbox)
+            .arg(delivery_keys.inflight_key(&target))
+            .arg(scoped.map_or(inbox.as_str(), |scoped| &scoped.ready.key))
+            .arg(scoped.map_or(inbox.as_str(), |scoped| scoped.lease_key))
             .arg(encode(req))
             .arg(target.as_str())
             .arg(proof)
@@ -239,10 +263,12 @@ impl Relay {
             .arg(LOG_CAP)
             .arg(req.program_revision)
             .arg(aliases)
-            .arg(wake_deadline_ms.unwrap_or(0))
+            .arg(wake_delivery.as_ref().map_or(0, |wake| wake.deadline))
+            .arg(scoped.map_or("", |scoped| &scoped.ready.owner))
+            .arg(scoped.map_or("", |scoped| scoped.lease_id))
             // The shared receipt prelude reads its keys from the final two arguments.
-            .arg(self.keys.receipt_stream_key())
-            .arg(self.keys.receipt_meta_key());
+            .arg(delivery_keys.receipt_stream_key())
+            .arg(delivery_keys.receipt_meta_key());
         let status: i64 = if watched {
             let reply: Option<(i64,)> = redis::pipe()
                 .atomic()

@@ -8,6 +8,17 @@ local function current_recovery(meta, now)
         or redis.call('HGET', keys[4], 'revision') ~= f.program_revision
         or (redis.call('GET', keys[5]) or 'null') ~= 'null'
         or redis.sha1hex(redis.call('HGET', keys[6], 'any') or '') ~= f.activity then return false end
+    local route = f.route
+    if route then
+        if redis.call('GET', route.ready) ~= route.owner
+            or redis.call('LLEN', route.ordinary_inbox) > 0
+            or redis.call('LLEN', route.ordinary_inflight) > 0 then return false end
+        local lease = redis.call('GET', route.lease)
+        if not lease then return false end
+        local record = cjson.decode(lease)
+        if type(record) ~= 'table' or type(record.scoped) ~= 'table'
+            or record.scoped.id ~= route.lease_id then return false end
+    end
     local registration = cjson.decode(redis.call('HGET', keys[1], meta.recipient))
     local function same_lane(label)
         local folded = string.gsub(label, '[\194-\244][\128-\191]*', f.folds)

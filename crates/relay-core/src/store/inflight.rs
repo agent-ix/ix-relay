@@ -265,6 +265,7 @@ pub struct Claim {
     popper: Popper,
     lease: Duration,
     now: Now,
+    scoped_codex_wake: bool,
 }
 
 impl Claim {
@@ -275,6 +276,7 @@ impl Claim {
             popper,
             lease: popper.lease(),
             now: Now::Server,
+            scoped_codex_wake: false,
         }
     }
 
@@ -289,6 +291,15 @@ impl Claim {
     #[must_use]
     pub const fn at(mut self, now: Now) -> Self {
         self.now = now;
+        self
+    }
+
+    /// Accept only an entry carrying a scoped Codex wake fence. Use with the program's
+    /// dedicated wake namespace, where other entries are invalid.
+    #[must_use]
+    #[implements("FR-078-AC-6")]
+    pub const fn scoped_codex_wake(mut self) -> Self {
+        self.scoped_codex_wake = true;
         self
     }
 
@@ -452,7 +463,7 @@ impl Relay {
     ///
     /// [`Error::InflightUnreadable`] when the inbox, the in-flight list or the
     /// batch counter holds a value of the wrong type: nothing was changed.
-    #[implements("FR-078-AC-3")]
+    #[implements("FR-078-AC-3", "FR-078-AC-6")]
     pub fn pop_inbox_budget(
         &mut self,
         agent: &AgentName,
@@ -466,7 +477,8 @@ impl Relay {
         // `SCRIPT LOAD` plus a second `EVALSHA` on a cold server, three
         // sequential replies where a hook's pop-safety window
         // (`agent-msg`'s `pop_window`) assumes one.
-        let (status, pending, id, raw, counts, stuck, evicted): PopReply = redis::cmd("EVAL")
+        let mut command = redis::cmd("EVAL");
+        command
             .arg(POP_SCRIPT.as_str())
             .arg(4)
             .arg(&key)
@@ -485,7 +497,11 @@ impl Relay {
             .arg(MAX_INFLIGHT_BYTES)
             .arg(INFLIGHT_ROW_OVERHEAD)
             .arg(crate::message::FORWARDED_NOTICE_MAX)
-            .arg(agent.as_str())
+            .arg(agent.as_str());
+        if claim.scoped_codex_wake {
+            command.arg("scoped_codex_wake");
+        }
+        let (status, pending, id, raw, counts, stuck, evicted): PopReply = command
             .arg(self.keys.receipt_stream_key())
             .arg(self.keys.receipt_meta_key())
             .query(&mut self.conn)?;

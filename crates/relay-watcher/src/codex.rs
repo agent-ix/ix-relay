@@ -78,6 +78,7 @@ const CLIENT_NAMESPACE: Uuid = Uuid::from_u128(0x66d7_0f4d_a9d4_4d34_9dce_2d7f_1
 pub(crate) struct CodexDeliverer {
     socket_path: PathBuf,
     state_dir: PathBuf,
+    client_namespace: Uuid,
     search_budget: Duration,
     next_reconcile: Arc<AtomicUsize>,
     next_health_ms: Arc<AtomicI64>,
@@ -161,12 +162,26 @@ impl CodexDeliverer {
                 .join("app-server-control")
                 .join("app-server-control.sock"),
             state_dir,
+            client_namespace: CLIENT_NAMESPACE,
             search_budget: SEARCH_BUDGET,
             next_reconcile: Arc::new(AtomicUsize::new(0)),
             next_health_ms: Arc::new(AtomicI64::new(0)),
             observations: Arc::default(),
             cursors: Arc::default(),
         }
+    }
+
+    /// Use the dedicated queue's batch-ID domain and private reconciliation directory.
+    #[cfg(target_os = "linux")]
+    #[implements("FR-078-AC-6")]
+    pub(crate) fn scoped(state_dir: PathBuf, prefix: &str) -> Self {
+        let mut transport = Self::with_dirs(&state_dir, state_dir.clone());
+        transport.client_namespace = Uuid::new_v5(&CLIENT_NAMESPACE, prefix.as_bytes());
+        transport
+    }
+
+    fn client_message_id(&self, lead: &str, batch: BatchId) -> String {
+        scoped_client_message_id(&self.client_namespace, lead, batch)
     }
 
     /// Creates a transport for tests and callers with a known Codex home.
@@ -292,7 +307,7 @@ impl CodexDeliverer {
             ),
             observed: None,
         })?;
-        let client_id = client_message_id(target.lead, target.batch);
+        let client_id = self.client_message_id(target.lead, target.batch);
         let marker = self.attempt_path(target.lead, target.batch);
         let prior_attempt = read_attempt(&marker, target, session, &client_id)
             .map_err(|why| Refusal::ambiguous(why, CodexReason::AttemptRecord))?;
@@ -387,7 +402,9 @@ impl CodexDeliverer {
         client_id: &str,
         marker: &Path,
     ) -> Result<Search, CodexReason> {
-        let saved = read_pending_attempt(marker).ok_or(CodexReason::AttemptRecord)?;
+        let saved = self
+            .read_pending_attempt(marker)
+            .ok_or(CodexReason::AttemptRecord)?;
         let home = saved.home.as_deref();
         let server = home
             .map(QueueServer::start)
@@ -452,7 +469,7 @@ impl CodexDeliverer {
                     target.lead, target.batch
                 );
             }
-            self.forget(&client_message_id(target.lead, target.batch));
+            self.forget(&self.client_message_id(target.lead, target.batch));
             self.report(CodexCode::Queued, None, target.session);
         }
     }
@@ -471,6 +488,24 @@ impl CodexDeliverer {
         let attempts = self.pending_attempts();
         if attempts.is_empty() {
             self.health();
+        }
+        self.settle_attempts(&attempts)
+    }
+
+    /// Reconcile only this currently verified session and its own native queue.
+    #[cfg(target_os = "linux")]
+    #[implements("FR-078-AC-6")]
+    pub(crate) fn settle_scoped(&self, lead: &str, home: &Path) -> Vec<Settlement> {
+        let attempts: Vec<_> = self
+            .pending_attempts()
+            .into_iter()
+            .filter(|(_, attempt)| attempt.lead == lead && attempt.home.as_deref() == Some(home))
+            .collect();
+        self.settle_attempts(&attempts)
+    }
+
+    fn settle_attempts(&self, attempts: &[(PathBuf, CodexAttempt)]) -> Vec<Settlement> {
+        if attempts.is_empty() {
             return Vec::new();
         }
         let start = self.next_reconcile.fetch_add(1, Ordering::Relaxed) % attempts.len();
@@ -525,7 +560,7 @@ impl CodexDeliverer {
     pub(crate) fn applied(&self, settlement: &Settlement, result: &Result<usize, String>) {
         if settlement.action == SettleAction::AckQueued && result.is_ok() {
             let _ = remove_attempt(&self.attempt_path(&settlement.lead, settlement.batch));
-            self.forget(&client_message_id(&settlement.lead, settlement.batch));
+            self.forget(&self.client_message_id(&settlement.lead, settlement.batch));
         }
     }
 
@@ -574,7 +609,7 @@ impl CodexDeliverer {
     fn attempt_path(&self, lead: &str, batch: BatchId) -> PathBuf {
         self.state_dir
             .join("codex")
-            .join(format!("{}.json", client_message_id(lead, batch)))
+            .join(format!("{}.json", self.client_message_id(lead, batch)))
     }
 
     fn pending_attempts(&self) -> Vec<(PathBuf, CodexAttempt)> {
@@ -599,8 +634,26 @@ impl CodexDeliverer {
                     .is_some_and(|extension| extension == "json")
             })
             .take(MAX_PENDING_ATTEMPTS)
-            .filter_map(|path| read_pending_attempt(&path).map(|attempt| (path, attempt)))
+            .filter_map(|path| {
+                self.read_pending_attempt(&path)
+                    .map(|attempt| (path, attempt))
+            })
             .collect()
+    }
+
+    fn read_pending_attempt(&self, path: &Path) -> Option<CodexAttempt> {
+        let metadata = fs::symlink_metadata(path).ok()?;
+        if !metadata.file_type().is_file()
+            || metadata.uid() != nix::unistd::geteuid().as_raw()
+            || metadata.permissions().mode() & 0o077 != 0
+            || metadata.len() > 4096
+        {
+            return None;
+        }
+        let attempt: CodexAttempt = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        let expected = self.client_message_id(&attempt.lead, BatchId::new(attempt.batch));
+        (attempt.client_message_id == expected && path.file_stem()?.to_str()? == expected)
+            .then_some(attempt)
     }
 }
 
@@ -688,23 +741,6 @@ fn read_attempt(
         return Err("Codex attempt record does not match this verified batch".into());
     }
     Ok(true)
-}
-
-fn read_pending_attempt(path: &Path) -> Option<CodexAttempt> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.file_type().is_file()
-        || metadata.uid() != nix::unistd::geteuid().as_raw()
-        || metadata.permissions().mode() & 0o077 != 0
-        || metadata.len() > 4096
-    {
-        return None;
-    }
-    let attempt: CodexAttempt = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    let expected = format!(
-        "{}.json",
-        client_message_id(&attempt.lead, BatchId::new(attempt.batch))
-    );
-    (path.file_name()?.to_str()? == expected).then_some(attempt)
 }
 
 /// When the attempt record was written: it is created once and never
@@ -1003,12 +1039,8 @@ impl RpcError {
     }
 }
 
-fn client_message_id(lead: &str, batch: BatchId) -> String {
-    Uuid::new_v5(
-        &CLIENT_NAMESPACE,
-        format!("{lead}:{}", batch.get()).as_bytes(),
-    )
-    .to_string()
+fn scoped_client_message_id(namespace: &Uuid, lead: &str, batch: BatchId) -> String {
+    Uuid::new_v5(namespace, format!("{lead}:{}", batch.get()).as_bytes()).to_string()
 }
 
 #[cfg(test)]
@@ -1019,6 +1051,25 @@ mod tests {
 
     use super::{wire::RpcFailure, *};
     use crate::deliver::Deliverer;
+
+    fn client_message_id(lead: &str, batch: BatchId) -> String {
+        scoped_client_message_id(&CLIENT_NAMESPACE, lead, batch)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[trace("FR-078-AC-6")]
+    fn scoped_wake_batch_does_not_share_the_normal_codex_client_id() {
+        let batch = BatchId::new(1);
+        let factory = |prefix| CodexDeliverer::scoped(PathBuf::from("/fixture"), prefix);
+        let first = factory("relay:codex-build-wake:AIDLC:");
+        let replay = factory("relay:codex-build-wake:AIDLC:");
+        let other = factory("relay:codex-build-wake:SWM:");
+        let scoped_id = first.client_message_id("lead", batch);
+        assert_ne!(scoped_id, client_message_id("lead", batch));
+        assert_ne!(scoped_id, other.client_message_id("lead", batch));
+        assert_eq!(scoped_id, replay.client_message_id("lead", batch));
+    }
 
     fn request(socket: &mut WebSocket<UnixStream>) -> Value {
         loop {

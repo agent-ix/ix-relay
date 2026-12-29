@@ -44,6 +44,7 @@ mod last_seen;
 mod liveness;
 mod otlp;
 mod relink;
+mod scoped_wake;
 mod socket;
 mod state_file;
 mod stranded;
@@ -98,17 +99,18 @@ const REDIS_TIMEOUT: Duration = Duration::from_secs(3);
 #[command(
     name = "relay-watcher",
     version,
+    args_conflicts_with_subcommands = true,
     about = "Wakes idle team leads on this machine by typing ix-relay messages in through herdr."
 )]
 struct Cli {
     /// Redis URL of the bus. Defaults come from `~/.ix/relay/config.toml`,
     /// then `IX_RELAY_URL`, then `redis://127.0.0.1:6379`.
-    #[arg(long)]
+    #[arg(long, global = true)]
     url: Option<String>,
     /// Redis key prefix, matching `agent-msg`'s. Defaults come from
     /// `~/.ix/relay/config.toml`, then `IX_RELAY_PREFIX`, then
     /// [`relay_core::DEFAULT_PREFIX`].
-    #[arg(long)]
+    #[arg(long, global = true)]
     prefix: Option<String>,
     /// How soon to look again at a lead that has messages queued but was left
     /// for its own hook (mid-turn, blocked). New messages wake the watcher at
@@ -126,6 +128,14 @@ struct Cli {
     /// nonzero if that one sweep couldn't even reach Redis.
     #[arg(long)]
     once: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Deliver build wakes for explicit lanes of a single program.
+    CodexWake(scoped_wake::Args),
 }
 
 /// The decodable registrations of `list`, logging each undecodable record once
@@ -765,6 +775,9 @@ fn refresh_places(
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(Command::CodexWake(args)) = cli.command {
+        return scoped_wake::run(args, cli.url, cli.prefix);
+    }
     // `~/.ix/relay/config.toml` (AGE-2017), resolved flag > env > file >
     // default. Unlike `agent-msg hook`, nothing here needs to survive a
     // malformed file: there's no agent turn to protect, so this exits 1 like

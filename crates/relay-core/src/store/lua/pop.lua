@@ -2,7 +2,7 @@
 -- ARGV: max count, max bytes, weight slack, popper letter, lease ms, now override,
 --       max redeliveries, dead letter cap, max in-flight batches, max in-flight bytes,
 --       in-flight row overhead, forwarded notice bytes, native queue identity,
---       receipt stream, receipt metadata
+--       optional scoped Codex wake filter, receipt stream, receipt metadata
 -- Returns {status, pending, batch id (0 for none), {entries}, {redelivery counts},
 --          stuck, evicted}. Status 0 took what it returned (maybe nothing: an empty
 -- inbox), 1 took nothing because the in-flight caps would be exceeded, -1 took
@@ -70,12 +70,16 @@ end
 -- Destination first (the in-flight rows), the source (the inbox) last.
 local id = redis.call('INCR', KEYS[4])
 local deadline = now + tonumber(ARGV[5])
+local scoped = #ARGV == 16 and ARGV[14] == 'scoped_codex_wake'
 local taken, counts = {}, {}
 for i = 1, n do
     local _, c = split_count(items[i])
     local entry = items[i]
     local metadata = receipt_metadata(entry)
-    if not expired_recovery(entry, metadata, now) then
+    if scoped and not (metadata and metadata.recovery and metadata.recovery.route) then
+        if metadata then receipt_append(entry, 'removed', now, nil, 'unexpected_scoped_message')
+        else receipt_gap(now) end
+    elseif not expired_recovery(entry, metadata, now) then
         if metadata then
             metadata.attempt = 'claim/' .. ARGV[13] .. '/' .. tostring(id)
             metadata.delivered = nil

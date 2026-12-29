@@ -32,7 +32,7 @@ use relay_ops::{
 use crate::deliver::{DeliverError, Deliverer};
 
 #[cfg(target_os = "linux")]
-mod codex_home;
+pub(crate) mod codex_home;
 
 /// How long to wait for one `herdr` invocation before killing it and
 /// reporting [`herdr_cli::ProcessError::Timeout`]. A hung herdr call would
