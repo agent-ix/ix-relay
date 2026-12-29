@@ -604,7 +604,7 @@ fn refresh_places(
             // the atomic absent-only publish cannot replace a concurrent full snapshot.
             if let Some(revision) = directory_revision {
                 let alive = alive_leads(herdr, regs, machine);
-                let socket_only = last_verified(regs, &alive, &[]);
+                let socket_only = last_verified(regs, &alive, &[], machine);
                 if !socket_only.is_empty() {
                     relay.publish_directory_if_absent(machine, revision, &socket_only)?;
                 }
