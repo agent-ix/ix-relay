@@ -9,7 +9,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{ErrorKind, Write},
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::UnixStream,
@@ -306,11 +306,12 @@ impl CodexDeliverer {
             ));
         }
         let server = home.map(QueueServer::start).transpose().map_err(|error| {
-            Refusal::new(
-                DeliverError::NotSent(error.to_string()),
-                CodexCode::ConnectionFailed,
-                None,
-            )
+            let (code, reason) = if error.kind() == ErrorKind::TimedOut {
+                (CodexCode::EndpointMissing, Some(CodexReason::NoResponse))
+            } else {
+                (CodexCode::ConnectionFailed, None)
+            };
+            Refusal::new(DeliverError::NotSent(error.to_string()), code, reason)
         })?;
         let endpoint = server
             .as_ref()
