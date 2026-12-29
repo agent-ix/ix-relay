@@ -103,6 +103,11 @@ impl Keys {
         format!("{}agents", self.prefix)
     }
 
+    /// OpenShell execution identity for native recipients, keyed by relay name.
+    pub(super) fn openshell_recipients_key(&self) -> String {
+        format!("{}openshell:recipients", self.prefix)
+    }
+
     /// Lane address to its [`crate::LaneScope`] JSON (FR-057).
     pub(super) fn lane_scope_key(&self) -> String {
         format!("{}lane:scope", self.prefix)
@@ -343,6 +348,7 @@ mod tests {
             ("work_events_start_key", relay.work_events_start_key()),
             ("inbox_key", relay.inbox_key(&agent)),
             ("agents_key", relay.agents_key()),
+            ("openshell_recipients_key", relay.openshell_recipients_key()),
             ("lane_scope_key", relay.lane_scope_key()),
             ("scope_versions_key", relay.scope_versions_key()),
             ("scope_move_defects_key", relay.scope_move_defects_key()),
@@ -408,6 +414,7 @@ mod tests {
             ("work_events_start_key", "p:work-events-start"),
             ("inbox_key", "p:inbox:lead-a"),
             ("agents_key", "p:agents"),
+            ("openshell_recipients_key", "p:openshell:recipients"),
             ("lane_scope_key", "p:lane:scope"),
             ("scope_versions_key", "p:lane:scope-versions"),
             ("scope_move_defects_key", "p:lane:scope-move-defects"),

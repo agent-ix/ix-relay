@@ -14,7 +14,7 @@ use std::fmt;
 
 use herdr_cli::ProcessError;
 use ix_trace_rs::implements;
-use relay_core::{BatchId, PaneId, SessionId};
+use relay_core::{BatchId, OpenShellRecipient, PaneId, SessionId};
 
 /// How a lead's mail may reach it now (FR-044).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +63,9 @@ pub enum DeliverError {
     /// delivered. The batch is dead-lettered, and neither requeued nor typed by
     /// another transport.
     Denied(String),
+    /// The saved native destination no longer exists or no longer identifies the
+    /// same sandbox. The batch is dead-lettered as undeliverable.
+    Undeliverable(String),
 }
 
 impl fmt::Display for DeliverError {
@@ -73,7 +76,8 @@ impl fmt::Display for DeliverError {
         | Self::Held(why)
         | Self::Deferred(why)
         | Self::Postponed(why)
-        | Self::Denied(why)) = self;
+        | Self::Denied(why)
+        | Self::Undeliverable(why)) = self;
         f.write_str(why)
     }
 }
@@ -234,6 +238,16 @@ pub trait Deliverer {
     ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
         self.deliver(pane, text)
             .map(|()| relay_core::receipts::DeliveryEvidence::HerdrPrompt)
+    }
+
+    /// Delivers one batch by resuming the exact registered OpenShell Codex thread.
+    /// Implementations must verify the saved sandbox ID before invoking the thread.
+    fn deliver_openshell(
+        &self,
+        _recipient: &OpenShellRecipient,
+        _text: &str,
+    ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
+        Err(DeliverError::NotSent("no OpenShell transport".to_owned()))
     }
 
     /// Called after the watcher confirms that Redis acknowledged a delivered batch.

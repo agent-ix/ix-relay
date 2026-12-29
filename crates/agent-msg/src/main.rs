@@ -34,7 +34,7 @@ mod stdin;
 mod work;
 
 use std::{
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal, Read, Write},
     num::NonZeroUsize,
     path::PathBuf,
     process::ExitCode,
@@ -271,6 +271,9 @@ enum Cmd {
         /// Herdr pane id named by the operator (for example w1:p1).
         #[arg(long, requires = "claim")]
         pane: Option<String>,
+        /// Register the OpenShell recipient named by an `aidlc lead spawn` handle file.
+        #[arg(long)]
+        openshell_handle: Option<PathBuf>,
     },
     /// Print this session's verified server:workspace:tab identity.
     /// An unverified session prints not a lead; aliases never supply identity.
@@ -1135,7 +1138,53 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 }
             }
         }
-        Cmd::Register { kind, claim, pane } => {
+        Cmd::Register {
+            kind,
+            claim,
+            pane,
+            openshell_handle,
+        } => {
+            if let Some(path) = openshell_handle {
+                if kind != relay_core::OPENSHELL_KIND || claim.is_some() || pane.is_some() {
+                    return Err("--openshell-handle requires --kind openshell-codex and cannot be combined with --claim or --pane".into());
+                }
+                let file = std::fs::File::open(&path)?;
+                if file.metadata()?.len() > 4096 {
+                    return Err("OpenShell handle file is too large".into());
+                }
+                let mut bytes = Vec::new();
+                file.take(4097).read_to_end(&mut bytes)?;
+                if bytes.len() > 4096 {
+                    return Err("OpenShell handle file is too large".into());
+                }
+                let target: relay_core::OpenShellRecipient = serde_json::from_slice(&bytes)?;
+                let address = target.validate()?;
+                let machine: MachineName = address.server().parse()?;
+                let session: relay_core::SessionId = target.thread_id.parse()?;
+                let registration = Registration {
+                    name: AgentName::for_session(&machine, &session),
+                    machine,
+                    kind,
+                    session_id: Some(session),
+                    cwd: None,
+                    herdr_pane: None,
+                    place: Some(relay_core::Place {
+                        workspace: address.workspace().to_owned(),
+                        tab: address
+                            .tab()
+                            .ok_or("OpenShell handle has no tab")?
+                            .to_owned(),
+                        herdr_ids: None,
+                    }),
+                    last_seen_ms: now_ms(),
+                };
+                relay.register_openshell(&registration, &target)?;
+                writeln!(out, "registered {}", target.lane)?;
+                return Ok(());
+            }
+            if kind == relay_core::OPENSHELL_KIND {
+                return Err("--kind openshell-codex requires --openshell-handle".into());
+            }
             if let Some(address) = claim {
                 require_interactive_claim(io::stdin().is_terminal(), io::stdout().is_terminal())?;
                 let pane = pane

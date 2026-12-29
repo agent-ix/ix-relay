@@ -22,6 +22,7 @@ use std::{
 };
 
 pub use herdr_cli::ProcessError;
+use herdr_cli::ProcessRunner;
 use ix_trace_rs::implements;
 use relay_core::{MachineName, PaneId, Place, SessionId};
 use relay_ops::{
@@ -322,11 +323,231 @@ impl Deliverer for RealHerdr {
         .map(|_| ())
         .map_err(DeliverError::from)
     }
+
+    fn deliver_openshell(
+        &self,
+        recipient: &relay_core::OpenShellRecipient,
+        text: &str,
+    ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
+        deliver_openshell_with_runner(&herdr_cli::RealProcessRunner, recipient, text)
+    }
+}
+
+fn deliver_openshell_with_runner(
+    runner: &impl herdr_cli::ProcessRunner,
+    recipient: &relay_core::OpenShellRecipient,
+    text: &str,
+) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
+    recipient
+        .validate()
+        .map_err(|error| DeliverError::Undeliverable(error.to_string()))?;
+    let scope = [
+        "--gateway",
+        recipient.gateway.as_str(),
+        "--workspace",
+        recipient.workspace.as_str(),
+    ];
+    let mut get = vec![
+        "sandbox".to_owned(),
+        "get".to_owned(),
+        recipient.sandbox_name.clone(),
+        "-o".to_owned(),
+        "json".to_owned(),
+    ];
+    get.extend(scope.iter().map(|arg| (*arg).to_owned()));
+    let get_args = get.iter().map(String::as_str).collect::<Vec<_>>();
+    let state_output = runner
+        .run("openshell", &get_args, Duration::from_secs(8))
+        .map_err(|error| DeliverError::NotSent(error.to_string()))?;
+    if !state_output.success {
+        let detail = String::from_utf8_lossy(&state_output.stderr).into_owned();
+        if detail.to_ascii_lowercase().contains("not found") {
+            return Err(DeliverError::Undeliverable(format!(
+                "OpenShell sandbox is stopped; recipient is undeliverable: {detail}"
+            )));
+        }
+        return Err(DeliverError::NotSent(format!(
+            "OpenShell sandbox get failed: {detail}"
+        )));
+    }
+    let state: serde_json::Value =
+        serde_json::from_slice(&state_output.stdout).map_err(|error| {
+            DeliverError::NotSent(format!("invalid OpenShell sandbox get: {error}"))
+        })?;
+    if state["id"] != recipient.sandbox_id
+        || state["name"] != recipient.sandbox_name
+        || state["workspace"] != recipient.workspace
+    {
+        return Err(DeliverError::Undeliverable(
+            "OpenShell sandbox identity changed; recipient is undeliverable".into(),
+        ));
+    }
+    match state["phase"].as_str() {
+        Some("Ready") => {}
+        Some("Stopped" | "Deleted" | "Failed") => {
+            return Err(DeliverError::Undeliverable(
+                "OpenShell sandbox is stopped; recipient is undeliverable".into(),
+            ));
+        }
+        phase => {
+            return Err(DeliverError::NotSent(format!(
+                "OpenShell sandbox is not Ready (phase {phase:?}); message remains queued"
+            )));
+        }
+    }
+
+    let exec = vec![
+        "sandbox".to_owned(),
+        "exec".to_owned(),
+        recipient.sandbox_name.clone(),
+        "--no-tty".to_owned(),
+        "--no-login-shell".to_owned(),
+        "--workdir".to_owned(),
+        "/sandbox/work".to_owned(),
+        "--env".to_owned(),
+        "CODEX_HOME=/sandbox/.aidlc/codex".to_owned(),
+        "--env".to_owned(),
+        format!("IX_AIDLC_STOP_LANE={}", recipient.lane),
+        "--env".to_owned(),
+        format!("CODEX_THREAD_ID={}", recipient.thread_id),
+        "--gateway".to_owned(),
+        recipient.gateway.clone(),
+        "--workspace".to_owned(),
+        recipient.workspace.clone(),
+        "--".to_owned(),
+        "codex".to_owned(),
+        "exec".to_owned(),
+        "resume".to_owned(),
+        "--json".to_owned(),
+        recipient.thread_id.clone(),
+        text.to_owned(),
+    ];
+    let exec_args = exec.iter().map(String::as_str).collect::<Vec<_>>();
+    let output = runner
+        .run("openshell", &exec_args, Duration::from_secs(30))
+        .map_err(|error| {
+            if matches!(error, ProcessError::Spawn { .. }) {
+                DeliverError::NotSent(error.to_string())
+            } else {
+                DeliverError::Ambiguous(error.to_string())
+            }
+        })?;
+    if !output.success {
+        let detail = String::from_utf8_lossy(&output.stderr).into_owned();
+        let lower = detail.to_ascii_lowercase();
+        if ["not found", "not running", "stopped"]
+            .iter()
+            .any(|marker| lower.contains(marker))
+        {
+            return Err(DeliverError::Undeliverable(format!(
+                "OpenShell sandbox is stopped; recipient is undeliverable: {detail}"
+            )));
+        }
+        return Err(DeliverError::Ambiguous(format!(
+            "OpenShell Codex resume exited {}: {detail}",
+            output.status_code
+        )));
+    }
+    Ok(relay_core::receipts::DeliveryEvidence::CodexQueued)
 }
 
 #[cfg(test)]
 mod tests {
     use ix_trace_rs::trace;
+    use std::cell::RefCell;
+
+    struct OpenshellRunner {
+        outputs: RefCell<Vec<herdr_cli::Output>>,
+        calls: RefCell<Vec<Vec<String>>>,
+    }
+
+    impl herdr_cli::ProcessRunner for OpenshellRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _timeout: Duration,
+        ) -> Result<herdr_cli::Output, ProcessError> {
+            assert_eq!(program, "openshell");
+            self.calls
+                .borrow_mut()
+                .push(args.iter().map(|arg| (*arg).to_owned()).collect());
+            Ok(self.outputs.borrow_mut().remove(0))
+        }
+    }
+
+    fn runner(state: &str) -> OpenshellRunner {
+        OpenshellRunner {
+            outputs: RefCell::new(vec![herdr_cli::Output {
+                status_code: 0,
+                success: true,
+                stdout: state.as_bytes().to_vec(),
+                stderr: Vec::new(),
+            }]),
+            calls: RefCell::default(),
+        }
+    }
+
+    fn openshell_recipient() -> relay_core::OpenShellRecipient {
+        relay_core::OpenShellRecipient {
+            gateway: "swm1363-b".into(),
+            workspace: "default".into(),
+            sandbox_name: "swm1458-assigned".into(),
+            sandbox_id: "sandbox-123".into(),
+            thread_id: "01a2c006-b93d-7671-b427-f0970a5fc1c3".into(),
+            lane: "titan:dev:aidlc-sandbox".into(),
+        }
+    }
+
+    #[test]
+    fn openshell_resume_pins_saved_sandbox_and_thread_identity() {
+        let recipient = openshell_recipient();
+        let runner = runner(
+            r#"{"id":"sandbox-123","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#,
+        );
+        // Return a successful second command after the identity readback.
+        runner.outputs.borrow_mut().push(herdr_cli::Output {
+            status_code: 0,
+            success: true,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        });
+
+        assert_eq!(
+            deliver_openshell_with_runner(&runner, &recipient, "please report back").unwrap(),
+            relay_core::receipts::DeliveryEvidence::CodexQueued
+        );
+        let calls = runner.calls.borrow();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[0]
+                .windows(2)
+                .any(|pair| pair[0] == "--gateway" && pair[1] == "swm1363-b")
+        );
+        assert!(calls[1].windows(2).any(|pair| {
+            pair[0] == "CODEX_THREAD_ID=01a2c006-b93d-7671-b427-f0970a5fc1c3"
+                && pair[1] == "--gateway"
+        }));
+        assert!(
+            calls[1]
+                .windows(2)
+                .any(|pair| pair[0] == "resume" && pair[1] == "--json")
+        );
+        assert!(calls[1].iter().any(|arg| arg == &recipient.thread_id));
+        assert!(calls[1].iter().any(|arg| arg == "please report back"));
+    }
+
+    #[test]
+    fn openshell_replacement_is_dead_lettered_before_exec() {
+        let recipient = openshell_recipient();
+        let runner = runner(
+            r#"{"id":"replacement-id","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#,
+        );
+        let error =
+            deliver_openshell_with_runner(&runner, &recipient, "do not forward").unwrap_err();
+        assert!(matches!(error, DeliverError::Undeliverable(_)));
+        assert_eq!(runner.calls.borrow().len(), 1);
+    }
 
     use super::*;
 

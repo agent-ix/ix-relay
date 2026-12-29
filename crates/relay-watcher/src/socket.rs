@@ -301,6 +301,14 @@ impl<H: Deliverer> Deliverer for Routed<H> {
         Ok(DeliveryEvidence::CodexQueued)
     }
 
+    fn deliver_openshell(
+        &self,
+        recipient: &relay_core::OpenShellRecipient,
+        text: &str,
+    ) -> Result<DeliveryEvidence, DeliverError> {
+        self.herdr.deliver_openshell(recipient, text)
+    }
+
     /// A bare pane names no session, so it is typed into only with sockets switched off.
     fn deliver(&self, pane: &PaneId, text: &str) -> Result<(), DeliverError> {
         match self.sockets {

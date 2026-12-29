@@ -85,6 +85,8 @@ impl DeliveryEvidence {
 pub enum DeadLetterReason {
     /// The receiver explicitly denied the delivery.
     ReceiverDenied,
+    /// The exact native target no longer exists or was replaced.
+    Undeliverable,
     /// The receiver's approval hold expired unanswered.
     HoldExpired,
     /// Persisted settlement evidence did not retain a more specific cause.
@@ -95,6 +97,7 @@ impl DeadLetterReason {
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::ReceiverDenied => "receiver_denied",
+            Self::Undeliverable => "undeliverable",
             Self::HoldExpired => "hold_expired",
             Self::Unknown => "unknown",
         }

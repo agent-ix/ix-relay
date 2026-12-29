@@ -7,6 +7,7 @@
 //! | `<prefix>inbox:<agent>` | list | pending [`Message`] JSON, oldest first |
 //! | `<prefix>inflight:<agent>`, `deadletter:<agent>`, `inflight-seq` | list, list, integer | popped-but-unacknowledged batches and what becomes of them, see the `inflight` module |
 //! | `<prefix>agents` | hash | agent name → [`Registration`] JSON |
+//! | `<prefix>openshell:recipients` | hash | agent name → validated native OpenShell handle |
 //! | `<prefix>log` | stream, capped | every sent [`Message`] JSON under field `msg` |
 //! | `<prefix>coord-events` | stream, capped | redacted coordination invalidations (FR-079) |
 //! | `<prefix>esc:seq` | integer | counter [`Relay::escalate`] draws ids from |
@@ -210,6 +211,49 @@ impl Relay {
             .arg(encode(reg))
             .query(&mut self.conn)?;
         Ok(())
+    }
+
+    /// Registers a sandboxed Codex lead from the exact handle emitted by SPAWN.
+    /// The ordinary agent hash remains the public directory record; the target
+    /// hash holds the immutable OpenShell execution coordinates for the watcher.
+    pub fn register_openshell(
+        &mut self,
+        reg: &Registration,
+        target: &crate::OpenShellRecipient,
+    ) -> Result<()> {
+        let address = target.validate()?;
+        if reg.kind != crate::OPENSHELL_KIND
+            || reg.machine.as_str() != address.server()
+            || reg.session_id.as_ref().map(SessionId::as_str) != Some(target.thread_id.as_str())
+            || reg.name != AgentName::for_session(&reg.machine, &target.thread_id.parse()?)
+            || reg.full_address().as_ref() != Some(&address)
+        {
+            return Err(Error::UnverifiedEnrollment {
+                reason: "OpenShell recipient registration does not match its handle".into(),
+            });
+        }
+        let _: () = redis::pipe()
+            .atomic()
+            .hset(self.keys.agents_key(), reg.name.as_str(), encode(reg))
+            .hset(
+                self.keys.openshell_recipients_key(),
+                reg.name.as_str(),
+                encode(target),
+            )
+            .query(&mut self.conn)?;
+        Ok(())
+    }
+
+    /// Reads the native target associated with one OpenShell registration.
+    pub fn openshell_recipient(
+        &mut self,
+        name: &AgentName,
+    ) -> Result<Option<crate::OpenShellRecipient>> {
+        let raw: Option<String> = self
+            .conn
+            .hget(self.keys.openshell_recipients_key(), name.as_str())?;
+        raw.map(|raw| decode(&self.keys.openshell_recipients_key(), &raw))
+            .transpose()
     }
 
     /// Stores explicitly supplied capacity for one server with a Redis timestamp.

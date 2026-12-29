@@ -76,7 +76,7 @@ use crate::{
     state_file::StateFile,
     supervise::{Bus, Supervisor, SystemClock, Wake},
     waits::Waits,
-    watch::{Inbox, Outcome, PopOutcome, PoppedBatch, try_deliver},
+    watch::{Inbox, Outcome, PopOutcome, PoppedBatch, try_deliver, try_deliver_openshell},
 };
 
 /// Most messages popped from an inbox in one poll; a batch is also held to
@@ -510,10 +510,15 @@ fn last_verified(
     regs: &[relay_core::Registration],
     alive: &HashSet<AgentName>,
     listed: &[relay_core::Registration],
+    machine: &MachineName,
 ) -> Vec<relay_core::Registration> {
     regs.iter()
         .filter(|r| r.kind != relay_core::CLAUDE_OPERATOR_DISPLACED_KIND)
-        .filter(|r| alive.contains(&r.name) && r.verified_place().is_some())
+        .filter(|r| {
+            (alive.contains(&r.name)
+                || (r.kind == relay_core::OPENSHELL_KIND && r.machine == *machine))
+                && r.verified_place().is_some()
+        })
         .filter(|r| {
             r.session_id.as_ref().is_some_and(|s| {
                 r.name == AgentName::for_session(&r.machine, s)
@@ -656,7 +661,7 @@ fn refresh_places(
                     }
                 }
                 if let Some(revision) = directory_revision {
-                    let kept = last_verified(regs, &protected, &live);
+                    let kept = last_verified(regs, &protected, &live, machine);
                     let socket_alive = alive_leads(herdr, regs, machine);
                     let claims: Vec<_> = regs
                         .iter()
@@ -1263,8 +1268,14 @@ fn tick<H: Herdr + Deliverer>(
         .filter(|r| !relinked.contains(&r.name))
         .filter_map(|r| Some((r, r.pane_on(machine)?)))
         .collect();
-    state.live.leads_watched = u32::try_from(local.len()).unwrap_or(u32::MAX);
-    let names: Vec<&AgentName> = local.iter().map(|(reg, _)| &reg.name).collect();
+    let native: Vec<&relay_core::Registration> = regs
+        .iter()
+        .filter(|r| !relinked.contains(&r.name))
+        .filter(|r| r.kind == relay_core::OPENSHELL_KIND && r.machine == *machine)
+        .collect();
+    state.live.leads_watched = u32::try_from(local.len() + native.len()).unwrap_or(u32::MAX);
+    let mut names: Vec<&AgentName> = local.iter().map(|(reg, _)| &reg.name).collect();
+    names.extend(native.iter().map(|reg| &reg.name));
     let lens = if state.wake == Wake::Sweep {
         // A sweep, and so the first poll after a (re)connect, first returns every
         // lead's expired in-flight batches to its inbox: a batch popped by a
@@ -1455,6 +1466,51 @@ fn tick<H: Herdr + Deliverer>(
         }
         if let Some(lost) = lost {
             return Err(lost);
+        }
+    }
+    for reg in native {
+        let name = &reg.name;
+        seen.insert(name.clone());
+        let len = relay.inbox_len(name)?;
+        if len == 0 {
+            state.waits.delivered(name);
+            state.retry_at.remove(name);
+            state.last_len.remove(name);
+            state.last_examined.remove(name);
+            continue;
+        }
+        if !state.examines(name, len, now) {
+            continue;
+        }
+        state.last_examined.insert(name.clone(), now);
+        state.retry_at.insert(name.clone(), now + state.retry_every);
+        let Some(recipient) = relay.openshell_recipient(name)? else {
+            let why = "OpenShell recipient handle is unavailable";
+            state.waits.undelivered(name, why, now);
+            log(format!("{name}: {why}; message remains queued"));
+            continue;
+        };
+        let mut inbox = RelayInbox {
+            relay,
+            lead: name,
+            registry: &regs,
+            book: &book,
+            lost: None,
+        };
+        let outcome = try_deliver_openshell(herdr, name.as_str(), &recipient, &mut inbox);
+        if let Some(lost) = inbox.lost.take() {
+            return Err(lost);
+        }
+        match &outcome {
+            Outcome::SocketWaiting { why }
+            | Outcome::SocketNotSent { why, .. }
+            | Outcome::SocketDeferred { why, .. } => state.waits.undelivered(name, why, now),
+            Outcome::Delivered { .. } => state.waits.delivered(name),
+            _ => {}
+        }
+        if let Outcome::Delivered { messages } = outcome {
+            state.otlp.delivered(messages);
+            state.last_len.remove(name);
         }
     }
     state.retry_at.retain(|name, _| seen.contains(name));
@@ -1982,12 +2038,12 @@ impl Inbox for RelayInbox<'_> {
         }
     }
 
-    fn dead_letter(&mut self, batch: &PoppedBatch) {
+    fn dead_letter(&mut self, batch: &PoppedBatch, reason: relay_core::receipts::DeadLetterReason) {
         if let Err(e) = self.relay.dead_letter_batch(
             self.lead,
             batch.batch,
             relay_core::Popper::Watcher,
-            relay_core::receipts::DeadLetterReason::ReceiverDenied,
+            reason,
         ) {
             // Still in flight: its lease returns it, and it would be shown again.
             let text = self.record(e);
