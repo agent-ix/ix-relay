@@ -193,14 +193,12 @@ impl<H: Herdr> Herdr for Routed<H> {
     fn get(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
         self.herdr.get(pane)
     }
-
-    fn wake_embedded_codex(
+    fn codex_home(
         &self,
         pane: &PaneId,
         session: &SessionId,
-        text: &str,
-    ) -> Option<Result<(), DeliverError>> {
-        self.herdr.wake_embedded_codex(pane, session, text)
+    ) -> Result<Option<PathBuf>, DeliverError> {
+        self.herdr.codex_home(pane, session)
     }
     fn notify(&self, title: &str, body: &str) -> Result<(), ProcessError> {
         self.herdr.notify(title, body)
@@ -282,6 +280,24 @@ impl<H: Deliverer> Deliverer for Routed<H> {
             ));
         };
         codex.deliver(target, text)?;
+        Ok(DeliveryEvidence::CodexQueued)
+    }
+
+    fn post_codex_home(
+        &self,
+        target: &BatchTarget<'_>,
+        text: &str,
+        home: Option<&Path>,
+    ) -> Result<DeliveryEvidence, DeliverError> {
+        let Some(home) = home else {
+            return self.post_codex(target, text);
+        };
+        let Some(codex) = &self.codex else {
+            return Err(DeliverError::NotSent(
+                "no Codex app-server transport".into(),
+            ));
+        };
+        codex.deliver_to_home(target, text, Some(home))?;
         Ok(DeliveryEvidence::CodexQueued)
     }
 

@@ -13,6 +13,7 @@
 
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -30,7 +31,7 @@ use relay_ops::{
 
 use crate::deliver::{DeliverError, Deliverer};
 
-mod embedded_codex;
+mod codex_home;
 
 /// How long to wait for one `herdr` invocation before killing it and
 /// reporting [`herdr_cli::ProcessError::Timeout`]. A hung herdr call would
@@ -133,14 +134,13 @@ pub trait Herdr {
     /// Reads a pane's agent state. `Ok(None)` means herdr reports no agent in
     /// that pane (exited, replaced, or never one there).
     fn get(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError>;
-    /// Prompt an exact standalone Codex recovery target. None selects the app-server route.
-    fn wake_embedded_codex(
+    /// Resolve a verified embedded Codex session's own queue home before a recovery submission.
+    fn codex_home(
         &self,
         _pane: &PaneId,
         _session: &SessionId,
-        _text: &str,
-    ) -> Option<Result<(), DeliverError>> {
-        None
+    ) -> Result<Option<PathBuf>, DeliverError> {
+        Ok(None)
     }
     /// Shows a desktop notification so the operator notices something needs them.
     fn notify(&self, title: &str, body: &str) -> Result<(), ProcessError>;
@@ -246,13 +246,12 @@ impl Herdr for RealHerdr {
         }
     }
 
-    fn wake_embedded_codex(
+    fn codex_home(
         &self,
         pane: &PaneId,
         session: &SessionId,
-        text: &str,
-    ) -> Option<Result<(), DeliverError>> {
-        embedded_codex::wake(&herdr_cli::RealProcessRunner, pane, session, text)
+    ) -> Result<Option<PathBuf>, DeliverError> {
+        codex_home::resolve(&herdr_cli::RealProcessRunner, pane, session)
     }
 
     fn layout(&self, machine: &MachineName) -> Result<Layout, ProcessError> {
