@@ -877,7 +877,7 @@ mod tests {
         assert_eq!(outcome, Outcome::Delivered { messages: 1 });
         assert_eq!(
             *herdr.openshell_targets.borrow(),
-            vec![("sandbox-id".into(), recipient.thread_id)]
+            vec![("sandbox-id".into(), recipient.thread_id.clone())]
         );
         assert!(herdr.prompts.borrow().is_empty());
         assert_eq!(inbox.acked.len(), 1);
