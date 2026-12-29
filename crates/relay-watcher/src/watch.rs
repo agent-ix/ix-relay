@@ -816,6 +816,7 @@ mod tests {
             Some(DeliverError::Deferred(why())),
             Some(DeliverError::Postponed(why())),
             Some(DeliverError::Denied(why())),
+            Some(DeliverError::Undeliverable(why())),
         ] {
             let mut herdr = FakeHerdr::with_gets(Vec::new());
             herdr.route = Route::Socket;
@@ -833,7 +834,7 @@ mod tests {
                     | DeliverError::Deferred(_)
                     | DeliverError::Postponed(_),
                 ) => (0, 1, 0),
-                Some(DeliverError::Denied(_)) => (0, 0, 1),
+                Some(DeliverError::Denied(_) | DeliverError::Undeliverable(_)) => (0, 0, 1),
                 Some(
                     DeliverError::Pending(_) | DeliverError::Ambiguous(_) | DeliverError::Held(_),
                 ) => (0, 0, 0),
