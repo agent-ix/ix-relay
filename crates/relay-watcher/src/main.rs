@@ -59,7 +59,7 @@ use std::{
     collections::{HashMap, HashSet},
     num::NonZeroUsize,
     process::ExitCode,
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+    sync::mpsc::{self, Receiver, SyncSender, TrySendError},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -1705,11 +1705,7 @@ fn tick<H: Herdr + Deliverer>(
             .join("\n");
         let batch = PoppedBatch {
             batch: batch_id,
-            messages: popped
-                .messages
-                .into_iter()
-                .map(|entry| entry.message)
-                .collect(),
+            messages: popped.messages,
             rendered,
             senders: String::new(),
         };
