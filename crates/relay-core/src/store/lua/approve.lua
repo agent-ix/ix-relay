@@ -13,6 +13,24 @@ if pause and pause ~= 'null' then
     if not until_ms or until_ms == cjson.null or until_ms > now then return {-4, lane} end
 end
 
+-- Enqueue only admits an empty scoped inbox and in-flight list. Inspect their
+-- single possible wake without depending on that consumer to remove expired rows.
+local function pending_scoped_wake()
+    local inbox, inflight = KEYS[7], KEYS[8]
+    local queued = readable(inbox, 'list') and redis.call('LINDEX', inbox, 0)
+    local row = readable(inflight, 'list') and redis.call('LINDEX', inflight, 0)
+    if row then
+        local _, _, deadline, entry = parse(row)
+        if entry then
+            local metadata = receipt_metadata(entry)
+            if scoped_recovery(metadata)
+                and (deadline > now or recovery_current(metadata, now, inbox)) then return true end
+        end
+    end
+    local metadata = queued and receipt_metadata(queued)
+    return scoped_recovery(metadata) and recovery_current(metadata, now, inbox)
+end
+
 -- Invoked only after scope revision, idempotency and competing ownership
 -- checks have passed. A stale version or retry must not spend a ticket.
 local function reserve()
@@ -20,7 +38,7 @@ local function reserve()
     -- it before acknowledgement would discard the wake but retain its claim.
     -- The program's scoped queue is separate from the ordinary session inbox.
     if redis.call('LLEN', KEYS[5]) > 0 or redis.call('LLEN', KEYS[6]) > 0
-        or redis.call('LLEN', KEYS[7]) > 0 or redis.call('LLEN', KEYS[8]) > 0 then
+        or pending_scoped_wake() then
         return {-6, lane}
     end
     local proposed = cjson.decode(raw)

@@ -50,13 +50,12 @@ struct Coordinator {
 impl Coordinator {
     #[implements("FR-078-AC-5")]
     fn verify_caller(machine: &MachineName) -> Result<Self, &'static str> {
-        let thread = std::env::var("CODEX_THREAD_ID")
-            .map_err(|_| "launch from the verified local Codex coordinator")?;
+        let codex_thread = std::env::var("CODEX_THREAD_ID").ok();
         let binding = resolve_work_target(&RealProcessRunner, None, machine)
-            .map_err(|_| "launch from the verified local Codex coordinator")?
+            .map_err(|_| "launch from the verified local Claude or Codex coordinator")?
             .binding;
-        if !genuine_caller(&binding, &thread, has_ancestor) {
-            return Err("launch from the verified local Codex coordinator");
+        if !genuine_caller(&binding, codex_thread.as_deref(), has_ancestor) {
+            return Err("launch from the verified local Claude or Codex coordinator");
         }
         let start_time = proc_start_time(binding.process_id)
             .ok_or("cannot verify coordinator process incarnation")?;
@@ -77,8 +76,18 @@ impl Coordinator {
     }
 }
 
-fn genuine_caller(binding: &WorkBinding, thread: &str, ancestor: impl FnOnce(u32) -> bool) -> bool {
-    binding.kind == "codex" && binding.session.as_str() == thread && ancestor(binding.process_id)
+fn genuine_caller(
+    binding: &WorkBinding,
+    codex_thread: Option<&str>,
+    ancestor: impl FnOnce(u32) -> bool,
+) -> bool {
+    let harness_matches = match binding.kind.as_str() {
+        // resolve_work_target already requires Herdr's native session and exact foreground PID.
+        "claude" => true,
+        "codex" => codex_thread == Some(binding.session.as_str()),
+        _ => false,
+    };
+    harness_matches && ancestor(binding.process_id)
 }
 
 fn has_ancestor(expected: u32) -> bool {
@@ -475,11 +484,36 @@ mod tests {
     fn scoped_caller_needs_ancestry_even_with_the_right_inherited_thread_and_pane() {
         let binding = coordinator();
         let belongs = |pid| pid == binding.process_id;
-        assert!(genuine_caller(&binding, binding.session.as_str(), belongs));
-        assert!(!genuine_caller(&binding, binding.session.as_str(), |_| {
-            false
-        }));
-        assert!(!genuine_caller(&binding, "stale-thread", belongs));
+        assert!(genuine_caller(
+            &binding,
+            Some(binding.session.as_str()),
+            belongs
+        ));
+        assert!(!genuine_caller(
+            &binding,
+            Some(binding.session.as_str()),
+            |_| { false }
+        ));
+        assert!(!genuine_caller(&binding, Some("stale-thread"), belongs));
+        assert!(!genuine_caller(&binding, None, belongs));
+    }
+
+    #[test]
+    #[trace("FR-078-AC-5")]
+    fn scoped_claude_coordinator_requires_its_current_herdr_process_as_ancestor() {
+        let binding = WorkBinding {
+            address: "titan:dev:aidlc-coord".into(),
+            kind: "claude".into(),
+            ..coordinator()
+        };
+        let belongs = |pid| pid == binding.process_id;
+        assert!(genuine_caller(&binding, None, belongs));
+        assert!(!genuine_caller(&binding, None, |_| false));
+        let replaced = WorkBinding {
+            process_id: binding.process_id + 1,
+            ..binding.clone()
+        };
+        assert!(!genuine_caller(&replaced, None, belongs));
     }
 
     #[test]

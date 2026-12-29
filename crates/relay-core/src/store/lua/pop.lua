@@ -68,18 +68,29 @@ if bytes > 0 and bytes + stored > tonumber(ARGV[10]) then
 end
 
 -- Destination first (the in-flight rows), the source (the inbox) last.
-local id = redis.call('INCR', KEYS[4])
-local deadline = now + tonumber(ARGV[5])
 local scoped = #ARGV == 16 and ARGV[14] == 'scoped_codex_wake'
+local id = scoped and 0 or redis.call('INCR', KEYS[4])
+local deadline = now + tonumber(ARGV[5])
+local consumed = 0
 local taken, counts = {}, {}
+local function ordinary_pending(route)
+    local inbox, inflight = route.ordinary_inbox, route.ordinary_inflight
+    return not readable(inbox, 'list') or not readable(inflight, 'list')
+        or redis.call('LLEN', inbox) > 0 or redis.call('LLEN', inflight) > 0
+end
 for i = 1, n do
     local _, c = split_count(items[i])
     local entry = items[i]
     local metadata = receipt_metadata(entry)
-    if scoped and not (metadata and metadata.recovery and metadata.recovery.route) then
+    local route = scoped and scoped_recovery(metadata)
+    if scoped and not route then
         if metadata then receipt_append(entry, 'removed', now, nil, 'unexpected_scoped_message')
         else receipt_gap(now) end
     elseif not expired_recovery(entry, metadata, now) then
+        -- An ordinary message can arrive after a scoped wake spent its one claim.
+        -- Leave the eligible head in place until ordinary delivery settles.
+        if route and ordinary_pending(route) then break end
+        if id == 0 then id = redis.call('INCR', KEYS[4]) end
         if metadata then
             metadata.attempt = 'claim/' .. ARGV[13] .. '/' .. tostring(id)
             metadata.delivered = nil
@@ -94,7 +105,8 @@ for i = 1, n do
         taken[#taken+1] = entry
         counts[#counts+1] = c
     end
+    consumed = i
 end
-redis.call('LTRIM', KEYS[1], n, -1)
+if consumed > 0 then redis.call('LTRIM', KEYS[1], consumed, -1) end
 if #taken == 0 then id = 0 end
 return { 0, redis.call('LLEN', KEYS[1]), id, taken, counts, stuck, evicted }

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Agent-IX
 //! Fixed-ticket replenishment. Policy and readiness live in ix-board.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 use ix_trace_rs::implements;
 use redis::Commands;
@@ -21,19 +21,24 @@ use crate::{
     scope::{is_ticket_id, validate_lane_scope},
 };
 
-const APPROVE: &str = concat!(
-    include_str!("lua/slim_prelude.lua"),
-    "\n",
-    include_str!("lua/coord.lua"),
-    "\n",
-    include_str!("lua/lane_key.lua"),
-    "\n",
-    include_str!("lua/scope_write.lua"),
-    "\n",
-    include_str!("lua/assign.lua"),
-    "\n",
-    include_str!("lua/approve.lua")
-);
+static APPROVE: LazyLock<String> = LazyLock::new(|| {
+    super::inflight::script(
+        include_str!("lua/common.lua"),
+        concat!(
+            include_str!("lua/coord.lua"),
+            "\n",
+            include_str!("lua/lane_key.lua"),
+            "\n",
+            include_str!("lua/scope_write.lua"),
+            "\n",
+            include_str!("lua/assign.lua"),
+            "\n",
+            include_str!("lua/recovery_pop.lua"),
+            "\n",
+            include_str!("lua/approve.lua")
+        ),
+    )
+});
 
 #[derive(Deserialize)]
 struct Queue {
@@ -203,7 +208,7 @@ impl Relay {
                 )
             })
             .collect();
-        let reply = redis::Script::new(APPROVE)
+        let reply = redis::Script::new(APPROVE.as_str())
             .key(self.keys.program_doc_key(&program.name))
             .key(
                 self.keys

@@ -995,7 +995,19 @@ mod recovery {
             return;
         }
 
-        for stale in [false, true] {
+        #[derive(Clone, Copy)]
+        enum End {
+            Delivered,
+            Replaced,
+            AbandonedQueued,
+            AbandonedInFlight,
+        }
+        for end in [
+            End::Delivered,
+            End::Replaced,
+            End::AbandonedQueued,
+            End::AbandonedInFlight,
+        ] {
             let Some(mut bus) = Bus::connect("scoped-wake-isolation") else {
                 return;
             };
@@ -1135,39 +1147,74 @@ mod recovery {
                 Err(Error::Assign(AssignError::DeliveryPending))
             ));
 
-            if stale {
-                // A different route can take over only after the lease is gone. A stale head
-                // from that generation must be removed even if its replacement is legacy data.
-                let _: () = redis::Commands::set(
-                    &mut bus.raw,
-                    lease_key,
-                    serde_json::to_string(&lease).unwrap(),
-                )
-                .unwrap();
-                assert_eq!(complete(&mut bus), RecoveryOutcome::Refused);
-                assert!(pop(&mut scoped, scoped_claim).messages.is_empty());
-            } else {
-                let claimed = pop(&mut scoped, scoped_claim);
-                assert_eq!(claimed.messages.len(), 1, "{claimed:?}");
-                assert_eq!(claimed.messages[0].from.as_str(), "ix-board-recovery");
-                assert!(claimed.messages[0].text.contains("Recheck A-1"));
-                assert!(matches!(
-                    append(&mut bus),
-                    Err(Error::Assign(AssignError::DeliveryPending))
-                ));
-                assert!(
-                    scoped
-                        .ack_delivered(
-                            &recipient.name,
-                            claimed.batch.unwrap(),
-                            Popper::Watcher,
-                            DeliveryEvidence::CodexQueued
-                        )
-                        .unwrap()
-                );
+            match end {
+                End::Replaced => {
+                    // The expired routed generation must be removed even if its replacement
+                    // uses the legacy wire format.
+                    let _: () = redis::Commands::set(
+                        &mut bus.raw,
+                        &lease_key,
+                        serde_json::to_string(&lease).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(complete(&mut bus), RecoveryOutcome::Refused);
+                    assert!(pop(&mut scoped, scoped_claim).messages.is_empty());
+                }
+                End::Delivered => {
+                    bus.relay
+                        .send(&message(&recipient, "ordinary mail after wake"))
+                        .unwrap();
+                    let assert_deferred = |scoped: &mut relay_core::Relay| {
+                        let deferred = pop(scoped, scoped_claim);
+                        assert!(deferred.messages.is_empty());
+                        assert!(deferred.batch.is_none());
+                        assert_eq!(deferred.pending, 1);
+                    };
+                    assert_deferred(&mut scoped);
+                    let ordinary = pop(&mut bus.relay, normal_claim);
+                    assert_eq!(ordinary.messages[0].text, "ordinary mail after wake");
+                    assert_deferred(&mut scoped);
+                    assert!(
+                        bus.relay
+                            .ack(&recipient.name, ordinary.batch.unwrap(), Popper::Watcher)
+                            .unwrap()
+                    );
+                    assert_eq!(complete(&mut bus), RecoveryOutcome::Duplicate);
+
+                    let claimed = pop(&mut scoped, scoped_claim);
+                    assert_eq!(claimed.messages.len(), 1, "{claimed:?}");
+                    assert_eq!(claimed.messages[0].from.as_str(), "ix-board-recovery");
+                    assert!(claimed.messages[0].text.contains("Recheck A-1"));
+                    assert!(matches!(
+                        append(&mut bus),
+                        Err(Error::Assign(AssignError::DeliveryPending))
+                    ));
+                    assert!(
+                        scoped
+                            .ack_delivered(
+                                &recipient.name,
+                                claimed.batch.unwrap(),
+                                Popper::Watcher,
+                                DeliveryEvidence::CodexQueued,
+                            )
+                            .unwrap()
+                    );
+                }
+                End::AbandonedQueued | End::AbandonedInFlight => {
+                    if matches!(end, End::AbandonedInFlight) {
+                        let claim = scoped_claim.with_lease(std::time::Duration::ZERO);
+                        assert_eq!(pop(&mut scoped, claim).messages.len(), 1);
+                    } else {
+                        assert_eq!(scoped.inbox_len(&recipient.name).unwrap(), 1);
+                    }
+                    for key in [&ready_key, &lease_key] {
+                        let _: () = redis::Commands::pexpire_at(&mut bus.raw, key, 0).unwrap();
+                    }
+                    // The consumer never returned to drop or requeue this expired wake.
+                }
             }
-            assert!(pop(&mut scoped, scoped_claim).messages.is_empty());
             assert_eq!(append(&mut bus).unwrap().scope.refs.len(), 2);
+            assert!(pop(&mut scoped, scoped_claim).messages.is_empty());
 
             let now = bus.relay.relay_now_ms().unwrap();
             let receipts = ReceiptRequest {
@@ -1184,15 +1231,20 @@ mod recovery {
                 .into_iter()
                 .map(|row| row.event.outcome)
                 .collect();
-            assert_eq!(outcomes.first(), Some(&ReceiptOutcome::Queued));
-            assert_eq!(
-                outcomes.last(),
-                Some(&if stale {
-                    ReceiptOutcome::Removed
-                } else {
-                    ReceiptOutcome::Acknowledged
-                })
-            );
+            if matches!(end, End::Delivered) {
+                assert_eq!(
+                    outcomes,
+                    [
+                        ReceiptOutcome::Queued,
+                        ReceiptOutcome::AttemptStarted,
+                        ReceiptOutcome::Delivered,
+                        ReceiptOutcome::Acknowledged
+                    ]
+                );
+            } else {
+                assert_eq!(outcomes.first(), Some(&ReceiptOutcome::Queued));
+                assert_eq!(outcomes.last(), Some(&ReceiptOutcome::Removed));
+            }
             assert!(
                 !bus.relay
                     .receipt_export(&receipts)
