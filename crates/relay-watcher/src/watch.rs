@@ -338,8 +338,8 @@ pub(crate) fn session_matches(registered: Option<&SessionId>, live: Option<&Sess
 ///
 /// - [`Route::Socket`]: posted to the session's inbox socket whatever its pane is
 ///   doing, with no pane read, and never typed.
-/// - [`Route::Codex`]: submitted to the daemon queue without reading or typing in the pane;
-///   a failure retains mail and never types into the composer.
+/// - [`Route::Codex`]: normally submitted to the daemon queue. A Board recovery wake for
+///   a verified embedded Codex process goes directly to its empty, settled Herdr composer.
 /// - [`Route::Terminal`]: nothing while `terminal_blocked` (herdr's output cannot be
 ///   read, FR-036); otherwise typed, in this order: get, check the session id and
 ///   readiness (including native mid-turn input support), recheck state and
@@ -399,10 +399,33 @@ pub fn try_deliver<H: Herdr + Deliverer>(
         batch: batch.batch,
         senders: &batch.senders,
     };
-    let result = match via {
-        Via::Socket => herdr.post(&target, &batch.rendered),
-        Via::Codex => herdr.post_codex(&target, &batch.rendered),
-        Via::Terminal => herdr.deliver_to(&target, pane, &batch.rendered),
+    let (via, result) = match via {
+        Via::Socket => (via, herdr.post(&target, &batch.rendered)),
+        Via::Codex => {
+            let embedded = registered_session_id
+                .filter(|_| {
+                    batch
+                        .messages
+                        .iter()
+                        .any(|msg| msg.from.as_str() == "ix-board-recovery")
+                })
+                .and_then(|session| {
+                    if terminal_blocked {
+                        return Some(Err(DeliverError::Deferred(
+                            "cannot verify the Codex recovery pane".into(),
+                        )));
+                    }
+                    herdr.wake_embedded_codex(pane, session, &batch.rendered)
+                });
+            match embedded {
+                Some(result) => (
+                    Via::Terminal,
+                    result.map(|()| relay_core::receipts::DeliveryEvidence::HerdrPrompt),
+                ),
+                None => (via, herdr.post_codex(&target, &batch.rendered)),
+            }
+        }
+        Via::Terminal => (via, herdr.deliver_to(&target, pane, &batch.rendered)),
     };
     conclude(herdr, lead, (via, notice), inbox, &target, &batch, result)
 }
@@ -554,9 +577,9 @@ mod evidence;
 
 #[cfg(test)]
 mod tests {
-    use ix_trace_rs::trace;
     use std::{cell::RefCell, collections::VecDeque};
 
+    use ix_trace_rs::trace;
     use relay_core::PaneId;
 
     use super::*;
@@ -589,6 +612,8 @@ mod tests {
         /// The (lead, session, senders) each `deliver_to` was asked for.
         targets: RefCell<Vec<(String, Option<String>, String)>>,
         midturn: bool,
+        embedded: Option<Result<(), DeliverError>>,
+        wakes: RefCell<Vec<String>>,
     }
 
     impl FakeHerdr {
@@ -608,6 +633,8 @@ mod tests {
                 postponed: false,
                 targets: RefCell::default(),
                 midturn: false,
+                embedded: None,
+                wakes: RefCell::default(),
             }
         }
     }
@@ -625,6 +652,16 @@ mod tests {
                 .borrow_mut()
                 .push((title.to_owned(), body.to_owned()));
             self.notify_result.clone()
+        }
+
+        fn wake_embedded_codex(
+            &self,
+            _pane: &PaneId,
+            _session: &SessionId,
+            text: &str,
+        ) -> Option<Result<(), DeliverError>> {
+            self.wakes.borrow_mut().push(text.to_owned());
+            self.embedded.clone()
         }
     }
 
@@ -793,6 +830,31 @@ mod tests {
             }],
             rendered: format!("[ix-relay] from qsl-lead: {text}"),
             senders: "qsl-lead".into(),
+        }
+    }
+
+    #[test]
+    #[trace("FR-075-AC-10")]
+    fn authenticated_recovery_does_not_enqueue_after_embedding_or_a_held_composer() {
+        let raw = include_str!("../fixtures/codex-recovery/board-wake.txt").trim_end();
+        for result in [Ok(()), Err(DeliverError::Deferred("draft".into()))] {
+            let mut herdr = FakeHerdr::with_gets(Vec::new());
+            herdr.route = Route::Codex;
+            herdr.embedded = Some(result.clone());
+            let mut wake = batch(raw);
+            wake.messages[0].from = "ix-board-recovery".parse().unwrap();
+            wake.rendered = raw.into();
+            let mut inbox = FakeInbox::once(PopOutcome::Popped(wake));
+            let outcome = deliver(&herdr, Notice::Needed, &mut inbox);
+            assert_eq!(&*herdr.wakes.borrow(), &[raw]);
+            assert!(herdr.posts.borrow().is_empty());
+            if result.is_ok() {
+                assert_eq!(outcome, Outcome::Delivered { messages: 1 });
+                assert_eq!(inbox.acked.len(), 1);
+            } else {
+                assert!(matches!(outcome, Outcome::SocketDeferred { .. }));
+                assert_eq!(inbox.requeued.len(), 1);
+            }
         }
     }
 

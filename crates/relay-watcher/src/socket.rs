@@ -43,8 +43,8 @@ use relay_core::{
     text::sanitise_line,
 };
 
-use crate::codex::CodexDeliverer;
 use crate::{
+    codex::CodexDeliverer,
     deliver::{BatchTarget, DeliverError, Deliverer, RegisteredLead, Route, Settlement},
     herdr::{AgentGet, CheckJob, Herdr, Layout, ProcessError},
 };
@@ -192,6 +192,15 @@ impl<H: Herdr> Herdr for Routed<H> {
     }
     fn get(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
         self.herdr.get(pane)
+    }
+
+    fn wake_embedded_codex(
+        &self,
+        pane: &PaneId,
+        session: &SessionId,
+        text: &str,
+    ) -> Option<Result<(), DeliverError>> {
+        self.herdr.wake_embedded_codex(pane, session, text)
     }
     fn notify(&self, title: &str, body: &str) -> Result<(), ProcessError> {
         self.herdr.notify(title, body)
