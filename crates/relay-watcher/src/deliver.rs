@@ -196,6 +196,21 @@ pub trait Deliverer {
         ))
     }
 
+    /// Submit a recovery to the exact queue of an embedded Codex server.
+    fn post_codex_home(
+        &self,
+        target: &BatchTarget<'_>,
+        text: &str,
+        home: Option<&std::path::Path>,
+    ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
+        if home.is_some() {
+            return Err(DeliverError::NotSent(
+                "no embedded Codex queue transport".into(),
+            ));
+        }
+        self.post_codex(target, text)
+    }
+
     /// Types one rendered batch into `pane` and submits it.
     ///
     /// # Errors

@@ -13,6 +13,7 @@
 
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -23,10 +24,15 @@ use std::{
 pub use herdr_cli::ProcessError;
 use ix_trace_rs::implements;
 use relay_core::{MachineName, PaneId, Place, SessionId};
-use relay_ops::find::AgentGetResult as GetResult;
-use relay_ops::{find::MachineView, herdr_check::HerdrCheck};
+use relay_ops::{
+    find::{AgentGetResult as GetResult, MachineView},
+    herdr_check::HerdrCheck,
+};
 
 use crate::deliver::{DeliverError, Deliverer};
+
+#[cfg(target_os = "linux")]
+mod codex_home;
 
 /// How long to wait for one `herdr` invocation before killing it and
 /// reporting [`herdr_cli::ProcessError::Timeout`]. A hung herdr call would
@@ -129,6 +135,14 @@ pub trait Herdr {
     /// Reads a pane's agent state. `Ok(None)` means herdr reports no agent in
     /// that pane (exited, replaced, or never one there).
     fn get(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError>;
+    /// Resolve a verified embedded Codex session's own queue home before a recovery submission.
+    fn codex_home(
+        &self,
+        _pane: &PaneId,
+        _session: &SessionId,
+    ) -> Result<Option<PathBuf>, DeliverError> {
+        Ok(None)
+    }
     /// Shows a desktop notification so the operator notices something needs them.
     fn notify(&self, title: &str, body: &str) -> Result<(), ProcessError>;
     /// Where every live agent on this machine sits and which session it hosts,
@@ -233,6 +247,15 @@ impl Herdr for RealHerdr {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn codex_home(
+        &self,
+        pane: &PaneId,
+        session: &SessionId,
+    ) -> Result<Option<PathBuf>, DeliverError> {
+        codex_home::resolve(&herdr_cli::RealProcessRunner, pane, session)
+    }
+
     fn layout(&self, machine: &MachineName) -> Result<Layout, ProcessError> {
         let (layout, dropped) = self.note_if_undecodable(read_layout(
             herdr_cli::RealProcessRunner,
@@ -303,8 +326,9 @@ impl Deliverer for RealHerdr {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use ix_trace_rs::trace;
+
+    use super::*;
 
     #[test]
     #[trace("FR-014-AC-5")]

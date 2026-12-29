@@ -6,14 +6,19 @@
 //! never resumes or loads a thread; it addresses only the verified session id
 //! supplied by Herdr.
 
-use std::collections::BTreeMap;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::{fs, io::Write};
 use std::{
-    os::unix::net::UnixStream,
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        net::UnixStream,
+    },
     path::{Path, PathBuf},
-    sync::atomic::{AtomicI64, AtomicUsize, Ordering},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicI64, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
@@ -31,10 +36,15 @@ struct CodexError {
 use relay_core::{BatchId, SessionId};
 use serde::{Deserialize, Serialize};
 
+mod queue_server;
 mod wire;
+use queue_server::QueueServer;
+#[cfg(target_os = "linux")]
+pub(crate) use queue_server::uses_queue_home;
 use serde_json::Value;
 use tungstenite::{
-    Message, WebSocket, client::IntoClientRequest, client::client_with_config,
+    Message, WebSocket,
+    client::{IntoClientRequest, client_with_config},
     protocol::WebSocketConfig,
 };
 use uuid::Uuid;
@@ -172,8 +182,8 @@ impl CodexDeliverer {
         {
             return;
         }
-        match self.connect() {
-            Ok(mut socket) => match initialize(&mut socket) {
+        match self.connect(&self.socket_path) {
+            Ok(mut socket) => match initialize(&mut socket, None) {
                 Ok(()) => self.report(CodexCode::Ready, None, None),
                 Err(_) => self.report(CodexCode::ProtocolIncompatible, None, None),
             },
@@ -226,7 +236,17 @@ impl CodexDeliverer {
 
     #[implements("FR-075-AC-2", "FR-075-AC-3", "FR-075-AC-4", "FR-075-AC-6")]
     pub(crate) fn deliver(&self, target: &BatchTarget<'_>, text: &str) -> Result<(), DeliverError> {
-        match self.submit(target, text) {
+        self.deliver_to_home(target, text, None)
+    }
+
+    #[implements("FR-075-AC-10")]
+    pub(crate) fn deliver_to_home(
+        &self,
+        target: &BatchTarget<'_>,
+        text: &str,
+        home: Option<&Path>,
+    ) -> Result<(), DeliverError> {
+        match self.submit(target, text, home) {
             Ok(()) => {
                 self.report(CodexCode::Queued, None, target.session);
                 Ok(())
@@ -250,7 +270,12 @@ impl CodexDeliverer {
     /// without a record was therefore never submitted and is sent without a
     /// queue or history read; a batch with one is only ever searched for.
     #[implements("FR-075-AC-2", "FR-075-AC-3", "FR-075-AC-4")]
-    fn submit(&self, target: &BatchTarget<'_>, text: &str) -> Result<(), Refusal> {
+    fn submit(
+        &self,
+        target: &BatchTarget<'_>,
+        text: &str,
+        home: Option<&Path>,
+    ) -> Result<(), Refusal> {
         let session = target.session.ok_or_else(|| Refusal {
             error: DeliverError::NotSent(
                 "Codex registration has no verified session id".to_owned(),
@@ -280,17 +305,34 @@ impl CodexDeliverer {
                 CodexReason::AttemptLimit,
             ));
         }
+        let server = home.map(QueueServer::start).transpose().map_err(|error| {
+            Refusal::new(
+                DeliverError::NotSent(error.to_string()),
+                CodexCode::ConnectionFailed,
+                None,
+            )
+        })?;
+        let endpoint = server
+            .as_ref()
+            .map_or(self.socket_path.as_path(), QueueServer::socket);
         let mut socket = self
-            .connect()
+            .connect(endpoint)
             .map_err(|why| Refusal::new(DeliverError::NotSent(why.to_string()), why.code, None))?;
-        initialize(&mut socket).map_err(|why| {
+        initialize(&mut socket, home).map_err(|why| {
             Refusal::new(
                 DeliverError::NotSent(why.to_string()),
                 CodexCode::ProtocolIncompatible,
                 Some(why.reason()),
             )
         })?;
-        if let Err(why) = write_attempt(&marker, target, session, &client_id) {
+        if home.is_some_and(|home| !QueueServer::matches_home(socket.get_ref(), home)) {
+            return Err(Refusal::new(
+                DeliverError::NotSent("role app server opened a different queue database".into()),
+                CodexCode::ProtocolIncompatible,
+                None,
+            ));
+        }
+        if let Err(why) = write_attempt(&marker, target, session, &client_id, home) {
             return Err(match read_attempt(&marker, target, session, &client_id) {
                 Ok(true) | Err(_) => Refusal::ambiguous(why, CodexReason::AttemptRecord),
                 Ok(false) => Refusal::refused(why, CodexReason::AttemptRecord),
@@ -338,8 +380,22 @@ impl CodexDeliverer {
         client_id: &str,
         marker: &Path,
     ) -> Result<Search, CodexReason> {
-        let mut socket = self.connect().map_err(|_| CodexReason::NoResponse)?;
-        initialize(&mut socket).map_err(|why| why.reason())?;
+        let saved = read_pending_attempt(marker).ok_or(CodexReason::AttemptRecord)?;
+        let home = saved.home.as_deref();
+        let server = home
+            .map(QueueServer::start)
+            .transpose()
+            .map_err(|_| CodexReason::NoResponse)?;
+        let endpoint = server
+            .as_ref()
+            .map_or(self.socket_path.as_path(), QueueServer::socket);
+        let mut socket = self
+            .connect(endpoint)
+            .map_err(|_| CodexReason::NoResponse)?;
+        initialize(&mut socket, home).map_err(|why| why.reason())?;
+        if home.is_some_and(|home| !QueueServer::matches_home(socket.get_ref(), home)) {
+            return Err(CodexReason::ResponseMalformed);
+        }
         let resume = self
             .cursors
             .lock()
@@ -466,8 +522,8 @@ impl CodexDeliverer {
         }
     }
 
-    fn connect(&self) -> Result<WebSocket<UnixStream>, CodexError> {
-        let stream = UnixStream::connect(&self.socket_path).map_err(|error| {
+    fn connect(&self, endpoint: &Path) -> Result<WebSocket<UnixStream>, CodexError> {
+        let stream = UnixStream::connect(endpoint).map_err(|error| {
             let code = if error.kind() == std::io::ErrorKind::NotFound {
                 CodexCode::EndpointMissing
             } else {
@@ -591,6 +647,8 @@ struct CodexAttempt {
     batch: u64,
     session: String,
     client_message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home: Option<PathBuf>,
 }
 
 fn read_attempt(
@@ -655,6 +713,7 @@ fn write_attempt(
     target: &BatchTarget<'_>,
     session: &SessionId,
     client_id: &str,
+    home: Option<&Path>,
 ) -> Result<(), String> {
     let dir = path
         .parent()
@@ -679,6 +738,7 @@ fn write_attempt(
         batch: target.batch.get(),
         session: session.as_str().to_owned(),
         client_message_id: client_id.to_owned(),
+        home: home.map(Path::to_path_buf),
     };
     let bytes = serde_json::to_vec(&attempt)
         .map_err(|error| format!("cannot encode Codex attempt record: {error}"))?;
@@ -703,7 +763,7 @@ fn remove_attempt(path: &std::path::Path) -> Result<(), String> {
 }
 
 #[implements("FR-075-AC-7")]
-fn initialize(socket: &mut WebSocket<UnixStream>) -> Result<(), RpcError> {
+fn initialize(socket: &mut WebSocket<UnixStream>, home: Option<&Path>) -> Result<(), RpcError> {
     let params = InitializeParams {
         client_info: ClientInfo {
             name: "ix_relay",
@@ -714,7 +774,12 @@ fn initialize(socket: &mut WebSocket<UnixStream>) -> Result<(), RpcError> {
             experimental_api: true,
         },
     };
-    rpc::<_, InitializeResult>(socket, "initialize", &params)?;
+    let result = rpc::<_, InitializeResult>(socket, "initialize", &params)?;
+    if home.is_some_and(|expected| result._codex_home != expected) {
+        return Err(RpcError::Rejected(
+            "Codex app server opened a different queue home".into(),
+        ));
+    }
     socket
         .send(Message::Text(
             serde_json::json!({"method":"initialized"})
@@ -941,11 +1006,12 @@ fn client_message_id(lead: &str, batch: BatchId) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::wire::RpcFailure;
-    use super::*;
-    use crate::deliver::Deliverer;
-    use ix_trace_rs::trace;
     use std::{os::unix::net::UnixListener, thread};
+
+    use ix_trace_rs::trace;
+
+    use super::{wire::RpcFailure, *};
+    use crate::deliver::Deliverer;
 
     fn request(socket: &mut WebSocket<UnixStream>) -> Value {
         loop {
@@ -1113,7 +1179,7 @@ mod tests {
         let client_id = client_message_id(target.lead, target.batch);
         let delivery = CodexDeliverer::at_home(directory.path().to_owned());
         let marker = delivery.attempt_path(target.lead, target.batch);
-        write_attempt(&marker, &target, &session, &client_id).unwrap();
+        write_attempt(&marker, &target, &session, &client_id, None).unwrap();
         let server_session = session.clone();
 
         let server = thread::spawn(move || {
@@ -1260,7 +1326,7 @@ mod tests {
         };
         let client_id = client_message_id(target.lead, target.batch);
         let marker = original.attempt_path(target.lead, target.batch);
-        write_attempt(&marker, &target, &session, &client_id).unwrap();
+        write_attempt(&marker, &target, &session, &client_id, None).unwrap();
         drop(original);
         let restarted = CodexDeliverer::at_home(dir.path().to_owned());
         restarted.report(
@@ -1403,7 +1469,7 @@ mod tests {
     ) -> PathBuf {
         let marker = delivery.attempt_path(target.lead, target.batch);
         let client_id = client_message_id(target.lead, target.batch);
-        write_attempt(&marker, target, session, &client_id).unwrap();
+        write_attempt(&marker, target, session, &client_id, None).unwrap();
         fs::File::options()
             .write(true)
             .open(&marker)

@@ -401,6 +401,17 @@ pub fn try_deliver<H: Herdr + Deliverer>(
     };
     let result = match via {
         Via::Socket => herdr.post(&target, &batch.rendered),
+        Via::Codex
+            if batch
+                .messages
+                .iter()
+                .any(|msg| msg.from.as_str() == "ix-board-recovery") =>
+        {
+            registered_session_id
+                .ok_or_else(|| DeliverError::Deferred("unverified Codex recovery session".into()))
+                .and_then(|session| herdr.codex_home(pane, session))
+                .and_then(|home| herdr.post_codex_home(&target, &batch.rendered, home.as_deref()))
+        }
         Via::Codex => herdr.post_codex(&target, &batch.rendered),
         Via::Terminal => herdr.deliver_to(&target, pane, &batch.rendered),
     };
@@ -554,9 +565,9 @@ mod evidence;
 
 #[cfg(test)]
 mod tests {
-    use ix_trace_rs::trace;
     use std::{cell::RefCell, collections::VecDeque};
 
+    use ix_trace_rs::trace;
     use relay_core::PaneId;
 
     use super::*;
@@ -589,6 +600,8 @@ mod tests {
         /// The (lead, session, senders) each `deliver_to` was asked for.
         targets: RefCell<Vec<(String, Option<String>, String)>>,
         midturn: bool,
+        codex_home: Option<std::path::PathBuf>,
+        queue_homes: RefCell<Vec<std::path::PathBuf>>,
     }
 
     impl FakeHerdr {
@@ -608,6 +621,8 @@ mod tests {
                 postponed: false,
                 targets: RefCell::default(),
                 midturn: false,
+                codex_home: None,
+                queue_homes: RefCell::default(),
             }
         }
     }
@@ -625,6 +640,14 @@ mod tests {
                 .borrow_mut()
                 .push((title.to_owned(), body.to_owned()));
             self.notify_result.clone()
+        }
+
+        fn codex_home(
+            &self,
+            _pane: &PaneId,
+            _session: &SessionId,
+        ) -> Result<Option<std::path::PathBuf>, DeliverError> {
+            Ok(self.codex_home.clone())
         }
     }
 
@@ -667,6 +690,18 @@ mod tests {
             target: &BatchTarget<'_>,
             text: &str,
         ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
+            self.post(target, text)
+        }
+
+        fn post_codex_home(
+            &self,
+            target: &BatchTarget<'_>,
+            text: &str,
+            home: Option<&std::path::Path>,
+        ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
+            self.queue_homes
+                .borrow_mut()
+                .push(home.unwrap().to_path_buf());
             self.post(target, text)
         }
 
@@ -794,6 +829,27 @@ mod tests {
             rendered: format!("[ix-relay] from qsl-lead: {text}"),
             senders: "qsl-lead".into(),
         }
+    }
+
+    #[test]
+    #[trace("FR-075-AC-10")]
+    fn board_recovery_payload_uses_the_foreground_codex_home_without_typing() {
+        let raw = include_str!("../fixtures/codex-recovery/board-wake.txt").trim_end();
+        let home = std::path::PathBuf::from("/fixture/dedicated-codex-home");
+        let mut herdr = FakeHerdr::with_gets(Vec::new());
+        herdr.route = Route::Codex;
+        herdr.codex_home = Some(home.clone());
+        let mut wake = batch(raw);
+        wake.messages[0].from = "ix-board-recovery".parse().unwrap();
+        wake.rendered = raw.into();
+        let mut inbox = FakeInbox::once(PopOutcome::Popped(wake));
+        assert_eq!(
+            deliver(&herdr, Notice::Needed, &mut inbox),
+            Outcome::Delivered { messages: 1 }
+        );
+        assert_eq!(&*herdr.queue_homes.borrow(), &[home]);
+        assert_eq!(&*herdr.posts.borrow(), &[raw]);
+        assert!(herdr.prompts.borrow().is_empty());
     }
 
     /// A scripted [`Inbox`]: `pop` returns each queued outcome in turn
