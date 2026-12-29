@@ -30,21 +30,20 @@ fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
     std::fs::write(&handle_path, serde_json::to_vec(&handle).unwrap()).unwrap();
 
     let prefix = format!("test:{}:openshell-register:", std::process::id());
-    let run_result = run(
-        base_cmd(
-            &[
-                "register",
-                "--kind",
-                relay_core::OPENSHELL_KIND,
-                "--openshell-handle",
-                handle_path.to_str().unwrap(),
-            ],
-            None,
-        )
-        .env("IX_RELAY_URL", &url)
-        .env("IX_RELAY_PREFIX", &prefix),
-        "",
+    let mut command = base_cmd(
+        &[
+            "register",
+            "--kind",
+            relay_core::OPENSHELL_KIND,
+            "--openshell-handle",
+            handle_path.to_str().unwrap(),
+        ],
+        None,
     );
+    command
+        .env("IX_RELAY_URL", &url)
+        .env("IX_RELAY_PREFIX", &prefix);
+    let run_result = run(command, "");
     assert_eq!(run_result.status, 0, "{}", run_result.stderr);
     assert_eq!(
         run_result.stdout.trim(),
