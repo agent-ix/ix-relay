@@ -588,6 +588,10 @@ fn conclude<H: Herdr + Deliverer>(
                     "{error}. The batch stays in flight while Codex queue and history are \
                      checked; a possible duplicate is never typed through Herdr."
                 ),
+                Via::OpenShell => format!(
+                    "{error}. The batch stays in flight because the OpenShell thread resume \
+                     outcome is unknown; it will not be sent through Herdr."
+                ),
                 Via::Terminal => format!(
                     "{error}. The batch stays in flight and is redelivered, marked, if its \
                      lease expires; see `agent-msg inbox --dead` if it never is."

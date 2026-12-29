@@ -22,7 +22,6 @@ use std::{
 };
 
 pub use herdr_cli::ProcessError;
-use herdr_cli::ProcessRunner;
 use ix_trace_rs::implements;
 use relay_core::{MachineName, PaneId, Place, SessionId};
 use relay_ops::{
