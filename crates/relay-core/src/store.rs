@@ -8,6 +8,8 @@
 //! | `<prefix>inflight:<agent>`, `deadletter:<agent>`, `inflight-seq` | list, list, integer | popped-but-unacknowledged batches and what becomes of them, see the `inflight` module |
 //! | `<prefix>agents` | hash | agent name → [`Registration`] JSON |
 //! | `<prefix>openshell:recipients` | hash | agent name → validated native OpenShell handle |
+//! | `<prefix>openshell:lanes` | hash | lane address → one current native registration name |
+//! | `<prefix>openshell:replies` | hash | native thread/batch/sender reply idempotency markers |
 //! | `<prefix>log` | stream, capped | every sent [`Message`] JSON under field `msg` |
 //! | `<prefix>coord-events` | stream, capped | redacted coordination invalidations (FR-079) |
 //! | `<prefix>esc:seq` | integer | counter [`Relay::escalate`] draws ids from |
@@ -40,6 +42,77 @@ use crate::{
     message::{Message, Registration},
     name::{AgentName, Target},
 };
+
+const REGISTER_OPEN_SHELL: &str = r#"
+local old_reg = redis.call('HGET', KEYS[1], ARGV[1])
+local old_target = redis.call('HGET', KEYS[2], ARGV[1])
+local current = redis.call('HGET', KEYS[3], ARGV[2])
+
+if old_reg then
+  if not old_target or current ~= ARGV[1] then return -1 end
+  local ok_old, old = pcall(cjson.decode, old_reg)
+  local ok_new, new = pcall(cjson.decode, ARGV[3])
+  if not ok_old or not ok_new then return -2 end
+  local function same_place(a, b)
+    if a == cjson.null or b == cjson.null then return a == b end
+    return a.workspace == b.workspace and a.tab == b.tab and a.herdr_ids == b.herdr_ids
+  end
+  local same = old.name == new.name and old.machine == new.machine
+    and old.kind == new.kind and old.session_id == new.session_id
+    and old.cwd == new.cwd and old.herdr_pane == new.herdr_pane
+    and same_place(old.place, new.place)
+  if same and old_target == ARGV[4] then return 0 end
+  return -1
+end
+if old_target then return -1 end
+
+-- A lane with an ordinary identity is not taken over by a native handle.
+local all = redis.call('HVALS', KEYS[1])
+for _, raw in ipairs(all) do
+  local ok, reg = pcall(cjson.decode, raw)
+  if not ok then return -2 end
+  if reg.machine == ARGV[5] and reg.place ~= cjson.null
+    and reg.place.workspace == ARGV[6] and reg.place.tab == ARGV[7] then
+    if reg.kind ~= 'openshell-codex' then return -3 end
+    local existing_target = redis.call('HGET', KEYS[2], reg.name)
+    if not existing_target then return -2 end
+    local ok_target, target = pcall(cjson.decode, existing_target)
+    if not ok_target or target.recipient.lane ~= ARGV[2] then return -2 end
+  end
+end
+
+if current and current ~= ARGV[1] then
+  local current_reg = redis.call('HGET', KEYS[1], current)
+  local current_target = redis.call('HGET', KEYS[2], current)
+  if not current_reg or not current_target then return -2 end
+  local ok_reg, reg = pcall(cjson.decode, current_reg)
+  local ok_target, target = pcall(cjson.decode, current_target)
+  if not ok_reg or not ok_target or reg.kind ~= 'openshell-codex'
+    or target.recipient.lane ~= ARGV[2] then return -2 end
+end
+
+-- Retire the prior public binding while preserving its inbox/in-flight keys for
+-- settlement. The old lane must no longer resolve to a deliverable recipient.
+if current and current ~= ARGV[1] then
+  redis.call('HDEL', KEYS[1], current)
+  redis.call('HDEL', KEYS[2], current)
+end
+
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
+redis.call('HSET', KEYS[2], ARGV[1], ARGV[4])
+redis.call('HSET', KEYS[3], ARGV[2], ARGV[1])
+return 1
+"#;
+
+const REGISTER_ORDINARY: &str = r#"
+if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then return -1 end
+if ARGV[2] ~= '' then
+  local current = redis.call('HGET', KEYS[3], ARGV[2])
+  if current and current ~= ARGV[1] then return -1 end
+end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
+return 1
+"#;
 
 /// Key prefix used in production. Tests use their own so they can share one Redis.
 pub const DEFAULT_PREFIX: &str = "ixr:v3:";
@@ -205,21 +278,34 @@ impl Relay {
 
     /// Adds or refreshes a session-bound lead registration.
     pub fn register(&mut self, reg: &Registration) -> Result<()> {
-        let (): () = redis::cmd("HSET")
-            .arg(self.keys.agents_key())
+        let lane = reg
+            .full_address()
+            .map_or_else(String::new, |address| address.to_string());
+        let reply: i64 = redis::Script::new(REGISTER_ORDINARY)
+            .key(self.keys.agents_key())
+            .key(self.keys.openshell_recipients_key())
+            .key(self.keys.openshell_lanes_key())
             .arg(reg.name.as_str())
+            .arg(lane)
             .arg(encode(reg))
-            .query(&mut self.conn)?;
+            .invoke(&mut self.conn)?;
+        if reply < 0 {
+            return Err(Error::UnverifiedEnrollment {
+                reason: "ordinary registration conflicts with a current OpenShell identity".into(),
+            });
+        }
         Ok(())
     }
 
     /// Registers a sandboxed Codex lead from the exact handle emitted by SPAWN.
     /// The ordinary agent hash remains the public directory record; the target
     /// hash holds the immutable OpenShell execution coordinates for the watcher.
+    #[implements("FR-19430-AC-1", "FR-19430-AC-7")]
     pub fn register_openshell(
         &mut self,
         reg: &Registration,
         target: &crate::OpenShellRecipient,
+        exec_env: &[crate::OpenShellExecEnv],
     ) -> Result<()> {
         let address = target.validate()?;
         if reg.kind != crate::OPENSHELL_KIND
@@ -232,16 +318,59 @@ impl Relay {
                 reason: "OpenShell recipient registration does not match its handle".into(),
             });
         }
-        let _: () = redis::pipe()
-            .atomic()
-            .hset(self.keys.agents_key(), reg.name.as_str(), encode(reg))
-            .hset(
-                self.keys.openshell_recipients_key(),
-                reg.name.as_str(),
-                encode(target),
-            )
-            .query(&mut self.conn)?;
+        let mut names = std::collections::HashSet::new();
+        for value in exec_env {
+            value.validate()?;
+            if !names.insert(value.name.as_str()) {
+                return Err(Error::UnverifiedEnrollment {
+                    reason: "OpenShell exec environment repeats a variable".into(),
+                });
+            }
+        }
+        let registration = crate::OpenShellRegistration {
+            recipient: target.clone(),
+            exec_env: exec_env.to_vec(),
+        };
+        let reply: i64 = redis::Script::new(REGISTER_OPEN_SHELL)
+            .key(self.keys.agents_key())
+            .key(self.keys.openshell_recipients_key())
+            .key(self.keys.openshell_lanes_key())
+            .arg(reg.name.as_str())
+            .arg(address.to_string())
+            .arg(encode(reg))
+            .arg(encode(&registration))
+            .arg(address.server())
+            .arg(address.workspace())
+            .arg(address.tab().expect("validated OpenShell lane has a tab"))
+            .invoke(&mut self.conn)?;
+        match reply {
+            0 | 1 => {}
+            -3 => {
+                return Err(Error::UnverifiedEnrollment {
+                    reason: "OpenShell lane conflicts with an ordinary identity".into(),
+                });
+            }
+            _ => {
+                return Err(Error::UnverifiedEnrollment {
+                    reason: "OpenShell registration conflicts with an existing identity".into(),
+                });
+            }
+        }
         Ok(())
+    }
+
+    /// The names of the current native registrations, leaving retired queues available
+    /// for already in-flight settlement without publishing their old lane bindings.
+    pub fn current_openshell_names(&mut self) -> Result<std::collections::HashSet<AgentName>> {
+        let names: Vec<String> = self.conn.hvals(self.keys.openshell_lanes_key())?;
+        names
+            .into_iter()
+            .map(|name| {
+                name.parse().map_err(|_| Error::UnverifiedEnrollment {
+                    reason: "current OpenShell lane index contains an invalid agent name".into(),
+                })
+            })
+            .collect()
     }
 
     /// Reads the native target associated with one OpenShell registration.
@@ -252,8 +381,26 @@ impl Relay {
         let raw: Option<String> = self
             .conn
             .hget(self.keys.openshell_recipients_key(), name.as_str())?;
-        raw.map(|raw| decode(&self.keys.openshell_recipients_key(), &raw))
-            .transpose()
+        raw.map(|raw| {
+            decode::<crate::OpenShellRegistration>(&self.keys.openshell_recipients_key(), &raw)
+                .map(|registration| registration.recipient)
+        })
+        .transpose()
+    }
+
+    /// Explicit launch-manifest environment for one current native recipient.
+    pub fn openshell_exec_env(
+        &mut self,
+        name: &AgentName,
+    ) -> Result<Option<Vec<crate::OpenShellExecEnv>>> {
+        let raw: Option<String> = self
+            .conn
+            .hget(self.keys.openshell_recipients_key(), name.as_str())?;
+        raw.map(|raw| {
+            decode::<crate::OpenShellRegistration>(&self.keys.openshell_recipients_key(), &raw)
+                .map(|registration| registration.exec_env)
+        })
+        .transpose()
     }
 
     /// Stores explicitly supplied capacity for one server with a Redis timestamp.
@@ -732,8 +879,48 @@ return added
         {
             stored.to = Target::Agent(address.to_string().parse()?);
         }
-        self.enqueue_receipted(&stored, &recipients, &[])?;
+        self.enqueue_receipted(&stored, &recipients, &[], None)?;
         Ok(recipients)
+    }
+
+    /// Queues one direct message once for a stable operation key. The enqueue,
+    /// receipt, and idempotency marker share the same Redis script.
+    #[implements("FR-19430-AC-4")]
+    pub fn send_once(&mut self, msg: &Message, idempotency_key: &str) -> Result<bool> {
+        Self::validate_message(msg)?;
+        if idempotency_key.is_empty()
+            || idempotency_key.len() > 512
+            || idempotency_key.chars().any(char::is_control)
+        {
+            return Err(Error::UnverifiedEnrollment {
+                reason: "invalid relay send idempotency key".into(),
+            });
+        }
+        let Target::Agent(name) = &msg.to else {
+            return Err(Error::UnverifiedEnrollment {
+                reason: "idempotent relay send requires one direct target".into(),
+            });
+        };
+        if !self
+            .conn
+            .hexists::<_, _, bool>(self.keys.agents_key(), name.as_str())?
+        {
+            return Err(Error::UnknownAgent(name.clone()));
+        }
+        let mut stored = msg.clone();
+        if name.as_str().starts_with("session/")
+            && let Some(address) = self
+                .agent(name)?
+                .and_then(|registration| registration.full_address())
+        {
+            stored.to = Target::Agent(address.to_string().parse()?);
+        }
+        self.enqueue_receipted(
+            &stored,
+            std::slice::from_ref(name),
+            &[],
+            Some(idempotency_key),
+        )
     }
 
     /// How many messages are waiting in `agent`'s inbox.

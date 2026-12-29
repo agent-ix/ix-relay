@@ -326,20 +326,28 @@ impl Deliverer for RealHerdr {
     fn deliver_openshell(
         &self,
         recipient: &relay_core::OpenShellRecipient,
+        exec_env: &[relay_core::OpenShellExecEnv],
         text: &str,
-    ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
-        deliver_openshell_with_runner(&herdr_cli::RealProcessRunner, recipient, text)
+    ) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
+        deliver_openshell_with_runner(&herdr_cli::RealProcessRunner, recipient, exec_env, text)
     }
 }
 
+#[implements("FR-19430-AC-2", "FR-19430-AC-5")]
 fn deliver_openshell_with_runner(
     runner: &impl herdr_cli::ProcessRunner,
     recipient: &relay_core::OpenShellRecipient,
+    exec_env: &[relay_core::OpenShellExecEnv],
     text: &str,
-) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
+) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
     recipient
         .validate()
         .map_err(|error| DeliverError::Undeliverable(error.to_string()))?;
+    for value in exec_env {
+        value
+            .validate()
+            .map_err(|error| DeliverError::NotSent(error.to_string()))?;
+    }
     let scope = [
         "--gateway",
         recipient.gateway.as_str(),
@@ -355,47 +363,57 @@ fn deliver_openshell_with_runner(
     ];
     get.extend(scope.iter().map(|arg| (*arg).to_owned()));
     let get_args = get.iter().map(String::as_str).collect::<Vec<_>>();
-    let state_output = runner
-        .run("openshell", &get_args, Duration::from_secs(8))
-        .map_err(|error| DeliverError::NotSent(error.to_string()))?;
-    if !state_output.success {
-        let detail = String::from_utf8_lossy(&state_output.stderr).into_owned();
-        if detail.to_ascii_lowercase().contains("not found") {
-            return Err(DeliverError::Undeliverable(format!(
-                "OpenShell sandbox is stopped; recipient is undeliverable: {detail}"
+    let require_identity = |check_phase: bool| -> Result<(), DeliverError> {
+        let state_output = runner
+            .run("openshell", &get_args, Duration::from_secs(8))
+            .map_err(|error| DeliverError::NotSent(error.to_string()))?;
+        if !state_output.success {
+            let detail = String::from_utf8_lossy(&state_output.stderr).into_owned();
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("status: notfound")
+                && lower.contains("sandbox not found")
+                && lower.contains(&recipient.sandbox_name.to_ascii_lowercase())
+            {
+                return Err(DeliverError::Undeliverable(format!(
+                    "OpenShell reports the exact sandbox absent; recipient is undeliverable: {detail}"
+                )));
+            }
+            return Err(DeliverError::NotSent(format!(
+                "OpenShell sandbox get failed: {detail}"
             )));
         }
-        return Err(DeliverError::NotSent(format!(
-            "OpenShell sandbox get failed: {detail}"
-        )));
-    }
-    let state: serde_json::Value =
-        serde_json::from_slice(&state_output.stdout).map_err(|error| {
-            DeliverError::NotSent(format!("invalid OpenShell sandbox get: {error}"))
-        })?;
-    if state["id"] != recipient.sandbox_id
-        || state["name"] != recipient.sandbox_name
-        || state["workspace"] != recipient.workspace
-    {
-        return Err(DeliverError::Undeliverable(
-            "OpenShell sandbox identity changed; recipient is undeliverable".into(),
-        ));
-    }
-    match state["phase"].as_str() {
-        Some("Ready") => {}
-        Some("Stopped" | "Deleted" | "Failed") => {
+        let state: serde_json::Value =
+            serde_json::from_slice(&state_output.stdout).map_err(|error| {
+                DeliverError::NotSent(format!("invalid OpenShell sandbox get: {error}"))
+            })?;
+        if state["id"] != recipient.sandbox_id
+            || state["name"] != recipient.sandbox_name
+            || state["workspace"] != recipient.workspace
+        {
             return Err(DeliverError::Undeliverable(
-                "OpenShell sandbox is stopped; recipient is undeliverable".into(),
+                "OpenShell sandbox identity changed; recipient is undeliverable".into(),
             ));
         }
-        phase => {
-            return Err(DeliverError::NotSent(format!(
-                "OpenShell sandbox is not Ready (phase {phase:?}); message remains queued"
-            )));
+        if check_phase {
+            match state["phase"].as_str() {
+                Some("Ready") => {}
+                Some("Stopped" | "Deleted" | "Failed") => {
+                    return Err(DeliverError::Undeliverable(
+                        "OpenShell sandbox is stopped; recipient is undeliverable".into(),
+                    ));
+                }
+                phase => {
+                    return Err(DeliverError::NotSent(format!(
+                        "OpenShell sandbox is not Ready (phase {phase:?}); message remains queued"
+                    )));
+                }
+            }
         }
-    }
+        Ok(())
+    };
+    require_identity(true)?;
 
-    let exec = vec![
+    let mut exec = vec![
         "sandbox".to_owned(),
         "exec".to_owned(),
         recipient.sandbox_name.clone(),
@@ -421,6 +439,19 @@ fn deliver_openshell_with_runner(
         recipient.thread_id.clone(),
         text.to_owned(),
     ];
+    let env_insert_at = exec
+        .iter()
+        .position(|arg| arg == "--gateway")
+        .expect("OpenShell exec command includes its gateway scope");
+    for value in exec_env.iter().rev() {
+        exec.splice(
+            env_insert_at..env_insert_at,
+            [
+                "--env".to_owned(),
+                format!("{}={}", value.name, value.value),
+            ],
+        );
+    }
     let exec_args = exec.iter().map(String::as_str).collect::<Vec<_>>();
     let output = runner
         .run("openshell", &exec_args, Duration::from_secs(30))
@@ -431,23 +462,84 @@ fn deliver_openshell_with_runner(
                 DeliverError::Ambiguous(error.to_string())
             }
         })?;
+    if let Err(error) = require_identity(true) {
+        return Err(match error {
+            DeliverError::Undeliverable(detail) => DeliverError::Undeliverable(detail),
+            other => DeliverError::Ambiguous(format!(
+                "OpenShell post-exec identity check is uncertain: {other:?}"
+            )),
+        });
+    }
     if !output.success {
         let detail = String::from_utf8_lossy(&output.stderr).into_owned();
-        let lower = detail.to_ascii_lowercase();
-        if ["not found", "not running", "stopped"]
-            .iter()
-            .any(|marker| lower.contains(marker))
-        {
-            return Err(DeliverError::Undeliverable(format!(
-                "OpenShell sandbox is stopped; recipient is undeliverable: {detail}"
-            )));
-        }
         return Err(DeliverError::Ambiguous(format!(
             "OpenShell Codex resume exited {}: {detail}",
             output.status_code
         )));
     }
-    Ok(relay_core::receipts::DeliveryEvidence::CodexQueued)
+    let reply = parse_completed_codex_turn(&output.stdout, &recipient.thread_id)?;
+    Ok(crate::deliver::OpenShellDelivery {
+        evidence: relay_core::receipts::DeliveryEvidence::CodexQueued,
+        reply,
+    })
+}
+
+#[implements("FR-19430-AC-4")]
+fn parse_completed_codex_turn(output: &[u8], thread_id: &str) -> Result<String, DeliverError> {
+    let text = std::str::from_utf8(output)
+        .map_err(|error| DeliverError::Ambiguous(format!("Codex output is not UTF-8: {error}")))?;
+    let mut started = 0;
+    let mut turn_started = 0;
+    let mut turn_completed = 0;
+    let mut final_reply = None;
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let event: serde_json::Value = serde_json::from_str(line).map_err(|error| {
+            DeliverError::Ambiguous(format!("Codex emitted invalid JSONL: {error}"))
+        })?;
+        if event.get("thread_id").and_then(serde_json::Value::as_str) != Some(thread_id) {
+            return Err(DeliverError::Ambiguous(
+                "Codex output did not match the registered thread".into(),
+            ));
+        }
+        match event.get("type").and_then(serde_json::Value::as_str) {
+            Some("thread.started") => started += 1,
+            Some("turn.started") => turn_started += 1,
+            Some("turn.completed") => turn_completed += 1,
+            Some("item.completed")
+                if event
+                    .pointer("/item/type")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("agent_message")
+                    && event
+                        .pointer("/item/phase")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("final_answer") =>
+            {
+                let Some(reply) = event
+                    .pointer("/item/text")
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    return Err(DeliverError::Ambiguous(
+                        "Codex final answer has no text".into(),
+                    ));
+                };
+                if final_reply.replace(reply.to_owned()).is_some() {
+                    return Err(DeliverError::Ambiguous(
+                        "Codex emitted more than one final answer".into(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if started != 1 || turn_started != 1 || turn_completed != 1 {
+        return Err(DeliverError::Ambiguous(
+            "Codex output lacks one complete thread and turn lifecycle".into(),
+        ));
+    }
+    final_reply
+        .filter(|reply| !reply.trim().is_empty())
+        .ok_or_else(|| DeliverError::Ambiguous("Codex completed without a final answer".into()))
 }
 
 #[cfg(test)]
@@ -477,12 +569,29 @@ mod tests {
 
     fn runner(state: &str) -> OpenshellRunner {
         OpenshellRunner {
-            outputs: RefCell::new(vec![herdr_cli::Output {
-                status_code: 0,
-                success: true,
-                stdout: state.as_bytes().to_vec(),
-                stderr: Vec::new(),
-            }]),
+            outputs: RefCell::new(vec![
+                herdr_cli::Output {
+                    status_code: 0,
+                    success: true,
+                    stdout: state.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                },
+                herdr_cli::Output {
+                    status_code: 0,
+                    success: true,
+                    stdout: br#"{"thread_id":"01a2c006-b93d-7671-b427-f0970a5fc1c3","type":"thread.started"}
+{"thread_id":"01a2c006-b93d-7671-b427-f0970a5fc1c3","type":"turn.started"}
+{"item":{"text":"acknowledged","type":"agent_message","phase":"final_answer"},"thread_id":"01a2c006-b93d-7671-b427-f0970a5fc1c3","type":"item.completed"}
+{"thread_id":"01a2c006-b93d-7671-b427-f0970a5fc1c3","type":"turn.completed"}"#.to_vec(),
+                    stderr: Vec::new(),
+                },
+                herdr_cli::Output {
+                    status_code: 0,
+                    success: true,
+                    stdout: state.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                },
+            ]),
             calls: RefCell::default(),
         }
     }
@@ -499,30 +608,21 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-19430-AC-2")]
     fn openshell_resume_pins_saved_sandbox_and_thread_identity() {
         let recipient = openshell_recipient();
         let runner = runner(
             r#"{"id":"sandbox-123","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#,
         );
-        // Return a successful second command after the identity readback.
-        runner.outputs.borrow_mut().push(herdr_cli::Output {
-            status_code: 0,
-            success: true,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        });
-
+        let result =
+            deliver_openshell_with_runner(&runner, &recipient, &[], "please report back").unwrap();
         assert_eq!(
-            deliver_openshell_with_runner(&runner, &recipient, "please report back").unwrap(),
+            result.evidence,
             relay_core::receipts::DeliveryEvidence::CodexQueued
         );
+        assert_eq!(result.reply, "acknowledged");
         let calls = runner.calls.borrow();
-        assert_eq!(calls.len(), 2);
-        assert!(
-            calls[0]
-                .windows(2)
-                .any(|pair| pair[0] == "--gateway" && pair[1] == "swm1363-b")
-        );
+        assert_eq!(calls.len(), 3);
         assert!(calls[1].windows(2).any(|pair| {
             pair[0] == "CODEX_THREAD_ID=01a2c006-b93d-7671-b427-f0970a5fc1c3"
                 && pair[1] == "--gateway"
@@ -532,8 +632,29 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair[0] == "resume" && pair[1] == "--json")
         );
+        assert!(!calls[1].iter().any(|arg| arg == "--sandbox-id"));
         assert!(calls[1].iter().any(|arg| arg == &recipient.thread_id));
         assert!(calls[1].iter().any(|arg| arg == "please report back"));
+        assert!(calls[0].iter().any(|arg| arg == "get"));
+        assert!(calls[2].iter().any(|arg| arg == "get"));
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn openshell_resume_requires_completed_evidence_for_the_registered_thread() {
+        let thread = "01a2c006-b93d-7671-b427-f0970a5fc1c3";
+        let complete = format!(
+            "{{\"thread_id\":\"{thread}\",\"type\":\"thread.started\"}}\n{{\"thread_id\":\"{thread}\",\"type\":\"turn.started\"}}\n{{\"item\":{{\"text\":\"reply\",\"type\":\"agent_message\",\"phase\":\"final_answer\"}},\"thread_id\":\"{thread}\",\"type\":\"item.completed\"}}\n{{\"thread_id\":\"{thread}\",\"type\":\"turn.completed\"}}"
+        );
+        assert_eq!(
+            parse_completed_codex_turn(complete.as_bytes(), thread).unwrap(),
+            "reply"
+        );
+        assert!(
+            parse_completed_codex_turn(complete.as_bytes(), "00000000-0000-0000-0000-000000000000")
+                .is_err()
+        );
+        assert!(parse_completed_codex_turn(b"{}\n", thread).is_err());
     }
 
     #[test]
@@ -543,9 +664,48 @@ mod tests {
             r#"{"id":"replacement-id","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#,
         );
         let error =
-            deliver_openshell_with_runner(&runner, &recipient, "do not forward").unwrap_err();
+            deliver_openshell_with_runner(&runner, &recipient, &[], "do not forward").unwrap_err();
         assert!(matches!(error, DeliverError::Undeliverable(_)));
-        assert_eq!(runner.calls.borrow().len(), 1);
+        assert_eq!(runner.calls.borrow().len(), 2);
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-5")]
+    fn openshell_exact_not_found_is_terminal_but_uncertain_get_is_not() {
+        let recipient = openshell_recipient();
+        let absent = OpenshellRunner {
+            outputs: RefCell::new(vec![herdr_cli::Output {
+                status_code: 1,
+                success: false,
+                stdout: Vec::new(),
+                stderr: format!(
+                    "rpc error: code = NotFound desc = sandbox not found: {}",
+                    recipient.sandbox_name
+                )
+                .into_bytes(),
+            }]),
+            calls: RefCell::default(),
+        };
+        assert!(matches!(
+            deliver_openshell_with_runner(&absent, &recipient, &[], "message"),
+            Err(DeliverError::Undeliverable(_))
+        ));
+        assert_eq!(absent.calls.borrow().len(), 1);
+
+        let uncertain = OpenshellRunner {
+            outputs: RefCell::new(vec![herdr_cli::Output {
+                status_code: 1,
+                success: false,
+                stdout: Vec::new(),
+                stderr: b"rpc error: code = Unavailable desc = gateway timeout".to_vec(),
+            }]),
+            calls: RefCell::default(),
+        };
+        assert!(matches!(
+            deliver_openshell_with_runner(&uncertain, &recipient, &[], "message"),
+            Err(DeliverError::NotSent(_))
+        ));
+        assert_eq!(uncertain.calls.borrow().len(), 1);
     }
 
     use super::*;

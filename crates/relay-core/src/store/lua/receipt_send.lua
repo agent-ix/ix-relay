@@ -1,7 +1,17 @@
--- KEYS: publication fences, recipient inboxes, ordinary message log.
+-- KEYS: publication fences, recipient inboxes, ordinary message log,
+--       native-reply idempotency hash.
 -- ARGV: fence count, recipient count, expected publications, message, log cap,
---       optional clock override, recipient names, receipt stream, receipt metadata.
+--       optional clock override, recipient names, receipt stream, receipt metadata,
+--       optional native-reply idempotency field.
 local fences, recipients = tonumber(ARGV[1]), tonumber(ARGV[2])
+local reply_id = ARGV[fences + recipients + 8]
+local reply_key = KEYS[fences + recipients + 2]
+if reply_id ~= '' then
+    if not readable(reply_key, 'hash') then
+        return redis.error_reply('native reply idempotency key has wrong type')
+    end
+    if redis.call('HEXISTS', reply_key, reply_id) == 1 then return 2 end
+end
 for i = 1, fences do
     if redis.call('GET', KEYS[i]) ~= ARGV[i + 2] then return 0 end
 end
@@ -18,5 +28,9 @@ local id = redis.call('XADD', log, 'MAXLEN', '~', ARGV[fences + 4], '*', 'msg', 
 for i = 1, recipients do
     local marked = receipt_enqueue(entry, id .. '/' .. i, now, ARGV[fences + 5 + i])
     redis.call('RPUSH', KEYS[fences + i], marked)
+end
+if reply_id ~= '' then
+    redis.call('HSET', reply_key, reply_id, id)
+    redis.call('EXPIRE', reply_key, 604800)
 end
 return 1

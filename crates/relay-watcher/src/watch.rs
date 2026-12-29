@@ -68,6 +68,11 @@ pub trait Inbox {
     /// Moves `batch` to the lead's dead letters. Called only when the transport
     /// knows it will never be delivered (the receiver's user denied it).
     fn dead_letter(&mut self, batch: &PoppedBatch, reason: relay_core::receipts::DeadLetterReason);
+    /// Sends a completed native turn's final answer to the original senders.
+    /// The correlation includes both the popped batch and the exact Codex thread.
+    fn reply(&mut self, _batch: &PoppedBatch, _thread_id: &str, _text: &str) -> bool {
+        false
+    }
 }
 
 /// What happened trying to deliver to one lead this tick.
@@ -425,6 +430,7 @@ pub fn try_deliver_openshell<H: Herdr + Deliverer>(
     herdr: &H,
     lead: &str,
     recipient: &OpenShellRecipient,
+    exec_env: &[relay_core::OpenShellExecEnv],
     inbox: &mut impl Inbox,
 ) -> Outcome {
     let batch = match inbox.pop() {
@@ -440,7 +446,11 @@ pub fn try_deliver_openshell<H: Herdr + Deliverer>(
         batch: batch.batch,
         senders: &batch.senders,
     };
-    let result = herdr.deliver_openshell(recipient, &batch.rendered);
+    let result = herdr.deliver_openshell(recipient, exec_env, &batch.rendered);
+    let result = result.map(|delivery| {
+        let _ = inbox.reply(&batch, &recipient.thread_id, &delivery.reply);
+        delivery.evidence
+    });
     conclude(
         herdr,
         lead,
@@ -782,14 +792,18 @@ mod tests {
         fn deliver_openshell(
             &self,
             recipient: &OpenShellRecipient,
+            _exec_env: &[relay_core::OpenShellExecEnv],
             _text: &str,
-        ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
+        ) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
             self.openshell_targets
                 .borrow_mut()
                 .push((recipient.sandbox_id.clone(), recipient.thread_id.clone()));
             match &self.openshell_result {
                 Some(error) => Err(error.clone()),
-                None => Ok(relay_core::receipts::DeliveryEvidence::CodexQueued),
+                None => Ok(crate::deliver::OpenShellDelivery {
+                    evidence: relay_core::receipts::DeliveryEvidence::CodexQueued,
+                    reply: "acknowledged".into(),
+                }),
             }
         }
 
@@ -859,7 +873,7 @@ mod tests {
             lane: "titan:dev:aidlc-sandbox".into(),
         };
         let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("mail")));
-        let outcome = try_deliver_openshell(&herdr, "native-lead", &recipient, &mut inbox);
+        let outcome = try_deliver_openshell(&herdr, "native-lead", &recipient, &[], &mut inbox);
         assert_eq!(outcome, Outcome::Delivered { messages: 1 });
         assert_eq!(
             *herdr.openshell_targets.borrow(),
@@ -867,6 +881,9 @@ mod tests {
         );
         assert!(herdr.prompts.borrow().is_empty());
         assert_eq!(inbox.acked.len(), 1);
+        assert_eq!(inbox.replies.len(), 1);
+        assert_eq!(inbox.replies[0].1, recipient.thread_id);
+        assert_eq!(inbox.replies[0].2, "acknowledged");
     }
 
     #[test]
@@ -882,7 +899,7 @@ mod tests {
             lane: "titan:dev:aidlc-sandbox".into(),
         };
         let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("mail")));
-        let outcome = try_deliver_openshell(&herdr, "native-lead", &recipient, &mut inbox);
+        let outcome = try_deliver_openshell(&herdr, "native-lead", &recipient, &[], &mut inbox);
         assert_eq!(outcome, Outcome::SocketDenied { dead: 1 });
         assert_eq!(inbox.dead, vec![batch("mail").batch]);
         assert!(inbox.requeued.is_empty());
@@ -970,6 +987,7 @@ mod tests {
         requeued: Vec<Vec<Message>>,
         acked: Vec<relay_core::BatchId>,
         dead: Vec<relay_core::BatchId>,
+        replies: Vec<(relay_core::BatchId, String, String)>,
     }
 
     impl FakeInbox {
@@ -979,6 +997,7 @@ mod tests {
                 requeued: Vec::new(),
                 acked: Vec::new(),
                 dead: Vec::new(),
+                replies: Vec::new(),
             }
         }
 
@@ -1013,6 +1032,12 @@ mod tests {
             _reason: relay_core::receipts::DeadLetterReason,
         ) {
             self.dead.push(batch.batch);
+        }
+
+        fn reply(&mut self, batch: &PoppedBatch, thread_id: &str, text: &str) -> bool {
+            self.replies
+                .push((batch.batch, thread_id.to_owned(), text.to_owned()));
+            true
         }
     }
 

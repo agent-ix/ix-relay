@@ -83,11 +83,12 @@ impl Relay {
         message: &Message,
         recipients: &[AgentName],
         publications: &[(String, String)],
+        idempotency_key: Option<&str>,
     ) -> Result<bool> {
         let mut command = redis::cmd("EVAL");
         command
             .arg(SEND_SCRIPT.as_str())
-            .arg(publications.len() + recipients.len() + 1);
+            .arg(publications.len() + recipients.len() + 2);
         for (key, _) in publications {
             command.arg(key);
         }
@@ -96,6 +97,7 @@ impl Relay {
         }
         command
             .arg(self.keys.log_key())
+            .arg(self.keys.openshell_replies_key())
             .arg(publications.len())
             .arg(recipients.len());
         for (_, publication) in publications {
@@ -105,10 +107,12 @@ impl Relay {
         for recipient in recipients {
             command.arg(recipient.as_str());
         }
-        Ok(command
+        command
             .arg(self.keys.receipt_stream_key())
             .arg(self.keys.receipt_meta_key())
-            .query(&mut self.conn)?)
+            .arg(idempotency_key.unwrap_or(""));
+        let accepted: i64 = command.query(&mut self.conn)?;
+        Ok(accepted == 1)
     }
 
     /// Persists a transport's successful observation for an existing attempt.

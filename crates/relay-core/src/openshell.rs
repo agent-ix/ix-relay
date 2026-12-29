@@ -22,6 +22,53 @@ pub struct OpenShellRecipient {
     pub lane: String,
 }
 
+/// Native recipient plus explicitly approved non-secret launch environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenShellRegistration {
+    /// The six-field handle emitted by SPAWN.
+    pub recipient: OpenShellRecipient,
+    /// Explicitly approved process environment from the launch manifest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exec_env: Vec<OpenShellExecEnv>,
+}
+
+/// One launch-manifest-approved environment value for a native exec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenShellExecEnv {
+    /// Environment variable name.
+    pub name: String,
+    /// Value approved by the launch manifest.
+    pub value: String,
+}
+
+impl OpenShellExecEnv {
+    /// Validate a narrowly scoped set of non-host launch values.
+    pub fn validate(&self) -> Result<()> {
+        let valid_name = self.name == "no_proxy"
+            || self.name.bytes().enumerate().all(|(index, byte)| {
+                byte == b'_' || byte.is_ascii_uppercase() || (index > 0 && byte.is_ascii_digit())
+            });
+        let fixture_token = self.name.starts_with("SWM")
+            && self.name.contains("FIXTURE")
+            && self.name.ends_with("_TOKEN");
+        if !valid_name
+            || self.value.len() > 4096
+            || self.value.chars().any(char::is_control)
+            || !(matches!(
+                self.name.as_str(),
+                "SSL_CERT_FILE" | "NO_PROXY" | "no_proxy"
+            ) || fixture_token)
+        {
+            return Err(Error::InvalidName {
+                name: "unsupported OpenShell exec environment value".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
 impl OpenShellRecipient {
     /// Reject incomplete or unsafe handle data before it can become a relay route.
     pub fn validate(&self) -> Result<Address> {

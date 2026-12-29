@@ -304,9 +304,10 @@ impl<H: Deliverer> Deliverer for Routed<H> {
     fn deliver_openshell(
         &self,
         recipient: &relay_core::OpenShellRecipient,
+        exec_env: &[relay_core::OpenShellExecEnv],
         text: &str,
-    ) -> Result<DeliveryEvidence, DeliverError> {
-        self.herdr.deliver_openshell(recipient, text)
+    ) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
+        self.herdr.deliver_openshell(recipient, exec_env, text)
     }
 
     /// A bare pane names no session, so it is typed into only with sockets switched off.

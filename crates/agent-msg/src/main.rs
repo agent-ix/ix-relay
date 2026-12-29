@@ -274,6 +274,9 @@ enum Cmd {
         /// Register the OpenShell recipient named by an `aidlc lead spawn` handle file.
         #[arg(long)]
         openshell_handle: Option<PathBuf>,
+        /// Launch manifest used to validate the handle and derive approved fixture exec values.
+        #[arg(long, requires = "openshell_handle")]
+        openshell_launch_manifest: Option<PathBuf>,
     },
     /// Print this session's verified server:workspace:tab identity.
     /// An unverified session prints not a lead; aliases never supply identity.
@@ -1143,6 +1146,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             claim,
             pane,
             openshell_handle,
+            openshell_launch_manifest,
         } => {
             if let Some(path) = openshell_handle {
                 if kind != relay_core::OPENSHELL_KIND || claim.is_some() || pane.is_some() {
@@ -1159,6 +1163,9 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 }
                 let target: relay_core::OpenShellRecipient = serde_json::from_slice(&bytes)?;
                 let address = target.validate()?;
+                let launch_path = openshell_launch_manifest
+                    .ok_or("--openshell-handle requires --openshell-launch-manifest")?;
+                let exec_env = openshell_exec_env_from_manifest(&launch_path, &path, &target)?;
                 let machine: MachineName = address.server().parse()?;
                 let session: relay_core::SessionId = target.thread_id.parse()?;
                 let registration = Registration {
@@ -1178,7 +1185,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                     }),
                     last_seen_ms: now_ms(),
                 };
-                relay.register_openshell(&registration, &target)?;
+                relay.register_openshell(&registration, &target, &exec_env)?;
                 writeln!(out, "registered {}", target.lane)?;
                 return Ok(());
             }
@@ -1570,6 +1577,109 @@ fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn openshell_exec_env_from_manifest(
+    manifest_path: &std::path::Path,
+    handle_path: &std::path::Path,
+    target: &relay_core::OpenShellRecipient,
+) -> Result<Vec<relay_core::OpenShellExecEnv>, BoxError> {
+    let metadata = std::fs::metadata(manifest_path)?;
+    if metadata.len() > 64 * 1024 {
+        return Err("OpenShell launch manifest is too large".into());
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest_path)?)?;
+    for (key, expected) in [
+        ("gateway", target.gateway.as_str()),
+        ("workspace", target.workspace.as_str()),
+        ("sandbox_name", target.sandbox_name.as_str()),
+        ("lane", target.lane.as_str()),
+    ] {
+        if manifest.get(key).and_then(serde_json::Value::as_str) != Some(expected) {
+            return Err(
+                format!("OpenShell launch manifest {key} does not match the spawn handle").into(),
+            );
+        }
+    }
+    if let Some(path) = manifest
+        .get("handle_file")
+        .and_then(serde_json::Value::as_str)
+    {
+        if std::path::Path::new(path).canonicalize()? != handle_path.canonicalize()? {
+            return Err(
+                "OpenShell launch manifest handle_file does not name the supplied handle".into(),
+            );
+        }
+    } else {
+        return Err("OpenShell launch manifest has no handle_file".into());
+    }
+
+    let Some(fixture) = manifest.get("fixture") else {
+        return Ok(Vec::new());
+    };
+    let ca_file = fixture
+        .get("ca_file")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("fixture launch manifest has no ca_file")?;
+    let token_env = fixture
+        .get("token_env")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("fixture launch manifest has no token_env")?;
+    let synthetic_token = fixture
+        .get("synthetic_token")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("fixture launch manifest has no synthetic_token")?;
+    let endpoint = manifest
+        .get("model_endpoint")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("fixture launch manifest has no model_endpoint")?;
+    if !token_env.starts_with("SWM")
+        || !token_env.contains("FIXTURE")
+        || !token_env.ends_with("_TOKEN")
+        || !(endpoint.starts_with("https://127.0.0.1:")
+            || endpoint.starts_with("https://localhost:"))
+    {
+        return Err(
+            "fixture launch manifest is outside the approved loopback fixture shape".into(),
+        );
+    }
+
+    let env_path = manifest_path
+        .parent()
+        .ok_or("OpenShell launch manifest has no parent directory")?
+        .join("native-exec-fixture-env.json");
+    if std::fs::metadata(&env_path)?.len() > 16 * 1024 {
+        return Err("OpenShell fixture exec environment is too large".into());
+    }
+    let values: serde_json::Value = serde_json::from_slice(&std::fs::read(env_path)?)?;
+    let object = values
+        .as_object()
+        .ok_or("OpenShell fixture exec environment must be a JSON object")?;
+    if object.len() != 4
+        || object
+            .get("SSL_CERT_FILE")
+            .and_then(serde_json::Value::as_str)
+            != Some(ca_file)
+        || object.get(token_env).and_then(serde_json::Value::as_str) != Some(synthetic_token)
+        || object.get("NO_PROXY").and_then(serde_json::Value::as_str) != Some("127.0.0.1,localhost")
+        || object.get("no_proxy").and_then(serde_json::Value::as_str) != Some("127.0.0.1,localhost")
+    {
+        return Err("OpenShell fixture exec environment does not match its launch manifest".into());
+    }
+    let mut env = object
+        .iter()
+        .map(|(name, value)| {
+            Ok(relay_core::OpenShellExecEnv {
+                name: name.clone(),
+                value: value
+                    .as_str()
+                    .ok_or("OpenShell fixture environment values must be strings")?
+                    .to_owned(),
+            })
+        })
+        .collect::<Result<Vec<_>, BoxError>>()?;
+    env.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(env)
 }
 
 #[cfg(test)]

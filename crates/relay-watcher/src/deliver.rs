@@ -33,6 +33,15 @@ pub enum Route {
     Wait(String),
 }
 
+/// Verified output of one completed native Codex resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenShellDelivery {
+    /// The transport accepted the exact pinned thread turn.
+    pub evidence: relay_core::receipts::DeliveryEvidence,
+    /// The final assistant message from that same completed turn.
+    pub reply: String,
+}
+
 /// Why a delivery failed, in the only terms the caller acts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliverError {
@@ -245,8 +254,9 @@ pub trait Deliverer {
     fn deliver_openshell(
         &self,
         _recipient: &OpenShellRecipient,
+        _exec_env: &[relay_core::OpenShellExecEnv],
         _text: &str,
-    ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
+    ) -> Result<OpenShellDelivery, DeliverError> {
         Err(DeliverError::NotSent("no OpenShell transport".to_owned()))
     }
 

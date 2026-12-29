@@ -62,7 +62,7 @@ pub use message::{
     OPENSHELL_KIND, Registration, tries_socket,
 };
 pub use name::{AgentName, Target};
-pub use openshell::OpenShellRecipient;
+pub use openshell::{OpenShellExecEnv, OpenShellRecipient, OpenShellRegistration};
 pub use program::{ProgramDoc, ProgramDocError, ProgramDocReadError};
 pub use resolve::{resolve_target, resolve_target_scoped};
 pub use scope::{LaneScope, ScopeError, ScopeRef, ScopeRefKind};
