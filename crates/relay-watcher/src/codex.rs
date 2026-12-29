@@ -9,7 +9,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Write},
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::UnixStream,
@@ -99,6 +99,16 @@ impl Refusal {
             error,
             observed: Some((code, reason)),
         }
+    }
+
+    #[implements("FR-075-AC-10")]
+    fn role_socket_start(error: io::Error) -> Self {
+        let (code, reason) = if error.kind() == ErrorKind::TimedOut {
+            (CodexCode::EndpointMissing, Some(CodexReason::NoResponse))
+        } else {
+            (CodexCode::ConnectionFailed, None)
+        };
+        Self::new(DeliverError::NotSent(error.to_string()), code, reason)
     }
 
     /// The batch may have been accepted: it stays in flight for reconciliation.
@@ -305,14 +315,10 @@ impl CodexDeliverer {
                 CodexReason::AttemptLimit,
             ));
         }
-        let server = home.map(QueueServer::start).transpose().map_err(|error| {
-            let (code, reason) = if error.kind() == ErrorKind::TimedOut {
-                (CodexCode::EndpointMissing, Some(CodexReason::NoResponse))
-            } else {
-                (CodexCode::ConnectionFailed, None)
-            };
-            Refusal::new(DeliverError::NotSent(error.to_string()), code, reason)
-        })?;
+        let server = home
+            .map(QueueServer::start)
+            .transpose()
+            .map_err(Refusal::role_socket_start)?;
         let endpoint = server
             .as_ref()
             .map_or(self.socket_path.as_path(), QueueServer::socket);
@@ -1035,6 +1041,21 @@ mod tests {
                     .into(),
             ))
             .unwrap();
+    }
+
+    #[test]
+    #[trace("FR-075-AC-10")]
+    fn a_role_socket_readiness_timeout_is_reported_as_unsent() {
+        let refusal = Refusal::role_socket_start(io::Error::new(
+            ErrorKind::TimedOut,
+            "role app server did not publish its queue",
+        ));
+
+        assert!(matches!(refusal.error, DeliverError::NotSent(_)));
+        assert_eq!(
+            refusal.observed,
+            Some((CodexCode::EndpointMissing, Some(CodexReason::NoResponse)))
+        );
     }
 
     #[test]

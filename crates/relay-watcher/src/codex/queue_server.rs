@@ -13,6 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ix_trace_rs::implements;
+
 /// A stock app server connected only for the lifetime of one native queue operation.
 pub(super) struct QueueServer {
     child: Child,
@@ -21,6 +23,7 @@ pub(super) struct QueueServer {
 }
 
 impl QueueServer {
+    #[implements("FR-075-AC-10")]
     pub(super) fn start(home: &Path) -> io::Result<Self> {
         let directory = socket_directory()?;
         let socket = directory.path().join("queue.sock");
@@ -79,6 +82,7 @@ impl QueueServer {
     }
 }
 
+#[implements("FR-075-AC-10")]
 fn socket_directory() -> io::Result<tempfile::TempDir> {
     tempfile::Builder::new()
         .prefix("ix-codex-")
@@ -86,6 +90,7 @@ fn socket_directory() -> io::Result<tempfile::TempDir> {
         .tempdir()
 }
 
+#[implements("FR-075-AC-10")]
 fn socket_ready(path: &Path) -> bool {
     // Stock Codex can publish this path as an alias to its native Unix socket.
     // Readiness says nothing about the peer, which is checked before submission.
