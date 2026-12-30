@@ -997,7 +997,16 @@ fn try_call<B: Bus>(
         && cx
             .claude_inbox
             .is_some_and(|inbox| inbox.has_socket(input.session_id.as_ref()));
-    let mail = if event.delivers_mail() && !socket_owns_mail && !cx.managed_native_start_only {
+    // Codex runs this hook also for input that enters a running turn. When the relay
+    // wrote that input it chose what the turn may hear; the other mail waits for `Stop`.
+    let relay_chose = cx.harness == relay_core::Harness::Codex
+        && event == Event::UserPromptSubmit
+        && input.prompt_from_relay();
+    let mail = if event.delivers_mail()
+        && !socket_owns_mail
+        && !relay_chose
+        && !cx.managed_native_start_only
+    {
         deliver_mail(&mut bus, &budget, event, (rtt, sampled), &name, rec, out)
     } else {
         Ok(false)

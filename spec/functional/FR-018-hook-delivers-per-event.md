@@ -20,6 +20,10 @@ and as a blocking decision whose reason is the messages for
 - Where the watcher uses inbox sockets and the Claude Code session has one
   ([FR-044](./FR-044-watcher-delivers-through-claude-codes-inbox-socket.md)), the hook
   handler shall pop and acknowledge nothing: that session's mail belongs to the socket.
+- Where the prompt of a Codex `UserPromptSubmit` event was rendered by the relay, the
+  hook handler shall pop nothing: Codex runs the hook also for input typed into a
+  running turn, and the mail held for the end of that turn
+  ([FR-075](./FR-075-native-app-server-delivery-for-codex.md)) arrives at `Stop`.
 - The hook handler shall pop with the budgeted pop of
   [FR-012](./FR-012-inbox-pops-are-atomic-and-budgeted.md) with a count limit of
   50 and a byte budget of 6 KiB.
@@ -48,6 +52,7 @@ and as a blocking decision whose reason is the messages for
 | FR-018-AC-5 | Given a fresh connection, the hook handler has sent no command until its first read. | Test |
 | FR-018-AC-6 | Given a `UserPromptSubmit` for a lead in a herdr pane whose registration has a place, the requests before the pop are at most 3 for a derived name (one pipelined session read, one registration read, one commit) and at most 2 for an explicit name (registration read, commit), and none reads the whole registry. | Test |
 | FR-018-AC-7 | Given a `Stop` for a session whose name is cached, the requests before the pop are one pipelined session read; PostToolUse opens no remote connection and spools its activity locally under FR-068-AC-17. | Test |
+| FR-018-AC-8 | Given a queued message and a Codex `UserPromptSubmit` whose prompt the relay rendered, the hook delivers nothing and the message stays queued; the next `Stop` delivers it. Any other prompt, and every Claude Code prompt, delivers as before. | Test |
 
 ## Dependencies
 

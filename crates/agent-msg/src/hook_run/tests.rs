@@ -660,6 +660,36 @@ fn socket_hooks_register_but_never_pop_or_ack() {
     }
 }
 
+/// The relay typed an order into a running Codex turn: the hook of that input must not
+/// bring the rest of the inbox along.
+#[test]
+#[trace("FR-018-AC-8", "FR-075-AC-16")]
+fn a_codex_prompt_the_relay_wrote_brings_no_other_mail_into_its_turn() {
+    let order = "[ix-relay] from lab:prog:coord (sent 2026-12-30T14:51:55Z; age 22s; checked at \
+                 2026-12-30T14:52:18Z; managed assignment; verify current scope before acting): \
+                 take T-2";
+    for (kind, event, prompt, delivers) in [
+        (relay_core::Harness::Codex, "UserPromptSubmit", order, false),
+        (
+            relay_core::Harness::Codex,
+            "UserPromptSubmit",
+            "do it",
+            true,
+        ),
+        (relay_core::Harness::Codex, "Stop", order, true),
+        (relay_core::Harness::Claude, "UserPromptSubmit", order, true),
+    ] {
+        let mut h = Harness::new().with_inbox(&["a routine notice"]);
+        h.kind = kind;
+        let extra = format!(r#","prompt":{}"#, serde_json::json!(prompt));
+        let out = h
+            .run(true, &mut payload(event, &extra).as_bytes(), false)
+            .stdout;
+        assert_eq!(out.contains("a routine notice"), delivers, "{event}: {out}");
+        assert_eq!(h.world.borrow().inbox.is_empty(), delivers, "{event}");
+    }
+}
+
 // ---- budgets ---------------------------------------------------------------
 
 /// The budgets are what the docs on `hook_deadline_budget` say: 300 ms where no
