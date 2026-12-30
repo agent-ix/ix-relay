@@ -450,14 +450,15 @@ fn preserve_codex_homes(
         .iter()
         .cloned()
         .map(|mut registration| {
-            if registration.kind == "codex" && registration.codex_home.is_none() {
-                if let Some(previous) = previous.iter().find(|previous| {
+            if registration.kind == "codex"
+                && registration.codex_home.is_none()
+                && let Some(previous) = previous.iter().find(|previous| {
                     previous.name == registration.name
                         && previous.kind == registration.kind
                         && previous.session_id == registration.session_id
-                }) {
-                    registration.codex_home = previous.codex_home.clone();
-                }
+                })
+            {
+                registration.codex_home = previous.codex_home.clone();
             }
             registration
         })
