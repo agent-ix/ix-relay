@@ -660,18 +660,43 @@ fn delivery_recovery_ordinary_preparation_does_not_conflict_with_another_lanes_r
 #[test]
 #[trace("FR-081-AC-2", "FR-072-AC-11")]
 fn a_legacy_opaque_claim_retry_keeps_the_original_scope_without_restamping_old_mail() {
-    let Some((mut bus, receiver, _)) = setup("legacy-claim-retry") else { return; };
+    let Some((mut bus, receiver, _)) = setup("legacy-claim-retry") else {
+        return;
+    };
     let original = message(&receiver.name, "legacy assignment");
     let proposed = scope(AUTHOR, "A-1");
     let assigned = bus.relay.assign(LANE, &proposed, &original, 0).unwrap();
-    let peeked = bus.relay.peek_inbox(&receiver.name, NonZeroUsize::new(1).unwrap()).unwrap();
-    let digest = peeked.messages[0].assignment.as_ref().unwrap().digest.clone();
+    let peeked = bus
+        .relay
+        .peek_inbox(&receiver.name, NonZeroUsize::new(1).unwrap())
+        .unwrap();
+    let digest = peeked.messages[0]
+        .assignment
+        .as_ref()
+        .unwrap()
+        .digest
+        .clone();
     let versions = bus.key("lane:scope-versions");
     let inbox = bus.key(&format!("inbox:{}", receiver.name));
-    let _: () = bus.raw.hset(versions, "claim:fixture:work:code", digest).unwrap();
-    let _: () = bus.raw.lset(inbox, 0, serde_json::to_vec(&original).unwrap()).unwrap();
-    assert_eq!(bus.relay.assign(LANE, &proposed, &original, 1).unwrap(), assigned);
-    let queued = bus.relay.peek_inbox(&receiver.name, NonZeroUsize::new(2).unwrap()).unwrap();
+    let _: () = bus
+        .raw
+        .hset(versions, "claim:fixture:work:code", digest)
+        .unwrap();
+    let _: () = bus
+        .raw
+        .lset(inbox, 0, serde_json::to_vec(&original).unwrap())
+        .unwrap();
+    assert_eq!(
+        bus.relay.assign(LANE, &proposed, &original, 1).unwrap(),
+        assigned
+    );
+    let queued = bus
+        .relay
+        .peek_inbox(&receiver.name, NonZeroUsize::new(2).unwrap())
+        .unwrap();
     assert_eq!(queued.messages.len(), 1);
-    assert!(queued.messages[0].assignment.is_none(), "retry must not invent provenance for old mail");
+    assert!(
+        queued.messages[0].assignment.is_none(),
+        "retry must not invent provenance for old mail"
+    );
 }

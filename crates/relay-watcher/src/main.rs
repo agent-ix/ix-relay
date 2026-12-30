@@ -3526,7 +3526,11 @@ mod tests {
         let PopOutcome::Popped(batch) = inbox.pop() else {
             panic!("expected a batch");
         };
-        assert_eq!(batch.messages.len(), 4, "the byte reservation includes the longest age/authority notice");
+        assert_eq!(
+            batch.messages.len(),
+            4,
+            "the byte reservation includes the longest age/authority notice"
+        );
         assert!(batch.messages[0].text.starts_with('0'));
         assert_eq!(
             relay.inbox_len(&lead).unwrap(),

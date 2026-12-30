@@ -190,10 +190,15 @@ impl Relay {
                 // An upgraded writer can retry a legacy claim without inventing a stamp
                 // for the already queued message. The atomic writer rechecks this claim.
                 claim = previous_claim;
-            } else if let Ok(previous) = serde_json::from_str::<crate::delivery::ManagedAssignmentStamp>(&previous_claim) {
+            } else if let Ok(previous) =
+                serde_json::from_str::<crate::delivery::ManagedAssignmentStamp>(&previous_claim)
+            {
                 let mut same_operation = previous.clone();
                 same_operation.revision = stamp.revision;
-                if previous.valid() && previous.revision == current_revision && same_operation == stamp {
+                if previous.valid()
+                    && previous.revision == current_revision
+                    && same_operation == stamp
+                {
                     stamp = previous;
                     claim = previous_claim;
                 }
