@@ -380,7 +380,7 @@ impl Relay {
             self.conn.hgetall(self.keys.openshell_recipients_key())?;
         let mut retired = std::collections::HashSet::new();
         for (name, raw) in registrations {
-            let name = name.parse().map_err(|_| Error::UnverifiedEnrollment {
+            let name: AgentName = name.parse().map_err(|_| Error::UnverifiedEnrollment {
                 reason: "retired OpenShell identity has an invalid name".into(),
             })?;
             let registration: crate::OpenShellRegistration =
