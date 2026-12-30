@@ -757,13 +757,31 @@ mod tests {
 
     #[test]
     #[trace("FR-19430-AC-1", "FR-19430-AC-7")]
-    fn exact_openshell_unregister_deadletters_queued_and_inflight_mail() {
+    fn exact_openshell_unregister_fences_directory_and_reconciles_only_stopped_mail() {
         let Some(mut r) = relay("openshell-unregister") else {
             return;
         };
-        let (registration, recipient, _) = openshell_registration();
+        let (registration, mut recipient, _) = openshell_registration();
+        recipient.lane = "HUB:dev:lane".into();
         r.register_openshell(&registration, &recipient, &[])
             .unwrap();
+        let revision = r
+            .begin_directory_observation(&registration.machine)
+            .unwrap();
+        assert!(
+            r.publish_directory(
+                &registration.machine,
+                revision,
+                std::slice::from_ref(&registration)
+            )
+            .unwrap()
+        );
+        let address = recipient.validate().unwrap();
+        let crate::DirectoryRead::Unique(directory_proof) =
+            r.directory_recipient(&address).unwrap()
+        else {
+            panic!("fresh directory did not resolve the OpenShell session");
+        };
         assert!(r.invalidate_place(&registration).unwrap());
         assert!(
             r.agent(&registration.name)
@@ -797,13 +815,44 @@ mod tests {
 
         let mut wrong_run = recipient.clone();
         wrong_run.sandbox_id = "different-sandbox-instance".into();
-        assert!(r.unregister_openshell(&wrong_run).is_err());
+        let wrong_proof = crate::OpenShellLifecycleProof {
+            gateway: wrong_run.gateway.clone(),
+            workspace: wrong_run.workspace.clone(),
+            sandbox_name: wrong_run.sandbox_name.clone(),
+            sandbox_id: wrong_run.sandbox_id.clone(),
+            state: crate::OpenShellLifecycleState::Stopped,
+        };
+        assert!(r.unregister_openshell(&wrong_run, &wrong_proof).is_err());
         assert_eq!(r.inbox_len(&registration.name).unwrap(), 1);
         assert_eq!(r.inflight_len(&registration.name).unwrap(), 1);
 
-        let (removed, dead_lettered) = r.unregister_openshell(&recipient).unwrap();
+        let active_proof = crate::OpenShellLifecycleProof {
+            gateway: recipient.gateway.clone(),
+            workspace: recipient.workspace.clone(),
+            sandbox_name: recipient.sandbox_name.clone(),
+            sandbox_id: recipient.sandbox_id.clone(),
+            state: crate::OpenShellLifecycleState::Active,
+        };
+        assert!(r.unregister_openshell(&recipient, &active_proof).is_err());
+        assert_eq!(r.inbox_len(&registration.name).unwrap(), 1);
+        assert_eq!(r.inflight_len(&registration.name).unwrap(), 1);
+        assert!(matches!(
+            r.directory_recipient(&address).unwrap(),
+            crate::DirectoryRead::Unique(_)
+        ));
+
+        let stopped_proof = crate::OpenShellLifecycleProof {
+            gateway: recipient.gateway.clone(),
+            workspace: recipient.workspace.clone(),
+            sandbox_name: recipient.sandbox_name.clone(),
+            sandbox_id: recipient.sandbox_id.clone(),
+            state: crate::OpenShellLifecycleState::Stopped,
+        };
+        let (removed, dead_lettered, reconciled_inflight) =
+            r.unregister_openshell(&recipient, &stopped_proof).unwrap();
         assert!(removed);
         assert_eq!(dead_lettered, 2);
+        assert_eq!(reconciled_inflight, 1);
         assert!(r.agent(&registration.name).unwrap().is_none());
         assert_eq!(r.inbox_len(&registration.name).unwrap(), 0);
         assert_eq!(r.inflight_len(&registration.name).unwrap(), 0);
@@ -824,6 +873,19 @@ mod tests {
                 .unwrap()
                 .contains(&registration.name)
         );
+        assert!(matches!(
+            r.directory_recipient(&address).unwrap(),
+            crate::DirectoryRead::Absent
+        ));
+        let stale_message = Message {
+            from: "sender".parse().unwrap(),
+            to: Target::Agent(registration.name.clone()),
+            text: "stale directory proof".into(),
+            sent_at_ms: 1_800_000_000_000,
+            forwarded: false,
+            assignment: None,
+        };
+        assert!(r.send_directory(&stale_message, &directory_proof).is_err());
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -846,18 +908,31 @@ mod tests {
                     && event.event.outcome == crate::receipts::ReceiptOutcome::DeadLettered
             })
             .collect();
-        assert_eq!(dead.len(), 2, "both in-flight and queued sends settle");
+        assert_eq!(
+            dead.len(),
+            2,
+            "stopped sandbox reconciles in-flight and queued sends"
+        );
         assert!(
             dead.iter()
                 .all(|event| event.event.reason.as_deref() == Some("undeliverable"))
         );
 
-        let (removed_again, dead_lettered_again) = r.unregister_openshell(&recipient).unwrap();
+        let (removed_again, dead_lettered_again, inflight_again) =
+            r.unregister_openshell(&recipient, &stopped_proof).unwrap();
         assert!(!removed_again);
         assert_eq!(dead_lettered_again, 0);
+        assert_eq!(inflight_again, 0);
         let mut changed = recipient.clone();
         changed.sandbox_id = "a-different-run".into();
-        assert!(r.unregister_openshell(&changed).is_err());
+        let changed_proof = crate::OpenShellLifecycleProof {
+            gateway: changed.gateway.clone(),
+            workspace: changed.workspace.clone(),
+            sandbox_name: changed.sandbox_name.clone(),
+            sandbox_id: changed.sandbox_id.clone(),
+            state: crate::OpenShellLifecycleState::Stopped,
+        };
+        assert!(r.unregister_openshell(&changed, &changed_proof).is_err());
         assert!(
             r.retired_openshell_names()
                 .unwrap()

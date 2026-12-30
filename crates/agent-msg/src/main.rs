@@ -37,7 +37,7 @@ use std::{
     io::{self, IsTerminal, Read, Write},
     num::NonZeroUsize,
     path::PathBuf,
-    process::ExitCode,
+    process::{Command, ExitCode},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -1258,18 +1258,20 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             }
             let recipient: relay_core::OpenShellRecipient = serde_json::from_slice(&bytes)?;
             recipient.validate()?;
-            let (removed, dead_lettered) = relay.unregister_openshell(&recipient)?;
+            let proof = openshell_lifecycle_proof(&recipient)?;
+            let (removed, dead_lettered, in_flight) =
+                relay.unregister_openshell(&recipient, &proof)?;
             if removed {
                 writeln!(
                     out,
-                    "unregistered {}; marked {dead_lettered} queued/in-flight message(s) undeliverable",
-                    recipient.lane
+                    "unregistered {}; marked {dead_lettered} queued message(s) undeliverable; reconciled {in_flight} in-flight message(s) after provider readback",
+                    recipient.lane,
                 )?;
             } else {
                 writeln!(
                     out,
-                    "already unregistered {}; marked {dead_lettered} queued/in-flight message(s) undeliverable",
-                    recipient.lane
+                    "already unregistered {}; marked {dead_lettered} queued message(s) undeliverable; {in_flight} in-flight message(s) remain",
+                    recipient.lane,
                 )?;
             }
         }
@@ -1757,6 +1759,156 @@ fn openshell_exec_env_from_manifest(
     Ok(env)
 }
 
+fn openshell_lifecycle_proof(
+    recipient: &relay_core::OpenShellRecipient,
+) -> Result<relay_core::OpenShellLifecycleProof, BoxError> {
+    let get = Command::new("openshell")
+        .arg("sandbox")
+        .arg("get")
+        .arg(&recipient.sandbox_name)
+        .arg("--gateway")
+        .arg(&recipient.gateway)
+        .arg("--workspace")
+        .arg(&recipient.workspace)
+        .arg("--output")
+        .arg("json");
+    let get_output = get.output()?;
+    let state = if get_output.status.success() {
+        let value: serde_json::Value = serde_json::from_slice(&get_output.stdout)?;
+        match exact_sandbox_state(&value, recipient) {
+            Some(state) => state,
+            None => list_sandbox_state(recipient)?,
+        }
+    } else {
+        list_sandbox_state(recipient)?
+    };
+    Ok(relay_core::OpenShellLifecycleProof {
+        gateway: recipient.gateway.clone(),
+        workspace: recipient.workspace.clone(),
+        sandbox_name: recipient.sandbox_name.clone(),
+        sandbox_id: recipient.sandbox_id.clone(),
+        state,
+    })
+}
+
+fn list_sandbox_state(
+    recipient: &relay_core::OpenShellRecipient,
+) -> Result<relay_core::OpenShellLifecycleState, BoxError> {
+    let mut page_token = String::new();
+    for _ in 0..1024 {
+        let output = Command::new("openshell")
+            .arg("sandbox")
+            .arg("list")
+            .arg("--gateway")
+            .arg(&recipient.gateway)
+            .arg("--workspace")
+            .arg(&recipient.workspace)
+            .arg("--page-size")
+            .arg("1000")
+            .arg("--page-token")
+            .arg(&page_token)
+            .arg("--output")
+            .arg("json")
+            .output()?;
+        if !output.status.success() {
+            return Err("OpenShell sandbox list readback failed".into());
+        }
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        if let Some(state) = exact_sandbox_state(&value, recipient) {
+            return Ok(state);
+        }
+        let Some(next) = find_page_token(&value) else {
+            return Ok(relay_core::OpenShellLifecycleState::Absent);
+        };
+        if next.is_empty() || next == page_token {
+            return Err("OpenShell sandbox list returned an invalid page token".into());
+        }
+        page_token = next;
+    }
+    Err("OpenShell sandbox list exceeded the pagination bound".into())
+}
+
+fn exact_sandbox_state(
+    value: &serde_json::Value,
+    recipient: &relay_core::OpenShellRecipient,
+) -> Option<relay_core::OpenShellLifecycleState> {
+    if let Some((id, name)) = find_sandbox_identity(value)
+        && id == recipient.sandbox_id
+    {
+        if name != recipient.sandbox_name {
+            return Some(relay_core::OpenShellLifecycleState::Active);
+        }
+        return Some(
+            match find_phase(value).map(str::to_ascii_lowercase).as_deref() {
+                Some(phase) if phase.ends_with("stopped") || phase.ends_with("deleted") => {
+                    relay_core::OpenShellLifecycleState::Stopped
+                }
+                _ => relay_core::OpenShellLifecycleState::Active,
+            },
+        );
+    }
+    if let Some(object) = value.as_object() {
+        for child in object.values() {
+            if let Some(state) = exact_sandbox_state(child, recipient) {
+                return Some(state);
+            }
+        }
+    } else if let Some(array) = value.as_array() {
+        for child in array {
+            if let Some(state) = exact_sandbox_state(child, recipient) {
+                return Some(state);
+            }
+        }
+    }
+    None
+}
+
+fn find_sandbox_identity(value: &serde_json::Value) -> Option<(String, String)> {
+    if let Some(object) = value.as_object() {
+        let id = object
+            .get("id")
+            .or_else(|| object.get("sandbox_id"))
+            .and_then(serde_json::Value::as_str);
+        let name = object
+            .get("name")
+            .or_else(|| object.get("sandbox_name"))
+            .and_then(serde_json::Value::as_str);
+        if let (Some(id), Some(name)) = (id, name) {
+            return Some((id.to_owned(), name.to_owned()));
+        }
+        return object.values().find_map(find_sandbox_identity);
+    }
+    value.as_array()?.iter().find_map(find_sandbox_identity)
+}
+
+fn find_phase(value: &serde_json::Value) -> Option<&str> {
+    if let Some(object) = value.as_object() {
+        if let Some(phase) = object
+            .get("phase")
+            .or_else(|| object.get("state"))
+            .and_then(serde_json::Value::as_str)
+        {
+            return Some(phase);
+        }
+        return object.values().find_map(find_phase);
+    }
+    value.as_array()?.iter().find_map(find_phase)
+}
+
+fn find_page_token(value: &serde_json::Value) -> Option<String> {
+    if let Some(object) = value.as_object() {
+        if let Some(token) = object
+            .get("next_page_token")
+            .or_else(|| object.get("nextPageToken"))
+            .and_then(serde_json::Value::as_str)
+        {
+            return Some(token.to_owned());
+        }
+        return object.values().find_map(find_page_token);
+    }
+    value.as_array()?.iter().find_map(find_page_token)
+}
+
 fn require_spawn_file_authority(file: &std::fs::File, kind: &str) -> Result<(), BoxError> {
     let metadata = file.metadata()?;
     #[cfg(unix)]
@@ -1805,7 +1957,7 @@ mod claim_terminal_tests {
 mod unregister_cli_tests {
     use clap::Parser;
 
-    use super::{Cli, Cmd};
+    use super::{Cli, Cmd, exact_sandbox_state, require_spawn_file_authority};
 
     #[test]
     fn unregister_requires_an_owner_only_handle_path_instead_of_a_lane_string() {
@@ -1824,5 +1976,55 @@ mod unregister_cli_tests {
         assert!(
             Cli::try_parse_from(["agent-msg", "unregister", "titan:dev:someone-else"]).is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unregister_refuses_a_handle_file_that_is_not_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let opened = std::fs::File::open(file.path()).unwrap();
+        assert!(require_spawn_file_authority(&opened, "handle").is_err());
+    }
+
+    #[test]
+    fn unregister_provider_readback_requires_exact_sandbox_identity_and_classifies_stopped() {
+        let recipient = relay_core::OpenShellRecipient {
+            gateway: "gateway-a".into(),
+            workspace: "default".into(),
+            sandbox_name: "native-lane".into(),
+            sandbox_id: "sandbox-native-lane".into(),
+            thread_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+            lane: "hub:dev:lane".into(),
+        };
+        let stopped = serde_json::json!({
+            "sandbox": {
+                "metadata": { "name": "native-lane", "id": "sandbox-native-lane" },
+                "status": { "phase": "Stopped" }
+            }
+        });
+        assert_eq!(
+            exact_sandbox_state(&stopped, &recipient),
+            Some(relay_core::OpenShellLifecycleState::Stopped)
+        );
+        let ready = serde_json::json!({
+            "sandbox": {
+                "metadata": { "name": "native-lane", "id": "sandbox-native-lane" },
+                "status": { "phase": "Ready" }
+            }
+        });
+        assert_eq!(
+            exact_sandbox_state(&ready, &recipient),
+            Some(relay_core::OpenShellLifecycleState::Active)
+        );
+        let replacement = serde_json::json!({
+            "sandbox": {
+                "metadata": { "name": "native-lane", "id": "different-id" },
+                "status": { "phase": "Stopped" }
+            }
+        });
+        assert_eq!(exact_sandbox_state(&replacement, &recipient), None);
     }
 }

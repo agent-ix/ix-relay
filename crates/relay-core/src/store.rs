@@ -104,49 +104,80 @@ return 1
 "#;
 
 const UNREGISTER_OPEN_SHELL: &str = r#"
--- KEYS: agents, recipients, lanes, inbox, in-flight, dead letters, receipt stream, receipt meta
--- ARGV: name, lane, exact recipient JSON, server, workspace, tab, dead-letter cap
+-- KEYS: agents, recipients, lanes, inbox, in-flight, dead letters, receipt stream, receipt meta, directory
+-- ARGV: name, canonical lane, exact recipient JSON, server, workspace, tab, dead-letter cap, session, provider state
 if not (readable(KEYS[1], 'hash') and readable(KEYS[2], 'hash')
     and readable(KEYS[3], 'hash') and readable(KEYS[4], 'list')
-    and readable(KEYS[5], 'list') and readable(KEYS[6], 'list'))
-    or not receipt_ready() then return { -1, 0 } end
+    and readable(KEYS[5], 'list') and readable(KEYS[6], 'list')
+    and readable(KEYS[9], 'string'))
+    or not receipt_ready() then return { -1, 0, 0 } end
 
 local target_raw = redis.call('HGET', KEYS[2], ARGV[1])
 local reg_raw = redis.call('HGET', KEYS[1], ARGV[1])
 local current = redis.call('HGET', KEYS[3], ARGV[2])
 if not target_raw then
-    if not reg_raw and not current then return { 0, 0 } end
-    return { -2, 0 }
+    if not reg_raw and not current then return { 0, 0, 0 } end
+    return { -2, 0, 0 }
 end
 local target_ok, target_record = pcall(cjson.decode, target_raw)
 local expected_ok, expected = pcall(cjson.decode, ARGV[3])
 if not target_ok or not expected_ok or type(target_record) ~= 'table'
     or type(target_record.recipient) ~= 'table' or type(expected) ~= 'table' then
-    return { -2, 0 }
+    return { -2, 0, 0 }
 end
 local recipient = target_record.recipient
 if recipient.gateway ~= expected.gateway or recipient.workspace ~= expected.workspace
     or recipient.sandbox_name ~= expected.sandbox_name
     or recipient.sandbox_id ~= expected.sandbox_id
     or recipient.thread_id ~= expected.thread_id or recipient.lane ~= expected.lane
-    or recipient.lane ~= ARGV[2] then return { -2, 0 } end
+    then return { -2, 0, 0 } end
 -- Retire only a still-current native registration bound to this exact handle.
 -- A stopped runner leaves the OpenShell row with place=null; that remains safe
 -- only when all owner/session coordinates still match.
 if not reg_raw then
     -- Exact tombstones make repeated unregister safe without opening a name for
     -- another run. A live/mismatched lane pointer is never treated as retired.
-    if current == ARGV[1] then return { 0, 0 } end
-    return { -2, 0 }
+    if current == ARGV[1] then return { 0, 0, redis.call('LLEN', KEYS[5]) } end
+    return { -2, 0, 0 }
 end
-if current ~= ARGV[1] then return { -2, 0 } end
+if current ~= ARGV[1] then return { -2, 0, 0 } end
 local reg_ok, reg = pcall(cjson.decode, reg_raw)
 if not reg_ok or type(reg) ~= 'table' or reg.kind ~= 'openshell-codex'
     or reg.name ~= ARGV[1] or reg.machine ~= ARGV[4]
-    or reg.session_id ~= recipient.thread_id then return { -2, 0 } end
+    or reg.session_id ~= recipient.thread_id then return { -2, 0, 0 } end
 if reg.place ~= cjson.null and (type(reg.place) ~= 'table'
     or reg.place.workspace ~= ARGV[5] or reg.place.tab ~= ARGV[6]) then
-    return { -2, 0 }
+    return { -2, 0, 0 }
+end
+local inflight_count = redis.call('LLEN', KEYS[5])
+if ARGV[9] == 'active' and inflight_count > 0 then return { -5, 0, inflight_count } end
+if ARGV[9] ~= 'active' and ARGV[9] ~= 'stopped' and ARGV[9] ~= 'absent' then
+    return { -5, 0, inflight_count }
+end
+
+-- Remove this exact native session from the current leased directory snapshot.
+-- Replacing the payload makes any previously resolved directory proof fail its
+-- exact-publication check before enqueue. A malformed snapshot fails closed.
+local directory = redis.call('GET', KEYS[9])
+local directory_ttl = redis.call('PTTL', KEYS[9])
+local filtered_directory = nil
+if directory then
+    if directory_ttl <= 0 then
+        filtered_directory = false
+    else
+        local directory_ok, publication = pcall(cjson.decode, directory)
+        if not directory_ok or type(publication) ~= 'table'
+            or type(publication.registrations) ~= 'table' then return { -4, 0, 0 } end
+        local retained = {}
+        for _, registration in ipairs(publication.registrations) do
+            if not (registration.name == ARGV[1] and registration.machine == ARGV[4]
+                and registration.session_id == ARGV[8]) then
+                retained[#retained + 1] = registration
+            end
+        end
+        publication.registrations = retained
+        filtered_directory = cjson.encode(publication)
+    end
 end
 
 -- Validate every in-flight header before the first write. A malformed row is
@@ -157,8 +188,7 @@ local entries = {}
 for _, entry in ipairs(queued) do entries[#entries + 1] = entry end
 for _, row in ipairs(inflight) do
     local id, who, deadline, entry = parse(row)
-    if not id then return { -3, 0 } end
-    entries[#entries + 1] = entry
+    if not id then return { -3, 0, 0 } end
 end
 
 local now = now_ms('')
@@ -174,10 +204,17 @@ if #entries > 0 then
     if over > 0 then redis.call('LTRIM', KEYS[6], -tonumber(ARGV[7]), -1) end
 end
 redis.call('DEL', KEYS[4], KEYS[5])
+-- In-flight rows are settled only after the exact provider readback above proves
+-- this sandbox is stopped/deleted/absent; active sandboxes returned before writes.
 redis.call('HDEL', KEYS[1], ARGV[1])
+if filtered_directory == false then
+    redis.call('DEL', KEYS[9])
+elseif filtered_directory then
+    redis.call('SET', KEYS[9], filtered_directory, 'PX', directory_ttl)
+end
 -- Keep the immutable handle and lane mapping as tombstones so the run's unique
 -- address cannot be rebound to another sandbox or thread.
-return { 1, #entries }
+return { 1, #entries, #inflight }
 "#;
 
 static UNREGISTER_OPEN_SHELL_SCRIPT: std::sync::LazyLock<redis::Script> =
@@ -449,23 +486,34 @@ impl Relay {
         Ok(())
     }
 
-    /// Retires only the exact native registration named by its immutable handle,
-    /// atomically dead-lettering its queued and in-flight mail as undeliverable.
+    /// Retires only the exact native registration named by its immutable handle
+    /// and matching provider readback. Queued mail is dead-lettered; in-flight
+    /// mail is settled only after the provider proves the sandbox stopped or absent.
     /// The recipient record stays as a tombstone so the run-unique lane cannot be
     /// rebound to different sandbox coordinates.
     #[implements("FR-19430-AC-1", "FR-19430-AC-7")]
     pub fn unregister_openshell(
         &mut self,
         recipient: &crate::OpenShellRecipient,
-    ) -> Result<(bool, usize)> {
+        proof: &crate::OpenShellLifecycleProof,
+    ) -> Result<(bool, usize, usize)> {
         let address = recipient.validate()?;
+        if proof.gateway != recipient.gateway
+            || proof.workspace != recipient.workspace
+            || proof.sandbox_name != recipient.sandbox_name
+            || proof.sandbox_id != recipient.sandbox_id
+        {
+            return Err(Error::UnverifiedEnrollment {
+                reason: "OpenShell provider readback does not match the exact spawn handle".into(),
+            });
+        }
         let machine: MachineName = address.server().parse()?;
         let session: SessionId = recipient.thread_id.parse()?;
         let name = AgentName::for_session(&machine, &session);
         let tab = address.tab().ok_or_else(|| Error::UnverifiedEnrollment {
             reason: "OpenShell recipient lane has no tab".into(),
         })?;
-        let result: (i64, usize) = UNREGISTER_OPEN_SHELL_SCRIPT
+        let result: (i64, usize, usize) = UNREGISTER_OPEN_SHELL_SCRIPT
             .key(self.keys.agents_key())
             .key(self.keys.openshell_recipients_key())
             .key(self.keys.openshell_lanes_key())
@@ -474,6 +522,7 @@ impl Relay {
             .key(self.keys.dead_letter_key(&name))
             .key(self.keys.receipt_stream_key())
             .key(self.keys.receipt_meta_key())
+            .key(self.keys.directory_key(&machine))
             .arg(name.as_str())
             .arg(address.to_string())
             .arg(encode(recipient))
@@ -481,14 +530,26 @@ impl Relay {
             .arg(address.workspace())
             .arg(tab)
             .arg(inflight::DEAD_LETTER_CAP)
+            .arg(recipient.thread_id.as_str())
+            .arg(match proof.state {
+                crate::OpenShellLifecycleState::Active => "active",
+                crate::OpenShellLifecycleState::Stopped => "stopped",
+                crate::OpenShellLifecycleState::Absent => "absent",
+            })
             .arg(self.keys.receipt_stream_key())
             .arg(self.keys.receipt_meta_key())
             .invoke(&mut self.conn)?;
         match result {
-            (0, dead_lettered) => Ok((false, dead_lettered)),
-            (1, dead_lettered) => Ok((true, dead_lettered)),
-            (-1, _) => Err(Error::InflightUnreadable { lead: name }),
-            (-3, _) => Err(Error::InflightUnreadable { lead: name }),
+            (0, dead_lettered, pending) => Ok((false, dead_lettered, pending)),
+            (1, dead_lettered, pending) => Ok((true, dead_lettered, pending)),
+            (-1, _, _) => Err(Error::InflightUnreadable { lead: name }),
+            (-3, _, _) => Err(Error::InflightUnreadable { lead: name }),
+            (-5, _, _) => Err(Error::UnverifiedEnrollment {
+                reason: "active OpenShell delivery is still in flight; unregister refused".into(),
+            }),
+            (-4, _, _) => Err(Error::UnverifiedEnrollment {
+                reason: "leased directory snapshot is unreadable; unregister refused".into(),
+            }),
             _ => Err(Error::UnverifiedEnrollment {
                 reason: "OpenShell handle does not match the current run registration".into(),
             }),

@@ -175,7 +175,7 @@ Options:
       --human <HUMAN>             The human inbox `escalate`/`resolve` notify/sign as. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_HUMAN`, then `operator`
 ```
 
-The handle must be a regular mode-0600 file owned by the current user and must exactly match the stored gateway, workspace, sandbox, thread, and lane. The operation removes only that native agent registration, marks its queued and in-flight messages undeliverable, and retains the handle and lane tombstones so the lane cannot be reused.
+The handle must be a regular mode-0600 file owned by the current user and must exactly match the stored gateway, workspace, sandbox, thread, and lane. The command reads back the exact sandbox through OpenShell. It removes only that native agent registration, marks queued messages undeliverable, and retains the handle and lane tombstones so the lane cannot be reused. In-flight messages are marked undeliverable only after the provider reports that exact sandbox stopped, deleted, or absent. If the sandbox is active while a message is in flight, unregister refuses without changing the registration or mail. The current directory lease is filtered so a proof resolved before unregister cannot enqueue afterward.
 
 ### agent-msg whoami
 
