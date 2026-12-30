@@ -1052,6 +1052,9 @@ This draft binds catalogue events through the merged SWM-1545 operating contract
 | evidence_067 | Boolean | 0..1 | |
 | evidence_068 | Boolean | 0..1 | |
 | evidence_069 | Boolean | 0..1 | |
+| completion_policy | String | 0..1 | minLength: 1 |
+
+The accepted receipt must use the same selected route and immutable declaration as the attempt. The completion mode has one value, `acceptance_terminal` or `consumption_required`. Missing, conflicting or stale policy preserves the attempt and prevents either completion row from taking custody.
 
 ## Invariants
 
@@ -1190,13 +1193,13 @@ self.evidence_022 = true
 ### m19_guard_023
 
 ```filament
-self.evidence_023 = true
+self.evidence_023 = true and self.completion_policy = "acceptance_terminal"
 ```
 
 ### m19_guard_024
 
 ```filament
-self.evidence_024 = true
+self.evidence_024 = true and self.completion_policy = "consumption_required"
 ```
 
 ### m19_guard_025

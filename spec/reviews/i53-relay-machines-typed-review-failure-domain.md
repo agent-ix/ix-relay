@@ -36,4 +36,4 @@ FSL 0.4.1 type-checked and ran each bounded model. The positive models return tr
 
 | ID | Severity | Summary | Refs |
 |---|---|---|---|
-| FND-004 | high | Finite checks leave live route qualification, provider availability, authorized clocks and the 91 route conformance fixtures for their owning specifications. | SWM-1582, SWM-1587 |
+| FND-004 | high | Finite checks cover the separate M24 named Lost-recovery and exact claim-join witnesses. They leave live route qualification, provider availability, authorized clocks and the 91 route conformance fixtures for their owning specifications. | SWM-1582, SWM-1587 |

@@ -56,6 +56,8 @@ operating_contract:
       authority: ix://agent-ix/ix-relay/FR-1583
     - id: actor_06
       authority: ix://agent-ix/ix-relay/FR-1583
+    - id: actor_native_recipient_or_verified_observer
+      authority: ix://agent-ix/ix-relay/E101
   transitions:
     - id: m20_step_001
       operation: m20_step_001
@@ -123,7 +125,7 @@ operating_contract:
     - id: m20_step_010
       operation: m20_step_010
       event: ix://agent-ix/ix-relay/E101
-      actor: actor_03
+      actor: actor_native_recipient_or_verified_observer
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
@@ -137,7 +139,7 @@ operating_contract:
     - id: m20_step_012
       operation: m20_step_012
       event: ix://agent-ix/ix-relay/E101
-      actor: actor_05
+      actor: actor_native_recipient_or_verified_observer
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
@@ -409,7 +411,7 @@ operating_contract:
     - clause: m20_guard_010
       evidence:
         - fact: ix://agent-ix/ix-relay/E101
-          authority: ix://agent-ix/ix-relay/FR-1583
+          authority: ix://agent-ix/ix-relay/E101
           freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
       on_unknown: wait-for-evidence
     - clause: m20_guard_011
@@ -421,7 +423,7 @@ operating_contract:
     - clause: m20_guard_012
       evidence:
         - fact: ix://agent-ix/ix-relay/E101
-          authority: ix://agent-ix/ix-relay/FR-1583
+          authority: ix://agent-ix/ix-relay/E101
           freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
       on_unknown: wait-for-evidence
     - clause: m20_guard_013
@@ -662,6 +664,8 @@ This draft binds catalogue events through the merged SWM-1545 operating contract
 | evidence_040 | Boolean | 0..1 | |
 | evidence_041 | Boolean | 0..1 | |
 | evidence_042 | Boolean | 0..1 | |
+
+The E101 issuer rule names only the native recipient or an independent verified observer. The Relay controller consumes that evidence and compares it with current assignment and generation before commit.
 
 ## Invariants
 

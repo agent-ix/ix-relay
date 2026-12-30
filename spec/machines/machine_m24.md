@@ -34,26 +34,30 @@ relationships:
     target: ix://agent-ix/ix-board/E208
   - type: consumes
     target: ix://agent-ix/ix-board/E078
+  - type: consumes
+    target: ix://agent-ix/ix-relay/E368
+  - type: consumes
+    target: ix://agent-ix/ix-relay/E137
 operating_contract:
   owner: ix://agent-ix/ix-relay/FR-1587
   subject: ix://agent-ix/ix-relay/subject_m24
   common_contract: ix://agent-ix/dev-team/FR-020
   common_revision: "aba3ce767b18eb268c1bbbb18876d9297d0da7a9"
   initial_state: Due
-  terminal_states: ["Resumed","Withdrawn","Expired","Failed","Lost"]
+  terminal_states: ["Resumed","Withdrawn","Expired","Failed"]
   actors:
     - id: actor_01
       authority: ix://agent-ix/ix-relay/FR-1587
     - id: actor_02
       authority: ix://agent-ix/ix-relay/FR-1587
     - id: actor_03
-      authority: ix://agent-ix/ix-relay/FR-1587
+      authority: ix://agent-ix/ix-runtime/M24
     - id: actor_04
       authority: ix://agent-ix/ix-relay/FR-1587
     - id: actor_05
       authority: ix://agent-ix/ix-relay/FR-1587
     - id: actor_06
-      authority: ix://agent-ix/ix-relay/FR-1587
+      authority: ix://agent-ix/ix-runtime/M24
     - id: actor_07
       authority: ix://agent-ix/ix-relay/FR-1587
     - id: actor_08
@@ -66,6 +70,10 @@ operating_contract:
       authority: ix://agent-ix/ix-relay/FR-1587
     - id: actor_12
       authority: ix://agent-ix/ix-relay/FR-1587
+    - id: actor_runtime_session
+      authority: ix://agent-ix/ix-runtime/M26
+    - id: actor_runtime_wait
+      authority: ix://agent-ix/ix-runtime/M24
   transitions:
     - id: m24_step_001
       operation: m24_step_001
@@ -90,7 +98,7 @@ operating_contract:
       emitted_events: []
     - id: m24_step_004
       operation: m24_step_004
-      event: ix://agent-ix/ix-relay/E138
+      event: ix://agent-ix/ix-relay/E368
       actor: actor_02
       guard_mode: clause
       permitted_effects: []
@@ -231,14 +239,14 @@ operating_contract:
     - id: m24_step_024
       operation: m24_step_024
       event: ix://agent-ix/ix-runtime/E066
-      actor: actor_10
+      actor: actor_runtime_session
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
     - id: m24_step_025
       operation: m24_step_025
       event: ix://agent-ix/ix-runtime/E127
-      actor: actor_11
+      actor: actor_runtime_wait
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
@@ -273,7 +281,7 @@ operating_contract:
     - id: m24_step_030
       operation: m24_step_030
       event: ix://agent-ix/ix-runtime/E126
-      actor: actor_12
+      actor: actor_runtime_wait
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
@@ -294,7 +302,7 @@ operating_contract:
     - id: m24_step_033
       operation: m24_step_033
       event: ix://agent-ix/ix-runtime/E126
-      actor: actor_12
+      actor: actor_runtime_wait
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
@@ -315,7 +323,7 @@ operating_contract:
     - id: m24_step_036
       operation: m24_step_036
       event: ix://agent-ix/ix-runtime/E126
-      actor: actor_12
+      actor: actor_runtime_wait
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
@@ -336,7 +344,7 @@ operating_contract:
     - id: m24_step_039
       operation: m24_step_039
       event: ix://agent-ix/ix-runtime/E126
-      actor: actor_12
+      actor: actor_runtime_wait
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
@@ -357,7 +365,35 @@ operating_contract:
     - id: m24_step_042
       operation: m24_step_042
       event: ix://agent-ix/ix-runtime/E126
-      actor: actor_12
+      actor: actor_runtime_wait
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
+    - id: m24_step_043
+      operation: m24_step_043
+      event: ix://agent-ix/ix-relay/E138
+      actor: actor_02
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
+    - id: m24_step_044
+      operation: m24_step_044
+      event: ix://agent-ix/ix-relay/E137
+      actor: actor_04
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
+    - id: m24_step_045
+      operation: m24_step_045
+      event: ix://agent-ix/ix-relay/E137
+      actor: actor_04
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
+    - id: m24_step_046
+      operation: m24_step_046
+      event: ix://agent-ix/ix-relay/E137
+      actor: actor_04
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
@@ -385,16 +421,22 @@ operating_contract:
         - fact: ix://agent-ix/ix-relay/E138
           authority: ix://agent-ix/ix-relay/FR-1587
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
+        - fact: ix://agent-ix/ix-relay/E368
+          authority: ix://agent-ix/ix-relay/FR-1587
+          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_005
       evidence:
         - fact: ix://agent-ix/ix-runtime/E126
-          authority: ix://agent-ix/ix-relay/FR-1587
+          authority: ix://agent-ix/ix-runtime/M24
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_006
       evidence:
         - fact: ix://agent-ix/ix-relay/E138
+          authority: ix://agent-ix/ix-relay/FR-1587
+          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
+        - fact: ix://agent-ix/ix-relay/E376
           authority: ix://agent-ix/ix-relay/FR-1587
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
@@ -403,11 +445,23 @@ operating_contract:
         - fact: ix://agent-ix/ix-relay/E138
           authority: ix://agent-ix/ix-relay/FR-1587
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
+        - fact: ix://agent-ix/ix-relay/E376
+          authority: ix://agent-ix/ix-relay/FR-1587
+          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
+        - fact: ix://agent-ix/ix-relay/E137
+          authority: ix://agent-ix/ix-relay/E137
+          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_008
       evidence:
         - fact: ix://agent-ix/ix-relay/E138
           authority: ix://agent-ix/ix-relay/FR-1587
+          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
+        - fact: ix://agent-ix/ix-relay/E376
+          authority: ix://agent-ix/ix-relay/FR-1587
+          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
+        - fact: ix://agent-ix/ix-relay/E137
+          authority: ix://agent-ix/ix-relay/E137
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_009
@@ -415,29 +469,44 @@ operating_contract:
         - fact: ix://agent-ix/ix-relay/E138
           authority: ix://agent-ix/ix-relay/FR-1587
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
+        - fact: ix://agent-ix/ix-relay/E376
+          authority: ix://agent-ix/ix-relay/FR-1587
+          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
+        - fact: ix://agent-ix/ix-relay/E137
+          authority: ix://agent-ix/ix-relay/E137
+          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_010
       evidence:
         - fact: ix://agent-ix/ix-runtime/E377
+          authority: ix://agent-ix/ix-runtime/M24
+          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
+        - fact: ix://agent-ix/ix-relay/E125
           authority: ix://agent-ix/ix-relay/FR-1587
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_011
       evidence:
         - fact: ix://agent-ix/ix-runtime/E377
+          authority: ix://agent-ix/ix-runtime/M24
+          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
+        - fact: ix://agent-ix/ix-relay/E125
+          authority: ix://agent-ix/ix-relay/FR-1587
+          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
+        - fact: ix://agent-ix/ix-relay/E376
           authority: ix://agent-ix/ix-relay/FR-1587
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_012
       evidence:
         - fact: ix://agent-ix/ix-runtime/E377
-          authority: ix://agent-ix/ix-relay/FR-1587
+          authority: ix://agent-ix/ix-runtime/M24
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_013
       evidence:
         - fact: ix://agent-ix/ix-runtime/E127
-          authority: ix://agent-ix/ix-relay/FR-1587
+          authority: ix://agent-ix/ix-runtime/M24
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_014
@@ -503,13 +572,13 @@ operating_contract:
     - clause: m24_guard_024
       evidence:
         - fact: ix://agent-ix/ix-runtime/E066
-          authority: ix://agent-ix/ix-relay/FR-1587
+          authority: ix://agent-ix/ix-runtime/M26
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_025
       evidence:
         - fact: ix://agent-ix/ix-runtime/E127
-          authority: ix://agent-ix/ix-relay/FR-1587
+          authority: ix://agent-ix/ix-runtime/M24
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_026
@@ -539,7 +608,7 @@ operating_contract:
     - clause: m24_guard_030
       evidence:
         - fact: ix://agent-ix/ix-runtime/E126
-          authority: ix://agent-ix/ix-relay/FR-1587
+          authority: ix://agent-ix/ix-runtime/M24
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_031
@@ -557,7 +626,7 @@ operating_contract:
     - clause: m24_guard_033
       evidence:
         - fact: ix://agent-ix/ix-runtime/E126
-          authority: ix://agent-ix/ix-relay/FR-1587
+          authority: ix://agent-ix/ix-runtime/M24
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_034
@@ -575,7 +644,7 @@ operating_contract:
     - clause: m24_guard_036
       evidence:
         - fact: ix://agent-ix/ix-runtime/E126
-          authority: ix://agent-ix/ix-relay/FR-1587
+          authority: ix://agent-ix/ix-runtime/M24
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_037
@@ -593,7 +662,7 @@ operating_contract:
     - clause: m24_guard_039
       evidence:
         - fact: ix://agent-ix/ix-runtime/E126
-          authority: ix://agent-ix/ix-relay/FR-1587
+          authority: ix://agent-ix/ix-runtime/M24
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_040
@@ -611,7 +680,7 @@ operating_contract:
     - clause: m24_guard_042
       evidence:
         - fact: ix://agent-ix/ix-runtime/E126
-          authority: ix://agent-ix/ix-relay/FR-1587
+          authority: ix://agent-ix/ix-runtime/M24
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
   clocks:
@@ -678,6 +747,10 @@ This draft binds catalogue events through the merged SWM-1545 operating contract
 | evidence_040 | Boolean | 0..1 | |
 | evidence_041 | Boolean | 0..1 | |
 | evidence_042 | Boolean | 0..1 | |
+| p19_outcome | String | 0..1 | minLength: 1 |
+| successor_custody | String | 0..1 | minLength: 1 |
+
+Each P19 clause compares the same single outcome for the exact accepted receipt. `hold` applies to unresolved or conflicting evidence. `replay_original` requires authorized same-key replay and original custody. `release_to_due` requires verified no-effect and an available new attempt. `exhausted_final_no_effect` requires the same no-effect proof and exhausted attempts. Absent or contradictory source evidence admits no releasing branch. Each successor clause compares one custody class at the exact current registration commit. The classes are `claimed` for a preserved submitted-or-reserved claim with no accepted receipt, `delivered` for a preserved accepted claim/receipt, and `due` for a verified unclaimed due trigger.
 
 ## Invariants
 
@@ -714,43 +787,43 @@ self.evidence_005 = true
 ### m24_guard_006
 
 ```filament
-self.evidence_006 = true
+self.evidence_006 = true and self.p19_outcome = "hold"
 ```
 
 ### m24_guard_007
 
 ```filament
-self.evidence_007 = true
+self.evidence_007 = true and self.p19_outcome = "replay_original"
 ```
 
 ### m24_guard_008
 
 ```filament
-self.evidence_008 = true
+self.evidence_008 = true and self.p19_outcome = "release_to_due"
 ```
 
 ### m24_guard_009
 
 ```filament
-self.evidence_009 = true
+self.evidence_009 = true and self.p19_outcome = "exhausted_final_no_effect"
 ```
 
 ### m24_guard_010
 
 ```filament
-self.evidence_010 = true
+self.evidence_010 = true and self.successor_custody = "claimed"
 ```
 
 ### m24_guard_011
 
 ```filament
-self.evidence_011 = true
+self.evidence_011 = true and self.successor_custody = "delivered"
 ```
 
 ### m24_guard_012
 
 ```filament
-self.evidence_012 = true
+self.evidence_012 = true and self.successor_custody = "due"
 ```
 
 ### m24_guard_013
@@ -955,7 +1028,7 @@ Pre: m24_guard_003
 
 ### m24_step_004
 
-Source `M24-T14`. Actor Relay clock. Trigger E138 `route.deadline_elapsed`. The applied evidence is **Exact claim deadline and affirmative no-submission readback**. Source effects: Release the claim; attempt count + 1. The owning requirements specify the permitted effect and its proof obligations.
+Source `M24-T14`. Actor Relay clock. Trigger E368 `route.not_sent`. The applied evidence is **exact E138 `wake_claim` P1 expiry plus this E368's positive no-submission proof for the same E125 claim and key**. Source effects: Release the claim; attempt count + 1. The owning requirements specify the permitted effect and its proof obligations.
 
 Pre: m24_guard_004
 
@@ -985,7 +1058,7 @@ Pre: m24_guard_008
 
 ### m24_step_009
 
-Source `M24-T17`. Actor Relay clock; Relay custody owner and Runtime registration authority. Trigger E138 `route.deadline_elapsed`. The applied evidence is **P19 expired, retry exhausted and exact authoritative final outcome**. Source effects: Record RepairWake, retain unresolved custody. Relay exposes final transport evidence for Runtime to close its registration. The owning requirements specify the permitted effect and its proof obligations.
+Source `M24-T17`. Actor Relay clock; Relay custody owner and Runtime registration authority. Trigger E138 `route.deadline_elapsed`. The applied evidence is **P19 expired, retry exhausted and exact authoritative final no-effect**. Source effects: Record RepairWake, retain unresolved custody. Relay exposes final transport evidence for Runtime to close its registration. The owning requirements specify the permitted effect and its proof obligations.
 
 Pre: m24_guard_009
 
@@ -1187,6 +1260,30 @@ Source `M24-T24`. Actor any. Trigger E126 `wake.resumed`. Verified guard: Histor
 
 Pre: m24_guard_042
 
+### m24_step_043
+
+Source `M24-T14`. The exact P1 E138 `wake_claim` expiry may arrive after the corresponding E368 no-submission proof. Compare the same E125 wait, claim, registration, key and generation. Release only when both facts are present. This is the same transition as `m24_step_004` with the other triggering fact.
+
+Pre: m24_guard_004
+
+### m24_step_044
+
+Source `M24-T16`. Provider-backed same-key replay joins the recorded E138 P19 expiry. The same operation keeps the original claim, key and receipt.
+
+Pre: m24_guard_007
+
+### m24_step_045
+
+Source `M24-T16`. Verified provider final no-effect joins the recorded E138 P19 expiry and exact accepted E376 custody. A fresh attempt may begin only where the approved policy still permits it.
+
+Pre: m24_guard_008
+
+### m24_step_046
+
+Source `M24-T17`. Verified provider final no-effect joins the recorded E138 P19 expiry and exact accepted E376 custody with exhausted retry budget. Record the RepairWake duty and verify Runtime's resulting lifecycle separately.
+
+Pre: m24_guard_009
+
 ## States
 
 | State | Description |
@@ -1196,7 +1293,7 @@ Pre: m24_guard_042
 | Withdrawn | Declared terminal outcome. |
 | Expired | Declared terminal outcome. |
 | Failed | Declared terminal outcome. |
-| Lost | Declared terminal outcome. |
+| Lost | Reconciliation state. Only exact Runtime E127 can record Failed and the outstanding RepairWake duty. |
 | Claimed | Declared draft projection state. |
 | Rebinding | Declared draft projection state. |
 | Delivered | Declared draft projection state. |
@@ -1209,6 +1306,7 @@ Pre: m24_guard_042
 | Due | Due | m24_step_002 | m24_guard_002 | |
 | Claimed | Delivered | m24_step_003 | m24_guard_003 | |
 | Claimed | Due | m24_step_004 | m24_guard_004 | |
+| Claimed | Due | m24_step_043 | m24_guard_004 | |
 | Delivered | Resumed | m24_step_005 | m24_guard_005 | |
 | Delivered | Delivered | m24_step_006 | m24_guard_006 | |
 | Delivered | Delivered | m24_step_007 | m24_guard_007 | |
@@ -1247,6 +1345,9 @@ Pre: m24_guard_042
 | Lost | Lost | m24_step_040 | m24_guard_040 | |
 | Lost | Lost | m24_step_041 | m24_guard_041 | |
 | Lost | Lost | m24_step_042 | m24_guard_042 | |
+| Delivered | Delivered | m24_step_044 | m24_guard_007 | |
+| Delivered | Due | m24_step_045 | m24_guard_008 | |
+| Delivered | Failed | m24_step_046 | m24_guard_009 | |
 
 ## Unbound source rows
 

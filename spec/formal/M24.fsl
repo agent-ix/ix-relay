@@ -4,8 +4,8 @@
 language "ix:native" edition "1-draft";
 profile v = "filament.value.complete/v1";
 
-enum Phase { Armed, Due, Claimed, Held, Delivered, Resumed, Lost }
-enum Signal { ProviderEnded, Claim, LostReply, DeliveryReceipt, Deadline, NativeResume, ScopeChanged }
+enum Phase { Armed, Due, Claimed, Held, Delivered, Resumed, Lost, Failed }
+enum Signal { ProviderEnded, Claim, LostReply, DeliveryReceipt, Deadline, NativeResume, ScopeChanged, RecoveryClosed }
 
 record Evidence {
   activeRegistration: Boolean;
@@ -22,7 +22,10 @@ function currentWait using v(e: Evidence): Boolean pure {
 }
 
 function advance using v(phase: Phase, s: Signal, e: Evidence): Phase pure {
-  if phase = Phase::Resumed or phase = Phase::Lost then phase
+  if phase = Phase::Resumed or phase = Phase::Failed then phase
+  else if phase = Phase::Lost then
+    if s = Signal::RecoveryClosed and e.exactWaitAndRequest and e.currentSessionGeneration and e.nativeReadback
+    then Phase::Failed else Phase::Lost
   else if s = Signal::ScopeChanged and e.exactWaitAndRequest and not e.currentAssignmentEpoch then Phase::Lost
   else if not currentWait(e) then phase
   else if phase = Phase::Armed and s = Signal::ProviderEnded then Phase::Due
@@ -65,12 +68,17 @@ function preDeliveryAndResume using v(): Boolean pure {
   and held = Phase::Held
   and advance(held, Signal::Deadline, proved) = Phase::Held
   and advance(advance(held, Signal::DeliveryReceipt, proved), Signal::NativeResume, proved) = Phase::Resumed
+  and advance(Phase::Lost, Signal::RecoveryClosed, proved) = Phase::Failed
+  and advance(Phase::Lost, Signal::NativeResume, proved) = Phase::Lost
+  and advance(Phase::Lost, Signal::RecoveryClosed, Evidence {activeRegistration: false,
+    exactWaitAndRequest: false, currentAssignmentEpoch: false, currentSessionGeneration: true,
+    originalClaim: true, finalNoSubmission: false, nativeReadback: true}) = Phase::Lost
 }
 
 // P19 begins after native transport acceptance. Even after expiry the
 // transport record is the authority for the original claim and receipt.
 enum Readback { Unresolved, FinalNoEffect, ReplaySameKey, Conflicted }
-enum RetryVerdict { RetainCustody, ReturnDue, ReplayOriginal }
+enum RetryVerdict { RetainCustody, ReturnDue, ReplayOriginal, FailRepairWake }
 enum BindingPart { Original, Different, Missing }
 enum NativeBinding { Prior, Successor }
 
@@ -83,9 +91,10 @@ record Custody {
 
 function p19 using v(proof: Readback, exactAcceptedCustody: Boolean, retryEligible: Boolean,
                      replayKey: BindingPart): RetryVerdict pure {
-  if not exactAcceptedCustody or not retryEligible then RetryVerdict::RetainCustody
-  else if proof = Readback::FinalNoEffect then RetryVerdict::ReturnDue
-  else if proof = Readback::ReplaySameKey and replayKey = BindingPart::Original
+  if not exactAcceptedCustody then RetryVerdict::RetainCustody
+  else if proof = Readback::FinalNoEffect then
+    if retryEligible then RetryVerdict::ReturnDue else RetryVerdict::FailRepairWake
+  else if retryEligible and proof = Readback::ReplaySameKey and replayKey = BindingPart::Original
     then RetryVerdict::ReplayOriginal
   else RetryVerdict::RetainCustody
 }
@@ -108,6 +117,7 @@ function rebind using v(committed: Custody, observed: Custody, sameEpoch: Boolea
 function p19Safe using v(proof: Readback, exactCustody: Boolean, eligible: Boolean, keyChoice: BindingPart): Boolean pure {
   let disposition: RetryVerdict = p19(proof, exactCustody, eligible, keyChoice) in
   (disposition != RetryVerdict::ReturnDue or (exactCustody and eligible and proof = Readback::FinalNoEffect))
+  and (disposition != RetryVerdict::FailRepairWake or (exactCustody and not eligible and proof = Readback::FinalNoEffect))
   and (disposition != RetryVerdict::ReplayOriginal
        or (exactCustody and eligible and proof = Readback::ReplaySameKey and keyChoice = BindingPart::Original))
   and (proof != Readback::Unresolved or disposition = RetryVerdict::RetainCustody)
@@ -141,10 +151,23 @@ function custodyCases using v(): Boolean pure {
       )
   )))))))))
   and p19(Readback::FinalNoEffect, true, true, BindingPart::Original) = RetryVerdict::ReturnDue
+  and p19(Readback::FinalNoEffect, true, false, BindingPart::Original) = RetryVerdict::FailRepairWake
   and p19(Readback::ReplaySameKey, true, true, BindingPart::Original) = RetryVerdict::ReplayOriginal
   and p19(Readback::ReplaySameKey, true, true, BindingPart::Different) = RetryVerdict::RetainCustody
 }
 
+function sameAcceptedClaim using v(waitMatches: Boolean, claimMatches: Boolean, keyMatches: Boolean, generationMatches: Boolean): Boolean pure {
+  waitMatches and claimMatches and keyMatches and generationMatches
+}
+
+function claimJoinCases using v(): Boolean pure {
+  sameAcceptedClaim(true, true, true, true)
+    and not sameAcceptedClaim(false, true, true, true)
+    and not sameAcceptedClaim(true, false, true, true)
+    and not sameAcceptedClaim(true, true, false, true)
+    and not sameAcceptedClaim(true, true, true, false)
+}
+
 function checkWake using v(): Boolean pure {
-  preDeliveryAndResume() and custodyCases()
+  preDeliveryAndResume() and custodyCases() and claimJoinCases()
 }
