@@ -330,9 +330,9 @@ mod assignment;
 mod codex_wake;
 mod codex_wake_route;
 pub use codex_wake::{
-    CodexWakeAdmission, CodexWakeAdmissionEvidence, CodexWakeCompletion, CodexWakeCompletionV2,
-    CodexWakeLease, CodexWakeLeaseV2, CodexWakeProvider, CodexWakeRegistration, CodexWakeRequest,
-    CodexWakeRequestV2, CodexWakeTerminalAdmission,
+    CodexWakeAdmission, CodexWakeAdmissionEvidence, CodexWakeChildGuard, CodexWakeCompletion,
+    CodexWakeCompletionV2, CodexWakeLease, CodexWakeLeaseV2, CodexWakeProvider,
+    CodexWakeRegistration, CodexWakeRequest, CodexWakeRequestV2, CodexWakeTerminalAdmission,
 };
 mod commit;
 mod delivery;

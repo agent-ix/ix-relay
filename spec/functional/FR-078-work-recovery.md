@@ -70,6 +70,12 @@ original request, so changes to admission, process, or reported outcome do not
 grant a second delivery. The scoped reminder carries the exact lease selector
 for Board readback.
 
+Board interprets the declared parent's protected child journal. When it uses
+that journal to authorize rebind or a recovery claim, Relay compares the exact
+versioned journal bytes and current assignment in the same transaction that
+updates the lease or queues the wake. Relay does not derive child state from
+the journal. The existing wake path for other callers keeps its own guards.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -87,6 +93,7 @@ for Board readback.
 | FR-078-AC-11 | Register v2 from an accepted nonterminal provider record for the exact case, raw request ID, provider host and store, ticket, native thread and assignment epoch. Repeated observations retain one registration in the lane slot. While a v1 wait is live, retain its original registration and claim and refuse v2 registration. Release the exact settled scoped registration only after its claim is spent and the scoped mailbox for its recipient drains. | Test |
 | FR-078-AC-12 | Bind both job and attempt handles atomically after Board proves admission for the exact request. Preserve the first compatible evidence, lease ID, expiry and delivery claim. Refuse partial or conflicting handles, changed authority and stale expected records. | Test |
 | FR-078-AC-13 | Enqueue at most one scoped wake for the exact v2 request with Board's proof of the original accepted Stop and the terminal event's ordering in the same provider log. Require the bound pair after admission or explicit proof of pre-admission cancellation or refusal and an empty pair. Compare expiry, current recipient, scope and readiness at enqueue. A result correction grants no additional claim. Keep the route scoped for a verified same-thread successor awaiting PID rebind, and include the exact lease selector in the wake. | Test |
+| FR-078-AC-14 | When Board supplies a protected child snapshot for a scoped v1 or v2 Codex rebind or recovery, Relay shall require the supported journal version at the key for the exact lease program, lane and parent thread. Compare the exact journal bytes and the entire expected assignment record under the same transaction fence as the effect. Missing, mismatched, malformed or intervening evidence shall leave the lease, claim and queue unchanged. | Test |
 
 ## Dependencies
 
