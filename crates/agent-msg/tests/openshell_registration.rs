@@ -1,5 +1,4 @@
 //! Registers a managed OpenShell lead from the handle SPAWN writes.
-#![expect(reason = "test code: a failed unwrap is the failure signal")]
 
 mod support;
 
