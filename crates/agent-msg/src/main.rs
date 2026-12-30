@@ -2122,7 +2122,9 @@ mod unregister_cli_tests {
     use ix_trace_rs::trace;
 
     use super::{
-        Cli, Cmd, exact_sandbox_state, find_page_token, read_openshell_handle, sandbox_list_state,
+        Cli, Cmd, exact_sandbox_state, find_page_token, gateway_unreachable,
+        openshell_run_token_path, read_openshell_handle, read_openshell_run_token,
+        remove_openshell_run_token, sandbox_list_state, write_openshell_run_token,
     };
 
     #[test]
