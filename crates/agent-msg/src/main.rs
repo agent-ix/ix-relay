@@ -278,6 +278,12 @@ enum Cmd {
         #[arg(long, requires = "openshell_handle")]
         openshell_launch_manifest: Option<PathBuf>,
     },
+    /// Retire the exact disposable OpenShell registration named by its owner-only spawn handle.
+    Unregister {
+        /// Handle file written for this one OpenShell run.
+        #[arg(long, value_name = "PATH")]
+        openshell_handle: PathBuf,
+    },
     /// Print this session's verified server:workspace:tab identity.
     /// An unverified session prints not a lead; aliases never supply identity.
     Whoami {
@@ -1239,6 +1245,34 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             let address = display_book(&mut relay, &redial).label(&name);
             writeln!(out, "registered {address}")?;
         }
+        Cmd::Unregister { openshell_handle } => {
+            let file = std::fs::File::open(&openshell_handle)?;
+            require_spawn_file_authority(&file, "handle")?;
+            if file.metadata()?.len() > 4096 {
+                return Err("OpenShell handle file is too large".into());
+            }
+            let mut bytes = Vec::new();
+            file.take(4097).read_to_end(&mut bytes)?;
+            if bytes.len() > 4096 {
+                return Err("OpenShell handle file is too large".into());
+            }
+            let recipient: relay_core::OpenShellRecipient = serde_json::from_slice(&bytes)?;
+            recipient.validate()?;
+            let (removed, dead_lettered) = relay.unregister_openshell(&recipient)?;
+            if removed {
+                writeln!(
+                    out,
+                    "unregistered {}; marked {dead_lettered} queued/in-flight message(s) undeliverable",
+                    recipient.lane
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "already unregistered {}; marked {dead_lettered} queued/in-flight message(s) undeliverable",
+                    recipient.lane
+                )?;
+            }
+        }
         Cmd::Escalate {
             ticket,
             context,
@@ -1763,6 +1797,32 @@ mod claim_terminal_tests {
         assert_eq!(
             require_interactive_claim(true, false),
             Err("--claim is available only from an interactive terminal")
+        );
+    }
+}
+
+#[cfg(test)]
+mod unregister_cli_tests {
+    use clap::Parser;
+
+    use super::{Cli, Cmd};
+
+    #[test]
+    fn unregister_requires_an_owner_only_handle_path_instead_of_a_lane_string() {
+        let parsed = Cli::try_parse_from([
+            "agent-msg",
+            "unregister",
+            "--openshell-handle",
+            "/private/run/lead-handle.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            Cmd::Unregister { openshell_handle }
+                if openshell_handle == std::path::PathBuf::from("/private/run/lead-handle.json")
+        ));
+        assert!(
+            Cli::try_parse_from(["agent-msg", "unregister", "titan:dev:someone-else"]).is_err()
         );
     }
 }

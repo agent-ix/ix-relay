@@ -103,6 +103,91 @@ redis.call('HSET', KEYS[3], ARGV[2], ARGV[1])
 return 1
 "#;
 
+const UNREGISTER_OPEN_SHELL: &str = r#"
+-- KEYS: agents, recipients, lanes, inbox, in-flight, dead letters, receipt stream, receipt meta
+-- ARGV: name, lane, exact recipient JSON, server, workspace, tab, dead-letter cap
+if not (readable(KEYS[1], 'hash') and readable(KEYS[2], 'hash')
+    and readable(KEYS[3], 'hash') and readable(KEYS[4], 'list')
+    and readable(KEYS[5], 'list') and readable(KEYS[6], 'list'))
+    or not receipt_ready() then return { -1, 0 } end
+
+local target_raw = redis.call('HGET', KEYS[2], ARGV[1])
+local reg_raw = redis.call('HGET', KEYS[1], ARGV[1])
+local current = redis.call('HGET', KEYS[3], ARGV[2])
+if not target_raw then
+    if not reg_raw and not current then return { 0, 0 } end
+    return { -2, 0 }
+end
+local target_ok, target_record = pcall(cjson.decode, target_raw)
+local expected_ok, expected = pcall(cjson.decode, ARGV[3])
+if not target_ok or not expected_ok or type(target_record) ~= 'table'
+    or type(target_record.recipient) ~= 'table' or type(expected) ~= 'table' then
+    return { -2, 0 }
+end
+local recipient = target_record.recipient
+if recipient.gateway ~= expected.gateway or recipient.workspace ~= expected.workspace
+    or recipient.sandbox_name ~= expected.sandbox_name
+    or recipient.sandbox_id ~= expected.sandbox_id
+    or recipient.thread_id ~= expected.thread_id or recipient.lane ~= expected.lane
+    or recipient.lane ~= ARGV[2] then return { -2, 0 } end
+-- Retire only a still-current native registration bound to this exact handle.
+-- A stopped runner leaves the OpenShell row with place=null; that remains safe
+-- only when all owner/session coordinates still match.
+if not reg_raw then
+    -- Exact tombstones make repeated unregister safe without opening a name for
+    -- another run. A live/mismatched lane pointer is never treated as retired.
+    if current == ARGV[1] then return { 0, 0 } end
+    return { -2, 0 }
+end
+if current ~= ARGV[1] then return { -2, 0 } end
+local reg_ok, reg = pcall(cjson.decode, reg_raw)
+if not reg_ok or type(reg) ~= 'table' or reg.kind ~= 'openshell-codex'
+    or reg.name ~= ARGV[1] or reg.machine ~= ARGV[4]
+    or reg.session_id ~= recipient.thread_id then return { -2, 0 } end
+if reg.place ~= cjson.null and (type(reg.place) ~= 'table'
+    or reg.place.workspace ~= ARGV[5] or reg.place.tab ~= ARGV[6]) then
+    return { -2, 0 }
+end
+
+-- Validate every in-flight header before the first write. A malformed row is
+-- retained for manual reconciliation instead of being dropped during cleanup.
+local queued = redis.call('LRANGE', KEYS[4], 0, -1)
+local inflight = redis.call('LRANGE', KEYS[5], 0, -1)
+local entries = {}
+for _, entry in ipairs(queued) do entries[#entries + 1] = entry end
+for _, row in ipairs(inflight) do
+    local id, who, deadline, from = parse(row)
+    if not id then return { -3, 0 } end
+    entries[#entries + 1] = string.sub(row, from)
+end
+
+local now = now_ms('')
+for _, entry in ipairs(entries) do
+    receipt_append(entry, 'dead_lettered', now, nil, 'undeliverable')
+    receipt_finish(entry, now, false)
+    local core = split_count(entry)
+    redis.call('RPUSH', KEYS[6], core)
+end
+if #entries > 0 then
+    retain_dead_letters(KEYS[6])
+    local over = redis.call('LLEN', KEYS[6]) - tonumber(ARGV[7])
+    if over > 0 then redis.call('LTRIM', KEYS[6], -tonumber(ARGV[7]), -1) end
+end
+redis.call('DEL', KEYS[4], KEYS[5])
+redis.call('HDEL', KEYS[1], ARGV[1])
+-- Keep the immutable handle and lane mapping as tombstones so the run's unique
+-- address cannot be rebound to another sandbox or thread.
+return { 1, #entries }
+"#;
+
+static UNREGISTER_OPEN_SHELL_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| {
+        redis::Script::new(&inflight::script(
+            include_str!("store/lua/common.lua"),
+            UNREGISTER_OPEN_SHELL,
+        ))
+    });
+
 const REGISTER_ORDINARY: &str = r#"
 if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then return -1 end
 if ARGV[2] ~= '' then
@@ -364,12 +449,67 @@ impl Relay {
         Ok(())
     }
 
+    /// Retires only the exact native registration named by its immutable handle,
+    /// atomically dead-lettering its queued and in-flight mail as undeliverable.
+    /// The recipient record stays as a tombstone so the run-unique lane cannot be
+    /// rebound to different sandbox coordinates.
+    #[implements("FR-19430-AC-1", "FR-19430-AC-7")]
+    pub fn unregister_openshell(
+        &mut self,
+        recipient: &crate::OpenShellRecipient,
+    ) -> Result<(bool, usize)> {
+        let address = recipient.validate()?;
+        let machine: MachineName = address.server().parse()?;
+        let session: SessionId = recipient.thread_id.parse()?;
+        let name = AgentName::for_session(&machine, &session);
+        let tab = address.tab().ok_or_else(|| Error::UnverifiedEnrollment {
+            reason: "OpenShell recipient lane has no tab".into(),
+        })?;
+        let result: (i64, usize) = UNREGISTER_OPEN_SHELL_SCRIPT
+            .key(self.keys.agents_key())
+            .key(self.keys.openshell_recipients_key())
+            .key(self.keys.openshell_lanes_key())
+            .key(self.keys.inbox_key(&name))
+            .key(self.keys.inflight_key(&name))
+            .key(self.keys.dead_letter_key(&name))
+            .key(self.keys.receipt_stream_key())
+            .key(self.keys.receipt_meta_key())
+            .arg(name.as_str())
+            .arg(address.to_string())
+            .arg(encode(recipient))
+            .arg(address.server())
+            .arg(address.workspace())
+            .arg(tab)
+            .arg(inflight::DEAD_LETTER_CAP)
+            .arg(self.keys.receipt_stream_key())
+            .arg(self.keys.receipt_meta_key())
+            .invoke(&mut self.conn)?;
+        match result {
+            (0, dead_lettered) => Ok((false, dead_lettered)),
+            (1, dead_lettered) => Ok((true, dead_lettered)),
+            (-1, _) => Err(Error::InflightUnreadable { lead: name }),
+            (-3, _) => Err(Error::InflightUnreadable { lead: name }),
+            _ => Err(Error::UnverifiedEnrollment {
+                reason: "OpenShell handle does not match the current run registration".into(),
+            }),
+        }
+    }
+
     /// The names of the current native registrations, leaving retired queues available
     /// for already in-flight settlement without publishing their old lane bindings.
     pub fn current_openshell_names(&mut self) -> Result<std::collections::HashSet<AgentName>> {
-        let names: Vec<String> = self.conn.hvals(self.keys.openshell_lanes_key())?;
+        let (names, registered): (Vec<String>, Vec<String>) = redis::pipe()
+            .cmd("HVALS")
+            .arg(self.keys.openshell_lanes_key())
+            .cmd("HKEYS")
+            .arg(self.keys.agents_key())
+            .query(&mut self.conn)?;
+        let registered = registered
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
         names
             .into_iter()
+            .filter(|name| registered.contains(name))
             .map(|name| {
                 name.parse().map_err(|_| Error::UnverifiedEnrollment {
                     reason: "current OpenShell lane index contains an invalid agent name".into(),
@@ -384,6 +524,8 @@ impl Relay {
     pub fn retired_openshell_names(&mut self) -> Result<std::collections::HashSet<AgentName>> {
         let registrations: HashMap<String, String> =
             self.conn.hgetall(self.keys.openshell_recipients_key())?;
+        let registered: std::collections::HashSet<String> =
+            self.conn.hkeys(self.keys.agents_key())?;
         let mut retired = std::collections::HashSet::new();
         for (name, raw) in registrations {
             let name: AgentName = name.parse().map_err(|_| Error::UnverifiedEnrollment {
@@ -395,7 +537,7 @@ impl Relay {
                 self.keys.openshell_lanes_key(),
                 &registration.recipient.lane,
             )?;
-            if current.as_deref() != Some(name.as_str()) {
+            if current.as_deref() != Some(name.as_str()) || !registered.contains(name.as_str()) {
                 retired.insert(name);
             }
         }

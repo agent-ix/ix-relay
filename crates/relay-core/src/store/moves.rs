@@ -583,11 +583,12 @@ fn to_value<T: serde::Serialize>(key: &str, value: &T) -> Result<serde_json::Val
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{num::NonZeroUsize, time::Duration};
 
     use ix_trace_rs::trace;
 
     use super::*;
+    use crate::{Claim, Message, Popper, Target};
 
     fn relay(test: &str) -> Option<Relay> {
         let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
@@ -751,6 +752,116 @@ mod tests {
         assert_eq!(
             r.agent(&registration.name).unwrap().unwrap().place,
             Some(place)
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-1", "FR-19430-AC-7")]
+    fn exact_openshell_unregister_deadletters_queued_and_inflight_mail() {
+        let Some(mut r) = relay("openshell-unregister") else {
+            return;
+        };
+        let (registration, recipient, _) = openshell_registration();
+        r.register_openshell(&registration, &recipient, &[])
+            .unwrap();
+        assert!(r.invalidate_place(&registration).unwrap());
+        assert!(
+            r.agent(&registration.name)
+                .unwrap()
+                .unwrap()
+                .place
+                .is_none()
+        );
+        for text in ["in flight", "still queued"] {
+            r.send(&Message {
+                from: "sender".parse().unwrap(),
+                to: Target::Agent(registration.name.clone()),
+                text: text.into(),
+                sent_at_ms: 1_800_000_000_000,
+                forwarded: false,
+                assignment: None,
+            })
+            .unwrap();
+        }
+        let popped = r
+            .pop_inbox_budget(
+                &registration.name,
+                NonZeroUsize::new(1).unwrap(),
+                16 * 1024,
+                Claim::new(Popper::Watcher),
+            )
+            .unwrap();
+        assert_eq!(popped.messages.len(), 1);
+        assert_eq!(r.inbox_len(&registration.name).unwrap(), 1);
+        assert_eq!(r.inflight_len(&registration.name).unwrap(), 1);
+
+        let mut wrong_run = recipient.clone();
+        wrong_run.sandbox_id = "different-sandbox-instance".into();
+        assert!(r.unregister_openshell(&wrong_run).is_err());
+        assert_eq!(r.inbox_len(&registration.name).unwrap(), 1);
+        assert_eq!(r.inflight_len(&registration.name).unwrap(), 1);
+
+        let (removed, dead_lettered) = r.unregister_openshell(&recipient).unwrap();
+        assert!(removed);
+        assert_eq!(dead_lettered, 2);
+        assert!(r.agent(&registration.name).unwrap().is_none());
+        assert_eq!(r.inbox_len(&registration.name).unwrap(), 0);
+        assert_eq!(r.inflight_len(&registration.name).unwrap(), 0);
+        assert_eq!(
+            r.dead_letters(&registration.name, NonZeroUsize::new(10).unwrap())
+                .unwrap()
+                .messages
+                .len(),
+            2
+        );
+        assert!(
+            !r.current_openshell_names()
+                .unwrap()
+                .contains(&registration.name)
+        );
+        assert!(
+            r.retired_openshell_names()
+                .unwrap()
+                .contains(&registration.name)
+        );
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let receipts = r
+            .receipt_export(&crate::receipts::ReceiptRequest {
+                since_ms: now.saturating_sub(60_000),
+                until_ms: now,
+                now_ms: now,
+                page_size: 100,
+                after: None,
+            })
+            .unwrap();
+        let dead: Vec<_> = receipts
+            .events
+            .iter()
+            .filter(|event| {
+                event.event.target == registration.name.as_str()
+                    && event.event.outcome == crate::receipts::ReceiptOutcome::DeadLettered
+            })
+            .collect();
+        assert_eq!(dead.len(), 2, "both in-flight and queued sends settle");
+        assert!(
+            dead.iter()
+                .all(|event| event.event.reason.as_deref() == Some("undeliverable"))
+        );
+
+        let (removed_again, dead_lettered_again) = r.unregister_openshell(&recipient).unwrap();
+        assert!(!removed_again);
+        assert_eq!(dead_lettered_again, 0);
+        let mut changed = recipient.clone();
+        changed.sandbox_id = "a-different-run".into();
+        assert!(r.unregister_openshell(&changed).is_err());
+        assert!(
+            r.retired_openshell_names()
+                .unwrap()
+                .contains(&registration.name)
         );
     }
 }

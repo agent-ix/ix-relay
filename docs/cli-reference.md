@@ -161,6 +161,22 @@ Options:
   -h, --help             Print help
 ```
 
+### agent-msg unregister
+
+```text
+Retire the exact disposable OpenShell registration named by its owner-only spawn handle
+
+Usage: agent-msg unregister --openshell-handle <PATH>
+
+Options:
+      --openshell-handle <PATH>  Handle file written for this one OpenShell run
+      --url <URL>                 Redis URL of the bus. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_URL`, then `redis://127.0.0.1:6379`
+      --prefix <PREFIX>           Redis key prefix. Lets tests (and, in principle, separate buses) share one Redis without colliding. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_PREFIX`, then [`relay_core::DEFAULT_PREFIX`]
+      --human <HUMAN>             The human inbox `escalate`/`resolve` notify/sign as. Defaults come from `~/.ix/relay/config.toml`, then `IX_RELAY_HUMAN`, then `operator`
+```
+
+The handle must be a regular mode-0600 file owned by the current user and must exactly match the stored gateway, workspace, sandbox, thread, and lane. The operation removes only that native agent registration, marks its queued and in-flight messages undeliverable, and retains the handle and lane tombstones so the lane cannot be reused.
+
 ### agent-msg whoami
 
 ```text
