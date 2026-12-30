@@ -724,11 +724,12 @@ impl CodexDeliverer {
     #[cfg(target_os = "linux")]
     #[implements("FR-078-AC-6")]
     pub(crate) fn settle_scoped(&self, lead: &str, home: &Path) -> Vec<Settlement> {
+        let home = self.lane_home(Some(home));
         self.pending_attempts()
             .into_iter()
             .filter(|(_, attempt)| {
                 attempt.lead == lead
-                    && attempt.home.as_deref() == Some(self.lane_home(Some(home)).as_path())
+                    && self.lane_home(attempt.home.as_deref()) == home
                     && attempt.fleet.is_none()
             })
             .filter_map(|(path, attempt)| self.settle_accepted(&path, &attempt))

@@ -326,7 +326,7 @@ fn poll_lane(
         return Ok(());
     }
     let label = lane.to_string();
-    if delivery.holds(lead.as_str(), Some(session)) {
+    if delivery.holds(lead.as_str()) {
         if let Ok(observed) =
             resolve_work_snapshot_target(&RealProcessRunner, Some(&label), &coordinator.machine)
             && observed.binding.session == *session
