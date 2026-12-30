@@ -39,7 +39,7 @@ struct StoredMessage {
     #[serde(default)]
     forwarded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    assignment: Option<crate::delivery::ManagedAssignmentStamp>,
+    assignment: Option<Box<crate::delivery::ManagedAssignmentStamp>>,
     #[serde(default, rename = "_relay")]
     metadata: Option<StoredMetadata>,
 }

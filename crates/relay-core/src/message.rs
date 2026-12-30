@@ -67,7 +67,7 @@ pub struct Message {
     pub forwarded: bool,
     /// Internally minted FR-072 authority; absent from ordinary message wire data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assignment: Option<crate::delivery::ManagedAssignmentStamp>,
+    pub assignment: Option<Box<crate::delivery::ManagedAssignmentStamp>>,
 }
 
 impl Message {

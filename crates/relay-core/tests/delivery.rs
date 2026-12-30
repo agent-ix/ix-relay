@@ -260,7 +260,7 @@ fn all_external_message_ingresses_refuse_copied_and_fabricated_stamps_before_any
             .messages
             .remove(0)
             .message;
-        for supplied in [copied.assignment.clone().unwrap(), stamp()] {
+        for supplied in [copied.assignment.clone().unwrap(), Box::new(stamp())] {
             let mut msg = base.clone();
             msg.assignment = Some(supplied);
             let recipient = proof(&mut bus, LANE);

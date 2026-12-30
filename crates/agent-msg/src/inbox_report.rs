@@ -228,7 +228,7 @@ mod tests {
         use relay_core::delivery::{AssignmentSchema, ManagedAssignmentStamp};
 
         let mut message = msg("host-a:qsl:code", "host-c:tl:code", "take this ticket");
-        message.assignment = Some(ManagedAssignmentStamp {
+        message.assignment = Some(Box::new(ManagedAssignmentStamp {
             schema: AssignmentSchema::V1,
             authority: Some("host-a:qsl:plan".parse().unwrap()),
             lane: "host-c:tl:code".parse().unwrap(),
@@ -239,7 +239,7 @@ mod tests {
             session: "session-1".parse().unwrap(),
             revision: 1,
             digest: "a".repeat(64),
-        });
+        }));
         let report = InboxReport::from_parts_at(
             &entries(message),
             &[],

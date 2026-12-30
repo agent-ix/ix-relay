@@ -177,7 +177,7 @@ impl Relay {
         let claim = encode(&stamp);
         let public = Message {
             to: crate::Target::Agent(lane.parse()?),
-            assignment: Some(stamp),
+            assignment: Some(Box::new(stamp)),
             ..message.clone()
         };
         let scope_key = self.keys.lane_scope_key();

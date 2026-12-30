@@ -863,21 +863,17 @@ return added
             0,
             isize::try_from(max.get().saturating_sub(1)).unwrap_or(isize::MAX),
         )?;
-        let mut watch_keys = vec![
-            key.clone(),
-            self.keys.agents_key(),
-            self.keys.scope_versions_key(),
-            self.keys.lane_scope_key(),
-            self.keys.receipt_stream_key(),
-            self.keys.receipt_meta_key(),
-        ];
+        let mut watch_keys = vec![key.clone()];
         for entry in &initial {
             if let Ok(message) = receipts::decode_message(entry)
                 && let Some(stamp) = message.assignment
             {
+                watch_keys.extend([self.keys.agents_key(), self.keys.scope_versions_key(), self.keys.lane_scope_key()]);
                 watch_keys.push(self.keys.directory_key(&stamp.lane.server().parse()?));
             }
         }
+        watch_keys.sort();
+        watch_keys.dedup();
         // Bytes, not `String`: the server has already removed the batch when
         // the reply is converted, so an entry that is not UTF-8 must be
         // reported as rejected, not fail the pop and lose its neighbours.
@@ -923,7 +919,10 @@ return added
                     _ => {}
                 }
             }
-            relay.append_handoff_receipts(&mut txn, &events)?;
+            if !events.is_empty() {
+                redis::cmd("WATCH").arg([relay.keys.receipt_stream_key(), relay.keys.receipt_meta_key()]).exec(&mut relay.conn)?;
+                relay.append_handoff_receipts(&mut txn, &events)?;
+            }
             let count = rows.len().saturating_sub(held.len() + suppressed.len());
             for row in held {
                 txn.lrem(&key, 1, row.as_slice())
