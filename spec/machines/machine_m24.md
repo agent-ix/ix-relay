@@ -415,6 +415,9 @@ operating_contract:
         - fact: ix://agent-ix/ix-relay/E376
           authority: ix://agent-ix/ix-relay/FR-1587
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
+        - fact: ix://agent-ix/ix-relay/E125
+          authority: ix://agent-ix/ix-relay/FR-1587
+          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_004
       evidence:
@@ -1022,13 +1025,13 @@ Pre: m24_guard_002
 
 ### m24_step_003
 
-Source `M24-T13`. Actor Relay wake consumer. Trigger E376 `wake.delivered`. The applied evidence is **Exact current wait, claim, delivery key and authenticated receipt**. Source effects: Record the original receipt, including its generation; arm P19 for this receipt. The owning requirements specify the permitted effect and its proof obligations.
+Source `M24-T13`. Actor Relay wake consumer. Trigger E376 `wake.delivered`. Verify the receipt from its issuer and join the exact E125 wait, claim, key and current session identity. Its observed generation must match the original E125 target generation and current registration at the accepted commit. Record the original receipt, including its generation, and arm P19 for that receipt.
 
 Pre: m24_guard_003
 
 ### m24_step_004
 
-Source `M24-T14`. Actor Relay clock. Trigger E368 `route.not_sent`. The applied evidence is **exact E138 `wake_claim` P1 expiry plus this E368's positive no-submission proof for the same E125 claim and key**. Source effects: Release the claim; attempt count + 1. The owning requirements specify the permitted effect and its proof obligations.
+Source `M24-T14`. Trigger E368 `route.not_sent`. Join its original route attempt and full E125 wake binding to the exact E138 `wake_claim` P1 expiry. Release the claim only on verified non-submission. Charge an additional attempt only at a later committed claim.
 
 Pre: m24_guard_004
 

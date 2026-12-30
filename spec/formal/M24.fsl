@@ -94,7 +94,7 @@ function p19 using v(proof: Readback, exactAcceptedCustody: Boolean, retryEligib
   if not exactAcceptedCustody then RetryVerdict::RetainCustody
   else if proof = Readback::FinalNoEffect then
     if retryEligible then RetryVerdict::ReturnDue else RetryVerdict::FailRepairWake
-  else if retryEligible and proof = Readback::ReplaySameKey and replayKey = BindingPart::Original
+  else if proof = Readback::ReplaySameKey and replayKey = BindingPart::Original
     then RetryVerdict::ReplayOriginal
   else RetryVerdict::RetainCustody
 }
@@ -119,7 +119,7 @@ function p19Safe using v(proof: Readback, exactCustody: Boolean, eligible: Boole
   (disposition != RetryVerdict::ReturnDue or (exactCustody and eligible and proof = Readback::FinalNoEffect))
   and (disposition != RetryVerdict::FailRepairWake or (exactCustody and not eligible and proof = Readback::FinalNoEffect))
   and (disposition != RetryVerdict::ReplayOriginal
-       or (exactCustody and eligible and proof = Readback::ReplaySameKey and keyChoice = BindingPart::Original))
+       or (exactCustody and proof = Readback::ReplaySameKey and keyChoice = BindingPart::Original))
   and (proof != Readback::Unresolved or disposition = RetryVerdict::RetainCustody)
   and (proof != Readback::Conflicted or disposition = RetryVerdict::RetainCustody)
 }
@@ -153,6 +153,7 @@ function custodyCases using v(): Boolean pure {
   and p19(Readback::FinalNoEffect, true, true, BindingPart::Original) = RetryVerdict::ReturnDue
   and p19(Readback::FinalNoEffect, true, false, BindingPart::Original) = RetryVerdict::FailRepairWake
   and p19(Readback::ReplaySameKey, true, true, BindingPart::Original) = RetryVerdict::ReplayOriginal
+  and p19(Readback::ReplaySameKey, true, false, BindingPart::Original) = RetryVerdict::ReplayOriginal
   and p19(Readback::ReplaySameKey, true, true, BindingPart::Different) = RetryVerdict::RetainCustody
 }
 
