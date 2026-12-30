@@ -389,6 +389,7 @@ fn tc_029_05_doctor_changes_nothing() {
                 text: "queued".into(),
                 sent_at_ms: at,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
     }

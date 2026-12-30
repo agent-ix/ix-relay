@@ -18,6 +18,7 @@ fn forwarded(from: &str, text: &str, sent_at_ms: i64) -> Message {
         text: text.to_owned(),
         sent_at_ms,
         forwarded: true,
+        assignment: None,
     }
 }
 
@@ -120,6 +121,7 @@ fn tc_053_02_the_notice_names_the_original_send_time_and_sender() {
     );
     let plain = Message {
         forwarded: false,
+        assignment: None,
         ..moved
     };
     assert_eq!(book.render(&plain), "[ix-relay] from hub:EA:1: ship it");

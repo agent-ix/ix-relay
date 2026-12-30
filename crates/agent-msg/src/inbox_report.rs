@@ -36,7 +36,7 @@ impl InboxMessage {
             },
             text: m.text.clone(),
             sent_at_ms: m.sent_at_ms,
-            rendered: book.render(m),
+            rendered: book.render_delivery_at(m, false, if m.assignment.is_some() { relay_core::delivery::AssignmentState::AuthorityUncertain } else { relay_core::delivery::AssignmentState::Unmanaged }, Some(crate::now_ms())),
         }
     }
 }
@@ -95,6 +95,7 @@ mod tests {
             text: text.into(),
             sent_at_ms: 42,
             forwarded: false,
+            assignment: None,
         }
     }
 

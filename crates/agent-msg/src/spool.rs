@@ -1178,6 +1178,7 @@ mod tests {
             text: "t".into(),
             sent_at_ms: 1,
             forwarded: false,
+            assignment: None,
         }];
         assert_eq!(
             serde_json::to_string(&full).unwrap(),

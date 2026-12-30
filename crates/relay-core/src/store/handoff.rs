@@ -481,6 +481,7 @@ impl Relay {
         (authorized_scope_revision, operation_id): (u64, &str),
         grant: Option<&GrantCommit<'_>>,
     ) -> Result<String> {
+        Self::validate_external_message(message)?;
         let sender_lane = checked_lane(sender)?;
         let recipient_lane = checked_lane(recipient)?;
         let valid_operation_id =
@@ -919,7 +920,7 @@ impl Relay {
         reply.ok_or(CAS_CONFLICT)
     }
 
-    fn key_type(&mut self, key: &str, expected: &str) -> Result<bool> {
+    pub(super) fn key_type(&mut self, key: &str, expected: &str) -> Result<bool> {
         let actual: String = redis::cmd("TYPE").arg(key).query(&mut self.conn)?;
         match actual.as_str() {
             "none" => Ok(false),

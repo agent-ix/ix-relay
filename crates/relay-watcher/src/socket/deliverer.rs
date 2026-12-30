@@ -1044,7 +1044,17 @@ impl SocketDeliverer {
         target: &BatchTarget<'_>,
         text: &str,
     ) -> Result<relay_core::receipts::DeliveryEvidence, SocketError> {
-        let result = self.attempt(target, text);
+        self.deliver_inner(target, text, None)
+    }
+
+    /// Run the final relay check after native socket preflight and before posting bytes.
+    #[implements("FR-081-AC-5")]
+    pub fn deliver_prepared(&self, target: &BatchTarget<'_>, prepare: &mut crate::deliver::Preparation<'_>) -> Result<relay_core::receipts::DeliveryEvidence, SocketError> {
+        self.deliver_inner(target, "", Some(prepare))
+    }
+
+    fn deliver_inner(&self, target: &BatchTarget<'_>, text: &str, prepare: Option<&mut crate::deliver::Preparation<'_>>) -> Result<relay_core::receipts::DeliveryEvidence, SocketError> {
+        let result = self.attempt(target, text, prepare);
         let mut state = self.lock();
         match &result {
             Ok(_) => {
@@ -1077,6 +1087,7 @@ impl SocketDeliverer {
         &self,
         target: &BatchTarget<'_>,
         text: &str,
+        prepare: Option<&mut crate::deliver::Preparation<'_>>,
     ) -> Result<relay_core::receipts::DeliveryEvidence, SocketError> {
         let session = target
             .session
@@ -1089,7 +1100,7 @@ impl SocketDeliverer {
         }
         // Everything from here to the end of the wait counts against the tick's budget.
         let started = Instant::now();
-        let posted = self.post(target, text, session, started);
+        let posted = self.post(target, text, session, started, prepare);
         self.lock().tick_spent += started.elapsed();
         let (shared, msg_id, deadline_watch) = posted?;
         let waiting = Instant::now();
@@ -1106,6 +1117,7 @@ impl SocketDeliverer {
         text: &str,
         session: &str,
         started: Instant,
+        prepare: Option<&mut crate::deliver::Preparation<'_>>,
     ) -> Result<(Arc<Shared>, String, Option<Watch>), SocketError> {
         let lead = target.lead;
         let posted = {
@@ -1162,6 +1174,22 @@ impl SocketDeliverer {
                     "socket pending capacity reached; nothing posted".to_owned(),
                 ));
             }
+            let busy = Arc::clone(state.connecting.entry(resolved.socket.clone()).or_default());
+            let mut stream = connect_bounded(&busy, &resolved.socket, CONNECT_TIMEOUT)
+                .map_err(|e| SocketError::NotSent(format!("cannot connect: {e}")))?;
+            drop(state);
+            let prepared;
+            let text = if let Some(prepare) = prepare {
+                prepared = crate::deliver::prepared_text(prepare).map_err(|error| SocketError::NotSent(error.to_string()))?;
+                &prepared
+            } else { text };
+            let mut state = self.lock();
+            if !matches!(&state.reply, ReplyState::Bound(reply) if reply.path == reply_path && Arc::ptr_eq(&reply.shared, &shared))
+                || state.held.contains_key(lead) || state.pending.len() >= MAX_PENDING
+                || state.tick_spent + started.elapsed() + self.config.post_worst_case() > self.config.tick_budget
+            {
+                return Err(SocketError::Postponed("socket state/budget changed during delivery preparation; nothing posted".into()));
+            }
             let content = self.content(&reply_path, target, text);
             let key = (session.to_owned(), hash_of(&content));
             let window = self.config.dedupe_window;
@@ -1179,9 +1207,6 @@ impl SocketDeliverer {
                 .ok_or_else(|| {
                     SocketError::NotSent("the batch does not fit one line".to_owned())
                 })?;
-            let busy = Arc::clone(state.connecting.entry(resolved.socket.clone()).or_default());
-            let mut stream = connect_bounded(&busy, &resolved.socket, CONNECT_TIMEOUT)
-                .map_err(|e| SocketError::NotSent(format!("cannot connect: {e}")))?;
             // The transcript is watched from where it ends *before* the line is written:
             // a receiver may record the message the instant it reads it.
             let watch = transcript::find(&self.config.projects_dir, session).map(Watch::new);

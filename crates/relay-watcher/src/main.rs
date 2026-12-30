@@ -1892,6 +1892,14 @@ impl RelayInbox<'_> {
 }
 
 impl Inbox for RelayInbox<'_> {
+    fn render_prepared(&self, snapshot: &relay_core::delivery::DeliverySnapshot) -> String {
+        snapshot.render(self.book.get_or_init(|| AddressBook::from_registrations(self.registry)))
+    }
+    #[implements("FR-081-AC-5")]
+    fn prepare(&mut self, batch: &PoppedBatch) -> Result<Option<relay_core::delivery::DeliverySnapshot>, DeliverError> {
+        self.relay.prepare_delivery(self.lead, batch.batch, Popper::Watcher)
+            .map(Some).map_err(|error| DeliverError::NotSent(format!("delivery preparation failed: {error}")))
+    }
     /// Pops `lead`'s inbox, atomically and within [`MAX_PROMPT_BYTES`] of
     /// rendered text (see [`Relay::pop_inbox_budget`]), and renders what came
     /// back for `herdr agent prompt`. The batch is recorded in flight until
@@ -2991,6 +2999,7 @@ mod tests {
             text: "take A-1".into(),
             sent_at_ms: 1,
             forwarded: false,
+            assignment: None,
         };
         assert!(
             relay
@@ -3159,6 +3168,7 @@ mod tests {
                 text: "hi".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
     }
@@ -3220,6 +3230,7 @@ mod tests {
                 text: "for here".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
         relay
@@ -3229,6 +3240,7 @@ mod tests {
                 text: "for there".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
 
@@ -3287,6 +3299,7 @@ mod tests {
                 text: "for node-b".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
 
@@ -3328,6 +3341,7 @@ mod tests {
                 text: "hi".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
 
@@ -3367,6 +3381,7 @@ mod tests {
                 text: "hi".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
 
@@ -3443,6 +3458,7 @@ mod tests {
                 text: "hi".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
 
@@ -3486,6 +3502,7 @@ mod tests {
                     text: format!("{i}{}", "x".repeat(3000)),
                     sent_at_ms: i,
                     forwarded: false,
+                    assignment: None,
                 })
                 .unwrap();
         }
@@ -3932,6 +3949,7 @@ mod tests {
                 text: "retained".into(),
                 sent_at_ms: now_ms(),
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
         let mut regs = relay.agents().unwrap().registrations;
@@ -4295,6 +4313,7 @@ mod tests {
                 text: "still waiting".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
 
@@ -4642,6 +4661,7 @@ mod tests {
                     text: "hi".into(),
                     sent_at_ms: 0,
                     forwarded: false,
+                    assignment: None,
                 })
                 .unwrap();
         }

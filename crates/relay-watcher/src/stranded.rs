@@ -461,6 +461,7 @@ mod tests {
                     text: (*text).into(),
                     sent_at_ms: 1_700_000_000_000,
                     forwarded: false,
+                    assignment: None,
                 })
                 .unwrap();
         }

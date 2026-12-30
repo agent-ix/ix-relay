@@ -142,7 +142,7 @@ impl Relay {
             return Err(AssignError::SessionChanged(lane.to_string()).into());
         }
         let lane = lane.to_string();
-        let claim = format!(
+        let digest = format!(
             "{:x}",
             Sha256::digest(encode(&(
                 &lane,
@@ -159,8 +159,19 @@ impl Relay {
             set_at_ms: self.relay_time_ms()?,
             ..scope.clone()
         };
+        let stamp = crate::delivery::ManagedAssignmentStamp {
+            schema: crate::delivery::AssignmentSchema::V1,
+            authority: scope.set_by.parse().ok(),
+            lane: lane.parse()?,
+            recipient: target.clone(),
+            session: registration.session_id.clone().ok_or_else(|| AssignError::SessionChanged(lane.clone()))?,
+            revision: expected_revision.checked_add(1).ok_or(AssignError::StaleScope)?,
+            digest,
+        };
+        let claim = encode(&stamp);
         let public = Message {
             to: crate::Target::Agent(lane.parse()?),
+            assignment: Some(stamp),
             ..message.clone()
         };
         let scope_key = self.keys.lane_scope_key();

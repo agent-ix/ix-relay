@@ -90,6 +90,7 @@ impl Relay {
                     text: text.clone(),
                     sent_at_ms: now,
                     forwarded: false,
+                    assignment: None,
                 };
                 let original = self.send_handoff_inner(
                     &message,

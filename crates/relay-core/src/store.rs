@@ -73,6 +73,7 @@ mod codex_wake_route;
 pub use codex_wake::{CodexWakeCompletion, CodexWakeLease, CodexWakeRequest};
 mod commit;
 mod directory;
+mod delivery;
 mod fleet;
 mod handoff;
 mod health;
@@ -624,6 +625,12 @@ return added
         Ok(())
     }
 
+    #[implements("FR-081-AC-2")]
+    fn validate_external_message(msg: &Message) -> Result<()> {
+        if msg.assignment.is_some() { return Err(Error::ExternalAssignmentStamp); }
+        Self::validate_message(msg)
+    }
+
     /// Queues `msg` for its target and records it in the log, in one transaction.
     /// Returns the recipient queue identities. A broadcast skips the sender.
     ///
@@ -647,7 +654,7 @@ return added
         "FR-015-AC-1"
     )]
     pub fn send(&mut self, msg: &Message) -> Result<Vec<AgentName>> {
-        Self::validate_message(msg)?;
+        Self::validate_external_message(msg)?;
         let agents_key = self.keys.agents_key();
         let recipients = match &msg.to {
             Target::Agent(name) => {
@@ -797,6 +804,12 @@ return added
         agent: &AgentName,
         messages: &[crate::receipts::InboxEntry],
     ) -> Result<()> {
+        for entry in messages {
+            // The public projection is mutable; only the original bytes will be written.
+            let original = receipts::decode_message(&entry.stored).map_err(|source| Error::Decode { key: self.keys.inbox_key(agent), source })?;
+            Self::validate_external_message(&original)?;
+            Self::validate_external_message(&entry.message)?;
+        }
         if messages.is_empty() {
             return Ok(());
         }
@@ -837,6 +850,13 @@ return added
     #[implements("FR-078-AC-3", "FR-067-AC-12")]
     pub fn pop_inbox(&mut self, agent: &AgentName, max: NonZeroUsize) -> Result<PopResult> {
         let key = self.keys.inbox_key(agent);
+        let initial: Vec<Vec<u8>> = self.conn.lrange(&key, 0, isize::try_from(max.get().saturating_sub(1)).unwrap_or(isize::MAX))?;
+        let mut watch_keys = vec![key.clone(), self.keys.agents_key(), self.keys.scope_versions_key(), self.keys.lane_scope_key(), self.keys.receipt_stream_key(), self.keys.receipt_meta_key()];
+        for entry in &initial {
+            if let Ok(message) = receipts::decode_message(entry) && let Some(stamp) = message.assignment {
+                watch_keys.push(self.keys.directory_key(&stamp.lane.server().parse()?));
+            }
+        }
         // Bytes, not `String`: the server has already removed the batch when
         // the reply is converted, so an entry that is not UTF-8 must be
         // reported as rejected, not fail the pop and lose its neighbours.
@@ -848,16 +868,42 @@ return added
                 include_str!("store/lua/receipt_plain_pop.lua")
             ),
         );
-        let raw = self.watched_handoff(std::slice::from_ref(&key), |relay| {
+        let raw = self.watched_handoff(&watch_keys, |relay| {
             let stop = isize::try_from(max.get().saturating_sub(1)).unwrap_or(isize::MAX);
             let rows: Vec<Vec<u8>> = relay.conn.lrange(&key, 0, stop)?;
-            let held: Vec<_> = rows
+            let mut held: Vec<_> = rows
                 .iter()
                 .filter(|entry| handoff::handoff_original(entry).is_some())
                 .collect();
-            let count = rows.len().saturating_sub(held.len());
             let mut txn = redis::pipe();
             txn.atomic();
+            let mut suppressed = Vec::new();
+            let mut events = Vec::new();
+            let now = relay.relay_now_ms()?;
+            for row in &rows {
+                let Ok((message, metadata)) = receipts::decode_delivery_entry(row) else { continue; };
+                let Some(stamp) = &message.assignment else { continue; };
+                match relay.check_assignment(agent, stamp)? {
+                    crate::delivery::AssignmentState::Superseded => {
+                        let metadata = metadata.ok_or(Error::DeliveryPreparation("managed entry has no receipt identity"))?;
+                        txn.lrem(&key, 1, row).ignore();
+                        events.push(crate::receipts::ReceiptEvent {
+                            event_id: format!("{}/plain/superseded_assignment", metadata.original), original_id: metadata.original,
+                            attempt_id: None, outcome: crate::receipts::ReceiptOutcome::Removed,
+                            sender: message.from.to_string(), target: agent.to_string(), event_time_ms: Some(now), observed_at_ms: now,
+                            evidence: None, reason: Some("superseded_assignment".into()), handoff: None,
+                        });
+                        suppressed.push(row);
+                    }
+                    crate::delivery::AssignmentState::RecipientUncertain => {
+                        if !held.contains(&row) { held.push(row); }
+                        eprintln!("ix-relay: retained a managed assignment for {agent}: native recipient proof unavailable");
+                    }
+                    _ => {}
+                }
+            }
+            relay.append_handoff_receipts(&mut txn, &events)?;
+            let count = rows.len().saturating_sub(held.len() + suppressed.len());
             for row in held {
                 txn.lrem(&key, 1, row.as_slice())
                     .ignore()
@@ -1082,6 +1128,7 @@ return added
             text: text.to_owned(),
             sent_at_ms,
             forwarded: false,
+            assignment: None,
         };
         let json = encode(&msg);
         let mut pipe = redis::pipe();

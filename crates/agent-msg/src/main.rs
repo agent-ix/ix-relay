@@ -745,6 +745,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 text: body.ok_or("send body was not prepared; nothing queued")?,
                 sent_at_ms: now_ms(),
                 forwarded: false,
+                assignment: None,
             };
             let recipients = enqueue_resolved(&mut relay, &mut resolved, &mut msg)
                 .map_err(|error| send_result::failure(send_result::Stage::Enqueue, error.into()))?;
@@ -839,7 +840,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                         out,
                         "{} {}",
                         clock(message.sent_at_ms),
-                        book.render(message)
+                        book.render_delivery_at(message, false, if message.assignment.is_some() { relay_core::delivery::AssignmentState::AuthorityUncertain } else { relay_core::delivery::AssignmentState::Unmanaged }, Some(now_ms()))
                     )?;
                 }
                 for error in &peeked.rejected {
@@ -926,7 +927,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 }
                 let book = display_book(&mut relay, &redial);
                 for m in &popped.messages {
-                    writeln!(out, "{} {}", clock(m.sent_at_ms), book.render(m))?;
+                    writeln!(out, "{} {}", clock(m.sent_at_ms), book.render_delivery_at(m, false, if m.assignment.is_some() { relay_core::delivery::AssignmentState::AuthorityUncertain } else { relay_core::delivery::AssignmentState::Unmanaged }, Some(now_ms())))?;
                 }
             }
             for e in &popped.rejected {

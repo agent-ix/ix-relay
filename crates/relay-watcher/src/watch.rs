@@ -51,6 +51,10 @@ pub enum PopOutcome {
 /// `&mut Relay` can't coexist, since the borrow checker can't see that
 /// `try_deliver` only ever calls one of them.
 pub trait Inbox {
+    /// Render using the address evidence of the actual consumer.
+    fn render_prepared(&self, snapshot: &relay_core::delivery::DeliverySnapshot) -> String { snapshot.render(&relay_core::AddressBook::default()) }
+    /// Final authority check; a pure test inbox may retain its existing snapshot.
+    fn prepare(&mut self, _batch: &PoppedBatch) -> Result<Option<relay_core::delivery::DeliverySnapshot>, DeliverError> { Ok(None) }
     /// Pops the batch to deliver. Called at most once, only after both
     /// readiness checks pass.
     fn pop(&mut self) -> PopOutcome;
@@ -73,6 +77,13 @@ pub trait Inbox {
 /// What happened trying to deliver to one lead this tick.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
+    /// Every entry was explicitly suppressed or retained without any transport send.
+    Withheld {
+        /// Proven replacements removed with removal-only evidence.
+        suppressed: usize,
+        /// Uncertain-recipient instructions retained.
+        retained: usize,
+    },
     /// Typed `messages` messages into the pane.
     Delivered {
         /// How many messages were in the batch.
@@ -204,6 +215,7 @@ impl Outcome {
     #[must_use]
     pub fn episode(&self) -> Option<EpisodeKind> {
         match self {
+            Self::Withheld { .. } => None,
             Self::SkippedBlocked => Some(EpisodeKind::Blocked),
             Self::StaleRegistration => Some(EpisodeKind::Stale),
             Self::NoAgent => Some(EpisodeKind::NoAgent),
@@ -234,6 +246,7 @@ impl Outcome {
     /// One line describing the outcome, for the per-delivery stderr log.
     pub fn log_line(&self, lead: &str, pane: &PaneId) -> String {
         match self {
+            Self::Withheld { suppressed, retained } => format!("{lead}: suppressed {suppressed} superseded assignment(s); retained {retained} uncertain-recipient assignment(s); nothing sent"),
             Self::Delivered { messages } => {
                 format!("delivered {messages} message(s) to {lead} ({pane})")
             }
@@ -399,8 +412,15 @@ pub fn try_deliver<H: Herdr + Deliverer>(
         batch: batch.batch,
         senders: &batch.senders,
     };
+    let mut prepared = None;
+    let mut prepare = || {
+        let snapshot = inbox.prepare(&batch)?;
+        let text = snapshot.as_ref().map_or_else(|| Some(batch.rendered.clone()), |snapshot| (!snapshot.messages.is_empty()).then(|| inbox.render_prepared(snapshot)));
+        prepared = snapshot;
+        Ok(text)
+    };
     let result = match via {
-        Via::Socket => herdr.post(&target, &batch.rendered),
+        Via::Socket => herdr.post_prepared(&target, &mut prepare),
         Via::Codex
             if batch
                 .messages
@@ -410,12 +430,20 @@ pub fn try_deliver<H: Herdr + Deliverer>(
             registered_session_id
                 .ok_or_else(|| DeliverError::Deferred("unverified Codex recovery session".into()))
                 .and_then(|session| herdr.codex_home(pane, session))
-                .and_then(|home| herdr.post_codex_home(&target, &batch.rendered, home.as_deref()))
+                .and_then(|home| herdr.post_codex_prepared(&target, home.as_deref(), &mut prepare))
         }
-        Via::Codex => herdr.post_codex(&target, &batch.rendered),
-        Via::Terminal => herdr.deliver_to(&target, pane, &batch.rendered),
+        Via::Codex => herdr.post_codex_prepared(&target, None, &mut prepare),
+        Via::Terminal => herdr.deliver_to_prepared(&target, pane, &mut prepare),
     };
-    conclude(herdr, lead, (via, notice), inbox, &target, &batch, result)
+    if let Some(snapshot) = prepared {
+        if snapshot.messages.is_empty() {
+            return Outcome::Withheld { suppressed: snapshot.suppressed, retained: snapshot.withheld };
+        }
+        let surviving = PoppedBatch { messages: snapshot.messages, ..batch.clone() };
+        conclude(herdr, lead, (via, notice), inbox, &target, &surviving, result)
+    } else {
+        conclude(herdr, lead, (via, notice), inbox, &target, &batch, result)
+    }
 }
 
 /// The transport a popped batch was handed to.
@@ -825,6 +853,7 @@ mod tests {
                 text: text.into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             }],
             rendered: format!("[ix-relay] from qsl-lead: {text}"),
             senders: "qsl-lead".into(),

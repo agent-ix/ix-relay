@@ -313,6 +313,7 @@ fn message(sender: &Registration, receiver: &Registration) -> Message {
         text: "handover facts".into(),
         sent_at_ms: 1,
         forwarded: false,
+        assignment: None,
     }
 }
 

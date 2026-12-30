@@ -11,6 +11,12 @@ use crate::{
 /// Everything that can go wrong talking to the bus.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// Only the atomic FR-072 writer may supply managed assignment metadata.
+    #[error("externally supplied managed assignment stamp refused; nothing queued")]
+    ExternalAssignmentStamp,
+    /// Final preparation did not retain ownership or current recipient proof.
+    #[error("delivery preparation refused: {0}")]
+    DeliveryPreparation(&'static str),
     /// Work reporting validation failed.
     #[error(transparent)]
     Work(#[from] crate::work::WorkError),

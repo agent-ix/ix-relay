@@ -1279,6 +1279,7 @@ fn tc_044_07_the_redelivery_marker_makes_the_body_differ() {
         text: "hello".into(),
         sent_at_ms: 0,
         forwarded: false,
+        assignment: None,
     };
     let first = message.render_from_marked("hub:QSL:1", false);
     let again = message.render_from_marked("hub:QSL:1", true);
@@ -2218,6 +2219,7 @@ impl Watching {
                 text: text.into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
     }
@@ -2442,6 +2444,7 @@ fn tc_044_20_mail_for_a_parked_session_is_never_typed_into_the_conversation_its_
             text: "forwarded status request".into(),
             sent_at_ms: 0,
             forwarded: true,
+            assignment: None,
         })
         .unwrap();
     assert_eq!(w.hook_pop().len(), 3);
@@ -2576,6 +2579,7 @@ fn tc_036_09_a_blocked_herdr_stops_only_the_leads_it_types_into() {
             text: "by terminal".into(),
             sent_at_ms: 0,
             forwarded: false,
+            assignment: None,
         })
         .unwrap();
     for _ in 0..3 {
@@ -4531,6 +4535,7 @@ fn tc_044_14_a_healthy_lead_behind_twenty_wedged_ones_is_served_within_one_round
                 text: "hello".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
     }
@@ -5750,6 +5755,7 @@ fn tc_055_01_a_tick_after_the_lead_is_pruned_leaves_no_entry() {
             text: "hi".into(),
             sent_at_ms: 0,
             forwarded: false,
+            assignment: None,
         })
         .unwrap();
     let Rig {

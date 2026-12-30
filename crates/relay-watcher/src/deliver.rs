@@ -16,6 +16,14 @@ use herdr_cli::ProcessError;
 use ix_trace_rs::implements;
 use relay_core::{BatchId, PaneId, SessionId};
 
+/// Last-boundary callback; None means suppression/withholding, never acceptance.
+pub type Preparation<'a> = dyn FnMut() -> Result<Option<String>, DeliverError> + 'a;
+
+/// Prepare text without turning an empty batch into transport success.
+pub fn prepared_text(prepare: &mut Preparation<'_>) -> Result<String, DeliverError> {
+    prepare()?.ok_or_else(|| DeliverError::NotSent("delivery preparation withheld every entry".into()))
+}
+
 /// How a lead's mail may reach it now (FR-044).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
@@ -158,6 +166,20 @@ pub enum SettleAction {
 
 /// Gets a batch into a lead's session: typed into its pane, or posted to its socket.
 pub trait Deliverer {
+    /// Post after the transport invokes the final authority/age callback.
+    fn post_prepared(&self, target: &BatchTarget<'_>, prepare: &mut Preparation<'_>) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
+        self.post(target, &prepared_text(prepare)?)
+    }
+
+    /// Native Codex preparation, after any slow native preflight.
+    fn post_codex_prepared(&self, target: &BatchTarget<'_>, home: Option<&std::path::Path>, prepare: &mut Preparation<'_>) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
+        self.post_codex_home(target, &prepared_text(prepare)?, home)
+    }
+
+    /// Terminal preparation immediately before submission.
+    fn deliver_to_prepared(&self, target: &BatchTarget<'_>, pane: &PaneId, prepare: &mut Preparation<'_>) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
+        self.deliver_to(target, pane, &prepared_text(prepare)?)
+    }
     /// Whether native input is accepted at a tool boundary during a running turn.
     /// Unknown transports remain idle-only. This never authorizes an interrupt key.
     #[implements("FR-014-AC-5")]

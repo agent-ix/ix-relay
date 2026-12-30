@@ -40,6 +40,7 @@ fn msg(from: &str, text: &str, at: i64) -> Message {
         text: text.into(),
         sent_at_ms: at,
         forwarded: false,
+        assignment: None,
     }
 }
 

@@ -217,6 +217,7 @@ mod tests {
                     text: format!("Status request {}", request.id),
                     sent_at_ms: 1,
                     forwarded: false,
+                    assignment: None,
                 })
                 .expect("enqueue request notice");
             assert_eq!(recipients, vec![recipient.clone()]);

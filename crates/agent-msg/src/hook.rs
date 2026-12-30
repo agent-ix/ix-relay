@@ -198,6 +198,17 @@ pub fn respond(
         .map(|(m, again)| book.render_marked(m, again))
         .collect::<Vec<_>>()
         .join("\n");
+    respond_text(event, text, pending)
+}
+
+/// Render the final shared authority/age snapshot into the harness output.
+#[ix_trace_rs::implements("FR-081-AC-1", "FR-081-AC-5")]
+pub fn respond_delivery(event: Event, snapshot: &relay_core::delivery::DeliverySnapshot, pending: usize, book: &AddressBook) -> Option<HookOutput> {
+    if snapshot.messages.is_empty() { return None; }
+    respond_text(event, snapshot.render(book), pending)
+}
+
+fn respond_text(event: Event, mut text: String, pending: usize) -> Option<HookOutput> {
     if pending > 0 {
         text.push_str(&format!("\n({pending} more ix-relay messages pending)"));
     }
@@ -231,6 +242,7 @@ mod tests {
                 text: text.into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .collect()
     }

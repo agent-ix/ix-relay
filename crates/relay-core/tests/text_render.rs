@@ -126,6 +126,7 @@ fn msg(to: &Target, text: &str) -> Message {
         text: text.to_owned(),
         sent_at_ms: 0,
         forwarded: false,
+        assignment: None,
     }
 }
 

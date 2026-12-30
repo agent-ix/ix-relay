@@ -310,6 +310,7 @@ fn tc_012_07_peek_as_resolves_only_a_unique_verified_address() {
             text: "inspect this queue".into(),
             sent_at_ms: 42,
             forwarded: false,
+            assignment: None,
         })
         .unwrap();
     let revision = relay.begin_directory_observation(&machine).unwrap();

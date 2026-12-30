@@ -12,6 +12,7 @@ mod address;
 pub mod assignment;
 pub mod config;
 pub mod directory;
+pub mod delivery;
 mod env;
 mod error;
 mod escalation;

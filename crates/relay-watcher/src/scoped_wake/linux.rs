@@ -404,8 +404,20 @@ fn poll_lane(
         batch,
         senders: RECOVERY_SENDER,
     };
-    let rendered = AddressBook::default().render_marked(message, *redelivered);
-    match delivery.deliver_to_home(&target, &rendered, Some(&home)) {
+    let mut prepared = None;
+    let mut prepare = || {
+        let snapshot = queue.prepare_delivery(&lead, batch, Popper::Watcher)
+            .map_err(|error| crate::deliver::DeliverError::NotSent(error.to_string()))?;
+        let text = (!snapshot.messages.is_empty()).then(|| snapshot.render(&AddressBook::default()));
+        prepared = Some(snapshot);
+        Ok(text)
+    };
+    let result = delivery.deliver_prepared(&target, Some(&home), &mut prepare);
+    if prepared.as_ref().is_some_and(|snapshot| snapshot.messages.is_empty()) {
+        eprintln!("relay-watcher codex-wake: final preparation withheld all entries; nothing sent");
+        return Ok(());
+    }
+    match result {
         Ok(()) => {
             let ack = queue.ack_delivered(
                 &lead,

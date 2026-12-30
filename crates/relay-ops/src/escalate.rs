@@ -508,6 +508,7 @@ pub fn run_resolve(
         text: notify_text,
         sent_at_ms: now_ms,
         forwarded: false,
+        assignment: None,
     };
     let lead_notified = relay.send(&notify).is_ok();
 

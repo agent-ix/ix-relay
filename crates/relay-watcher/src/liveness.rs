@@ -697,6 +697,7 @@ mod tests {
                 text: "hello".into(),
                 sent_at_ms: 1,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
         let receiver: relay_core::AgentName = "receiver".parse().unwrap();
@@ -912,6 +913,7 @@ mod tests {
                     text: format!("hello {to}"),
                     sent_at_ms: 1,
                     forwarded: false,
+                    assignment: None,
                 })
                 .unwrap();
         }

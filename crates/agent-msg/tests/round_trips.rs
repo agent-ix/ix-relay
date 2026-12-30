@@ -237,6 +237,7 @@ fn seeded(url: &str, prefix: &str, queued: usize) -> Relay {
                 text: format!("message {i}"),
                 sent_at_ms: 1,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
     }

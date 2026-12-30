@@ -137,6 +137,7 @@ fn message() -> impl Strategy<Value = Message> {
             text,
             sent_at_ms,
             forwarded,
+            assignment: None,
         })
 }
 
@@ -281,6 +282,7 @@ fn tc_018_04_each_expanding_character_class_is_weighed_at_its_printed_size() {
             text: c.repeat(1000),
             sent_at_ms: 0,
             forwarded: false,
+            assignment: None,
         };
         assert_eq!(takes_exactly_one_of(&mut r, &m, &m), Ok(()), "{c:?}");
         // What was not taken is still queued: drain for the next class.
@@ -305,6 +307,7 @@ fn tc_018_04_newline_heavy_messages_are_counted_as_printed() {
         text: "\n".repeat(1000),
         sent_at_ms: 1,
         forwarded: false,
+        assignment: None,
     };
     let popped = pop_once(&mut r, &vec![heavy; 3], HOOK_BUDGET);
     assert_eq!(popped.messages.len(), 1, "5,000 printed bytes each");

@@ -107,6 +107,7 @@ pub(super) fn request(
             ),
             sent_at_ms: now_ms(),
             forwarded: false,
+            assignment: None,
         };
         let outcome = match relay.send(&message) {
             Ok(_) => "queued".to_owned(),

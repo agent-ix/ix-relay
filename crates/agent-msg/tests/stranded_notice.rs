@@ -78,6 +78,7 @@ fn world(url: &str, case: &str, texts: &[String]) -> String {
                 text: text.clone(),
                 sent_at_ms: SENT_AT,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
     }

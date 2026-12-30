@@ -47,6 +47,7 @@ fn message(recipient: &relay_core::DirectoryRecipient) -> Message {
         text: "one-way network proof".into(),
         sent_at_ms: 1,
         forwarded: false,
+        assignment: None,
     }
 }
 #[test]
