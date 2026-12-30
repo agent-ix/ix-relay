@@ -41,19 +41,23 @@ which can differ from the shared daemon's home.
 The watcher selects this settlement path from an internally minted managed assignment
 that survives final delivery preparation and names the verified recipient and native
 session. Before submission the watcher durably records the original claims and a
-SHA-256 fingerprint of the exact native text input, then reserves those originals
-against the current assignment in Redis. Hook and watcher preparation both withhold
-reserved originals after lease recovery while continuing with other mail.
+SHA-256 fingerprint of the exact native text input. Redis moves the original claim
+rows atomically into exclusive Fleet custody after verifying the current assignment.
+Ordinary pops and reaping can only reach inbox and in-flight rows. Deploy the new
+Hook and watcher together for managed Codex lanes. The Hook lets the watcher handle
+Fleet originals and continues delivering unrelated mail.
 
-Queue acceptance keeps the Relay attempt in flight. The watcher reads the assigned
+Queue acceptance preserves Fleet custody. The watcher reads the assigned
 thread's full native history for a user item with both the original client message ID
 and the exact input fingerprint. The success receipt records the native session, turn,
 and client message ID on the original Relay receipt and attempt. A scan that stops
-before reading a contiguous history interval cannot prove absence.
-The `codex_queue_accepted` receipt records the original, attempt, native thread,
-queue item and client IDs, with the watcher's first verified observation time.
-It is separate from native turn evidence. A lost add reply requires an exact queue
-readback for the acceptance receipt. The provider's actual acceptance time is unknown.
+before reading a contiguous history interval cannot prove absence. The watcher also
+resumes older reads for exact positive evidence. `agent-msg fleet-receipt --recipient
+AGENT --original ID --attempt ID` returns the separate schema 1 record. It shows
+queue acceptance and native consumption independently. The recorded time is the
+watcher's first verified observation, which may be later than the provider event.
+The legacy receipt stream uses its existing `codex_queued` evidence for verified
+queue acceptance and retains its existing wire format.
 
 The window is 45 seconds, the controlled gate's observation period. It starts at the
 watcher's verified queue acceptance. If the add response is unavailable, it starts at
@@ -61,13 +65,12 @@ the persisted submission attempt, with acceptance still unverified. An exact mat
 queue item establishes acceptance for that lost-reply path. Complete native history
 with known acceptance and no exact turn by the deadline yields
 `codex_accepted_not_consumed`. The reasons `codex_acceptance_unverified` and
-`codex_consumption_unverified` identify evidence gaps. A matching turn first read
-after the deadline produces a `codex_turn_observed_late` receipt attributed to the
-same original, attempt, session and turn. The watcher checks for late consumption
-through the receipt retention window while accepting unrelated mail.
+`codex_consumption_unverified` identify evidence gaps. The `observed_late` receipt
+field records a matching turn first verified after the deadline. Until the old
+submission is shown to have reached its native turn, Redis withholds later Fleet
+assignments for that same native session. Other mail continues to flow.
 
-Settlement removes the reserved original from its current claim or from the inbox
-after lease recovery. Redis commits its receipt and fence transition in the same
+Redis commits settlement, receipt changes, and release of Fleet custody in the same
 transaction. A repeated settlement reads back the exact committed decision after a
 lost response. Events observed after the deadline never resubmit the native item.
 

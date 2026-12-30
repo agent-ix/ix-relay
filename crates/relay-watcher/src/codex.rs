@@ -1381,8 +1381,23 @@ fn search(
             }
         }
     };
-    // Fleet absence requires one contiguous scan. A saved cursor from a prior
-    // read can miss new turns inserted before that cursor.
+    // A saved Fleet cursor can prove a positive on an older page. Only a fresh,
+    // contiguous walk from the head can establish absence.
+    let mut positive_cursor = None;
+    if let (Some(fleet), Some(saved)) = (&fleet, resume.as_deref()) {
+        let params = ThreadParams {
+            thread_id: session.as_str(),
+            limit: FLEET_TURN_PAGE_LIMIT,
+            items_view: Some("full"),
+            cursor: Some(saved),
+        };
+        if let Ok(page) = rpc::<_, RowsResult<TurnRow>>(socket, "thread/turns/list", &params) {
+            if let Some(turn) = fleet_turn(&page.data, client_id, fleet.digest)? {
+                return Ok(Search::Consumed(turn));
+            }
+            positive_cursor = page.next_cursor.filter(|cursor| cursor != saved);
+        }
+    }
     let mut cursor = if requires_native_turn { None } else { resume };
     let mut fleet_head = None;
     loop {
@@ -1401,33 +1416,22 @@ fn search(
             cursor: cursor.as_deref(),
         };
         let page: RowsResult<TurnRow> = rpc(socket, "thread/turns/list", &params)?;
-        for turn in &page.data {
-            if recorded_ms.is_some_and(|recorded| completed_before(turn, recorded)) {
-                return Ok(exhausted(queue_read, queued));
+        if let Some(fleet) = &fleet {
+            if let Some(turn) = fleet_turn(&page.data, client_id, fleet.digest)? {
+                return Ok(Search::Consumed(turn));
             }
-            if let Some(fleet) = &fleet {
+        } else {
+            for turn in &page.data {
+                if recorded_ms.is_some_and(|recorded| completed_before(turn, recorded)) {
+                    return Ok(exhausted(queue_read, queued));
+                }
                 if turn
                     .items
                     .iter()
-                    .any(|item| native_user_message(item, client_id, fleet.digest))
+                    .any(|item| has_client_message_id(item, client_id))
                 {
-                    let id = turn
-                        .id
-                        .as_deref()
-                        .and_then(|id| id.parse().ok())
-                        .ok_or_else(|| RpcError::Uncertain {
-                            reason: CodexReason::ResponseMalformed,
-                            why: "Codex listed the exact Fleet user item without a native turn ID"
-                                .into(),
-                        })?;
-                    return Ok(Search::Consumed(id));
+                    return Ok(Search::Accepted);
                 }
-            } else if turn
-                .items
-                .iter()
-                .any(|item| has_client_message_id(item, client_id))
-            {
-                return Ok(Search::Accepted);
             }
         }
         let next = page.next_cursor.clone();
@@ -1438,7 +1442,7 @@ fn search(
             if let Some(head) = fleet_head {
                 if Instant::now() >= deadline {
                     return Ok(Search::Unfinished {
-                        cursor: None,
+                        cursor: positive_cursor,
                         queued,
                     });
                 }
@@ -1449,7 +1453,7 @@ fn search(
                 let current: RowsResult<TurnRow> = rpc(socket, "thread/turns/list", &params)?;
                 if (current.data, current.next_cursor) != head {
                     return Ok(Search::Unfinished {
-                        cursor: None,
+                        cursor: positive_cursor,
                         queued,
                     });
                 }
@@ -1458,9 +1462,35 @@ fn search(
         }
         cursor = next;
         if Instant::now() >= deadline {
-            return Ok(Search::Unfinished { cursor, queued });
+            return Ok(Search::Unfinished {
+                cursor: positive_cursor.or(cursor),
+                queued,
+            });
         }
     }
+}
+
+fn fleet_turn(
+    turns: &[TurnRow],
+    client_id: &str,
+    digest: &[u8; 32],
+) -> Result<Option<Uuid>, RpcError> {
+    let matched = turns.iter().find(|turn| {
+        turn.items
+            .iter()
+            .any(|item| native_user_message(item, client_id, digest))
+    });
+    matched
+        .map(|turn| {
+            turn.id
+                .as_deref()
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(|| RpcError::Uncertain {
+                    reason: CodexReason::ResponseMalformed,
+                    why: "Codex listed the exact Fleet user item without a native turn ID".into(),
+                })
+        })
+        .transpose()
 }
 
 fn native_user_message(item: &Value, client_id: &str, digest: &[u8; 32]) -> bool {
@@ -2218,14 +2248,13 @@ mod tests {
         restarted.applied(&acceptance, &Ok(1));
         let settlements = restarted.settle();
         let settlement = &settlements[0];
-        assert_eq!(
-            settlement.action,
-            SettleAction::AckCodexTurn(CodexTurn {
-                session: session.as_str().parse().unwrap(),
-                turn: turn.parse().unwrap(),
-                client_message: client_id.parse().unwrap(),
-            })
-        );
+        let SettleAction::AckCodexTurn(native) = settlement.action else {
+            panic!("missing native consumption")
+        };
+        assert_eq!(native.session.to_string(), session.as_str());
+        assert_eq!(native.turn.to_string(), turn);
+        assert_eq!(native.client_message.to_string(), client_id);
+        assert!(native.first_observed_at_ms > 0);
         restarted.applied(settlement, &Ok(0));
         assert!(
             marker.exists(),
@@ -2364,7 +2393,11 @@ mod tests {
             UnixListener::bind(&delivery.socket_path).unwrap(),
             1,
             client.clone(),
-            vec![serde_json::json!({"data":[], "nextCursor":"page-2"}).to_string()],
+            vec![
+                serde_json::json!({"data":[], "nextCursor":"page-2"}).to_string(),
+                "{\"data\":[]}".into(),
+                "{\"data\":[]}".into(),
+            ],
             serde_json::json!({"data":[{"id":FIXTURE_QUEUE_ID, "clientUserMessageId":client, "input":input}]}),
         );
         let queue_observed = delivery.settle().remove(0);
@@ -2376,8 +2409,8 @@ mod tests {
         let calls = daemon.join().unwrap();
         assert_eq!(
             history_cursors(&calls),
-            [None],
-            "Fleet must not skip from a new head to an older cursor"
+            [Some("page-3"), None],
+            "positive cursor discovery cannot replace a fresh head"
         );
         let mut durable = delivery.read_pending_attempt(&marker).unwrap();
         let accepted = durable.fleet.as_mut().unwrap().accepted.as_mut().unwrap();
@@ -2421,14 +2454,13 @@ mod tests {
         };
         assert!(restarted.deliver(&new, "unrelated mail").is_ok());
         let late = restarted.settle_late_fleet().unwrap();
-        assert_eq!(
-            late.action,
-            SettleAction::RecordLateFleetTurn(CodexTurn {
-                session: session.as_str().parse().unwrap(),
-                turn: turn.parse().unwrap(),
-                client_message: client.parse().unwrap(),
-            })
-        );
+        let SettleAction::RecordLateFleetTurn(native) = late.action else {
+            panic!("missing late native consumption")
+        };
+        assert_eq!(native.session.to_string(), session.as_str());
+        assert_eq!(native.turn.to_string(), turn);
+        assert_eq!(native.client_message.to_string(), client);
+        assert!(native.first_observed_at_ms > 0);
         assert_eq!(
             restarted.fleet_settlement(&late).unwrap().claims,
             durable.fleet.unwrap().claims
@@ -2442,6 +2474,59 @@ mod tests {
             .collect();
         assert_eq!(adds.len(), 1);
         assert_ne!(adds[0]["params"]["clientUserMessageId"], client);
+    }
+
+    #[test]
+    #[trace("FR-075-AC-11")]
+    fn fleet_positive_discovery_crosses_history_pages_without_claiming_absence() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut delivery = CodexDeliverer::at_home(directory.path().to_owned());
+        delivery.search_budget = Duration::ZERO;
+        fs::create_dir_all(delivery.socket_path.parent().unwrap()).unwrap();
+        let session: SessionId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+        let target = replay_target(&session);
+        let client = delivery.client_message_id(target.lead, target.batch);
+        let marker = delivery.attempt_path(target.lead, target.batch);
+        let mut attempt = CodexAttempt::new(&target, &session, &client, None, true);
+        let fleet = attempt.fleet.as_mut().unwrap();
+        fleet.armed = true;
+        fleet.input_sha256 = Sha256::digest(b"exact Fleet work").into();
+        write_attempt(&marker, &attempt).unwrap();
+        let turn = "22222222-2222-4333-8444-666666666666";
+        let pages = vec![
+            serde_json::json!({"data":[], "nextCursor":"page-2"}).to_string(),
+            serde_json::json!({"data":[], "nextCursor":"page-3"}).to_string(),
+            serde_json::json!({"data":[{"id":turn, "items":[{
+                "id":"older-item", "type":"userMessage", "clientId":"RELAY_CLIENT_ID",
+                "content":[{"type":"text", "text":"exact Fleet work", "text_elements":[]}]
+            }]}]})
+            .to_string(),
+        ];
+        let daemon = replay_daemon_with_queue(
+            UnixListener::bind(&delivery.socket_path).unwrap(),
+            3,
+            client,
+            pages,
+            serde_json::json!({"data":[]}),
+        );
+        for cursor in ["page-2", "page-3"] {
+            let search = delivery.reconcile(&session, &attempt, &marker).unwrap();
+            assert_eq!(
+                search,
+                Search::Unfinished {
+                    cursor: Some(cursor.into()),
+                    queued: None
+                }
+            );
+        }
+        assert_eq!(
+            delivery.reconcile(&session, &attempt, &marker).unwrap(),
+            Search::Consumed(turn.parse().unwrap())
+        );
+        assert_eq!(
+            history_cursors(&daemon.join().unwrap()),
+            [None, Some("page-2"), None, Some("page-3")]
+        );
     }
 
     #[test]

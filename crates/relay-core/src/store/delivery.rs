@@ -97,6 +97,10 @@ impl Relay {
                     self.keys.openshell_lanes_key(),
                 ]);
                 keys.push(self.keys.directory_key(&stamp.lane.server().parse()?));
+                keys.push(
+                    self.keys
+                        .codex_fleet_unresolved_key(&stamp.recipient, &stamp.session),
+                );
             }
         }
         if !keys.is_empty() {
@@ -188,7 +192,7 @@ impl Relay {
                 } else {
                     false
                 };
-                let state = match &message.assignment {
+                let mut state = match &message.assignment {
                     _ if fleet_pending => AssignmentState::RecipientUncertain,
                     None => AssignmentState::Unmanaged,
                     Some(stamp) => {
@@ -197,6 +201,35 @@ impl Relay {
                         relay.check_assignment(agent, stamp)?
                     }
                 };
+                let mut withheld_reason = if fleet_pending {
+                    "codex_native_delivery_pending"
+                } else {
+                    "assignment_recipient_uncertain"
+                };
+                if let Some(stamp) = &message.assignment
+                    && matches!(
+                        state,
+                        AssignmentState::Current | AssignmentState::AuthorityUncertain
+                    )
+                {
+                    relay.preparation_timeout(deadline, 2)?;
+                    let codex = relay.agent(agent)?.is_some_and(|registered| {
+                        registered.kind == "codex"
+                            && registered.session_id.as_ref() == Some(&stamp.session)
+                    });
+                    if codex {
+                        let unresolved =
+                            relay.keys.codex_fleet_unresolved_key(agent, &stamp.session);
+                        if popper == Popper::Hook || relay.conn.exists::<_, bool>(&unresolved)? {
+                            state = AssignmentState::RecipientUncertain;
+                            withheld_reason = if popper == Popper::Hook {
+                                "codex_fleet_native_delivery_required"
+                            } else {
+                                "codex_fleet_prior_submission_unresolved"
+                            };
+                        }
+                    }
+                }
                 match state {
                     AssignmentState::Superseded | AssignmentState::RecipientUncertain => {
                         let metadata = metadata.ok_or(Error::DeliveryPreparation(
@@ -218,12 +251,7 @@ impl Relay {
                             // Requeue original content without copying an attempt into the inbox.
                             let pending = super::receipts::pending_delivery_entry(body)?;
                             txn.rpush(&inbox, pending).ignore();
-                            let reason = if fleet_pending {
-                                "codex_native_delivery_pending"
-                            } else {
-                                "assignment_recipient_uncertain"
-                            };
-                            (ReceiptOutcome::Requeued, reason)
+                            (ReceiptOutcome::Requeued, withheld_reason)
                         };
                         txn.lrem(&inflight, 1, row)
                             .ignore()

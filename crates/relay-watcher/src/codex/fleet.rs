@@ -9,7 +9,7 @@ use relay_core::{
 
 use super::{
     CodexDeliverer, FleetDisposition, FleetSettlement, Search, SettleAction, Settlement,
-    remove_attempt, replace_attempt,
+    replace_attempt,
 };
 
 impl CodexDeliverer {
