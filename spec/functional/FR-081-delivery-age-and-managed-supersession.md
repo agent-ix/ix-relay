@@ -79,7 +79,7 @@ New stamped envelopes require reader-first adoption because old strict readers
 reject added members. Existing installed ix-board must adopt the new relay-core
 writer separately. Source merge alone does not establish live protection.
 After any stamped envelope has been written, rolling a reader back to an old
-strict decoder is unsafe, including queued, in-flight and dead-letter raw
+strict decoder is unsafe, including queued, in-flight, dead-letter and log raw
 records. Adoption requires retained new readers and a forward-fix plan.
 Redis validation cannot atomically include external harness acceptance; accepted
 native input may wait behind a long turn. Checked-at evidence and the instruction

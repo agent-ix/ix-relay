@@ -1026,6 +1026,7 @@ fn report_native(rec: &mut Recorder<'_>, result: Result<(), Box<dyn std::error::
 
 /// Pops the lead's inbox and prints what the agent should see: the mail half of
 /// a hook call, for the events that deliver mail.
+#[implements("FR-081-AC-5")]
 fn deliver_mail<B: Bus>(
     bus: &mut B,
     budget: &Budget<'_>,
@@ -1145,7 +1146,7 @@ fn deliver_mail<B: Bus>(
     let output = if let Some(snapshot) = &snapshot {
         delivered = !snapshot.messages.is_empty();
         if snapshot.suppressed > 0 || snapshot.withheld > 0 {
-            rec.note(Stage::Decode, ErrorKind::Corrupt, format_args!("agent-msg hook: suppressed {} superseded assignment(s); retained {} uncertain-recipient assignment(s)", snapshot.suppressed, snapshot.withheld));
+            crate::report::line(format_args!("agent-msg hook: suppressed {} superseded assignment(s); retained {} uncertain-recipient assignment(s)", snapshot.suppressed, snapshot.withheld));
         }
         hook::respond_delivery(event, snapshot, popped.pending + snapshot.withheld, &book)
     } else {

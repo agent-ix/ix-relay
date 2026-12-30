@@ -84,6 +84,11 @@ pub trait Inbox {
 /// What happened trying to deliver to one lead this tick.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
+    /// Preparation failed before any send; settlement is unknown or the lease retains mail.
+    PreparationFailed {
+        /// Concrete failure; never a fabricated requeue/delivery/ack result.
+        why: String,
+    },
     /// Every entry was explicitly suppressed or retained without any transport send.
     Withheld {
         /// Proven replacements removed with removal-only evidence.
@@ -222,7 +227,7 @@ impl Outcome {
     #[must_use]
     pub fn episode(&self) -> Option<EpisodeKind> {
         match self {
-            Self::Withheld { .. } => None,
+            Self::Withheld { .. } | Self::PreparationFailed { .. } => None,
             Self::SkippedBlocked => Some(EpisodeKind::Blocked),
             Self::StaleRegistration => Some(EpisodeKind::Stale),
             Self::NoAgent => Some(EpisodeKind::NoAgent),
@@ -253,6 +258,7 @@ impl Outcome {
     /// One line describing the outcome, for the per-delivery stderr log.
     pub fn log_line(&self, lead: &str, pane: &PaneId) -> String {
         match self {
+            Self::PreparationFailed { why } => format!("{lead}: final preparation failed before transport: {why}; retained state/settlement must be reconciled, nothing sent"),
             Self::Withheld {
                 suppressed,
                 retained,
@@ -376,7 +382,7 @@ pub(crate) fn session_matches(registered: Option<&SessionId>, live: Option<&Sess
 /// acknowledgement when the [`Deliverer`] reports success, and, if it is certain
 /// nothing was delivered ([`DeliverError::NotSent`]), the requeue. An ambiguous
 /// failure does neither: the batch stays in flight (FR-020).
-#[implements("FR-014-AC-1", "FR-014-AC-5", "FR-075-AC-4")]
+#[implements("FR-014-AC-1", "FR-014-AC-5", "FR-075-AC-4", "FR-081-AC-4", "FR-081-AC-5")]
 pub fn try_deliver<H: Herdr + Deliverer>(
     herdr: &H,
     lead: &str,
@@ -425,8 +431,12 @@ pub fn try_deliver<H: Herdr + Deliverer>(
         senders: &batch.senders,
     };
     let mut prepared = None;
+    let mut preparation_failed = None;
     let mut prepare = || {
-        let snapshot = inbox.prepare(&batch)?;
+        let snapshot = match inbox.prepare(&batch) {
+            Ok(snapshot) => snapshot,
+            Err(error) => { preparation_failed = Some(error.to_string()); return Err(error); }
+        };
         let text = snapshot.as_ref().map_or_else(
             || Some(batch.rendered.clone()),
             |snapshot| (!snapshot.messages.is_empty()).then(|| inbox.render_prepared(snapshot)),
@@ -450,6 +460,7 @@ pub fn try_deliver<H: Herdr + Deliverer>(
         Via::Codex => herdr.post_codex_prepared(&target, None, &mut prepare),
         Via::Terminal => herdr.deliver_to_prepared(&target, pane, &mut prepare),
     };
+    if let Some(why) = preparation_failed { return Outcome::PreparationFailed { why }; }
     if let Some(snapshot) = prepared {
         if snapshot.messages.is_empty() {
             return Outcome::Withheld {
@@ -1011,7 +1022,8 @@ mod tests {
                 );
                 assert!(inbox.acked.is_empty());
                 if failure {
-                    assert_eq!(inbox.requeued.len(), 1);
+                    assert!(inbox.requeued.is_empty(), "failed/unknown preparation must not fabricate a requeue");
+                    assert!(matches!(outcome, Outcome::PreparationFailed { .. }));
                 } else {
                     assert_eq!(
                         outcome,
