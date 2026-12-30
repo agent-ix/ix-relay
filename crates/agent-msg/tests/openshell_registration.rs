@@ -223,6 +223,21 @@ fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
             xdg_state_home: xdg_state.to_string_lossy().into_owned(),
         })
     );
+    let token_artifact_path = handle_path.with_file_name("lead-handle.json.run-token");
+    let token_artifact: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(token_artifact_path).unwrap()).unwrap();
+    assert_eq!(
+        token_artifact["client_profile"]["executable"],
+        openshell_path
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .as_ref()
+    );
+    assert_eq!(
+        token_artifact["client_profile"]["xdg_config_home"],
+        xdg_config.to_string_lossy().as_ref()
+    );
     assert_eq!(
         relay
             .agent(&name)
