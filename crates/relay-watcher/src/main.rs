@@ -100,6 +100,11 @@ const MAX_PROMPT_BYTES: usize = 16 * 1024;
 /// Connect/read/write timeout for each Redis call this process makes.
 const REDIS_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The OpenShell path has bounded sandbox-get (8s), resume (30s), and
+/// post-resume identity-check (8s) subprocess calls. Keep a slightly larger
+/// end-to-end budget for preparation and Redis round trips as well.
+const NATIVE_DELIVERY_TIMEOUT: Duration = Duration::from_secs(50);
+
 #[derive(Parser)]
 #[command(
     name = "relay-watcher",
@@ -313,6 +318,7 @@ struct NativePending {
     thread_id: String,
     original_ids: Vec<Option<String>>,
     completion: Option<Result<deliver::OpenShellDelivery, deliver::DeliverError>>,
+    started_at: Instant,
     reply_sent: HashSet<String>,
 }
 
@@ -551,6 +557,25 @@ fn settle_native_pending(
     }
     if retain {
         state.native_pending = Some(pending);
+    }
+}
+
+/// Convert a native operation that exceeded its bounded budget into an
+/// ambiguous result. The batch remains in flight because OpenShell may still
+/// have accepted the command; callers must never requeue or acknowledge it.
+/// The one native worker is not cancellable: when the subprocess timeout path
+/// itself fails to return, it stays occupied. The global native pending lease
+/// also stays held so a later tick cannot start a duplicate provider operation.
+fn expire_native_pending(pending: &mut NativePending, now: Instant) -> bool {
+    if pending.completion.is_none()
+        && now.saturating_duration_since(pending.started_at) >= NATIVE_DELIVERY_TIMEOUT
+    {
+        pending.completion = Some(Err(DeliverError::Ambiguous(
+            "OpenShell delivery exceeded its 50s budget; acceptance is unknown".into(),
+        )));
+        true
+    } else {
+        false
     }
 }
 
@@ -1701,13 +1726,24 @@ fn tick<H: Herdr + Deliverer>(
 ) -> relay_core::Result<()> {
     let started = Instant::now();
     let native_result = state
-        .native_worker
+        .native_pending
         .as_ref()
+        .filter(|pending| pending.completion.is_none())
+        .and_then(|_| state.native_worker.as_ref())
         .and_then(|worker| worker.rx.try_recv().ok());
     if let Some(result) = native_result
         && let Some(pending) = state.native_pending.as_mut()
+        && pending.completion.is_none()
     {
         pending.completion = Some(result.result);
+    }
+    if let Some(pending) = state.native_pending.as_mut()
+        && expire_native_pending(pending, Instant::now())
+    {
+        log(format!(
+            "{}: native delivery exceeded its 50s budget; batch remains in flight with acceptance unknown",
+            pending.lead
+        ));
     }
     settle_native_pending(relay, state, log);
     if state.wake == Wake::Sweep {
@@ -2089,6 +2125,7 @@ fn tick<H: Herdr + Deliverer>(
                     thread_id: recipient.thread_id,
                     original_ids: popped.original_ids,
                     completion: None,
+                    started_at: Instant::now(),
                     reply_sent: HashSet::new(),
                 });
                 log(format!("{name}: native delivery started off tick"));
@@ -4199,6 +4236,7 @@ mod tests {
             thread_id: recipient.thread_id,
             original_ids: popped.original_ids,
             completion: Some(Err(terminal)),
+            started_at: Instant::now(),
             reply_sent: HashSet::new(),
         });
         settle_native_pending(&mut relay, &mut state, &mut |_| {});
@@ -4254,6 +4292,151 @@ mod tests {
         };
         assert!(queue_native_task(&worker.tx, task()));
         assert!(!queue_native_task(&worker.tx, task()));
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-6")]
+    fn unanswered_native_delivery_times_out_without_blocking_tick_heartbeat_or_herdr() {
+        let Some(mut relay) = test_relay("native-timeout-does-not-block-tick") else {
+            eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
+            return;
+        };
+        let machine: MachineName = "here".parse().unwrap();
+        let (native_reg, native_recipient) = native_registration(
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "hung-native",
+            "sandbox-hung",
+        );
+        relay
+            .register_openshell(&native_reg, &native_recipient, &[])
+            .unwrap();
+        relay
+            .send(&Message {
+                from: "sender".parse().unwrap(),
+                to: Target::Agent(native_reg.name.clone()),
+                text: "native request that never completes".into(),
+                sent_at_ms: now_ms(),
+                forwarded: false,
+                assignment: None,
+            })
+            .unwrap();
+        let popped = relay
+            .pop_inbox_budget(
+                &native_reg.name,
+                NATIVE_BATCH,
+                MAX_PROMPT_BYTES,
+                Claim::new(Popper::Watcher),
+            )
+            .unwrap();
+        let batch = popped.batch.unwrap();
+
+        let ordinary_session: SessionId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".parse().unwrap();
+        let ordinary_pane: PaneId = "w1:p1".parse().unwrap();
+        let ordinary_reg = relay_core::Registration {
+            name: AgentName::for_session(&machine, &ordinary_session),
+            machine: machine.clone(),
+            kind: "codex".into(),
+            session_id: Some(ordinary_session.clone()),
+            cwd: None,
+            herdr_pane: Some(ordinary_pane.clone()),
+            place: Some(place("w1", "w1:t1", 1)),
+            last_seen_ms: now_ms(),
+        };
+        relay.register(&ordinary_reg).unwrap();
+        relay
+            .send(&Message {
+                from: "sender".parse().unwrap(),
+                to: Target::Agent(ordinary_reg.name.clone()),
+                text: "ordinary delivery must continue".into(),
+                sent_at_ms: now_ms(),
+                forwarded: false,
+                assignment: None,
+            })
+            .unwrap();
+
+        // This worker models a native recipient that never answers. It owns no
+        // tick connection, and its aged pending item is the timeout path.
+        let (tx, _tasks) = mpsc::sync_channel::<NativeTask>(1);
+        let (results, rx) = mpsc::sync_channel::<NativeResult>(1);
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _ = stop_rx.recv();
+            drop(results);
+        });
+        let herdr = StubHerdr {
+            session_id: Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+            prompts: std::cell::RefCell::new(Vec::new()),
+        };
+        let mut state = WatcherState::default();
+        state.native_worker = Some(NativeWorker {
+            tx,
+            rx,
+            _thread: thread,
+        });
+        state.native_pending = Some(NativePending {
+            lead: native_reg.name.clone(),
+            batch: PoppedBatch {
+                batch,
+                messages: popped.messages,
+                rendered: "hung native request".into(),
+                senders: String::new(),
+            },
+            thread_id: native_recipient.thread_id,
+            original_ids: popped.original_ids,
+            completion: None,
+            started_at: Instant::now() - NATIVE_DELIVERY_TIMEOUT,
+            reply_sent: HashSet::new(),
+        });
+        state.live = Liveness::publishing(HeartbeatConfig {
+            machine: machine.clone(),
+            pid: 4242,
+            version: "test".into(),
+            started_at_ms: now_ms(),
+            sweep: Duration::from_secs(15),
+            ttl: Duration::from_secs(60),
+            otlp: otlp::export::StatusHandle::disabled(),
+            fleet: fleet::StatusHandle::default(),
+        });
+
+        let mut logs = Vec::new();
+        tick(&mut relay, &herdr, &machine, &mut state, &mut |line| {
+            logs.push(line)
+        })
+        .unwrap();
+        state
+            .live
+            .finish_tick(&mut relay, Wake::Sweep, Ok(()))
+            .unwrap();
+        assert!(
+            herdr
+                .prompts
+                .borrow()
+                .iter()
+                .any(|(_, prompt)| prompt.contains("ordinary delivery must continue")),
+            "ordinary Herdr delivery completed while native worker was unanswered"
+        );
+        assert!(
+            logs.iter()
+                .any(|line| line.contains("hub_round_trip") && line.contains("answered")),
+            "the sweep heartbeat path reached Redis: {logs:?}"
+        );
+        assert!(relay.heartbeat(&machine).unwrap().is_some());
+        assert!(
+            matches!(
+                state
+                    .native_pending
+                    .as_ref()
+                    .and_then(|pending| pending.completion.as_ref()),
+                Some(Err(DeliverError::Ambiguous(_)))
+            ),
+            "the timed out native result stays ambiguous and in flight"
+        );
+        assert!(
+            relay
+                .batch_is_inflight(&native_reg.name, batch, Popper::Watcher)
+                .unwrap()
+        );
+        let _ = stop_tx.send(());
     }
 
     #[test]
@@ -4318,6 +4501,7 @@ mod tests {
                 evidence: relay_core::receipts::DeliveryEvidence::CodexQueued,
                 reply: "late result".into(),
             })),
+            started_at: Instant::now(),
             reply_sent: HashSet::new(),
         };
         let proof = relay_core::OpenShellLifecycleProof {
@@ -4395,6 +4579,7 @@ mod tests {
                     completion: Some(result.map(|_| {
                         unreachable!("failed preparation never reports provider acceptance")
                     })),
+                    started_at: Instant::now(),
                     reply_sent: HashSet::new(),
                 }),
                 ..Default::default()
@@ -4582,6 +4767,7 @@ mod tests {
                 evidence: relay_core::receipts::DeliveryEvidence::CodexQueued,
                 reply: "reply".into(),
             })),
+            started_at: Instant::now(),
             reply_sent: HashSet::new(),
         };
         let mut state = WatcherState::new(Duration::from_secs(1), Duration::from_secs(10));
@@ -4662,6 +4848,7 @@ mod tests {
                 evidence: relay_core::receipts::DeliveryEvidence::CodexQueued,
                 reply: "reply".into(),
             })),
+            started_at: Instant::now(),
             reply_sent: HashSet::new(),
         };
         let mut state = WatcherState::new(Duration::from_secs(1), Duration::from_secs(10));
