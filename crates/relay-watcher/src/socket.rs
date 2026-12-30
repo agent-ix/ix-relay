@@ -37,11 +37,12 @@ use std::{
 use deliverer::SocketDeliverer;
 use ix_trace_rs::implements;
 use relay_core::{
-    PaneId, SessionId,
+    Address, MachineName, PaneId, SessionId,
     receipts::DeliveryEvidence,
     socket_status::{self, SocketStatus},
     text::sanitise_line,
 };
+use relay_ops::work::WorkObservation;
 
 use crate::{
     codex::CodexDeliverer,
@@ -205,6 +206,9 @@ impl<H: Herdr> Herdr for Routed<H> {
     }
     fn layout(&self, machine: &relay_core::MachineName) -> Result<Layout, ProcessError> {
         self.herdr.layout(machine)
+    }
+    fn codex_resume(&self, lane: &Address, machine: &MachineName) -> Option<WorkObservation> {
+        self.herdr.codex_resume(lane, machine)
     }
     fn session_alive(&self, session: &SessionId) -> bool {
         self.socket().is_some_and(|s| s.session_alive(session))
