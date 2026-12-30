@@ -169,6 +169,7 @@ enum Act {
 
 /// A fake Claude Code process: a socket, and what it does with each line.
 struct FakeClaude {
+    accepted: std::sync::mpsc::Receiver<()>,
     seen: Arc<Mutex<Vec<Value>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -181,12 +182,14 @@ impl FakeClaude {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (seen2, stop2) = (Arc::clone(&seen), Arc::clone(&stop));
+        let (accepted_tx, accepted) = std::sync::mpsc::channel();
         let thread = thread::spawn(move || {
             while !stop2.load(Ordering::Relaxed) {
                 let Ok((conn, _)) = listener.accept() else {
                     thread::sleep(Duration::from_micros(100));
                     continue;
                 };
+                if accepted_tx.send(()).is_err() { break; }
                 // macOS inherits the listener's nonblocking flag on accept.
                 conn.set_nonblocking(false).unwrap();
                 let mut line = String::new();
@@ -238,6 +241,7 @@ impl FakeClaude {
             }
         });
         Self {
+            accepted,
             seen,
             stop,
             thread: Some(thread),
@@ -322,6 +326,7 @@ fn final_preparation_runs_without_socket_lock_and_empty_or_failed_checks_post_no
         let mut called = false;
         let mut prepare = || {
             called = true;
+            rig.claude.accepted.recv_timeout(Duration::from_secs(2)).expect("socket must connect before final preparation");
             assert!(
                 rig.deliverer.state_is_free(),
                 "Redis preparation must not hold socket state"

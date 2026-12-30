@@ -25,22 +25,38 @@ impl Relay {
         popper: Popper,
     ) -> Result<DeliverySnapshot> {
         let armed = self.timeout.get();
-        let deadline = Instant::now().checked_add(armed).ok_or(Error::DeliveryPreparation("preparation deadline is outside the clock"))?;
+        let deadline = Instant::now()
+            .checked_add(armed)
+            .ok_or(Error::DeliveryPreparation(
+                "preparation deadline is outside the clock",
+            ))?;
         let result = self.prepare_delivery_until(agent, batch, popper, deadline);
         self.set_timeout(armed)?;
         if result.is_ok() && Instant::now() >= deadline {
-            return Err(Error::DeliveryPreparation("preparation budget exhausted before transport"));
+            return Err(Error::DeliveryPreparation(
+                "preparation budget exhausted before transport",
+            ));
         }
         result
     }
 
     fn preparation_timeout(&self, deadline: Instant, reads: u32) -> Result<()> {
         let timeout = deadline.saturating_duration_since(Instant::now()) / reads;
-        if timeout.is_zero() { return Err(Error::DeliveryPreparation("preparation budget exhausted before transport")); }
+        if timeout.is_zero() {
+            return Err(Error::DeliveryPreparation(
+                "preparation budget exhausted before transport",
+            ));
+        }
         self.set_timeout(timeout)
     }
 
-    fn prepare_delivery_until(&mut self, agent: &AgentName, batch: BatchId, popper: Popper, deadline: Instant) -> Result<DeliverySnapshot> {
+    fn prepare_delivery_until(
+        &mut self,
+        agent: &AgentName,
+        batch: BatchId,
+        popper: Popper,
+        deadline: Instant,
+    ) -> Result<DeliverySnapshot> {
         let inflight = self.keys.inflight_key(agent);
         let inbox = self.keys.inbox_key(agent);
         let mut keys = vec![inflight.clone(), inbox.clone()];
@@ -51,7 +67,11 @@ impl Relay {
                 && let Ok((message, _)) = decode_delivery_entry(body)
                 && let Some(stamp) = message.assignment
             {
-                keys.extend([self.keys.agents_key(), self.keys.scope_versions_key(), self.keys.lane_scope_key()]);
+                keys.extend([
+                    self.keys.agents_key(),
+                    self.keys.scope_versions_key(),
+                    self.keys.lane_scope_key(),
+                ]);
                 keys.push(self.keys.directory_key(&stamp.lane.server().parse()?));
             }
         }
@@ -93,7 +113,7 @@ impl Relay {
                         // Bound the complete fixed read group, not each read by the full hook budget.
                         relay.preparation_timeout(deadline, 16)?;
                         relay.check_assignment(agent, stamp)?
-                    },
+                    }
                 };
                 match state {
                     AssignmentState::Superseded | AssignmentState::RecipientUncertain => {
@@ -164,7 +184,12 @@ impl Relay {
                 // Only a removal/requeue reads or mutates receipts. Ordinary preparations
                 // must not conflict with every other lane's receipt traffic.
                 relay.preparation_timeout(deadline, 12)?;
-                redis::cmd("WATCH").arg(&[relay.keys.receipt_stream_key(), relay.keys.receipt_meta_key()]).exec(&mut relay.conn)?;
+                redis::cmd("WATCH")
+                    .arg(&[
+                        relay.keys.receipt_stream_key(),
+                        relay.keys.receipt_meta_key(),
+                    ])
+                    .exec(&mut relay.conn)?;
                 relay.append_handoff_receipts(&mut txn, &events)?;
             }
             txn.cmd("PING").ignore();

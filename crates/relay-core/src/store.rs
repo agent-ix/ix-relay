@@ -868,7 +868,11 @@ return added
             if let Ok(message) = receipts::decode_message(entry)
                 && let Some(stamp) = message.assignment
             {
-                watch_keys.extend([self.keys.agents_key(), self.keys.scope_versions_key(), self.keys.lane_scope_key()]);
+                watch_keys.extend([
+                    self.keys.agents_key(),
+                    self.keys.scope_versions_key(),
+                    self.keys.lane_scope_key(),
+                ]);
                 watch_keys.push(self.keys.directory_key(&stamp.lane.server().parse()?));
             }
         }
