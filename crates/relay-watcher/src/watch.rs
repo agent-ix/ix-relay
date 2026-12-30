@@ -474,17 +474,16 @@ pub fn try_deliver<H: Herdr + Deliverer>(
     if herdr.holds(lead, registered_session_id) {
         return Outcome::SocketHeldQuiet;
     }
-    let mut codex_home = None;
-    let mut home_is_live = false;
+    let mut home = LaneHome::default();
     let via = match herdr.route(lead, kind, registered_session_id) {
         Route::Wait(why) => return Outcome::SocketWaiting { why },
         Route::Socket => Via::Socket,
         Route::Codex => {
             match lane_codex_home(herdr, pane, registered_session_id, registered_codex_home) {
-                Ok(home) => (codex_home, home_is_live) = home,
+                Ok(known) => home = known,
                 Err(why) => return Outcome::CodexWaiting { why },
             }
-            let lane = (registered_session_id, codex_home.as_deref());
+            let lane = (registered_session_id, &home);
             if let Some(held) = order::before_hand_over(herdr, lead, kind, pane, lane, inbox) {
                 return held;
             }
@@ -591,41 +590,12 @@ pub fn try_deliver<H: Herdr + Deliverer>(
                 msg.assignment.is_some() || msg.from.as_str() == "ix-board-recovery"
             }) =>
         {
-            codex_home
-                .as_deref()
-                .ok_or_else(|| DeliverError::NotSent("no Codex home is known".into()))
-                .and_then(|home| {
-                    registered_session_id
-                        .ok_or_else(|| {
-                            DeliverError::Deferred(
-                                "unverified Codex session for native work delivery".into(),
-                            )
-                        })
-                        .and_then(|session| {
-                            // One read per attempt: a second one could not finish within
-                            // the same tick when Herdr is slow, and would never deliver.
-                            if home_is_live {
-                                return Ok(None);
-                            }
-                            herdr.codex_home_of(pane, session, herdr.codex_home_job(pane, session))
-                        })
-                        .and_then(|current_home| {
-                            if current_home.is_some_and(|current| current != home) {
-                                return Err(DeliverError::Deferred(
-                                    "Codex recovery foreground home changed since registration"
-                                        .into(),
-                                ));
-                            }
-                            herdr.post_codex_prepared(
-                                &target,
-                                Some(home),
-                                &mut prepare,
-                                &mut reserve,
-                            )
-                        })
-                })
+            exact_process(herdr, pane, registered_session_id, &home).and_then(|()| {
+                herdr.post_codex_prepared(&target, home.path.as_deref(), &mut prepare, &mut reserve)
+            })
         }
-        Via::Codex => codex_home
+        Via::Codex => home
+            .path
             .as_deref()
             .ok_or_else(|| DeliverError::NotSent("no Codex home is known".into()))
             .and_then(|home| {
@@ -736,33 +706,77 @@ pub fn try_deliver_openshell<H: Herdr + Deliverer>(
     )
 }
 
+/// The Codex home a lane's mail goes to in one delivery attempt.
+#[derive(Debug, Default)]
+struct LaneHome {
+    path: Option<std::path::PathBuf>,
+    /// The lane's live process was verified in this attempt and named the home.
+    live: bool,
+}
+
+/// Verifies that the process a lane works in now is the one its home was registered for.
+/// A managed assignment and a Board recovery wake are for that process only, whether they go
+/// into its queue, its running turn or its terminal.
+///
+/// The process is asked at most once per attempt: a second question could not be answered
+/// within the same tick when Herdr is slow, and nothing would ever be delivered.
+///
+/// # Errors
+///
+/// [`DeliverError`]: nothing may be sent now.
+#[implements("FR-082-AC-3")]
+fn exact_process<H: Herdr + Deliverer>(
+    herdr: &H,
+    pane: &PaneId,
+    session: Option<&SessionId>,
+    home: &LaneHome,
+) -> Result<(), DeliverError> {
+    let registered = home
+        .path
+        .as_deref()
+        .ok_or_else(|| DeliverError::NotSent("no Codex home is known".into()))?;
+    let session = session.ok_or_else(|| {
+        DeliverError::Deferred("unverified Codex session for native work delivery".into())
+    })?;
+    if home.live {
+        return Ok(());
+    }
+    let live = herdr.codex_home_of(pane, session, herdr.codex_home_job(pane, session))?;
+    if live.is_some_and(|live| live != registered) {
+        return Err(DeliverError::Deferred(
+            "Codex recovery foreground home changed since registration".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The Codex home of a lane. A registration without one was written before homes were
 /// recorded, or by a process that could not name it: the lane's live process then says
 /// which home it works in, and when that cannot be read it is the shared daemon's, which a
 /// Codex without `CODEX_HOME` uses. A thread that is not in that home is refused there.
-/// Also tells whether the live process was asked, which verified it for this attempt.
 ///
 /// # Errors
 ///
 /// Why the home is not known: the answer is not in yet, or the process or its session could
 /// not be verified. That process may well have a home of its own, so the mail waits.
-#[implements("FR-075-AC-10")]
+#[implements("FR-075-AC-10", "FR-082-AC-2")]
 fn lane_codex_home<H: Herdr + Deliverer>(
     herdr: &H,
     pane: &PaneId,
     session: Option<&SessionId>,
     registered: Option<&std::path::Path>,
-) -> Result<(Option<std::path::PathBuf>, bool), String> {
+) -> Result<LaneHome, String> {
+    let of = |path, live| Ok(LaneHome { path, live });
     if let Some(home) = registered {
-        return Ok((Some(home.to_owned()), false));
+        return of(Some(home.to_owned()), false);
     }
     let Some(session) = session else {
-        return Ok((herdr.shared_codex_home(), false));
+        return of(herdr.shared_codex_home(), false);
     };
     let live = herdr
         .codex_home_of(pane, session, herdr.codex_home_job(pane, session))
         .map_err(|error| format!("the lane's Codex home is not known: {error}"))?;
-    Ok((live.or_else(|| herdr.shared_codex_home()), true))
+    of(live.or_else(|| herdr.shared_codex_home()), true)
 }
 
 /// The transport a popped batch was handed to.
@@ -1559,113 +1573,6 @@ mod tests {
             );
             assert_eq!(outcome, Outcome::Delivered { messages: 1 });
             assert_eq!(herdr.queue_homes.borrow().as_slice(), &[home.to_path_buf()]);
-        }
-    }
-
-    /// Every way the home of a lane can be known or not known, and what becomes of its mail.
-    /// Mail goes to one home only; without a sure one it is kept, never acknowledged and
-    /// never dead-lettered.
-    #[test]
-    #[trace("FR-075-AC-4", "FR-075-AC-10", "FR-075-AC-15")]
-    fn each_home_resolution_outcome_delivers_to_one_home_or_keeps_the_mail() {
-        #[derive(Debug, PartialEq)]
-        enum Fate {
-            Delivered,
-            /// Never popped.
-            InInbox,
-            /// Popped and put back.
-            Requeued,
-            /// Kept for reconciliation.
-            InFlight,
-        }
-        use Fate::{Delivered, InFlight, InInbox, Requeued};
-        type Live = Result<Option<&'static str>, DeliverError>;
-        /// Sender, registered home, home of the live process, answer of the transport, homes
-        /// the mail is offered to, and what becomes of it.
-        type Row = (
-            &'static str,
-            Option<&'static str>,
-            Live,
-            Option<DeliverError>,
-            &'static [&'static str],
-            Fate,
-        );
-        let unverified = || Err(DeliverError::Deferred("another process".into()));
-        let slow = || Err(DeliverError::Postponed("Herdr is slow".into()));
-        let refused = || Some(DeliverError::NotSent("no server for this home".into()));
-        let unanswered = || Some(DeliverError::Ambiguous("the answer was lost".into()));
-        let (mail, wake) = ("qsl-lead", "ix-board-recovery");
-        #[rustfmt::skip]
-        let rows: Vec<Row> = vec![
-            // A registered home was verified at enrollment, so ordinary mail asks no process.
-            (mail, Some("/own"), unverified(), None, &["/own"], Delivered),
-            (mail, Some("/own"), slow(), None, &["/own"], Delivered),
-            // Work for one exact process is checked against it.
-            (wake, Some("/own"), Ok(Some("/own")), None, &["/own"], Delivered),
-            (wake, Some("/own"), Ok(Some("/other")), None, &[], Requeued),
-            (wake, Some("/own"), unverified(), None, &[], Requeued),
-            (wake, Some("/own"), slow(), None, &[], Requeued),
-            // Without a registered home the live process decides.
-            (mail, None, Ok(Some("/own")), None, &["/own"], Delivered),
-            (mail, None, Ok(Some("/standard")), None, &["/standard"], Delivered),
-            (wake, None, Ok(Some("/own")), None, &["/own"], Delivered),
-            (mail, None, unverified(), None, &[], InInbox),
-            (mail, None, slow(), None, &[], InInbox),
-            (wake, None, unverified(), None, &[], InInbox),
-            (wake, None, slow(), None, &[], InInbox),
-            // This host cannot read the home of a process.
-            (mail, None, Ok(None), None, &["/standard"], Delivered),
-            // No app server can be started for the home, as on macOS.
-            (mail, Some("/own"), Ok(None), refused(), &["/own"], Requeued),
-            (mail, None, Ok(Some("/own")), refused(), &["/own"], Requeued),
-            // The attempt is open: a restart, or a history that is not read to its end.
-            (mail, Some("/own"), Ok(None), unanswered(), &["/own"], InFlight),
-            (mail, None, Ok(Some("/own")), unanswered(), &["/own"], InFlight),
-        ];
-        for (sender, registered, live, answer, homes, fate) in rows {
-            let row = format!("{sender} {registered:?} {live:?} {answer:?}");
-            let named = [live.as_ref().err(), answer.as_ref()]
-                .into_iter()
-                .flatten()
-                .map(ToString::to_string)
-                .next();
-            let mut herdr = FakeHerdr::with_gets(Vec::new());
-            herdr.route = Route::Codex;
-            herdr.shared_codex_home = Some("/standard".into());
-            herdr.post_result = answer;
-            *herdr.foreground_codex_home.borrow_mut() = live.map(|home| home.map(Into::into));
-            let mut popped = batch("hello");
-            popped.messages[0].from = sender.parse().unwrap();
-            let mut inbox = FakeInbox::once(PopOutcome::Popped(popped));
-            let outcome = try_deliver(
-                &herdr,
-                DeliveryContext {
-                    lead: "lead",
-                    kind: "codex",
-                    pane: &"w1:p1".parse().unwrap(),
-                    registered_session_id: Some(&SID.parse().unwrap()),
-                    registered_codex_home: registered.map(std::path::Path::new),
-                },
-                Notice::Needed,
-                false,
-                &mut inbox,
-            );
-            let seen = match (inbox.pops.len(), inbox.acked.len(), inbox.requeued.len()) {
-                (1, 0, 0) => InInbox,
-                (0, 1, 0) => Delivered,
-                (0, 0, 1) => Requeued,
-                (0, 0, 0) => InFlight,
-                other => panic!("{row}: {other:?}"),
-            };
-            assert_eq!(seen, fate, "{row}: {outcome:?}");
-            assert!(inbox.dead.is_empty(), "{row}");
-            let homes: Vec<std::path::PathBuf> = homes.iter().map(Into::into).collect();
-            assert_eq!(herdr.queue_homes.into_inner(), homes, "{row}");
-            // A tick whose time is spent says nothing about the lane.
-            let quiet = fate == Delivered || matches!(outcome, Outcome::SocketPostponed { .. });
-            if let Some(why) = named.filter(|_| !quiet) {
-                assert!(format!("{outcome:?}").contains(&why), "{row}: {outcome:?}");
-            }
         }
     }
 

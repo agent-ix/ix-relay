@@ -19,6 +19,7 @@ use relay_core::{
     AgentName, BatchId, HerdrPlaceIds, LaneScope, MachineName, Message, PaneId, Place,
     Registration, Relay, ScopeRef, ScopeRefKind, SessionId, Target,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -34,11 +35,15 @@ use crate::{
     tick,
 };
 
+mod machine;
+
 const COORDINATOR: &str = "fixture:work:plan";
 const HOUR_MS: i64 = 3_600_000;
+/// Longer than a tick of a real watcher waits, and shorter than a call may take.
+const SLOW: Duration = Duration::from_millis(600);
 
 /// How a message reached the recipient.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Read {
     /// As the input of a turn of its own.
     Turn,
@@ -47,7 +52,7 @@ enum Read {
 }
 
 /// Which process runs the lane's turns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Runs {
     /// The daemon.
     Loaded,
@@ -55,7 +60,7 @@ enum Runs {
     Embedded,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Thread {
     runs: Runs,
     /// Newest last: id, completion time (`None` while it runs) and user messages.
@@ -113,16 +118,28 @@ fn text_of(input: &Value) -> String {
     input[0]["text"].as_str().unwrap().to_owned()
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct Daemon {
     threads: BTreeMap<String, Thread>,
     methods: BTreeSet<String>,
     without_steer: bool,
     silent: bool,
+    /// The home a server of its own says that it serves.
+    home: Option<PathBuf>,
+    /// The running turn ends just before an item is removed from the queue.
+    turn_ends_first: bool,
     /// Requests of these methods are carried out, but nobody hears the answer.
+    #[serde(skip)]
     unanswered: BTreeSet<&'static str>,
     /// Requests of these methods get lost before they are carried out.
+    #[serde(skip)]
     lost: BTreeSet<&'static str>,
+    /// Requests of these methods are refused.
+    #[serde(skip)]
+    refused: BTreeSet<&'static str>,
+    /// Answers to these methods take longer than a tick waits.
+    #[serde(skip)]
+    slow: BTreeSet<&'static str>,
 }
 
 impl Daemon {
@@ -130,10 +147,14 @@ impl Daemon {
         self.methods.insert(method.to_owned());
         if method == "initialize" {
             return Ok(
-                json!({"userAgent": "codex-test", "codexHome": "/test", "platformFamily": "unix", "platformOs": "linux"}),
+                json!({"userAgent": "codex-test", "codexHome": self.home.as_deref().unwrap_or(Path::new("/test")), "platformFamily": "unix", "platformOs": "linux"}),
             );
         }
+        if self.refused.contains(method) {
+            return Err("refused");
+        }
         let without_steer = self.without_steer;
+        let turn_ends_first = self.turn_ends_first;
         let thread = self
             .threads
             .get_mut(params["threadId"].as_str().unwrap())
@@ -183,6 +204,9 @@ impl Daemon {
             }
             "thread/queue/list" => Ok(json!({"data": thread.queue, "nextCursor": null})),
             "thread/queue/delete" => {
+                if turn_ends_first {
+                    thread.end_turn();
+                }
                 let before = thread.queue.len();
                 thread
                     .queue
@@ -231,16 +255,23 @@ fn queued(at_ms: i64, client_id: &str, text: &str) -> Value {
 
 type Shared = Arc<Mutex<Daemon>>;
 
+/// The shared daemon of `home`.
 fn serve(home: &Path) -> Shared {
     let dir = home.join("app-server-control");
     std::fs::create_dir_all(&dir).unwrap();
     let listener = UnixListener::bind(dir.join("app-server-control.sock")).unwrap();
     let daemon = Shared::default();
     let served = Arc::clone(&daemon);
-    thread::spawn(move || {
+    thread::spawn(move || answer_all(&listener, &served, &|_| {}));
+    daemon
+}
+
+/// Answers every connection to `listener`, and shows `kept` what each request changed.
+fn answer_all(listener: &UnixListener, served: &Shared, kept: &(dyn Fn(&Daemon) + Sync)) {
+    thread::scope(|scope| {
         for stream in listener.incoming() {
-            let daemon = Arc::clone(&served);
-            thread::spawn(move || {
+            let daemon = Arc::clone(served);
+            scope.spawn(move || {
                 let Ok(mut socket) = tungstenite::accept(stream.unwrap()) else {
                     return;
                 };
@@ -259,11 +290,16 @@ fn serve(home: &Path) -> Shared {
                             continue;
                         }
                         let answer = daemon.answer(method, &request["params"]);
+                        kept(&daemon);
                         if daemon.unanswered.contains(method) {
                             continue;
                         }
-                        answer
+                        (answer, daemon.slow.contains(method))
                     };
+                    let (answer, slow) = answer;
+                    if slow {
+                        thread::sleep(SLOW);
+                    }
                     let reply = match answer {
                         Ok(result) => json!({"id": id, "result": result}),
                         Err(why) => json!({"id": id, "error": {"code": -32600, "message": why}}),
@@ -275,7 +311,6 @@ fn serve(home: &Path) -> Shared {
             });
         }
     });
-    daemon
 }
 
 /// Herdr's view of the lanes' panes.
@@ -285,10 +320,19 @@ struct Panes {
     places: BTreeMap<PaneId, Place>,
     typing: Arc<Mutex<Typing>>,
     notified: RefCell<Vec<(String, String)>>,
-    /// Reading the home of a pane's process fails.
-    unverified: Cell<bool>,
+    live: RefCell<Live>,
     /// How long Herdr takes to name a pane's process.
     home_takes: Cell<Duration>,
+}
+
+/// What a look at the process in a lane's pane tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Live {
+    /// It is the lane's, and this host cannot read its home.
+    HomeNotReadable,
+    /// It is the lane's and works in this home.
+    In(PathBuf),
+    NotVerified,
 }
 
 /// The lanes' terminals.
@@ -307,6 +351,10 @@ struct Typing {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Typed {
     Submitted,
+    /// As `Submitted`, after longer than a tick waits.
+    Slow,
+    /// Herdr says that it submitted the prompt, and nothing reached Codex.
+    SubmittedAndLost,
     /// It reached Codex, and Herdr did not say so in time.
     LateButSubmitted,
     /// Herdr did not answer, and nothing reached Codex.
@@ -374,7 +422,13 @@ impl OrderPane for Terminal {
         if answer == Typed::Hangs {
             thread::sleep(Duration::from_secs(20));
         }
-        if matches!(answer, Typed::Submitted | Typed::LateButSubmitted) {
+        if answer == Typed::Slow {
+            thread::sleep(SLOW);
+        }
+        if matches!(
+            answer,
+            Typed::Submitted | Typed::Slow | Typed::LateButSubmitted
+        ) {
             let mut daemon = self.daemon.lock().unwrap();
             let thread = daemon.threads.get_mut(self.session.as_str()).unwrap();
             thread.reads.push((Read::MidTurn, text.to_owned()));
@@ -383,7 +437,7 @@ impl OrderPane for Terminal {
             thread.turns.last_mut().unwrap().2.push(user_message(&item));
         }
         match answer {
-            Typed::Submitted => Ok(()),
+            Typed::Submitted | Typed::Slow | Typed::SubmittedAndLost => Ok(()),
             _ => Err(DeliverError::Ambiguous("herdr did not answer".into())),
         }
     }
@@ -402,7 +456,7 @@ impl Panes {
                 .collect(),
             typing: Arc::default(),
             notified: RefCell::default(),
-            unverified: Cell::new(false),
+            live: RefCell::new(Live::HomeNotReadable),
             home_takes: Cell::new(Duration::ZERO),
         }
     }
@@ -427,12 +481,13 @@ impl Herdr for Panes {
         _pane: &PaneId,
         _session: &SessionId,
     ) -> Result<Option<PathBuf>, DeliverError> {
-        if self.unverified.get() {
-            return Err(DeliverError::Deferred(
+        match &*self.live.borrow() {
+            Live::HomeNotReadable => Ok(None),
+            Live::In(home) => Ok(Some(home.clone())),
+            Live::NotVerified => Err(DeliverError::Deferred(
                 "ambiguous foreground processes".into(),
-            ));
+            )),
         }
-        Ok(None)
     }
 
     fn codex_home_job(&self, pane: &PaneId, session: &SessionId) -> HomeJob {
@@ -498,6 +553,7 @@ struct Fleet {
     lanes: Vec<Registration>,
     log: Vec<String>,
     home: tempfile::TempDir,
+    prefix: String,
 }
 
 impl Fleet {
@@ -512,9 +568,10 @@ impl Fleet {
             eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
             return None;
         };
+        let prefix = format!("test:{}:codex-{test}:", std::process::id());
         let mut relay = Relay::connect(&url, Duration::from_secs(2))
             .unwrap()
-            .with_prefix(format!("test:{}:codex-{test}:", std::process::id()));
+            .with_prefix(&prefix);
         let home = tempfile::tempdir().unwrap();
         let daemon = serve(home.path());
         let machine: MachineName = "fixture".parse().unwrap();
@@ -578,6 +635,7 @@ impl Fleet {
             lanes,
             log: Vec::new(),
             home,
+            prefix,
         })
     }
 
@@ -1414,7 +1472,7 @@ fn mail_of_a_lane_whose_home_cannot_be_verified_waits() {
     let Some(mut fleet) = Fleet::registered("unverified-home", &[Runs::Loaded], false) else {
         return;
     };
-    fleet.herdr.herdr().unverified.set(true);
+    *fleet.herdr.herdr().live.borrow_mut() = Live::NotVerified;
     fleet.notice(0, "a notice", now_ms() - 6 * 60_000);
     fleet.ticks(3);
     assert_eq!(fleet.waiting(0), 1);
@@ -1422,7 +1480,7 @@ fn mail_of_a_lane_whose_home_cannot_be_verified_waits() {
     let told = fleet.herdr.herdr().notified.borrow().clone();
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].1.contains("Codex home is not known"), "{told:?}");
-    fleet.herdr.herdr().unverified.set(false);
+    *fleet.herdr.herdr().live.borrow_mut() = Live::HomeNotReadable;
     fleet.ticks(2);
     assert_eq!(
         bodies(&fleet.thread(0).reads),

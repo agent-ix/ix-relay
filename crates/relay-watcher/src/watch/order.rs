@@ -5,12 +5,10 @@
 //! Mail waits for the end of the turn. The one exception is decided by the message's
 //! typed event kind: a lane that works on a replaced assignment must hear the new one now.
 
-use std::path::Path;
-
 use ix_trace_rs::implements;
 use relay_core::{EventKind, PaneId, SessionId};
 
-use super::{Inbox, OrderPop, Outcome, Via, conclude};
+use super::{Inbox, LaneHome, OrderPop, Outcome, Via, conclude, exact_process};
 use crate::{
     deliver::{BatchTarget, Deliverer, Readiness, RunningTurn},
     episodes::Notice,
@@ -29,12 +27,13 @@ pub(super) fn before_hand_over<H: Herdr + Deliverer>(
     lead: &str,
     kind: &str,
     pane: &PaneId,
-    (session, home): (Option<&SessionId>, Option<&Path>),
+    (session, home): (Option<&SessionId>, &LaneHome),
     inbox: &mut impl Inbox,
 ) -> Option<Outcome> {
     let session = session?;
+    let path = home.path.as_deref();
     let readiness =
-        herdr.codex_readiness(lead, session, home, &|| herdr.get_job(pane), &mut || {
+        herdr.codex_readiness(lead, session, path, &|| herdr.get_job(pane), &mut || {
             inbox.order_waiting()
         });
     let in_turn = || Outcome::CodexWaiting {
@@ -66,20 +65,26 @@ struct Lane<'a> {
     kind: &'a str,
     pane: &'a PaneId,
     session: &'a SessionId,
-    home: Option<&'a Path>,
+    home: &'a LaneHome,
 }
 
 /// Puts the lane's current assignment order into its running turn; `None` when there is
-/// none, or it may not go now.
-#[implements("FR-075-AC-16", "FR-075-AC-17", "FR-081-AC-5")]
+/// none, or it may not go now. The order is taken out of the inbox only once the lane's live
+/// process is verified, so that it keeps its place there until then.
+#[implements("FR-075-AC-16", "FR-075-AC-17", "FR-081-AC-5", "FR-082-AC-3")]
 fn into_turn<H: Herdr + Deliverer>(
     herdr: &H,
     lane: &Lane<'_>,
     turn: &RunningTurn,
     inbox: &mut impl Inbox,
 ) -> Option<Outcome> {
-    if !herdr.order_due(lane.lead) {
+    if !herdr.order_due(lane.lead) || !inbox.order_waiting() {
         return None;
+    }
+    if let Err(why) = exact_process(herdr, lane.pane, Some(lane.session), lane.home) {
+        return Some(Outcome::CodexWaiting {
+            why: format!("the lane is in a turn, and its order waits: {why}"),
+        });
     }
     let batch = match inbox.pop_order() {
         OrderPop::Absent => return None,
@@ -126,7 +131,12 @@ fn into_turn<H: Herdr + Deliverer>(
         prepared = snapshot;
         Ok(text.map(Into::into))
     };
-    let result = herdr.order_prepared(&target, lane.home, (turn, lane.pane), &mut prepare);
+    let result = herdr.order_prepared(
+        &target,
+        lane.home.path.as_deref(),
+        (turn, lane.pane),
+        &mut prepare,
+    );
     if let Some(why) = preparation_failed {
         return Some(Outcome::PreparationFailed { why });
     }

@@ -54,9 +54,9 @@ use link::Opened;
 use off_tick::{OffTick, Ran, TickWait};
 use order_floor::OrderFloor;
 use orders::{OrderAttempt, Panes};
-use queue_server::QueueServer;
 #[cfg(target_os = "linux")]
 pub(crate) use queue_server::uses_queue_home;
+use queue_server::{Launch, QueueServer};
 use readiness::Probe;
 use serde_json::Value;
 use tungstenite::{
@@ -98,6 +98,8 @@ const CLIENT_NAMESPACE: Uuid = Uuid::from_u128(0x66d7_0f4d_a9d4_4d34_9dce_2d7f_1
 pub(crate) struct CodexDeliverer {
     /// The home the shared daemon serves.
     home: PathBuf,
+    /// How a server for any other home is started.
+    launch: Launch,
     socket_path: PathBuf,
     state_dir: PathBuf,
     client_namespace: Uuid,
@@ -217,6 +219,7 @@ impl CodexDeliverer {
     fn with_dirs(home: &Path, state_dir: PathBuf, tick_wait: TickWait) -> Self {
         Self {
             home: home.to_owned(),
+            launch: queue_server::stock,
             socket_path: control_socket(home),
             floor: Arc::new(OrderFloor::new(&state_dir)),
             state_dir,
@@ -268,6 +271,13 @@ impl CodexDeliverer {
     #[cfg(test)]
     pub(crate) fn moved_to(home: &Path, kept: &Path) -> Self {
         Self::with_dirs(home, kept.join("ix-relay-state"), TickWait::patient())
+    }
+
+    /// The same transport with `launch` instead of the stock app server.
+    #[cfg(test)]
+    pub(crate) fn launching(mut self, launch: fn(&Path, &Path) -> std::process::Command) -> Self {
+        self.launch = launch;
+        self
     }
 
     /// [`CodexDeliverer::at_home`] with the waiting time a real watcher has.

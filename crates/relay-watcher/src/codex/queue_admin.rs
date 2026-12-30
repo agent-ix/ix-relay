@@ -571,6 +571,24 @@ fn execute(args: &Args, out: &mut impl Write) -> Result<bool, AdminError> {
     Ok(admin.totals.failed_threads == 0)
 }
 
+/// Prunes every relay item of one thread in `home`, as an operator would.
+#[cfg(test)]
+pub(crate) fn prune_thread(home: &Path, state: &Path, thread: &str) {
+    let mut admin = Admin {
+        socket: control_socket(home),
+        record: state.join(RECORD_FILE),
+        now_ms: crate::now_ms(),
+        out: &mut Vec::new(),
+        totals: Totals::default(),
+    };
+    let every = Selectors {
+        older_than: Some(Duration::ZERO),
+        superseded: false,
+    };
+    admin.prune(&[thread.to_owned()], every, false).unwrap();
+    assert_eq!(admin.totals.deleted, 1);
+}
+
 #[cfg(test)]
 mod tests {
     use std::{

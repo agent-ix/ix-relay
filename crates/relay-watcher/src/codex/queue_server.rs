@@ -15,6 +15,23 @@ use std::{
 
 use ix_trace_rs::implements;
 
+/// How to run an app server that serves `home` on `socket`.
+pub(super) type Launch = fn(home: &Path, socket: &Path) -> Command;
+
+/// The stock app server.
+pub(super) fn stock(home: &Path, socket: &Path) -> Command {
+    let mut command = Command::new("codex");
+    command
+        .env("CODEX_HOME", home)
+        .env("CODEX_SQLITE_HOME", home)
+        .args([
+            "app-server",
+            "--listen",
+            &format!("unix://{}", socket.display()),
+        ]);
+    command
+}
+
 /// A stock app server connected only for the lifetime of one native queue operation.
 pub(super) struct QueueServer {
     child: Child,
@@ -24,17 +41,10 @@ pub(super) struct QueueServer {
 
 impl QueueServer {
     #[implements("FR-075-AC-10")]
-    pub(super) fn start(home: &Path) -> io::Result<Self> {
+    pub(super) fn start(launch: Launch, home: &Path) -> io::Result<Self> {
         let directory = socket_directory()?;
         let socket = directory.path().join("queue.sock");
-        let child = Command::new("codex")
-            .env("CODEX_HOME", home)
-            .env("CODEX_SQLITE_HOME", home)
-            .args([
-                "app-server",
-                "--listen",
-                &format!("unix://{}", socket.display()),
-            ])
+        let child = launch(home, &socket)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -116,7 +116,7 @@ impl CodexDeliverer {
     ) -> Result<Opened, OpenError> {
         let own = home.filter(|home| !self.serves(home));
         let server = own
-            .map(QueueServer::start)
+            .map(|home| QueueServer::start(self.launch, home))
             .transpose()
             .map_err(OpenError::Server)?;
         let endpoint = server

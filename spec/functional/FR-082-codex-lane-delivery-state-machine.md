@@ -90,7 +90,11 @@ stateDiagram-v2
     Unconfirmed --> Queued: T12 found in queue
     Unconfirmed --> Unconfirmed: T15 no evidence
     Queued --> TakingBack: T19 unread too long
-    TakingBack --> Unconfirmed: T23 answer lost
+    TakingBack --> TakingBack: T23 no evidence
+    Queued --> Unconfirmed: T31 assignment left the queue
+    Unconfirmed --> Queued: T32 late answer
+    Unconfirmed --> Steered: T32 late answer
+    Unconfirmed --> Typed: T32 late answer
     Typed --> Typed: T26 not found yet
     Steered
   }
@@ -102,6 +106,7 @@ stateDiagram-v2
   Queued --> Removed: T20 pruned
   TakingBack --> Inbox: T21 removal confirmed
   TakingBack --> Read: T22 a turn took it
+  TakingBack --> Redelivered: T30 lost
   Steered --> Read: T24 settled
   Typed --> Read: T25 found in a turn
   Typed --> Redelivered: T27 lost
@@ -134,18 +139,21 @@ stateDiagram-v2
 | T15 | A check gives no evidence. | Unconfirmed | same | It failed, it was cut short, it found nothing for less than 45 seconds, or the turn an order was put into still runs. The lease is renewed. |
 | T16 | Complete checks find it nowhere for 45 seconds. | Unconfirmed | Redelivered | An order also needs its turn to be over. |
 | T17 | Complete checks find a queued managed assignment nowhere for 45 seconds. | Unconfirmed | Inbox | Its receipt records `codex_item_left_unread`. |
-| T18 | A check finds the item gone from the queue. | Queued | Read | The watcher did not ask for its removal. A managed assignment also needs T13, and is Unconfirmed until then. |
-| T19 | The watcher asks for the item's removal. | Queued | TakingBack | It is unread for 10 seconds while the thread is in a turn, or for 60 seconds. |
+| T18 | A check finds the item gone from the queue. | Queued | Read | The watcher did not ask for its removal. A managed assignment needs the evidence of T13 too, and T31 applies without it. |
+| T19 | The watcher asks for the item's removal. | Queued | TakingBack | It is unread for 10 seconds while the thread is in a turn, or for 60 seconds. A managed assignment stays Queued until the answer comes. |
 | T20 | The operator runs `codex-queue prune`. | Queued | Removed | The item matches a selector (FR-075-AC-12). |
-| T21 | `thread/queue/delete` confirms the removal. | TakingBack | Inbox | None. |
-| T22 | `thread/queue/delete` finds no item. | TakingBack | Read | The item was listed just before, so a turn took it. A managed assignment also needs T13, and is Unconfirmed until then. |
-| T23 | The answer to the removal is lost. | TakingBack | Unconfirmed | None. |
-| T24 | The next settlement sees the confirmed steer. | Steered | Read | None. |
+| T21 | `thread/queue/delete` confirms the removal. | TakingBack | Inbox | The receipt of a managed assignment records `codex_item_left_unread`. |
+| T22 | `thread/queue/delete` finds no item, or a check finds the message in a turn. | TakingBack | Read | The item was listed just before, so a turn took it. T18 holds for a managed assignment. |
+| T23 | The answer to the removal is lost, or a check gives no evidence. | TakingBack | same | An item that is still in the queue is removed again. |
+| T24 | The watcher sees the confirmed steer. | Steered | Read | In the same tick when it still waits for the answer. |
 | T25 | A check finds the typed order in a turn. | Typed | Read | The relay header is equal. When Codex keeps no history of the thread, Herdr's confirmation is enough. |
 | T26 | A check finds the typed order nowhere. | Typed | same | Its turn still runs, or it is missing for less than 45 seconds. |
 | T27 | Complete checks find the typed order nowhere for 45 seconds. | Typed | Redelivered | Its turn is over. |
 | T28 | The lease expires. | WithCodex | Redelivered | No watcher renewed it for 120 seconds. A message in Fleet custody stays. |
 | T29 | The lease expires. | Popped, WithCodex | DeadLettered | As T11 or T28, and the message was redelivered 3 times already. |
+| T30 | Complete checks find it nowhere for 45 seconds. | TakingBack | Redelivered | None. |
+| T31 | A check finds a managed assignment gone from the queue and in no turn. | Queued | Unconfirmed | None. |
+| T32 | The send ends after its tick with the answer of T7, T8 or T9. | Unconfirmed | Queued, Steered, Typed | The guard of that transition. |
 
 A message leaves WithCodex by evidence. The only
 other way out is a lease that no watcher renews. An unsettled order holds no other mail.
@@ -188,7 +196,7 @@ a search that is not finished is T15.
 
 | ID | Criteria | Verification |
 |----|----------|--------------|
-| FR-082-AC-1 | Each transition T1 to T29 has a test that starts in its first state, causes its event under its guard and ends in its last state. A test compares the transitions of this document with the tested ones and with the diagram, and fails when one is missing from either. | Test |
+| FR-082-AC-1 | Each transition T1 to T32 has a test that starts in its first state, causes its event under its guard and ends in its last state. A test compares the transitions of this document with the tested ones and with the diagram, and fails when one is missing from either. | Test |
 | FR-082-AC-2 | Each row of the home tables gives its home, its server and its state change in a whole watcher tick against a Redis store and an app-server socket. No message is offered to a second home. | Test |
 | FR-082-AC-3 | Exact-process work reaches no queue, no running turn and no terminal unless the live process was verified in the same delivery attempt. This holds when the former home of the lane still shows a running turn. | Test |
 | FR-082-AC-4 | A removal whose answer was lost returns the message only after complete checks find it nowhere for 45 seconds. | Test |

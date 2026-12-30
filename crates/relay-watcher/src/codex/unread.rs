@@ -257,6 +257,10 @@ impl CodexDeliverer {
         let scan = find_queued(socket, session, client_id, deadline).map_err(failed)?;
         match scan {
             Scan::Found(item) => {
+                if !note.queued {
+                    note = Note::queued();
+                    note.write(path).map_err(|_| CodexReason::AttemptRecord)?;
+                }
                 if !overdue(socket, session, recorded_ms(path)).map_err(failed)? {
                     return Ok(Fate::Unread);
                 }
@@ -287,7 +291,6 @@ impl CodexDeliverer {
                 match found {
                     Search::Found(_) => Ok(Fate::Read),
                     Search::Unfinished(_) => Err(CodexReason::SearchUnfinished),
-                    Search::Absent if note.withdrawing => Ok(Fate::Lost),
                     Search::Absent => {
                         let known = note.clone();
                         let fate = note.gone(crate::now_ms());

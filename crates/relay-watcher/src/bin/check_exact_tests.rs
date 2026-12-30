@@ -12,9 +12,12 @@ const SELECTORS: &[&str] = &[
     "tests::persisted_codex_homes_route_private_bus_delivery_and_a_missing_one_means_the_standard_home",
     "tests::native_worker_queue_is_bounded_and_dispatch_never_waits_for_capacity",
     "watch::tests::codex_delivery_uses_each_registration_home",
-    "watch::tests::each_home_resolution_outcome_delivers_to_one_home_or_keeps_the_mail",
+    "codex_lane_tests::machine::every_transition_of_the_specified_machine_happens_and_no_other",
+    "codex_lane_tests::machine::every_row_of_the_home_tables_gives_its_home_and_no_other",
 ];
 const REDIS_SELECTORS: &[&str] = &[
+    "codex_lane_tests::machine::every_transition_of_the_specified_machine_happens_and_no_other",
+    "codex_lane_tests::machine::every_row_of_the_home_tables_gives_its_home_and_no_other",
     "tests::unanswered_native_delivery_times_out_without_blocking_tick_heartbeat_or_herdr",
     "tests::unreadable_native_lease_renewal_does_not_block_ordinary_delivery_or_heartbeat",
     "tests::persisted_codex_homes_route_private_bus_delivery_and_a_missing_one_means_the_standard_home",
