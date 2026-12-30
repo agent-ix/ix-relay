@@ -383,7 +383,7 @@ fn codex_fleet_custody_survives_reaping_and_old_readers() {
                 "/nonexistent/private-fleet-fixture-config",
             )
             .env_remove("HERDR_PANE_ID")
-            .env_remove("HERDR_ENV")
+            .env("HERDR_ENV", "1")
             .env_remove("CODEX_THREAD_ID")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -530,6 +530,15 @@ fn codex_fleet_unresolved_guard_defers_only_managed_mail_until_late_proof() {
     bus.relay
         .send(&message(agent, "unrelated remains deliverable"))
         .unwrap();
+    let plain = bus
+        .relay
+        .pop_inbox(agent, NonZeroUsize::new(2).unwrap())
+        .unwrap();
+    assert_eq!(plain.messages.len(), 1);
+    assert_eq!(plain.messages[0].text, "unrelated remains deliverable");
+    bus.relay
+        .send(&message(agent, "unrelated watcher mail"))
+        .unwrap();
     let next = claim(&mut bus, &receiver).batch.unwrap();
     let prepared = bus
         .relay
@@ -537,7 +546,7 @@ fn codex_fleet_unresolved_guard_defers_only_managed_mail_until_late_proof() {
         .unwrap();
     assert_eq!(prepared.withheld, 1);
     assert_eq!(prepared.messages.len(), 1);
-    assert_eq!(prepared.messages[0].text, "unrelated remains deliverable");
+    assert_eq!(prepared.messages[0].text, "unrelated watcher mail");
     assert!(bus.relay.ack(agent, next, Popper::Watcher).unwrap());
     let turn = CodexTurn {
         session: session.as_str().parse().unwrap(),

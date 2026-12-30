@@ -1669,7 +1669,12 @@ return added
                         if !held.contains(&row) { held.push(row); }
                         eprintln!("ix-relay: retained a managed assignment for {agent}: native recipient proof unavailable");
                     }
-                    _ => {}
+                    _ => {
+                        let unresolved = relay.keys.codex_fleet_unresolved_key(agent, &stamp.session);
+                        if relay.conn.exists::<_, bool>(&unresolved)? && !held.contains(&row) {
+                            held.push(row);
+                        }
+                    }
                 }
             }
             if !events.is_empty() {

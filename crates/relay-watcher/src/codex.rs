@@ -92,7 +92,7 @@ pub(crate) struct CodexDeliverer {
     client_namespace: Uuid,
     search_budget: Duration,
     next_reconcile: Arc<AtomicUsize>,
-    next_late_reconcile: Arc<AtomicUsize>,
+    next_late_entry: Arc<Mutex<Option<fs::ReadDir>>>,
     next_health_ms: Arc<AtomicI64>,
     observations: Arc<Mutex<BTreeMap<String, CodexSession>>>,
     /// History cursor an unfinished search resumes from, by client message id.
@@ -196,7 +196,7 @@ impl CodexDeliverer {
             client_namespace: CLIENT_NAMESPACE,
             search_budget: SEARCH_BUDGET,
             next_reconcile: Arc::new(AtomicUsize::new(0)),
-            next_late_reconcile: Arc::new(AtomicUsize::new(0)),
+            next_late_entry: Arc::default(),
             next_health_ms: Arc::new(AtomicI64::new(0)),
             observations: Arc::default(),
             cursors: Arc::default(),
@@ -983,29 +983,15 @@ impl CodexDeliverer {
     }
 
     fn pending_attempts(&self) -> Vec<(PathBuf, CodexAttempt)> {
-        self.attempts_with_extension("json")
-    }
-
-    fn attempts_with_extension(&self, wanted: &str) -> Vec<(PathBuf, CodexAttempt)> {
-        let dir = self.state_dir.join("codex");
-        let Ok(metadata) = fs::symlink_metadata(&dir) else {
-            return Vec::new();
-        };
-        if !metadata.is_dir()
-            || metadata.uid() != nix::unistd::geteuid().as_raw()
-            || metadata.permissions().mode() & 0o077 != 0
-        {
-            return Vec::new();
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return Vec::new();
-        };
-        entries
+        self.private_attempt_directory()
+            .and_then(|dir| fs::read_dir(dir).ok())
+            .into_iter()
+            .flatten()
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| {
                 path.extension()
-                    .is_some_and(|extension| extension == wanted)
+                    .is_some_and(|extension| extension == "json")
             })
             .take(MAX_PENDING_ATTEMPTS)
             .filter_map(|path| {
@@ -1013,6 +999,15 @@ impl CodexDeliverer {
                     .map(|attempt| (path, attempt))
             })
             .collect()
+    }
+
+    fn private_attempt_directory(&self) -> Option<PathBuf> {
+        let dir = self.state_dir.join("codex");
+        let metadata = fs::symlink_metadata(&dir).ok()?;
+        (metadata.is_dir()
+            && metadata.uid() == nix::unistd::geteuid().as_raw()
+            && metadata.permissions().mode() & 0o077 == 0)
+            .then_some(dir)
     }
 
     fn read_pending_attempt(&self, path: &Path) -> Option<CodexAttempt> {
@@ -2527,6 +2522,37 @@ mod tests {
             history_cursors(&daemon.join().unwrap()),
             [None, Some("page-2"), None, Some("page-3")]
         );
+    }
+
+    #[test]
+    #[trace("FR-075-AC-11")]
+    fn late_fleet_cursor_visits_every_marker_past_active_attempt_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let delivery = CodexDeliverer::at_home(directory.path().to_owned());
+        let session: SessionId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+        let count = (MAX_PENDING_ATTEMPTS + 2) as u64;
+        for index in 0..count {
+            let target = BatchTarget {
+                batch: BatchId::new(index + 1),
+                ..replay_target(&session)
+            };
+            let id = delivery.client_message_id(target.lead, target.batch);
+            let mut attempt = CodexAttempt::new(&target, &session, &id, None, true);
+            let fleet = attempt.fleet.as_mut().unwrap();
+            fleet.armed = true;
+            fleet.settled_at_ms = Some(crate::now_ms());
+            fleet.disposition = Some(FleetDisposition::AcceptedNotConsumed);
+            let path = delivery
+                .attempt_path(target.lead, target.batch)
+                .with_extension("late");
+            write_attempt(&path, &attempt).unwrap();
+        }
+        let seen: std::collections::BTreeSet<_> = (0..count)
+            .map(|_| delivery.next_late_attempt().unwrap().1.batch)
+            .collect();
+        assert_eq!(seen, (1..=count).collect());
+        assert!(delivery.next_late_attempt().is_none());
+        assert!(delivery.next_late_attempt().is_some());
     }
 
     #[test]

@@ -1,6 +1,10 @@
 //! Nonblocking late Fleet readback after authoritative Relay settlement.
 
-use std::{path::Path, sync::atomic::Ordering};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::PoisonError,
+};
 
 use relay_core::{
     SessionId,
@@ -8,9 +12,11 @@ use relay_core::{
 };
 
 use super::{
-    CodexDeliverer, FleetDisposition, FleetSettlement, Search, SettleAction, Settlement,
-    replace_attempt,
+    CodexAttempt, CodexDeliverer, FleetDisposition, FleetSettlement, Search, SettleAction,
+    Settlement, replace_attempt,
 };
+
+const LATE_DIRECTORY_READS_PER_TICK: usize = 16;
 
 impl CodexDeliverer {
     pub(super) fn retain_late_fleet(&self, active: &Path) -> Result<(), String> {
@@ -46,12 +52,7 @@ impl CodexDeliverer {
     }
 
     pub(super) fn settle_late_fleet(&self) -> Option<Settlement> {
-        let attempts = self.attempts_with_extension("late");
-        let index = self
-            .next_late_reconcile
-            .fetch_add(1, Ordering::Relaxed)
-            .checked_rem(attempts.len())?;
-        let (path, attempt) = attempts.get(index)?;
+        let (path, attempt) = self.next_late_attempt()?;
         let fleet = attempt.fleet.as_ref()?;
         fleet.settled_at_ms?;
         if let Some(acceptance) = attempt.fleet_acceptance(true) {
@@ -68,8 +69,8 @@ impl CodexDeliverer {
         let turn = if let Some(turn) = fleet.late_turn {
             turn
         } else {
-            let observed = self.reconcile(&session, attempt, path);
-            let mut updated = self.read_pending_attempt(path)?;
+            let observed = self.reconcile(&session, &attempt, &path);
+            let mut updated = self.read_pending_attempt(&path)?;
             let Ok(Search::Consumed(turn)) = observed else {
                 return updated.fleet_acceptance(true);
             };
@@ -80,7 +81,7 @@ impl CodexDeliverer {
                 first_observed_at_ms: crate::now_ms(),
             };
             updated.fleet.as_mut()?.late_turn = Some(turn);
-            replace_attempt(path, &updated).ok()?;
+            replace_attempt(&path, &updated).ok()?;
             if let Some(acceptance) = updated.fleet_acceptance(true) {
                 return Some(acceptance);
             }
@@ -97,5 +98,34 @@ impl CodexDeliverer {
             dead_letter_reason: Some(reason),
             notice: None,
         })
+    }
+
+    pub(super) fn next_late_attempt(&self) -> Option<(PathBuf, CodexAttempt)> {
+        let directory = self.private_attempt_directory()?;
+        let mut scan = self
+            .next_late_entry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if scan.is_none() {
+            *scan = Some(fs::read_dir(directory).ok()?);
+        }
+        for _ in 0..LATE_DIRECTORY_READS_PER_TICK {
+            let Some(item) = scan.as_mut()?.next() else {
+                *scan = None;
+                break;
+            };
+            let Ok(entry) = item else {
+                continue;
+            };
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "late")
+                && let Some(attempt) = self.read_pending_attempt(&path)
+            {
+                return Some((path, attempt));
+            }
+        }
+        None
     }
 }
