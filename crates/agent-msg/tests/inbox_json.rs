@@ -42,10 +42,14 @@ fn assert_delivery_rendered(message: &serde_json::Value, sender_notice: &str, bo
         .strftime("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
     assert!(
-        rendered.starts_with(&format!("[ix-relay] from {sender_notice} (sent {sent}; age ")),
+        rendered.starts_with(&format!(
+            "[ix-relay] from {sender_notice} (sent {sent}; age "
+        )),
         "{rendered}"
     );
-    let (_, observed) = rendered.split_once("; checked at ").expect("checked-at notice");
+    let (_, observed) = rendered
+        .split_once("; checked at ")
+        .expect("checked-at notice");
     let checked_at = observed.split([';', ')']).next().unwrap();
     assert!(checked_at.parse::<jiff::Timestamp>().is_ok(), "{rendered}");
     assert!(rendered.ends_with(&format!("): {body}")), "{rendered}");
@@ -152,7 +156,10 @@ fn json_peek_and_pop_show_old_envelope_age_without_changing_raw_fields() {
     )
     .unwrap();
 
-    for args in [["inbox", "--peek", "--json"].as_slice(), &["inbox", "--json"]] {
+    for args in [
+        ["inbox", "--peek", "--json"].as_slice(),
+        &["inbox", "--json"],
+    ] {
         let stdout = agent_msg(args, "hub:EA:code", &url, &prefix);
         let report: serde_json::Value = serde_json::from_str(&stdout).expect("inbox JSON");
         let messages = report["messages"].as_array().unwrap();
@@ -174,7 +181,10 @@ fn json_peek_and_pop_show_old_envelope_age_without_changing_raw_fields() {
             "{rendered}"
         );
         assert_eq!(
-            rendered.lines().filter(|line| line.starts_with("[ix-relay]")).count(),
+            rendered
+                .lines()
+                .filter(|line| line.starts_with("[ix-relay]"))
+                .count(),
             1,
             "{rendered}"
         );

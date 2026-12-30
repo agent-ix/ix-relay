@@ -406,10 +406,15 @@ fn poll_lane(
     };
     let mut prepared = None;
     let mut prepare = || {
-        if base.scoped_codex_wake_recipient(program, &label, coordinator)
-            .map_err(|error| crate::deliver::DeliverError::NotSent(error.to_string()))?.as_ref() != Some(&recipient)
+        if base
+            .scoped_codex_wake_recipient(program, &label, coordinator)
+            .map_err(|error| crate::deliver::DeliverError::NotSent(error.to_string()))?
+            .as_ref()
+            != Some(&recipient)
         {
-            return Err(crate::deliver::DeliverError::NotSent("scoped wake authority changed during native preflight".into()));
+            return Err(crate::deliver::DeliverError::NotSent(
+                "scoped wake authority changed during native preflight".into(),
+            ));
         }
         let snapshot = queue
             .prepare_delivery(&lead, batch, Popper::Watcher)

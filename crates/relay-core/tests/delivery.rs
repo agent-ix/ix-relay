@@ -507,20 +507,56 @@ fn changed_authority_or_direct_clear_is_uncertain_and_missing_recipient_is_retai
 #[test]
 #[trace("FR-081-AC-2", "FR-081-AC-3", "FR-081-AC-4")]
 fn delivery_recovery_preserves_stamp_and_original_identity_before_suppressing_a_redelivery() {
-    let Some((mut bus, receiver, _)) = setup("managed-redelivery") else { return; };
-    bus.relay.assign(LANE, &scope(AUTHOR, "A-1"), &message(&receiver.name, "old"), 0).unwrap();
+    let Some((mut bus, receiver, _)) = setup("managed-redelivery") else {
+        return;
+    };
+    bus.relay
+        .assign(
+            LANE,
+            &scope(AUTHOR, "A-1"),
+            &message(&receiver.name, "old"),
+            0,
+        )
+        .unwrap();
     let first = claim(&mut bus, &receiver);
     let original_stamp = first.messages[0].assignment.clone();
-    assert_eq!(bus.relay.requeue_batch(&receiver.name, first.batch.unwrap(), Popper::Watcher).unwrap(), 1);
+    assert_eq!(
+        bus.relay
+            .requeue_batch(&receiver.name, first.batch.unwrap(), Popper::Watcher)
+            .unwrap(),
+        1
+    );
     let again = claim(&mut bus, &receiver);
     assert_eq!(again.messages[0].assignment, original_stamp);
-    assert_eq!(bus.relay.redeliver_batch(&receiver.name, again.batch.unwrap(), Popper::Watcher).unwrap(), 1);
-    bus.relay.assign(LANE, &scope(AUTHOR, "A-2"), &message(&receiver.name, "current"), 1).unwrap();
+    assert_eq!(
+        bus.relay
+            .redeliver_batch(&receiver.name, again.batch.unwrap(), Popper::Watcher)
+            .unwrap(),
+        1
+    );
+    bus.relay
+        .assign(
+            LANE,
+            &scope(AUTHOR, "A-2"),
+            &message(&receiver.name, "current"),
+            1,
+        )
+        .unwrap();
     let again = claim(&mut bus, &receiver);
     assert_eq!(again.redelivered, [true, false]);
-    let snapshot = bus.relay.prepare_delivery(&receiver.name, again.batch.unwrap(), Popper::Watcher).unwrap();
+    let snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, again.batch.unwrap(), Popper::Watcher)
+        .unwrap();
     assert_eq!(snapshot.suppressed, 1);
-    assert_eq!(snapshot.messages.iter().map(|message| message.text.as_str()).collect::<Vec<_>>(), ["current"]);
+    assert_eq!(
+        snapshot
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        ["current"]
+    );
     assert_eq!(snapshot.redelivered, [false]);
 }
 
@@ -528,23 +564,68 @@ fn delivery_recovery_preserves_stamp_and_original_identity_before_suppressing_a_
 #[trace("FR-081-AC-4", "FR-081-AC-5")]
 fn delivery_recovery_conflict_and_lost_committed_reply_never_return_a_successful_send_snapshot() {
     for lose_reply in [false, true] {
-        let Some((mut bus, receiver, _)) = setup("managed-final-exec") else { return; };
-        bus.relay.assign(LANE, &scope(AUTHOR, "A-1"), &message(&receiver.name, "old"), 0).unwrap();
+        let Some((mut bus, receiver, _)) = setup("managed-final-exec") else {
+            return;
+        };
+        bus.relay
+            .assign(
+                LANE,
+                &scope(AUTHOR, "A-1"),
+                &message(&receiver.name, "old"),
+                0,
+            )
+            .unwrap();
         let popped = claim(&mut bus, &receiver);
-        bus.relay.assign(LANE, &scope(AUTHOR, "A-2"), &message(&receiver.name, "current"), 1).unwrap();
+        bus.relay
+            .assign(
+                LANE,
+                &scope(AUTHOR, "A-2"),
+                &message(&receiver.name, "current"),
+                1,
+            )
+            .unwrap();
         let mut changing = bus.another_connection();
-        let (mut guarded, proxy) = redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", move || {
-            if !lose_reply { changing.clear_lane_scope(LANE, 2).unwrap(); }
-            lose_reply
-        });
-        let result = guarded.prepare_delivery(&receiver.name, popped.batch.unwrap(), Popper::Watcher);
-        assert!(result.is_err(), "unknown/aborted settlement must not authorize transport");
+        let (mut guarded, proxy) =
+            redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", move || {
+                if !lose_reply {
+                    changing.clear_lane_scope(LANE, 2).unwrap();
+                }
+                lose_reply
+            });
+        let result =
+            guarded.prepare_delivery(&receiver.name, popped.batch.unwrap(), Popper::Watcher);
+        assert!(
+            result.is_err(),
+            "unknown/aborted settlement must not authorize transport"
+        );
         drop(guarded);
         proxy.join().unwrap();
-        assert_eq!(bus.relay.inflight_len(&receiver.name).unwrap(), usize::from(!lose_reply));
+        assert_eq!(
+            bus.relay.inflight_len(&receiver.name).unwrap(),
+            usize::from(!lose_reply)
+        );
         let now = bus.relay.relay_now_ms().unwrap();
-        let events = bus.relay.receipt_export(&ReceiptRequest { since_ms:now-60_000, until_ms:now, now_ms:now, page_size:1000, after:None }).unwrap().events;
-        assert_eq!(events.iter().filter(|row| row.event.reason.as_deref() == Some("superseded_assignment")).count(), usize::from(lose_reply));
-        assert!(events.iter().all(|row| !matches!(row.event.outcome, ReceiptOutcome::Delivered | ReceiptOutcome::Acknowledged)));
+        let events = bus
+            .relay
+            .receipt_export(&ReceiptRequest {
+                since_ms: now - 60_000,
+                until_ms: now,
+                now_ms: now,
+                page_size: 1000,
+                after: None,
+            })
+            .unwrap()
+            .events;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|row| row.event.reason.as_deref() == Some("superseded_assignment"))
+                .count(),
+            usize::from(lose_reply)
+        );
+        assert!(events.iter().all(|row| !matches!(
+            row.event.outcome,
+            ReceiptOutcome::Delivered | ReceiptOutcome::Acknowledged
+        )));
     }
 }

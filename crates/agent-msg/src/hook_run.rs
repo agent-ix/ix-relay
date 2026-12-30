@@ -1146,7 +1146,10 @@ fn deliver_mail<B: Bus>(
     let output = if let Some(snapshot) = &snapshot {
         delivered = !snapshot.messages.is_empty();
         if snapshot.suppressed > 0 || snapshot.withheld > 0 {
-            crate::report::line(format_args!("agent-msg hook: suppressed {} superseded assignment(s); retained {} uncertain-recipient assignment(s)", snapshot.suppressed, snapshot.withheld));
+            crate::report::line(format_args!(
+                "agent-msg hook: suppressed {} superseded assignment(s); retained {} uncertain-recipient assignment(s)",
+                snapshot.suppressed, snapshot.withheld
+            ));
         }
         hook::respond_delivery(event, snapshot, popped.pending + snapshot.withheld, &book)
     } else {

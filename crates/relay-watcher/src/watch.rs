@@ -258,7 +258,9 @@ impl Outcome {
     /// One line describing the outcome, for the per-delivery stderr log.
     pub fn log_line(&self, lead: &str, pane: &PaneId) -> String {
         match self {
-            Self::PreparationFailed { why } => format!("{lead}: final preparation failed before transport: {why}; retained state/settlement must be reconciled, nothing sent"),
+            Self::PreparationFailed { why } => format!(
+                "{lead}: final preparation failed before transport: {why}; retained state/settlement must be reconciled, nothing sent"
+            ),
             Self::Withheld {
                 suppressed,
                 retained,
@@ -382,7 +384,13 @@ pub(crate) fn session_matches(registered: Option<&SessionId>, live: Option<&Sess
 /// acknowledgement when the [`Deliverer`] reports success, and, if it is certain
 /// nothing was delivered ([`DeliverError::NotSent`]), the requeue. An ambiguous
 /// failure does neither: the batch stays in flight (FR-020).
-#[implements("FR-014-AC-1", "FR-014-AC-5", "FR-075-AC-4", "FR-081-AC-4", "FR-081-AC-5")]
+#[implements(
+    "FR-014-AC-1",
+    "FR-014-AC-5",
+    "FR-075-AC-4",
+    "FR-081-AC-4",
+    "FR-081-AC-5"
+)]
 pub fn try_deliver<H: Herdr + Deliverer>(
     herdr: &H,
     lead: &str,
@@ -435,7 +443,10 @@ pub fn try_deliver<H: Herdr + Deliverer>(
     let mut prepare = || {
         let snapshot = match inbox.prepare(&batch) {
             Ok(snapshot) => snapshot,
-            Err(error) => { preparation_failed = Some(error.to_string()); return Err(error); }
+            Err(error) => {
+                preparation_failed = Some(error.to_string());
+                return Err(error);
+            }
         };
         let text = snapshot.as_ref().map_or_else(
             || Some(batch.rendered.clone()),
@@ -460,7 +471,9 @@ pub fn try_deliver<H: Herdr + Deliverer>(
         Via::Codex => herdr.post_codex_prepared(&target, None, &mut prepare),
         Via::Terminal => herdr.deliver_to_prepared(&target, pane, &mut prepare),
     };
-    if let Some(why) = preparation_failed { return Outcome::PreparationFailed { why }; }
+    if let Some(why) = preparation_failed {
+        return Outcome::PreparationFailed { why };
+    }
     if let Some(snapshot) = prepared {
         if snapshot.messages.is_empty() {
             return Outcome::Withheld {
@@ -1022,7 +1035,10 @@ mod tests {
                 );
                 assert!(inbox.acked.is_empty());
                 if failure {
-                    assert!(inbox.requeued.is_empty(), "failed/unknown preparation must not fabricate a requeue");
+                    assert!(
+                        inbox.requeued.is_empty(),
+                        "failed/unknown preparation must not fabricate a requeue"
+                    );
                     assert!(matches!(outcome, Outcome::PreparationFailed { .. }));
                 } else {
                     assert_eq!(
@@ -1045,18 +1061,36 @@ mod tests {
         pending.messages[0].from = "hub:work:plan".parse().unwrap();
         pending.messages[0].sent_at_ms = 1_800_000_000_000;
         let snapshot = relay_core::delivery::DeliverySnapshot {
-            messages: pending.messages.clone(), redelivered: vec![true], states: vec![relay_core::delivery::AssignmentState::Unmanaged],
-            checked_at_ms: Some(1_800_086_400_000), ..Default::default()
+            messages: pending.messages.clone(),
+            redelivered: vec![true],
+            states: vec![relay_core::delivery::AssignmentState::Unmanaged],
+            checked_at_ms: Some(1_800_086_400_000),
+            ..Default::default()
         };
         let mut inbox = FakeInbox::once(PopOutcome::Popped(pending));
         inbox.prepared = Some(Ok(snapshot));
         let busy = FakeHerdr::with_gets(vec![ready(AgentStatus::Working, 1)]);
-        assert_eq!(deliver(&busy, Notice::Needed, &mut inbox), Outcome::SkippedWorking);
-        assert!(inbox.prepared.is_some(), "busy check must leave the message and final preparation for later");
-        let ready = FakeHerdr::with_gets(vec![ready(AgentStatus::Idle, 2), ready(AgentStatus::Idle, 2)]);
-        assert_eq!(deliver(&ready, Notice::Needed, &mut inbox), Outcome::Delivered { messages: 1 });
+        assert_eq!(
+            deliver(&busy, Notice::Needed, &mut inbox),
+            Outcome::SkippedWorking
+        );
+        assert!(
+            inbox.prepared.is_some(),
+            "busy check must leave the message and final preparation for later"
+        );
+        let ready = FakeHerdr::with_gets(vec![
+            ready(AgentStatus::Idle, 2),
+            ready(AgentStatus::Idle, 2),
+        ]);
+        assert_eq!(
+            deliver(&ready, Notice::Needed, &mut inbox),
+            Outcome::Delivered { messages: 1 }
+        );
         let sent = &ready.prompts.borrow()[0].1;
-        assert!(sent.contains("age 86400s") && sent.contains("STALE; verify current scope before acting"));
+        assert!(
+            sent.contains("age 86400s")
+                && sent.contains("STALE; verify current scope before acting")
+        );
         assert!(sent.contains("(redelivered)"));
     }
 

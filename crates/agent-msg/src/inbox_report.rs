@@ -66,13 +66,23 @@ impl InboxReport {
     /// The report for `popped`, with senders shown per `book`.
     #[implements("FR-049-AC-1", "FR-081-AC-1")]
     pub fn new(popped: &PopResult, book: &AddressBook) -> Self {
-        Self::from_parts_at(&popped.messages, &popped.rejected, book, Some(crate::now_ms()))
+        Self::from_parts_at(
+            &popped.messages,
+            &popped.rejected,
+            book,
+            Some(crate::now_ms()),
+        )
     }
 
     /// The report for `peeked`, with senders shown per `book`.
     #[implements("FR-012-AC-6", "FR-081-AC-1")]
     pub fn from_peek(peeked: &PeekResult, book: &AddressBook) -> Self {
-        Self::from_parts_at(&peeked.messages, &peeked.rejected, book, Some(crate::now_ms()))
+        Self::from_parts_at(
+            &peeked.messages,
+            &peeked.rejected,
+            book,
+            Some(crate::now_ms()),
+        )
     }
 
     #[implements("FR-012-AC-6", "FR-049-AC-1", "FR-081-AC-1")]

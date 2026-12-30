@@ -142,7 +142,9 @@ fn assert_moved_delivery(shown: &str, body: &str) {
         )),
         "{shown}"
     );
-    let (_, observed) = shown.split_once("; checked at ").expect("checked-at notice");
+    let (_, observed) = shown
+        .split_once("; checked at ")
+        .expect("checked-at notice");
     let checked_at = observed.split(';').next().unwrap();
     assert!(checked_at.parse::<jiff::Timestamp>().is_ok(), "{shown}");
     assert!(
@@ -184,7 +186,10 @@ fn tc_053_02_the_inbox_listing_prints_the_notice_in_text_and_json() {
     let shown = as_new(&["inbox"], &url, &prefix, "").stdout;
     // Each line is `<clock> [ix-relay] ...`: the clock is the CLI's own.
     assert_eq!(shown.lines().count(), 3, "{shown}");
-    let delivered: Vec<_> = shown.lines().filter(|l| l.contains("[ix-relay] from")).collect();
+    let delivered: Vec<_> = shown
+        .lines()
+        .filter(|l| l.contains("[ix-relay] from"))
+        .collect();
     assert_eq!(delivered.len(), 2, "{shown}");
     for (line, body) in delivered.iter().zip(["one", "two"]) {
         let signature = line.find("[ix-relay]").unwrap();
@@ -204,7 +209,10 @@ fn tc_053_02_the_inbox_listing_prints_the_notice_in_text_and_json() {
     assert_eq!(messages[1]["text"], "two\nsecond line");
     assert_eq!(messages[1]["from"], "hub:EA:sender");
     assert_eq!(messages[1]["sent_at_ms"], SENT_AT);
-    assert_moved_delivery(messages[1]["rendered"].as_str().unwrap(), "two\n    second line");
+    assert_moved_delivery(
+        messages[1]["rendered"].as_str().unwrap(),
+        "two\n    second line",
+    );
 }
 
 /// Tracing: TC-053-12
