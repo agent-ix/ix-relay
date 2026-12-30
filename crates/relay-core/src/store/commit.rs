@@ -102,7 +102,37 @@ impl Relay {
         // timeout once per queued reply when Redis accepts but never answers.
         let script = r#"
             if ARGV[1] ~= '' then
-                redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+                local registration = ARGV[2]
+                local existing = redis.call('HGET', KEYS[1], ARGV[1])
+                if existing then
+                    local previous_ok, previous = pcall(cjson.decode, existing)
+                    local current_ok, current = pcall(cjson.decode, registration)
+                    if previous_ok and current_ok
+                        and type(previous) == 'table'
+                        and type(current) == 'table'
+                        and type(previous.name) == 'string'
+                        and type(previous.machine) == 'string'
+                        and type(previous.kind) == 'string'
+                        and type(previous.session_id) == 'string'
+                        and type(previous.codex_home) == 'string'
+                        and #previous.codex_home > 0
+                        and string.sub(previous.codex_home, 1, 1) == '/'
+                        and not string.find(previous.codex_home, '%z')
+                        and type(current.name) == 'string'
+                        and type(current.machine) == 'string'
+                        and type(current.kind) == 'string'
+                        and type(current.session_id) == 'string'
+                        and (current.codex_home == nil or current.codex_home == cjson.null)
+                        and current.name == previous.name
+                        and current.machine == previous.machine
+                        and current.kind == 'codex'
+                        and current.kind == previous.kind
+                        and current.session_id == previous.session_id then
+                        current.codex_home = previous.codex_home
+                        registration = cjson.encode(current)
+                    end
+                end
+                redis.call('HSET', KEYS[1], ARGV[1], registration)
             end
             if ARGV[3] ~= '' then
                 redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[4])

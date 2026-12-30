@@ -52,6 +52,7 @@ fn reg(n: &str, machine: &str, last_seen_ms: i64) -> Registration {
         kind: "claude".into(),
         session_id: None,
         cwd: None,
+        codex_home: None,
         herdr_pane: Some("w1:p1".parse().unwrap()),
         place: None,
         last_seen_ms,

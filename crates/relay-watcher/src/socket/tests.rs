@@ -932,6 +932,7 @@ fn tc_044_10_a_receipt_for_another_message_and_a_silent_connection_are_ignored()
 #[derive(Clone, Default)]
 struct FakeHerdr {
     typed: Arc<Mutex<Vec<String>>>,
+    codex_home: Option<PathBuf>,
 }
 
 impl crate::herdr::Herdr for FakeHerdr {
@@ -948,6 +949,11 @@ impl crate::herdr::Herdr for FakeHerdr {
     fn notify(&self, _t: &str, _b: &str) -> Result<(), crate::herdr::ProcessError> {
         Ok(())
     }
+    fn codex_home(&self, _pane: &PaneId, _session: &SessionId) -> Result<PathBuf, DeliverError> {
+        self.codex_home
+            .clone()
+            .ok_or_else(|| DeliverError::Deferred("test has no foreground Codex home".into()))
+    }
 }
 
 impl Deliverer for FakeHerdr {
@@ -955,6 +961,23 @@ impl Deliverer for FakeHerdr {
         self.typed.lock().unwrap().push(text.to_owned());
         Ok(())
     }
+}
+
+#[test]
+fn routed_herdr_delegates_foreground_codex_home_verification() {
+    let expected = PathBuf::from("/fixture/current-foreground-home");
+    let herdr = FakeHerdr {
+        codex_home: Some(expected.clone()),
+        ..Default::default()
+    };
+    let routed = Routed::herdr_only(herdr);
+    let pane: PaneId = "w1:p1".parse().unwrap();
+    let session: SessionId = SESSION.parse().unwrap();
+
+    assert_eq!(
+        crate::herdr::Herdr::codex_home(&routed, &pane, &session),
+        Ok(expected)
+    );
 }
 
 /// Posts one batch for a Claude lead and then asks for it to be typed, as a caller that
@@ -2254,6 +2277,7 @@ impl Watching {
                 kind: "claude".into(),
                 session_id: Some(SESSION.parse().unwrap()),
                 cwd: None,
+                codex_home: None,
                 herdr_pane: Some("w1:p1".parse().unwrap()),
                 place: None,
                 last_seen_ms: clock_ms,
@@ -2607,6 +2631,7 @@ fn tc_036_09_a_blocked_herdr_stops_only_the_leads_it_types_into() {
                 kind: kind.into(),
                 session_id: Some(session.parse().unwrap()),
                 cwd: None,
+                codex_home: None,
                 herdr_pane: Some(pane.parse().unwrap()),
                 place: None,
                 last_seen_ms: seen,
@@ -2673,6 +2698,7 @@ fn tc_036_09_an_unreadable_listing_keeps_a_live_socket_session_addressable() {
             kind: "claude".into(),
             session_id: Some(session.clone()),
             cwd: None,
+            codex_home: None,
             herdr_pane: Some(pane.parse().unwrap()),
             place: Some(relay_core::Place {
                 workspace: "EA".into(),
@@ -4582,6 +4608,7 @@ fn tc_044_14_a_healthy_lead_behind_twenty_wedged_ones_is_served_within_one_round
                 kind: "claude".into(),
                 session_id: Some(session.parse().unwrap()),
                 cwd: None,
+                codex_home: None,
                 herdr_pane: Some(pane.parse().unwrap()),
                 place: None,
                 last_seen_ms: w.clock_ms,
@@ -5867,6 +5894,7 @@ fn tc_055_01_a_tick_after_the_lead_is_pruned_leaves_no_entry() {
             kind: "claude".into(),
             session_id: Some(SESSION.parse().unwrap()),
             cwd: None,
+            codex_home: None,
             herdr_pane: Some("w1:p1".parse().unwrap()),
             place: None,
             last_seen_ms: 1,

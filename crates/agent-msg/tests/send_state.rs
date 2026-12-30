@@ -66,6 +66,7 @@ impl Bus {
                 kind: "claude".into(),
                 session_id: Some(session.clone()),
                 cwd: None,
+                codex_home: None,
                 herdr_pane: Some(pane.clone()),
                 last_seen_ms: now_ms(),
                 place: Some(relay_core::Place {
@@ -406,6 +407,7 @@ fn tc_041_05_a_machine_name_that_is_not_hostname_shaped_is_never_printed() {
                 kind: "claude".into(),
                 session_id: None,
                 cwd: None,
+                codex_home: None,
                 herdr_pane: Some("w1:p1".parse().unwrap()),
                 place: None,
                 last_seen_ms: now_ms(),

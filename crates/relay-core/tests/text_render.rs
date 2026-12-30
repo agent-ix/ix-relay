@@ -243,6 +243,7 @@ proptest! {
             kind: "claude".into(),
             session_id: None,
             cwd: None,
+            codex_home: None,
             herdr_pane: None,
             place: placed.then(|| Place { workspace: "EA".into(), tab: "code".into(), herdr_ids: None }),
             last_seen_ms: 1,

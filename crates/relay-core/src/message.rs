@@ -376,6 +376,10 @@ pub struct Registration {
     pub session_id: Option<SessionId>,
     /// The lead's working directory, when a hook reported it.
     pub cwd: Option<String>,
+    /// Verified Codex home declared by this session at registration. The
+    /// watcher uses this exact home for native rollout delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_home: Option<std::path::PathBuf>,
     /// The herdr pane hosting this lead (`HERDR_PANE_ID`, e.g. `w1:p1`), when known.
     ///
     /// `relay-watcher` needs this to type messages into an idle lead through
@@ -428,6 +432,8 @@ impl<'de> Deserialize<'de> for Registration {
             #[serde(default)]
             cwd: Option<String>,
             #[serde(default)]
+            codex_home: Option<std::path::PathBuf>,
+            #[serde(default)]
             herdr_pane: Option<PaneId>,
             #[serde(default)]
             place: Option<LegacyPlace>,
@@ -457,6 +463,7 @@ impl<'de> Deserialize<'de> for Registration {
             kind: wire.kind,
             session_id: wire.session_id,
             cwd: wire.cwd,
+            codex_home: wire.codex_home,
             herdr_pane: wire.herdr_pane,
             place,
             last_seen_ms: wire.last_seen_ms,
@@ -564,6 +571,7 @@ mod tests {
             kind: OPENSHELL_KIND.into(),
             session_id: Some(session),
             cwd: None,
+            codex_home: None,
             herdr_pane: None,
             place: Some(Place {
                 workspace: "dev".into(),
@@ -589,6 +597,7 @@ mod tests {
             kind: "claude".into(),
             session_id: Some("s".parse().unwrap()),
             cwd: Some("/w".into()),
+            codex_home: None,
             herdr_pane: Some("w1:p1".parse().unwrap()),
             place: Some(Place {
                 workspace: "EA".into(),
@@ -639,6 +648,7 @@ mod tests {
             kind: "codex".into(),
             session_id: None,
             cwd: None,
+            codex_home: None,
             herdr_pane: None,
             place: None,
             last_seen_ms: 1,
@@ -658,6 +668,7 @@ mod tests {
             kind: "codex".into(),
             session_id: Some("s1".parse().unwrap()),
             cwd: None,
+            codex_home: None,
             herdr_pane: Some("w1:p1".parse().unwrap()),
             place: Some(place.clone()),
             last_seen_ms: 1,
@@ -704,6 +715,7 @@ mod tests {
             kind: CLAUDE_OPERATOR_CLAIM_KIND.into(),
             session_id: Some(session),
             cwd: None,
+            codex_home: None,
             herdr_pane: Some(pane.clone()),
             place: Some(Place {
                 workspace: "EA".into(),

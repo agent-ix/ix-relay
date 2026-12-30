@@ -19,6 +19,7 @@ fn receipts_cli_selection_is_read_only_and_keeps_ordinary_history_separate() {
             kind: "codex".into(),
             session_id: None,
             cwd: None,
+            codex_home: None,
             herdr_pane: None,
             place: None,
             last_seen_ms: 0,

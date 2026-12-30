@@ -208,11 +208,7 @@ impl<H: Herdr> Herdr for Routed<H> {
     fn composer(&self, pane: &PaneId) -> Composer {
         self.herdr.composer(pane)
     }
-    fn codex_home(
-        &self,
-        pane: &PaneId,
-        session: &SessionId,
-    ) -> Result<Option<PathBuf>, DeliverError> {
+    fn codex_home(&self, pane: &PaneId, session: &SessionId) -> Result<PathBuf, DeliverError> {
         self.herdr.codex_home(pane, session)
     }
     fn notify(&self, title: &str, body: &str) -> Result<(), ProcessError> {

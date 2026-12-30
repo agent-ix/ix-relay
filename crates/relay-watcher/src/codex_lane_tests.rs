@@ -360,6 +360,7 @@ impl Fleet {
                 kind: "codex".into(),
                 session_id: Some(session.clone()),
                 cwd: None,
+                codex_home: Some(home.path().canonicalize().unwrap()),
                 herdr_pane: Some(pane.clone()),
                 place: Some(Place {
                     workspace: "work".into(),

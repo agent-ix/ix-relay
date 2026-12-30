@@ -253,6 +253,7 @@ fn register(bus: &mut Bus, i: usize) {
             kind: "claude".into(),
             session_id: None,
             cwd: None,
+            codex_home: None,
             herdr_pane: None,
             place: None,
             last_seen_ms: 1,

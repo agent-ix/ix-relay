@@ -26,6 +26,7 @@ fn valid(name: &str, machine: &str, pane: &str) -> Registration {
         kind: "claude".into(),
         session_id: Some(format!("sid-{name}").parse().expect("valid id")),
         cwd: None,
+        codex_home: None,
         herdr_pane: Some(pane.parse().expect("valid id")),
         place: None,
         last_seen_ms: 7,

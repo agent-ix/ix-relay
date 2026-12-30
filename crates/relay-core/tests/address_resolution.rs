@@ -13,6 +13,7 @@ fn lead(session: &str, tab: &str) -> Registration {
         kind: "codex".into(),
         session_id: Some(sid.clone()),
         cwd: None,
+        codex_home: None,
         herdr_pane: Some("w1:p1".parse().unwrap()),
         last_seen_ms: 1,
         place: Some(Place {
