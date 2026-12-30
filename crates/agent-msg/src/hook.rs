@@ -7,6 +7,7 @@
 use std::num::NonZeroUsize;
 
 use relay_core::{AddressBook, Message, SessionId};
+use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
 /// Most messages delivered in one hook call. The rest wait for the next one.
@@ -192,7 +193,7 @@ pub fn respond(
     if messages.is_empty() {
         return None;
     }
-    let mut text = messages
+    let text = messages
         .iter()
         .zip(redelivered.iter().copied().chain(std::iter::repeat(false)))
         .map(|(m, again)| book.render_marked(m, again))
@@ -202,7 +203,7 @@ pub fn respond(
 }
 
 /// Render the final shared authority/age snapshot into the harness output.
-#[ix_trace_rs::implements("FR-081-AC-1", "FR-081-AC-5")]
+#[implements("FR-081-AC-1", "FR-081-AC-5")]
 pub fn respond_delivery(
     event: Event,
     snapshot: &relay_core::delivery::DeliverySnapshot,

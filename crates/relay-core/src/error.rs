@@ -346,6 +346,8 @@ impl Error {
             Self::Redis(e) => e.is_io_error() || e.is_unrecoverable_error(),
             Self::HandoffOutcomeUnknown { cause, .. } => cause.is_connection(),
             Self::Work(_)
+            | Self::ExternalAssignmentStamp
+            | Self::DeliveryPreparation(_)
             | Self::Assign(_)
             | Self::Scope(_)
             | Self::ProgramDoc(_)

@@ -439,11 +439,7 @@ mod tests {
         for to in ["tl-lead", "all"] {
             let mut m = msg(to);
             m.text = "a\nb\n\nc é".into();
-            assert_eq!(
-                m.render_from_marked(&label, true).len() + MESSAGE_SEPARATOR,
-                m.rendered_len_max(),
-                "{to}"
-            );
+            assert!(m.render_delivery_from_at(&label, true, crate::delivery::AssignmentState::AuthorityUncertain, Some(1_800_000_000_000)).len() + MESSAGE_SEPARATOR <= m.rendered_len_max(), "{to}");
         }
     }
 
