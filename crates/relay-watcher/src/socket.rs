@@ -401,7 +401,7 @@ impl<H: Deliverer> Deliverer for Routed<H> {
         }
     }
 
-    #[implements("FR-075-AC-12")]
+    #[implements("FR-075-AC-13")]
     fn codex_readiness(
         &self,
         lead: &str,
@@ -436,7 +436,7 @@ impl<H: Deliverer> Deliverer for Routed<H> {
         }
     }
 
-    #[implements("FR-075-AC-16")]
+    #[implements("FR-075-AC-17")]
     fn steer_prepared(
         &self,
         target: &BatchTarget<'_>,
@@ -451,7 +451,7 @@ impl<H: Deliverer> Deliverer for Routed<H> {
         Ok(DeliveryEvidence::CodexQueued)
     }
 
-    #[implements("FR-075-AC-16")]
+    #[implements("FR-075-AC-17")]
     fn type_order(&self, pane: &PaneId, text: &str) -> Result<(), DeliverError> {
         self.herdr.type_order(pane, text)
     }

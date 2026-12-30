@@ -63,7 +63,7 @@ pub struct RenderedMessage<'a> {
 /// Rendering indents every continuation line, so a line that starts with the
 /// signature prefix is always a message of its own, never a sender's text.
 #[must_use]
-#[implements("FR-075-AC-11")]
+#[implements("FR-075-AC-12")]
 pub fn rendered_messages(text: &str) -> Vec<RenderedMessage<'_>> {
     if !text.starts_with(SIGNATURE_PREFIX) {
         return Vec::new();
@@ -124,7 +124,7 @@ impl EventKind {
 impl Message {
     /// This message's [`EventKind`].
     #[must_use]
-    #[implements("FR-075-AC-15")]
+    #[implements("FR-075-AC-16")]
     pub fn event_kind(&self) -> EventKind {
         if self.assignment.is_some() {
             EventKind::AssignmentOrder

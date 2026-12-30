@@ -58,7 +58,7 @@ impl Relay {
     /// # Errors
     /// An inbox of the wrong type, a stored record that does not decode and Redis
     /// failures.
-    #[implements("FR-075-AC-16")]
+    #[implements("FR-075-AC-17")]
     pub fn waiting_order(
         &mut self,
         agent: &AgentName,
@@ -101,7 +101,7 @@ impl Relay {
     ///
     /// # Errors
     /// Redis failures. A program record that does not decode names no orchestrator.
-    #[implements("FR-075-AC-16")]
+    #[implements("FR-075-AC-17")]
     pub fn order_from_orchestrator(&mut self, message: &Message) -> Result<bool> {
         let Some(stamp) = message.assignment.as_deref() else {
             return Ok(false);
@@ -132,7 +132,7 @@ impl Relay {
     /// # Errors
     /// [`Error::InflightUnreadable`] when a key of the lead holds a value of the wrong
     /// type, with nothing changed; Redis failures.
-    #[implements("FR-075-AC-16")]
+    #[implements("FR-075-AC-17")]
     pub fn claim_order(
         &mut self,
         agent: &AgentName,

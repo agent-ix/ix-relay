@@ -139,7 +139,7 @@ impl<T: Send + 'static> OffTick<T> {
 
     /// The answer to `question` for `key`, or `None` when it is not in yet. Each answer
     /// is returned once. The question is asked again at most once per `every`.
-    #[implements("FR-075-AC-14")]
+    #[implements("FR-075-AC-15")]
     pub(super) fn ask(
         &self,
         key: &str,
@@ -217,7 +217,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[trace("FR-075-AC-14")]
+    #[trace("FR-075-AC-15")]
     fn many_silent_questions_cost_one_tick_a_bounded_wait_and_are_asked_once() {
         let wait = TickWait::default();
         let asks = OffTick::new(&wait, Duration::MAX);
@@ -250,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-075-AC-14")]
+    #[trace("FR-075-AC-15")]
     fn an_answer_is_used_once_and_a_lost_question_is_asked_again() {
         let asks = OffTick::new(&TickWait::default(), Duration::MAX);
         assert_eq!(asks.ask("lead", Duration::ZERO, || 1), Some(1));

@@ -953,7 +953,7 @@ fn a_legacy_opaque_claim_retry_keeps_the_original_scope_without_restamping_old_m
 }
 
 #[test]
-#[trace("FR-075-AC-16")]
+#[trace("FR-075-AC-17")]
 fn only_the_current_order_is_taken_and_the_rest_of_the_inbox_keeps_its_order() {
     let Some((mut bus, receiver, _sender)) = setup("current-order") else {
         return;
@@ -1042,7 +1042,7 @@ fn only_the_current_order_is_taken_and_the_rest_of_the_inbox_keeps_its_order() {
 }
 
 #[test]
-#[trace("FR-075-AC-15", "FR-075-AC-16")]
+#[trace("FR-075-AC-16", "FR-075-AC-17")]
 fn an_order_counts_only_from_the_orchestrator_of_a_program_that_holds_the_lane() {
     let Some((mut bus, receiver, _sender)) = setup("order-authority") else {
         return;

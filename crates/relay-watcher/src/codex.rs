@@ -259,19 +259,19 @@ impl CodexDeliverer {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[implements("FR-075-AC-16")]
+    #[implements("FR-075-AC-17")]
     pub(crate) fn order_due(&self, lead: &str) -> bool {
         self.floor.due(lead, crate::now_ms())
     }
 
-    #[implements("FR-075-AC-16")]
+    #[implements("FR-075-AC-17")]
     pub(crate) fn order_sending(&self, lead: &str) -> Result<(), DeliverError> {
         self.floor
             .sending(lead, crate::now_ms())
             .map_err(DeliverError::NotSent)
     }
 
-    #[implements("FR-075-AC-16")]
+    #[implements("FR-075-AC-17")]
     pub(crate) fn order_unsent(&self, lead: &str) {
         self.floor.unsent(lead);
     }
@@ -467,7 +467,7 @@ impl CodexDeliverer {
 
     /// Adds one order to the turn `turn` that the daemon runs. The daemon refuses it when
     /// that turn has ended. A confirmed order is in the turn's input, so it counts as read.
-    #[implements("FR-075-AC-16", "FR-081-AC-5")]
+    #[implements("FR-075-AC-17", "FR-081-AC-5")]
     pub(crate) fn steer(
         &self,
         target: &BatchTarget<'_>,
@@ -816,7 +816,7 @@ fn open(endpoint: &Path) -> Result<WebSocket<UnixStream>, CodexError> {
 
 /// Removes one item from a thread's queue. `false` means it had already left:
 /// the daemon started it or somebody else removed it.
-#[implements("FR-075-AC-11")]
+#[implements("FR-075-AC-12")]
 fn queue_delete(
     socket: &mut WebSocket<UnixStream>,
     thread: &str,
@@ -832,7 +832,7 @@ fn queue_delete(
 /// Whether a queued item was put there by a relay watcher: it carries the
 /// relay's client id shape (UUID version 5; Codex's own clients use others)
 /// and nothing but relay-rendered text.
-#[implements("FR-075-AC-11")]
+#[implements("FR-075-AC-12")]
 fn relay_text(item: &QueuedSubmission) -> Option<&str> {
     let id = Uuid::parse_str(&item.client_user_message_id).ok()?;
     let [input] = item.input.as_slice() else {
@@ -846,7 +846,7 @@ fn relay_text(item: &QueuedSubmission) -> Option<&str> {
 }
 
 /// When Codex queued an item, from its time-ordered (version 7) id.
-#[implements("FR-075-AC-11")]
+#[implements("FR-075-AC-12")]
 fn queued_at_ms(item: &str) -> Option<i64> {
     let (seconds, nanos) = Uuid::parse_str(item).ok()?.get_timestamp()?.to_unix();
     i64::try_from(seconds)

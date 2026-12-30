@@ -52,7 +52,7 @@ impl OrderFloor {
 
     /// Whether an order may enter `lead`'s running turn at `now_ms`. A record that cannot
     /// be read counts as an order just sent.
-    #[implements("FR-075-AC-16")]
+    #[implements("FR-075-AC-17")]
     pub(super) fn due(&self, lead: &str, now_ms: i64) -> bool {
         let waiting = self
             .retry_at
@@ -74,7 +74,7 @@ impl OrderFloor {
     }
 
     /// Records an order before it is sent.
-    #[implements("FR-075-AC-16")]
+    #[implements("FR-075-AC-17")]
     pub(super) fn sending(&self, lead: &str, now_ms: i64) -> Result<(), String> {
         let sent = Sent {
             lead: lead.to_owned(),
@@ -119,7 +119,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[trace("FR-075-AC-16")]
+    #[trace("FR-075-AC-17")]
     fn the_floor_is_per_lead_survives_a_restart_and_ends_on_time() {
         let dir = tempfile::tempdir().unwrap();
         let floor = OrderFloor::new(dir.path());
@@ -139,7 +139,7 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-075-AC-16")]
+    #[trace("FR-075-AC-17")]
     fn an_order_that_did_not_go_out_frees_the_floor_after_a_short_wait() {
         let dir = tempfile::tempdir().unwrap();
         let floor = OrderFloor::new(dir.path());

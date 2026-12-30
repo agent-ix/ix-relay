@@ -152,7 +152,7 @@ fn assigned_lane(line: &str) -> Option<&str> {
 }
 
 /// Why each item of one thread, in queue order, is selected; `None` keeps it.
-#[implements("FR-075-AC-11")]
+#[implements("FR-075-AC-12")]
 fn select(items: &[Item], selectors: Selectors, now_ms: i64) -> Vec<Option<Why>> {
     // The newest assignment of each lane, by when it was queued; the later
     // place in the queue decides a tie.
@@ -244,7 +244,7 @@ fn queue_store(home: &Path) -> Result<Option<PathBuf>, AdminError> {
 }
 
 /// The threads that have queued input, oldest thread first.
-#[implements("FR-075-AC-11")]
+#[implements("FR-075-AC-12")]
 fn threads_with_input(home: &Path) -> Result<Vec<String>, AdminError> {
     let Some(path) = queue_store(home)? else {
         return Ok(Vec::new());
@@ -326,7 +326,7 @@ impl<W: Write> Admin<'_, W> {
         Ok(())
     }
 
-    #[implements("FR-075-AC-11")]
+    #[implements("FR-075-AC-12")]
     fn list(&mut self, threads: &[String]) -> Result<(), AdminError> {
         self.each_thread(threads, |admin, thread, _socket, items| {
             let now = admin.now_ms;
@@ -375,7 +375,7 @@ impl<W: Write> Admin<'_, W> {
         Ok(())
     }
 
-    #[implements("FR-075-AC-11")]
+    #[implements("FR-075-AC-12")]
     fn prune(
         &mut self,
         threads: &[String],
@@ -469,7 +469,7 @@ pub(super) struct Unread {
 /// Removes relay items that no delivery record accounts for and that must not be read as
 /// live: old ones, assignments a later queued one replaced and, with `order_waiting`, every
 /// assignment, because the lane's current one is still in the relay inbox.
-#[implements("FR-075-AC-13")]
+#[implements("FR-075-AC-14")]
 pub(super) fn clear_leftovers(
     socket: &mut Socket,
     thread: &str,
@@ -509,7 +509,7 @@ pub(super) fn clear_leftovers(
 }
 
 /// Appends one message to the owner-only record of deleted messages.
-#[implements("FR-075-AC-11")]
+#[implements("FR-075-AC-12")]
 fn record(path: &Path, thread: &str, item: &Item) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -722,7 +722,7 @@ mod tests {
     };
 
     #[test]
-    #[trace("FR-075-AC-11")]
+    #[trace("FR-075-AC-12")]
     fn only_relay_items_are_selected_and_only_replaced_orders_are_superseded() {
         let mut typed_by_a_person = queued(9 * HOUR_MS, 1, &assignment("t:Q:a", "Q-1"));
         typed_by_a_person["clientUserMessageId"] = json!("01a1f490-6ceb-7fc1-9771-97606e4334e7");
@@ -766,7 +766,7 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-075-AC-11")]
+    #[trace("FR-075-AC-12")]
     fn a_prune_records_then_deletes_the_selection_through_the_daemon() {
         let rows = vec![
             queued(5 * HOUR_MS, 1, &assignment("t:Q:a", "Q-1")),
@@ -809,7 +809,7 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-075-AC-11")]
+    #[trace("FR-075-AC-12")]
     fn a_thread_the_daemon_does_not_answer_for_is_reported_and_the_rest_are_pruned() {
         let old = |serial| vec![queued(5 * HOUR_MS, serial, &assignment("t:Q:a", "Q-1"))];
         let fixture = Fixture::new(
@@ -831,7 +831,7 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-075-AC-11")]
+    #[trace("FR-075-AC-12")]
     fn the_listing_names_the_lane_ages_and_queued_orders() {
         let rows = vec![
             queued(5 * HOUR_MS, 1, "typed by a person"),
@@ -853,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-075-AC-11")]
+    #[trace("FR-075-AC-12")]
     fn threads_come_from_the_newest_queue_store_without_writing_it() {
         let home = tempfile::tempdir().unwrap();
         assert!(threads_with_input(home.path()).unwrap().is_empty());
@@ -875,7 +875,7 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-075-AC-11")]
+    #[trace("FR-075-AC-12")]
     fn a_prune_needs_a_selector_and_a_readable_duration() {
         use clap::Parser;
         #[derive(Parser)]

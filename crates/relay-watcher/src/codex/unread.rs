@@ -113,7 +113,7 @@ pub(super) enum Fate {
 impl CodexDeliverer {
     /// Settles every recorded attempt as far as its thread's answer allows; until then
     /// its batch stays in flight.
-    #[implements("FR-075-AC-3", "FR-075-AC-13", "FR-075-AC-14")]
+    #[implements("FR-075-AC-3", "FR-075-AC-14", "FR-075-AC-15")]
     pub(super) fn settle_submitted(
         &self,
         attempts: Vec<(PathBuf, CodexAttempt)>,
@@ -183,7 +183,7 @@ impl CodexDeliverer {
             .unwrap_or_else(Fate::Unresolved)
     }
 
-    #[implements("FR-075-AC-3", "FR-075-AC-13")]
+    #[implements("FR-075-AC-3", "FR-075-AC-14")]
     fn check(
         &self,
         path: &Path,

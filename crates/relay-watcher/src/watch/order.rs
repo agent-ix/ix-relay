@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
-//! What reaches a Codex thread that is in a turn (FR-075-AC-15, FR-075-AC-16).
+//! What reaches a Codex thread that is in a turn (FR-075-AC-16, FR-075-AC-17).
 //!
 //! Mail waits for the end of the turn. The one exception is decided by the message's
 //! typed event kind: a lane that works on a replaced assignment must hear the new one now.
@@ -23,7 +23,7 @@ const INTO_RUNNING_TURN: &[EventKind] = &[EventKind::AssignmentOrder];
 
 /// Asks whether a Codex lead would read new mail next. `None`: it would, hand it over.
 /// Otherwise what was done instead; ordinary mail then stays in the inbox.
-#[implements("FR-075-AC-12", "FR-075-AC-15")]
+#[implements("FR-075-AC-13", "FR-075-AC-16")]
 pub(super) fn before_hand_over<H: Herdr + Deliverer>(
     herdr: &H,
     lead: &str,
@@ -64,7 +64,7 @@ struct Lane<'a> {
 
 /// Puts the lane's current assignment order into its running turn; `None` when there is
 /// none, or it may not go now.
-#[implements("FR-075-AC-15", "FR-075-AC-16", "FR-081-AC-5")]
+#[implements("FR-075-AC-16", "FR-075-AC-17", "FR-081-AC-5")]
 fn into_turn<H: Herdr + Deliverer>(
     herdr: &H,
     lane: &Lane<'_>,
@@ -158,7 +158,7 @@ fn into_turn<H: Herdr + Deliverer>(
 
 /// Types an order into the turn of a Codex process that has no control socket: only when
 /// its input line is empty and, at the last moment, the registered session works there.
-#[implements("FR-075-AC-16")]
+#[implements("FR-075-AC-17")]
 fn type_into<H: Herdr + Deliverer>(
     herdr: &H,
     pane: &PaneId,
@@ -192,7 +192,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[trace("FR-075-AC-15")]
+    #[trace("FR-075-AC-16")]
     fn only_assignment_orders_enter_a_running_turn() {
         for kind in EventKind::ALL {
             assert_eq!(

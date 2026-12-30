@@ -44,7 +44,7 @@ pub(super) enum Turn {
 }
 
 /// Reads the state of `thread`'s newest turn.
-#[implements("FR-075-AC-12")]
+#[implements("FR-075-AC-13")]
 pub(super) fn newest_turn(
     socket: &mut WebSocket<UnixStream>,
     thread: &str,
@@ -121,7 +121,7 @@ impl Question {
 /// The state of a session only its own process runs. Herdr's view of the pane decides an
 /// open turn and shows a session that is gone; `recorded` is what the turn record alone
 /// says.
-#[implements("FR-075-AC-12")]
+#[implements("FR-075-AC-13")]
 fn embedded(pane: PaneJob, session: &SessionId, recorded: Readiness) -> Readiness {
     let Ok(seen) = pane() else {
         return recorded;
@@ -142,7 +142,7 @@ fn embedded(pane: PaneJob, session: &SessionId, recorded: Readiness) -> Readines
 impl CodexDeliverer {
     /// Whether `session` would read new mail next. Relay items an earlier watcher left
     /// unread on it are cleared on the way.
-    #[implements("FR-075-AC-12", "FR-075-AC-14")]
+    #[implements("FR-075-AC-13", "FR-075-AC-15")]
     pub(crate) fn readiness(
         &self,
         session: &SessionId,

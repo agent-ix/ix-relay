@@ -49,7 +49,7 @@ pub(super) fn read(runner: &impl ProcessRunner, pane: &PaneId, timeout: Duration
 /// The input line is the last one that starts with the mark: submitted prompts in the
 /// transcript above it carry the same mark. A blank row or a rule closes the input area,
 /// so other text on the row below the mark is a second line of a draft.
-#[implements("FR-075-AC-16")]
+#[implements("FR-075-AC-17")]
 fn parse(screen: &str) -> Composer {
     let rows: Vec<Vec<(char, bool)>> = screen.lines().map(visible).collect();
     let marked = |row: &Vec<(char, bool)>| row.first().is_some_and(|(c, _)| *c == INPUT_MARK);
@@ -145,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-075-AC-16")]
+    #[trace("FR-075-AC-17")]
     fn only_a_faint_placeholder_or_nothing_is_an_empty_input_line() {
         let placeholder =
             "\u{1b}[0m\u{1b}[2m\u{1b}[48;2;49;52;57mAsk Codex to do anything\u{1b}[0m   ";

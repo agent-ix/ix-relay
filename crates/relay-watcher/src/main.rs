@@ -2618,12 +2618,12 @@ impl Inbox for RelayInbox<'_> {
         })
     }
 
-    #[implements("FR-075-AC-13")]
+    #[implements("FR-075-AC-14")]
     fn order_waiting(&mut self) -> bool {
         matches!(self.current_order(), Ok(Some(_)))
     }
 
-    #[implements("FR-075-AC-16")]
+    #[implements("FR-075-AC-17")]
     fn pop_order(&mut self) -> OrderPop {
         let order = match self.current_order() {
             Ok(Some(order)) => order,

@@ -582,7 +582,7 @@ fn bodies(reads: &[(Read, String)]) -> Vec<(Read, Vec<&str>)> {
 }
 
 #[test]
-#[trace("FR-075-AC-12", "FR-075-AC-13")]
+#[trace("FR-075-AC-13", "FR-075-AC-14")]
 fn an_order_left_unread_in_the_queue_is_never_read_once_another_replaced_it() {
     for runs in [Runs::Loaded, Runs::Embedded] {
         let Some(mut fleet) = Fleet::new(&format!("replaced-{runs:?}"), &[runs]) else {
@@ -617,7 +617,7 @@ fn an_order_left_unread_in_the_queue_is_never_read_once_another_replaced_it() {
 }
 
 #[test]
-#[trace("FR-075-AC-12")]
+#[trace("FR-075-AC-13")]
 fn mail_for_a_busy_lane_waits_in_the_inbox_and_states_its_true_age_when_read() {
     for runs in [Runs::Loaded, Runs::Embedded] {
         let Some(mut fleet) = Fleet::new(&format!("held-{runs:?}"), &[runs]) else {
@@ -651,7 +651,7 @@ fn mail_for_a_busy_lane_waits_in_the_inbox_and_states_its_true_age_when_read() {
 }
 
 #[test]
-#[trace("FR-075-AC-15", "FR-075-AC-16")]
+#[trace("FR-075-AC-16", "FR-075-AC-17")]
 fn a_busy_lane_reads_only_the_newest_order_in_its_turn_and_one_per_floor() {
     for runs in [Runs::Loaded, Runs::Embedded] {
         let Some(mut fleet) = Fleet::new(&format!("burst-{runs:?}"), &[runs]) else {
@@ -713,7 +713,7 @@ fn a_busy_lane_reads_only_the_newest_order_in_its_turn_and_one_per_floor() {
 }
 
 #[test]
-#[trace("FR-075-AC-15", "FR-075-AC-16")]
+#[trace("FR-075-AC-16", "FR-075-AC-17")]
 fn what_is_not_the_coordinators_typed_order_never_enters_a_turn() {
     for runs in [Runs::Loaded, Runs::Embedded] {
         let Some(mut fleet) = Fleet::new(&format!("guard-{runs:?}"), &[runs]) else {
@@ -738,7 +738,7 @@ fn what_is_not_the_coordinators_typed_order_never_enters_a_turn() {
 }
 
 #[test]
-#[trace("FR-075-AC-16")]
+#[trace("FR-075-AC-17")]
 fn an_order_is_typed_only_into_an_empty_input_line_of_the_working_session() {
     let Some(mut fleet) = Fleet::new("typing", &[Runs::Embedded]) else {
         return;
@@ -781,7 +781,7 @@ fn an_order_is_typed_only_into_an_empty_input_line_of_the_working_session() {
 }
 
 #[test]
-#[trace("FR-075-AC-12", "FR-075-AC-16")]
+#[trace("FR-075-AC-13", "FR-075-AC-17")]
 fn a_daemon_without_steering_leaves_the_order_for_the_end_of_the_turn() {
     let Some(mut fleet) = Fleet::new("no-steer", &[Runs::Loaded]) else {
         return;
@@ -802,7 +802,7 @@ fn a_daemon_without_steering_leaves_the_order_for_the_end_of_the_turn() {
 }
 
 #[test]
-#[trace("FR-075-AC-14")]
+#[trace("FR-075-AC-15")]
 fn a_silent_daemon_holds_its_lanes_mail_without_holding_the_tick() {
     let Some(mut fleet) = Fleet::new("silent", &[Runs::Loaded; 12]) else {
         return;
@@ -831,7 +831,7 @@ fn a_silent_daemon_holds_its_lanes_mail_without_holding_the_tick() {
 }
 
 #[test]
-#[trace("FR-075-AC-13")]
+#[trace("FR-075-AC-14")]
 fn what_an_earlier_watcher_left_unread_is_cleared_and_recorded_but_never_a_persons_input() {
     let Some(mut fleet) = Fleet::new("leftovers", &[Runs::Loaded]) else {
         return;

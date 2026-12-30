@@ -296,7 +296,7 @@ impl Herdr for RealHerdr {
         ))
     }
 
-    #[implements("FR-075-AC-16")]
+    #[implements("FR-075-AC-17")]
     fn composer(&self, pane: &PaneId) -> Composer {
         composer::read(&herdr_cli::RealProcessRunner, pane, ORDER_CALL_TIMEOUT)
     }
@@ -387,7 +387,7 @@ impl Deliverer for RealHerdr {
         .map_err(DeliverError::from)
     }
 
-    #[implements("FR-075-AC-16")]
+    #[implements("FR-075-AC-17")]
     fn type_order(&self, pane: &PaneId, text: &str) -> Result<(), DeliverError> {
         herdr_cli::call::<serde_json::Value>(
             &herdr_cli::RealProcessRunner,

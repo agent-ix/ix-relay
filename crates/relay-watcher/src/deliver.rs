@@ -42,7 +42,7 @@ pub enum Route {
     Wait(String),
 }
 
-/// Whether a Codex thread would read new mail next (FR-075-AC-12).
+/// Whether a Codex thread would read new mail next (FR-075-AC-13).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Readiness {
     /// It is not in a turn and holds no unread relay item.
@@ -350,7 +350,7 @@ pub trait Deliverer {
         Readiness::Ready
     }
 
-    /// Whether an order may enter a running turn of this lead now (FR-075-AC-16).
+    /// Whether an order may enter a running turn of this lead now (FR-075-AC-17).
     fn order_due(&self, _lead: &str) -> bool {
         false
     }
@@ -386,7 +386,7 @@ pub trait Deliverer {
     }
 
     /// Types an order into the pane of a Codex process that has no control socket
-    /// (FR-075-AC-16). Only [`crate::watch`]'s order path calls it, after its checks.
+    /// (FR-075-AC-17). Only [`crate::watch`]'s order path calls it, after its checks.
     ///
     /// # Errors
     ///
