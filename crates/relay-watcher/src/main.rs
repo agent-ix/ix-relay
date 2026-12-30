@@ -819,6 +819,58 @@ fn last_verified(
         .collect()
 }
 
+/// Restores a missing OpenShell place only when its exact session identity is
+/// still current and its stored recipient handle names a valid lane on this
+/// machine. Native places have no Herdr pane to rebuild them from.
+fn recover_native_places(
+    relay: &mut Relay,
+    regs: &mut [relay_core::Registration],
+    native_current: &HashSet<AgentName>,
+    machine: &MachineName,
+) -> relay_core::Result<()> {
+    for reg in regs.iter_mut().filter(|reg| {
+        reg.kind == relay_core::OPENSHELL_KIND
+            && reg.machine == *machine
+            && reg.place.is_none()
+            && native_current.contains(&reg.name)
+    }) {
+        let Some(recipient) = relay.openshell_recipient(&reg.name)? else {
+            continue;
+        };
+        let Some(session) = reg.session_id.as_ref() else {
+            continue;
+        };
+        if reg.name != AgentName::for_session(machine, session)
+            || recipient.thread_id != session.as_str()
+        {
+            continue;
+        }
+        let Ok(address) = recipient.validate() else {
+            continue;
+        };
+        let Some(tab) = address.tab() else {
+            continue;
+        };
+        if address.server() != machine.as_str() {
+            continue;
+        }
+        let place = relay_core::Place {
+            workspace: address.workspace().to_owned(),
+            tab: tab.to_owned(),
+            herdr_ids: None,
+        };
+        match relay.restore_openshell_place(reg, &recipient, &place) {
+            Ok(true) => reg.place = Some(place),
+            Ok(false) => {}
+            Err(e) => per_lead(
+                e,
+                format_args!("{}: could not recover its native address", reg.name),
+            )?,
+        }
+    }
+    Ok(())
+}
+
 /// Keeps each local lead's registered `server:workspace[:tab[:pane]]` place true to
 /// herdr's live layout. Hooks record a place at `SessionStart` and cannot
 /// refresh it (they make no herdr calls mid-session); without this a closed
@@ -893,6 +945,7 @@ fn refresh_places(
             if let Some(revision) = directory_revision {
                 let alive = alive_leads(herdr, regs, machine);
                 let native_current = relay.current_openshell_names()?;
+                recover_native_places(relay, regs, &native_current, machine)?;
                 let socket_only = last_verified(regs, &alive, &[], &native_current, machine);
                 if !socket_only.is_empty() {
                     relay.publish_directory_if_absent(machine, revision, &socket_only)?;
@@ -951,6 +1004,7 @@ fn refresh_places(
                 }
                 if let Some(revision) = directory_revision {
                     let native_current = relay.current_openshell_names()?;
+                    recover_native_places(relay, regs, &native_current, machine)?;
                     let kept = last_verified(regs, &protected, &live, &native_current, machine);
                     let socket_alive = alive_leads(herdr, regs, machine);
                     let claims: Vec<_> = regs
@@ -997,6 +1051,12 @@ fn refresh_places(
     state.stranded.observe(regs, machine);
     for reg in regs.iter_mut() {
         if reg.machine != *machine {
+            continue;
+        }
+        // Native OpenShell places are verified by their current lane registration,
+        // not by a Herdr pane. `last_verified` has already carried their directory
+        // entry above; do not erase the place from the registry here.
+        if reg.kind == relay_core::OPENSHELL_KIND {
             continue;
         }
         if !relink::pane_has_current_location(reg, &layout) {
@@ -2718,6 +2778,157 @@ mod tests {
         fn deliver(&self, _pane: &PaneId, _text: &str) -> Result<(), DeliverError> {
             Ok(())
         }
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-7")]
+    fn native_openshell_place_survives_refresh_and_remains_unique_directory_recipient() {
+        let Some(mut relay) = test_relay("native-openshell-place-refresh") else {
+            eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
+            return;
+        };
+        let machine: MachineName = "here".parse().unwrap();
+        let (mut registration, mut recipient) = native_registration(
+            "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            "native-lane",
+            "sandbox-native-lane",
+        );
+        registration.place = Some(relay_core::Place {
+            workspace: "dev".into(),
+            tab: "lane".into(),
+            herdr_ids: None,
+        });
+        recipient.lane = "here:dev:lane".into();
+        relay
+            .register_openshell(&registration, &recipient, &[])
+            .unwrap();
+        let lane = registration.full_address().unwrap();
+        assert!(relay.invalidate_place(&registration).unwrap());
+        let persisted = relay.agent(&registration.name).unwrap().unwrap();
+        assert!(
+            persisted.place.is_none(),
+            "fixture starts from the persisted null state"
+        );
+        let mut cached = vec![persisted];
+        let mut state = WatcherState::default();
+
+        refresh_places(
+            &mut relay,
+            &ViewHerdr(Some(relay_ops::find::MachineView {
+                machine: machine.clone(),
+                agents: vec![],
+                workspaces: vec![],
+                tabs: vec![],
+                dropped: 0,
+            })),
+            &mut cached,
+            &machine,
+            &mut state,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(
+            cached[0].place, registration.place,
+            "the exact current native recipient handle restores its place"
+        );
+        assert_eq!(
+            relay.agent(&registration.name).unwrap().unwrap().place,
+            registration.place
+        );
+        let relay_core::DirectoryRead::Unique(current) = relay.directory_recipient(&lane).unwrap()
+        else {
+            panic!("the native OpenShell lane remains a unique directory recipient");
+        };
+        assert_eq!(current.registration.place, registration.place);
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-7")]
+    fn unreadable_native_replaced_marker_does_not_block_peer_recovery_or_heartbeat() {
+        let Some(mut relay) = test_relay("native-place-recovery-per-lead") else {
+            eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
+            return;
+        };
+        let machine: MachineName = "here".parse().unwrap();
+        let (mut broken, mut broken_recipient) = native_registration(
+            "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            "native-broken",
+            "sandbox-native-broken",
+        );
+        broken.place.as_mut().unwrap().tab = "broken".into();
+        broken.last_seen_ms = now_ms();
+        broken_recipient.lane = "here:dev:broken".into();
+        let (mut healthy, mut healthy_recipient) = native_registration(
+            "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+            "native-healthy",
+            "sandbox-native-healthy",
+        );
+        healthy.place.as_mut().unwrap().tab = "healthy".into();
+        healthy.last_seen_ms = now_ms();
+        healthy_recipient.lane = "here:dev:healthy".into();
+        for (registration, recipient) in
+            [(&broken, &broken_recipient), (&healthy, &healthy_recipient)]
+        {
+            relay
+                .register_openshell(registration, recipient, &[])
+                .unwrap();
+            assert!(relay.invalidate_place(registration).unwrap());
+        }
+
+        let url = std::env::var("IX_RELAY_TEST_URL").expect("test relay uses Redis");
+        let mut raw = redis::Client::open(url)
+            .and_then(|client| client.get_connection())
+            .expect("raw connection to test Redis");
+        redis::cmd("LPUSH")
+            .arg(format!(
+                "{}health:replaced:{}",
+                test_prefix("native-place-recovery-per-lead"),
+                broken.name
+            ))
+            .arg("wrong-type")
+            .exec(&mut raw)
+            .expect("plant a wrong-type replaced marker for one native lead");
+
+        let empty_layout = relay_ops::find::MachineView {
+            machine: machine.clone(),
+            agents: vec![],
+            workspaces: vec![],
+            tabs: vec![],
+            dropped: 0,
+        };
+        let mut state = WatcherState::default();
+        state.live = Liveness::publishing(liveness::HeartbeatConfig {
+            machine: machine.clone(),
+            pid: 4242,
+            version: "test".into(),
+            started_at_ms: now_ms(),
+            sweep: Duration::from_secs(15),
+            ttl: Duration::from_secs(60),
+            otlp: otlp::export::StatusHandle::disabled(),
+            fleet: fleet::StatusHandle::default(),
+        });
+        let tick_result = tick(
+            &mut relay,
+            &ViewHerdr(Some(empty_layout)),
+            &machine,
+            &mut state,
+            &mut |_| {},
+        );
+        state
+            .live
+            .finish_tick(&mut relay, Wake::Sweep, tick_result)
+            .unwrap();
+
+        assert!(relay.agent(&broken.name).unwrap().unwrap().place.is_none());
+        assert_eq!(
+            relay.agent(&healthy.name).unwrap().unwrap().place,
+            healthy.place
+        );
+        assert!(
+            relay.heartbeat(&machine).unwrap().is_some(),
+            "the successful tick reaches heartbeat publication despite one unreadable marker"
+        );
     }
 
     #[test]
