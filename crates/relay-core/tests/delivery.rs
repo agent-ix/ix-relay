@@ -348,11 +348,32 @@ fn codex_fleet_custody_survives_reaping_and_old_readers() {
     bus.relay
         .send(&message(agent, "old Hook sees this unrelated mail"))
         .unwrap();
+    let expired_mail = bus
+        .relay
+        .pop_inbox_budget(
+            agent,
+            NonZeroUsize::MIN,
+            16 * 1024,
+            Claim::new(Popper::Watcher)
+                .with_lease(std::time::Duration::from_millis(1))
+                .at(relay_core::Now::AtMs(observed - 1000)),
+        )
+        .unwrap();
+    assert_eq!(
+        expired_mail.messages[0].text,
+        "old Hook sees this unrelated mail"
+    );
     if let Some(binary) = std::env::var_os("IX_RELAY_OLD_AGENT_MSG") {
         use std::{
             io::Write,
             process::{Command, Stdio},
         };
+        bus.relay
+            .commit_identity(&relay_core::IdentityCommit {
+                session_name: Some((session.clone(), agent.clone())),
+                ..Default::default()
+            })
+            .unwrap();
         let mut child = Command::new(&binary)
             .args(["--url", &bus.url, "--prefix", &bus.prefix, "hook", "codex"])
             .env("IX_RELAY_MACHINE", "fixture")
@@ -413,6 +434,10 @@ fn codex_fleet_custody_survives_reaping_and_old_readers() {
         assert!(events.iter().any(
             |event| event["event"]["original_id"] != claims[0].original_id
                 && event["event"]["outcome"] == "acknowledged"
+        ));
+        assert!(events.iter().any(
+            |event| event["event"]["original_id"] != claims[0].original_id
+                && event["event"]["outcome"] == "timed_out"
         ));
     } else {
         let unrelated = claim_for(&mut bus.relay, Popper::Hook);
