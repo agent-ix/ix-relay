@@ -48,6 +48,58 @@ pub const RECEIPT_PAGE_CAP: usize = 1_000;
 /// Export age bound, measured using receipt observation time.
 pub const RECEIPT_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 
+/// Exact native observation of the already submitted Fleet input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexTurn {
+    /// Native thread that owns the turn.
+    pub session: uuid::Uuid,
+    /// Native turn containing the original user input.
+    pub turn: uuid::Uuid,
+    /// Relay client ID joined to the native user item.
+    pub client_message: uuid::Uuid,
+    /// Watcher observation time. The time the turn started can differ.
+    pub first_observed_at_ms: i64,
+}
+
+/// Exact native queue evidence independent of turn consumption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexQueueAcceptance {
+    /// Native thread that owns the queue item.
+    pub session: uuid::Uuid,
+    /// Native queue submission ID.
+    pub queued_submission: uuid::Uuid,
+    /// Relay client ID sent with the queue addition.
+    pub client_message: uuid::Uuid,
+    /// Watcher observation time. The provider acceptance time is unknown.
+    pub first_observed_at_ms: i64,
+}
+
+/// Versioned Fleet readback carried separately from legacy Relay receipts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexFleetReceipt {
+    /// Exact supplemental receipt schema version.
+    pub schema: u8,
+    /// Immutable Relay recipient.
+    pub recipient: crate::AgentName,
+    /// Verified native thread assigned the work.
+    pub session: crate::SessionId,
+    /// Exact Relay claim batch.
+    pub batch: u64,
+    /// Original Relay enqueue and claim identities.
+    pub claim: crate::delivery::DeliveryClaim,
+    /// Exact queue acceptance, when verified.
+    pub acceptance: Option<CodexQueueAcceptance>,
+    /// Exact native turn first verified within the window, when known.
+    pub consumed: Option<CodexTurn>,
+    /// Named refusal when on-time consumption was not established.
+    pub failure: Option<String>,
+    /// Exact native turn first verified after the deadline, when known.
+    pub observed_late: Option<CodexTurn>,
+}
+
 /// A transport observation, never evidence that a recipient read the content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,16 +141,39 @@ pub enum DeadLetterReason {
     Undeliverable,
     /// The receiver's approval hold expired unanswered.
     HoldExpired,
+    /// Codex accepted the Fleet item, and complete native history did not show its turn by the deadline.
+    CodexAcceptedNotConsumed,
+    /// Codex queue acceptance was not verified by the Fleet deadline.
+    CodexAcceptanceUnverified,
+    /// Codex turn consumption could not be verified by the Fleet deadline.
+    CodexConsumptionUnverified,
+    /// The exact native turn was first observed after the Fleet deadline.
+    CodexTurnObservedLate,
     /// Persisted settlement evidence did not retain a more specific cause.
     Unknown,
 }
 
 impl DeadLetterReason {
+    /// Whether this reason requires a protected Fleet settlement.
+    pub fn codex_fleet(self) -> bool {
+        matches!(
+            self,
+            Self::CodexAcceptedNotConsumed
+                | Self::CodexAcceptanceUnverified
+                | Self::CodexConsumptionUnverified
+                | Self::CodexTurnObservedLate
+        )
+    }
+
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::ReceiverDenied => "receiver_denied",
             Self::Undeliverable => "undeliverable",
             Self::HoldExpired => "hold_expired",
+            Self::CodexAcceptedNotConsumed => "codex_accepted_not_consumed",
+            Self::CodexAcceptanceUnverified => "codex_acceptance_unverified",
+            Self::CodexConsumptionUnverified => "codex_consumption_unverified",
+            Self::CodexTurnObservedLate => "codex_turn_observed_late",
             Self::Unknown => "unknown",
         }
     }

@@ -354,7 +354,7 @@ pub(super) fn deliver_openshell_with_runner(
     text: &str,
 ) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
     deliver_openshell_prepared_with_runner(runner, recipient, exec_env, &mut || {
-        Ok(Some(text.to_owned()))
+        Ok(Some(text.to_owned().into()))
     })
 }
 
@@ -632,8 +632,9 @@ fn parse_completed_codex_turn(output: &[u8], thread_id: &str) -> Result<String, 
 
 #[cfg(test)]
 mod tests {
-    use ix_trace_rs::trace;
     use std::cell::RefCell;
+
+    use ix_trace_rs::trace;
 
     struct OpenshellRunner {
         outputs: RefCell<Vec<herdr_cli::Output>>,
@@ -793,12 +794,16 @@ mod tests {
         };
         let result = deliver_openshell_prepared_with_runner(&runner, &recipient, &[], &mut || {
             assert_eq!(runner.calls.borrow().len(), 1);
-            Ok(Some(relay_core::AddressBook::default().render_delivery_at(
-                &message,
-                true,
-                relay_core::delivery::AssignmentState::Unmanaged,
-                Some(message.sent_at_ms + 86_400_000),
-            )))
+            Ok(Some(
+                relay_core::AddressBook::default()
+                    .render_delivery_at(
+                        &message,
+                        true,
+                        relay_core::delivery::AssignmentState::Unmanaged,
+                        Some(message.sent_at_ms + 86_400_000),
+                    )
+                    .into(),
+            ))
         });
         assert!(result.is_ok());
         let calls = runner.calls.borrow();

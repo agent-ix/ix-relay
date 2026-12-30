@@ -34,6 +34,49 @@ which can differ from the shared daemon's home.
 | FR-075-AC-8 | Real-session acceptance verifies idle and working delivery, unchanged composer drafts, exact recipient identity and per-terminal environment isolation for the selected launch mode. A claim about the selected launch mode requires consumption in the original receiving terminal. | Demonstration |
 | FR-075-AC-9 | When the supplied startup unit is enabled, the host requests idempotent daemon start at login and every 30 seconds after each start job finishes. The unit never invokes restart or bootstrap and leaves an already-running daemon in place. | Demonstration |
 | FR-075-AC-10 | For an authenticated Board recovery wake to an embedded Codex session with a dedicated home, verify the exact foreground process and Herdr session before using that home's queue. Start a short-lived stock app server with an owner-only socket directory under any supported host umask. Its published path is ready when it resolves to a Unix socket, including when Codex publishes an alias. Verify the peer and its queue home before submission, and retain the home with the attempt for reconciliation. Report a readiness timeout as `endpoint_missing` with `no_response` in the session observation and requeue the unsent wake. Treat queue acceptance and native consumption as separate evidence. | Test |
+| FR-075-AC-11 | A managed Fleet assignment sent through the Codex queue is acknowledged only when its exact native turn is verified within the Fleet consumption window. | Test |
+
+## Fleet Consumption
+
+The watcher selects this settlement path from an internally minted managed assignment
+that survives final delivery preparation and names the verified recipient and native
+session. Before submission the watcher durably records the original claims and a
+SHA-256 fingerprint of the exact native text input. Redis moves the original claim
+rows atomically into exclusive Fleet custody after verifying the current assignment.
+Ordinary pops and reaping can only reach inbox and in-flight rows. Deploy the new
+Hook and watcher together for managed Codex lanes. The Hook lets the watcher handle
+Fleet originals and continues delivering unrelated mail. Redis reserves the same
+native session against later Fleet input when it takes custody. The watcher can
+defer other deliveries to that lead while settling the active submission. The Hook
+and plain inbox can continue handling unrelated mail.
+
+Queue acceptance preserves Fleet custody. The watcher reads the assigned
+thread's full native history for a user item with both the original client message ID
+and the exact input fingerprint. The success receipt records the native session, turn,
+and client message ID on the original Relay receipt and attempt. A scan that stops
+before reading a contiguous history interval cannot prove absence. The watcher also
+persists each original's older-history cursor for exact positive evidence. `agent-msg fleet-receipt --recipient
+AGENT --original ID --attempt ID` returns the separate schema 1 record. It shows
+queue acceptance and native consumption independently. The recorded time is the
+watcher's first verified observation, which may be later than the provider event.
+The legacy receipt stream uses its existing `codex_queued` evidence for verified
+queue acceptance and retains its existing wire format.
+
+The window is 45 seconds, the controlled gate's observation period. It starts at the
+watcher's verified queue acceptance. If the add response is unavailable, it starts at
+the persisted submission attempt, with acceptance still unverified. An exact matching
+queue item establishes acceptance for that lost-reply path. Complete native history
+with known acceptance and no exact turn by the deadline yields
+`codex_accepted_not_consumed`. The reasons `codex_acceptance_unverified` and
+`codex_consumption_unverified` identify evidence gaps. The `observed_late` receipt
+field records a matching turn first verified after the deadline. Until the old
+submission is shown to have reached its native turn, Redis withholds later Fleet
+assignments for that same native session. After the active attempt ends, this hold
+applies only to managed Fleet mail.
+
+Redis commits settlement, receipt changes, and release of Fleet custody in the same
+transaction. A repeated settlement reads back the exact committed decision after a
+lost response. Events observed after the deadline never resubmit the native item.
 
 ## Operating Notes
 

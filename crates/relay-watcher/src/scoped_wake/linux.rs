@@ -427,7 +427,7 @@ fn poll_lane(
         let text =
             (!snapshot.messages.is_empty()).then(|| snapshot.render(&AddressBook::default()));
         prepared = Some(snapshot);
-        Ok(text)
+        Ok(text.map(Into::into))
     };
     let result = delivery.deliver_prepared(&target, Some(&home), &mut prepare);
     if prepared

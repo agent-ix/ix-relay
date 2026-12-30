@@ -99,6 +99,29 @@ impl Keys {
         format!("{}inbox:{agent}", self.prefix)
     }
 
+    pub(super) fn codex_fleet_key(&self, agent: &AgentName) -> String {
+        format!("{}codex-fleet:{agent}", self.prefix)
+    }
+
+    pub(super) fn codex_fleet_receipt_key(
+        &self,
+        agent: &AgentName,
+        claim: &crate::delivery::DeliveryClaim,
+    ) -> String {
+        format!(
+            "{}codex-fleet-receipt:v1:{agent}:{}/{}",
+            self.prefix, claim.original_id, claim.attempt_id
+        )
+    }
+
+    pub(super) fn codex_fleet_unresolved_key(
+        &self,
+        agent: &AgentName,
+        session: &SessionId,
+    ) -> String {
+        format!("{}codex-fleet-unresolved:{agent}:{session}", self.prefix)
+    }
+
     pub(super) fn agents_key(&self) -> String {
         format!("{}agents", self.prefix)
     }
@@ -150,6 +173,21 @@ impl Keys {
     /// Program document (FR-077) and spent ticket sets for live approvals (FR-079).
     pub(super) fn program_doc_key(&self, name: &str) -> String {
         format!("{}program:{name}", self.prefix)
+    }
+
+    /// Board's protected child journal for an exact native parent thread.
+    pub(super) fn declared_child_journal_key(
+        &self,
+        program: &str,
+        lane: &Address,
+        session: &SessionId,
+    ) -> String {
+        format!(
+            "{}board:declared-child:v2:{}:{}:{session}",
+            self.prefix,
+            program.to_ascii_lowercase(),
+            lane.to_string().to_ascii_lowercase()
+        )
     }
 
     /// The names of every program document (FR-077).
@@ -368,6 +406,10 @@ mod tests {
             ("server_capacity_key", relay.server_capacity_key()),
             ("fleet_lanes_key", relay.fleet_lanes_key()),
             ("program_doc_key", relay.program_doc_key("QSL")),
+            (
+                "declared_child_journal_key",
+                relay.declared_child_journal_key("QSL", &lane, &sid),
+            ),
             ("program_index_key", relay.program_index_key()),
             ("assign_defects_key", relay.assign_defects_key()),
             ("status_sequence_key", relay.status_sequence_key()),
@@ -436,6 +478,10 @@ mod tests {
             ("server_capacity_key", "p:lane:server-capacity"),
             ("fleet_lanes_key", "p:fleet-lanes"),
             ("program_doc_key", "p:program:QSL"),
+            (
+                "declared_child_journal_key",
+                "p:board:declared-child:v2:qsl:node-a:ea:code:sid-1",
+            ),
             ("program_index_key", "p:programs"),
             ("assign_defects_key", "p:assign-defects"),
             ("status_sequence_key", "p:status:sequence"),
@@ -528,6 +574,7 @@ mod tests {
             other.server_capacity_key(),
             other.fleet_lanes_key(),
             other.program_doc_key("QSL"),
+            other.declared_child_journal_key("QSL", &lane, &sid),
             other.program_index_key(),
             other.assign_defects_key(),
             other.status_sequence_key(),

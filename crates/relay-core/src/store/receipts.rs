@@ -433,8 +433,9 @@ fn populate_export(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use ix_trace_rs::trace;
+
+    use super::*;
 
     #[test]
     #[trace("FR-067-AC-5", "FR-067-AC-6", "FR-067-AC-7")]

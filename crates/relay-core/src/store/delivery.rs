@@ -2,14 +2,17 @@
 // Copyright (C) 2026 Agent-IX
 //! Final delivery authority checks and removal-only supersession (FR-081).
 
+use std::time::Instant;
+
 use ix_trace_rs::implements;
 use redis::Commands;
-use std::time::Instant;
 
 use super::{Relay, lane::revision_key, receipts::decode_delivery_entry};
 use crate::{
     AgentName, BatchId, DirectoryRead, Error, Popper, Result,
-    delivery::{AssignmentState, DeliverySnapshot, ManagedAssignmentStamp, assignment_state},
+    delivery::{
+        AssignmentState, DeliveryClaim, DeliverySnapshot, ManagedAssignmentStamp, assignment_state,
+    },
     receipts::{ReceiptEvent, ReceiptOutcome},
 };
 
@@ -94,6 +97,10 @@ impl Relay {
                     self.keys.openshell_lanes_key(),
                 ]);
                 keys.push(self.keys.directory_key(&stamp.lane.server().parse()?));
+                keys.push(
+                    self.keys
+                        .codex_fleet_unresolved_key(&stamp.recipient, &stamp.session),
+                );
             }
         }
         if !keys.is_empty() {
@@ -115,7 +122,8 @@ impl Relay {
     ) -> Result<DeliverySnapshot> {
         let inflight = self.keys.inflight_key(agent);
         let inbox = self.keys.inbox_key(agent);
-        let mut keys = vec![inflight.clone(), inbox.clone()];
+        let fleet = self.keys.codex_fleet_key(agent);
+        let mut keys = vec![inflight.clone(), inbox.clone(), fleet.clone()];
         if native.is_some() {
             keys.extend([
                 self.keys.agents_key(),
@@ -136,6 +144,8 @@ impl Relay {
             relay.preparation_timeout(deadline, 2)?;
             let now = relay.relay_now_ms()?;
             let rows: Vec<Vec<u8>> = relay.conn.lrange(&inflight, 0, -1)?;
+            relay.preparation_timeout(deadline, 1)?;
+            let fleet_reserved: bool = relay.conn.exists(&fleet)?;
             relay.preparation_timeout(deadline, 1)?;
             relay.watch_assignment_proofs(
                 rows.iter()
@@ -175,7 +185,15 @@ impl Relay {
                         "native handoff or recovery fence cannot be freshly validated",
                     ));
                 }
-                let state = match &message.assignment {
+                let fleet_pending = if let Some(meta) = metadata.as_ref().filter(|_| fleet_reserved)
+                {
+                    relay.preparation_timeout(deadline, 1)?;
+                    relay.conn.hexists::<_, _, bool>(&fleet, &meta.original)?
+                } else {
+                    false
+                };
+                let mut state = match &message.assignment {
+                    _ if fleet_pending => AssignmentState::RecipientUncertain,
                     None => AssignmentState::Unmanaged,
                     Some(stamp) => {
                         // Bound the complete fixed read group, not each read by the full hook budget.
@@ -183,6 +201,35 @@ impl Relay {
                         relay.check_assignment(agent, stamp)?
                     }
                 };
+                let mut withheld_reason = if fleet_pending {
+                    "codex_native_delivery_pending"
+                } else {
+                    "assignment_recipient_uncertain"
+                };
+                if let Some(stamp) = &message.assignment
+                    && matches!(
+                        state,
+                        AssignmentState::Current | AssignmentState::AuthorityUncertain
+                    )
+                {
+                    relay.preparation_timeout(deadline, 2)?;
+                    let codex = relay.agent(agent)?.is_some_and(|registered| {
+                        registered.kind == "codex"
+                            && registered.session_id.as_ref() == Some(&stamp.session)
+                    });
+                    if codex {
+                        let unresolved =
+                            relay.keys.codex_fleet_unresolved_key(agent, &stamp.session);
+                        if popper == Popper::Hook || relay.conn.exists::<_, bool>(&unresolved)? {
+                            state = AssignmentState::RecipientUncertain;
+                            withheld_reason = if popper == Popper::Hook {
+                                "codex_fleet_native_delivery_required"
+                            } else {
+                                "codex_fleet_prior_submission_unresolved"
+                            };
+                        }
+                    }
+                }
                 match state {
                     AssignmentState::Superseded | AssignmentState::RecipientUncertain => {
                         let metadata = metadata.ok_or(Error::DeliveryPreparation(
@@ -204,7 +251,7 @@ impl Relay {
                             // Requeue original content without copying an attempt into the inbox.
                             let pending = super::receipts::pending_delivery_entry(body)?;
                             txn.rpush(&inbox, pending).ignore();
-                            (ReceiptOutcome::Requeued, "assignment_recipient_uncertain")
+                            (ReceiptOutcome::Requeued, withheld_reason)
                         };
                         txn.lrem(&inflight, 1, row)
                             .ignore()
@@ -214,16 +261,7 @@ impl Relay {
                             )
                             .ignore();
                         events.push(ReceiptEvent {
-                            event_id: format!(
-                                "{}/{}/{}",
-                                metadata.original,
-                                attempt,
-                                if state == AssignmentState::Superseded {
-                                    "superseded_assignment"
-                                } else {
-                                    "assignment_recipient_uncertain"
-                                }
-                            ),
+                            event_id: format!("{}/{}/{}", metadata.original, attempt, reason,),
                             original_id: metadata.original,
                             attempt_id: Some(attempt),
                             outcome,
@@ -240,6 +278,13 @@ impl Relay {
                     | AssignmentState::Current
                     | AssignmentState::AuthorityUncertain => {
                         snapshot.redelivered.push(body.last() == Some(&b' '));
+                        snapshot.claims.push(metadata.and_then(|meta| {
+                            (meta.recipient == agent.as_str()).then_some(())?;
+                            Some(DeliveryClaim {
+                                original_id: meta.original,
+                                attempt_id: meta.attempt?,
+                            })
+                        }));
                         snapshot.messages.push(message);
                         snapshot.states.push(state);
                     }
@@ -332,7 +377,7 @@ impl Relay {
     }
 }
 
-fn claimed_body(row: &[u8], batch: BatchId, popper: Popper) -> Option<&[u8]> {
+pub(super) fn claimed_body(row: &[u8], batch: BatchId, popper: Popper) -> Option<&[u8]> {
     let mut parts = row.splitn(4, |b| *b == b' ');
     if parts.next()? != batch.to_string().as_bytes() || parts.next()? != [popper.letter() as u8] {
         return None;

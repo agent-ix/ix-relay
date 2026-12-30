@@ -23,14 +23,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ix_trace_rs::implements;
-use relay_core::ScanCut;
-use relay_core::hook_skips;
-use relay_core::moves::{MoveEvent, MoveKind};
 use relay_core::{
-    LinkFault, MachineName, Registration,
+    LinkFault, MachineName, Registration, ScanCut,
     health::{
         HeartbeatRead, MachineHeartbeat, OtlpStatus, WatcherHeartbeat, heartbeat_ttl, tick_is_stale,
     },
+    hook_skips,
+    moves::{MoveEvent, MoveKind},
 };
 use relay_ops::herdr_check::HerdrCheck;
 
@@ -197,7 +196,12 @@ fn codex(f: &Facts, checks: &mut Vec<Check>) {
             codex_session(f.now_ms, session, observed, checks);
         }
         let stale = f.now_ms.saturating_sub(status.updated_at_ms) > 60_000;
-        if stale || !matches!(codex.code, CodexCode::Ready | CodexCode::Queued) {
+        if stale
+            || !matches!(
+                codex.code,
+                CodexCode::Ready | CodexCode::Queued | CodexCode::Consumed
+            )
+        {
             checks.push(Check::warn(Family::Socket, Code::SocketUnavailable, Some("Codex"), message,
                 if stale { "Codex health observation is stale" } else { "native delivery cannot yet be confirmed" },
                 "check the managed Codex daemon and the receiving thread; socket mode retains mail without typing"));
@@ -221,7 +225,10 @@ fn codex_session(
     checks: &mut Vec<Check>,
 ) {
     use relay_core::codex_status::CodexCode;
-    if matches!(observed.code, CodexCode::Ready | CodexCode::Queued) {
+    if matches!(
+        observed.code,
+        CodexCode::Ready | CodexCode::Queued | CodexCode::Consumed
+    ) {
         return;
     }
     let reason = observed
@@ -2433,10 +2440,9 @@ fn service(f: &Facts, up: Option<&RedisUp>, checks: &mut Vec<Check>) {
 
 #[cfg(test)]
 mod tests {
-    use crate::doctor::facts::{AssignmentDefects, MovesRead, SkipSeries};
-    use ix_trace_rs::trace;
     use std::{collections::HashSet, time::Duration};
 
+    use ix_trace_rs::trace;
     use relay_core::{
         AgentName, Backlog, Heartbeats, InboxOverview, LeadBacklog, LeaseState, Message, Place,
         health::{HeartbeatError, HeartbeatErrorKind, LastError, WatcherFile},
@@ -2444,7 +2450,10 @@ mod tests {
     use relay_ops::herdr_check::MIN_HERDR_VERSION;
 
     use super::*;
-    use crate::doctor::report::{Report, Status};
+    use crate::doctor::{
+        facts::{AssignmentDefects, MovesRead, SkipSeries},
+        report::{Report, Status},
+    };
 
     const NOW: i64 = 1_000_000_000_000;
 
@@ -2626,6 +2635,7 @@ mod tests {
             (CodexCode::EndpointMissing, 0, true),
             (CodexCode::ProtocolIncompatible, 0, true),
             (CodexCode::Queued, 0, false),
+            (CodexCode::Consumed, 0, false),
             (CodexCode::Ready, 61_000, true),
         ] {
             let mut f = healthy();
@@ -3223,8 +3233,9 @@ mod tests {
     #[trace("FR-029-AC-7")]
     fn every_code_fires_with_its_documented_severity_a_cause_and_a_fix() {
         type Mutate = fn(&mut Facts);
-        use crate::spool::ErrorKind as K;
         use Status::{Fail, Unknown, Warn};
+
+        use crate::spool::ErrorKind as K;
         let old_lead = |f: &mut Facts| {
             up(f).registrations = Ok((vec![reg("a", "hub", Some("w1:p1"), 6 * HOUR_MS)], 0));
         };

@@ -9,7 +9,7 @@ use relay_core::{
 };
 use sha2::{Digest, Sha256};
 
-fn scoped(test: &str) -> bool {
+pub(super) fn scoped(test: &str) -> bool {
     if std::env::var("IX_RELAY_CODEX_WAKE_ROUTE").as_deref() == Ok("scoped") {
         return true;
     }
@@ -22,7 +22,7 @@ fn scoped(test: &str) -> bool {
     false
 }
 
-fn source(v1: &CodexWakeRequest) -> CodexWakeRequestV2 {
+pub(super) fn source(v1: &CodexWakeRequest) -> CodexWakeRequestV2 {
     CodexWakeRequestV2 {
         version: 2,
         program: v1.program.clone(),
@@ -42,7 +42,7 @@ fn source(v1: &CodexWakeRequest) -> CodexWakeRequestV2 {
     }
 }
 
-fn assigned(
+pub(super) fn assigned(
     bus: &mut Bus,
 ) -> (
     Registration,
@@ -78,7 +78,7 @@ fn assigned(
     (recipient, binding, watcher, recovery, legacy)
 }
 
-fn terminal(
+pub(super) fn terminal(
     request: &CodexWakeRequestV2,
     recovery: &RecoveryRequest,
     state: &str,

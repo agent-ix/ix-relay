@@ -330,14 +330,15 @@ mod assignment;
 mod codex_wake;
 mod codex_wake_route;
 pub use codex_wake::{
-    CodexWakeAdmission, CodexWakeAdmissionEvidence, CodexWakeCompletion, CodexWakeCompletionV2,
-    CodexWakeLease, CodexWakeLeaseV2, CodexWakeProvider, CodexWakeRegistration, CodexWakeRequest,
-    CodexWakeRequestV2, CodexWakeTerminalAdmission,
+    CodexWakeAdmission, CodexWakeAdmissionEvidence, CodexWakeChildGuard, CodexWakeCompletion,
+    CodexWakeCompletionV2, CodexWakeLease, CodexWakeLeaseV2, CodexWakeProvider,
+    CodexWakeRegistration, CodexWakeRequest, CodexWakeRequestV2, CodexWakeTerminalAdmission,
 };
 mod commit;
 mod delivery;
 mod directory;
 mod fleet;
+mod fleet_delivery;
 mod handoff;
 mod health;
 mod inflight;
@@ -359,9 +360,6 @@ mod stranded;
 mod stranded_fault_tests;
 mod work;
 
-use keys::Keys;
-use status::StatusStore;
-
 pub use commit::{CommitOutcome, IdentityCommit};
 pub use directory::{DIRECTORY_LEASE, DirectoryRead, DirectoryRecipient};
 pub use fleet::LaneLists;
@@ -373,9 +371,11 @@ pub use inflight::{
     INFLIGHT_ROW_OVERHEAD, LeadBacklog, MAX_INFLIGHT_BATCHES, MAX_INFLIGHT_BYTES, MAX_LEASE,
     MAX_REDELIVERIES, Now, Popper, Reaped, Sweep, WATCHER_LEASE,
 };
+use keys::Keys;
 pub use moves::{Moves, PanesReplaced, PlaceRefresh};
 pub use scan::ScanCut;
 pub use status::ReplyOutcome;
+use status::StatusStore;
 pub use stranded::Buried;
 
 /// Largest `text` a single [`Message`] may carry, in bytes. Enforced by
@@ -1618,6 +1618,7 @@ return added
     #[implements("FR-078-AC-3", "FR-067-AC-12", "FR-081-AC-3", "FR-081-AC-4")]
     pub fn pop_inbox(&mut self, agent: &AgentName, max: NonZeroUsize) -> Result<PopResult> {
         let key = self.keys.inbox_key(agent);
+        let fleet = self.keys.codex_fleet_key(agent);
         // Bytes, not `String`: the server has already removed the batch when
         // the reply is converted, so an entry that is not UTF-8 must be
         // reported as rejected, not fail the pop and lose its neighbours.
@@ -1629,7 +1630,7 @@ return added
                 include_str!("store/lua/receipt_plain_pop.lua")
             ),
         );
-        let raw = self.watched_handoff(std::slice::from_ref(&key), |relay| {
+        let raw = self.watched_handoff(&[key.clone(), fleet.clone()], |relay| {
             let stop = isize::try_from(max.get().saturating_sub(1)).unwrap_or(isize::MAX);
             let rows: Vec<Vec<u8>> = relay.conn.lrange(&key, 0, stop)?;
             relay.watch_assignment_proofs(rows.iter().map(Vec::as_slice))?;
@@ -1642,8 +1643,15 @@ return added
             let mut suppressed = Vec::new();
             let mut events = Vec::new();
             let now = relay.relay_now_ms()?;
+            let fleet_reserved: bool = relay.conn.exists(&fleet)?;
             for row in &rows {
                 let Ok((message, metadata)) = receipts::decode_delivery_entry(row) else { continue; };
+                if fleet_reserved && let Some(meta) = &metadata
+                    && relay.conn.hexists::<_, _, bool>(&fleet, &meta.original)?
+                {
+                    if !held.contains(&row) { held.push(row); }
+                    continue;
+                }
                 let Some(stamp) = &message.assignment else { continue; };
                 match relay.check_assignment(agent, stamp)? {
                     crate::delivery::AssignmentState::Superseded => {
@@ -1661,7 +1669,12 @@ return added
                         if !held.contains(&row) { held.push(row); }
                         eprintln!("ix-relay: retained a managed assignment for {agent}: native recipient proof unavailable");
                     }
-                    _ => {}
+                    _ => {
+                        let unresolved = relay.keys.codex_fleet_unresolved_key(agent, &stamp.session);
+                        if relay.conn.exists::<_, bool>(&unresolved)? && !held.contains(&row) {
+                            held.push(row);
+                        }
+                    }
                 }
             }
             if !events.is_empty() {

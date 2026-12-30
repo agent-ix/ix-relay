@@ -239,12 +239,13 @@ impl<H: Deliverer> Deliverer for Routed<H> {
         target: &BatchTarget<'_>,
         home: Option<&Path>,
         prepare: &mut crate::deliver::Preparation<'_>,
+        reserve: &mut crate::deliver::FleetReserve<'_>,
     ) -> Result<DeliveryEvidence, DeliverError> {
         let codex = self
             .codex
             .as_ref()
             .ok_or_else(|| DeliverError::NotSent("no Codex app-server transport".into()))?;
-        codex.deliver_prepared(target, home, prepare)?;
+        codex.deliver_with_fleet_reservation(target, home, prepare, reserve)?;
         Ok(DeliveryEvidence::CodexQueued)
     }
 
@@ -420,6 +421,10 @@ impl<H: Deliverer> Deliverer for Routed<H> {
         if let Some(codex) = &self.codex {
             codex.applied(settlement, result);
         }
+    }
+
+    fn fleet_settlement(&self, settlement: &Settlement) -> Option<crate::deliver::FleetSettlement> {
+        self.codex.as_ref()?.fleet_settlement(settlement)
     }
 
     fn acknowledged(&self, target: &BatchTarget<'_>, confirmed: bool) {

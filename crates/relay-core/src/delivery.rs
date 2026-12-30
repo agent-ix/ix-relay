@@ -81,12 +81,24 @@ pub struct DeliverySnapshot {
     pub redelivered: Vec<bool>,
     /// Authority evidence aligned with messages.
     pub states: Vec<AssignmentState>,
+    /// Receipt identities aligned with the remaining prepared messages.
+    pub claims: Vec<Option<DeliveryClaim>>,
     /// Entries removed with a supersession receipt, never a delivery receipt.
     pub suppressed: usize,
     /// Uncertain-recipient entries retained for later verification.
     pub withheld: usize,
     /// Relay observation clock; absence is explicitly unknown.
     pub checked_at_ms: Option<i64>,
+}
+
+/// Exact inbound receipt and attempt selected at the final send boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryClaim {
+    /// Stable original enqueue identity.
+    pub original_id: String,
+    /// Exact in-flight claim identity.
+    pub attempt_id: String,
 }
 
 impl DeliverySnapshot {

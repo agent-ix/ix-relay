@@ -22,6 +22,8 @@ use relay_work_wire::AssignmentEpochs;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod child_guard;
+pub use child_guard::CodexWakeChildGuard;
 mod v2;
 pub use v2::{
     CodexWakeAdmission, CodexWakeAdmissionEvidence, CodexWakeCompletionV2, CodexWakeLeaseV2,
@@ -495,6 +497,30 @@ impl Relay {
         expected: &CodexWakeLease,
         replacement: &WorkBinding,
     ) -> Result<Option<CodexWakeLease>> {
+        self.rebind_scoped_codex_wake_inner(expected, replacement, None)
+    }
+
+    /// Rebind when the declared parent's protected child and assignment evidence
+    /// still matches Board's observation at the recipient replacement commit.
+    ///
+    /// # Errors
+    /// Invalid identities, unavailable relay state, or an uncertain response.
+    #[implements("FR-078-AC-8", "FR-078-AC-14")]
+    pub fn rebind_scoped_codex_wake_guarded(
+        &mut self,
+        expected: &CodexWakeLease,
+        replacement: &WorkBinding,
+        guard: CodexWakeChildGuard<'_>,
+    ) -> Result<Option<CodexWakeLease>> {
+        self.rebind_scoped_codex_wake_inner(expected, replacement, Some(guard))
+    }
+
+    fn rebind_scoped_codex_wake_inner(
+        &mut self,
+        expected: &CodexWakeLease,
+        replacement: &WorkBinding,
+        guard: Option<CodexWakeChildGuard<'_>>,
+    ) -> Result<Option<CodexWakeLease>> {
         if WakeRoute::configured()? != WakeRoute::Scoped
             || replacement.process_id == expected.recipient.process_id
             || *replacement
@@ -511,7 +537,7 @@ impl Relay {
         let ready = self.scoped_codex_wake_ready(&request.program, &request.lane, watcher)?;
         let mut keys = self.codex_wake_watch_keys(&key, &request.program, watcher, replacement);
         keys.push(ready.key.clone());
-        self.watched_handoff(&keys, |relay| {
+        self.watched_child_wake(keys, &request.program, replacement, guard, None, |relay| {
             let Some(stored) = relay.codex_wake_record(&key)? else {
                 return Ok(None);
             };
@@ -868,49 +894,89 @@ impl Relay {
         idle: bool,
         completion: &CodexWakeCompletion,
     ) -> Result<RecoveryOutcome> {
+        self.recover_codex_wake_inner(recovery, watcher, recipient, idle, completion, None)
+    }
+
+    /// Claim and queue the scoped wake only if the declared parent's protected
+    /// child and assignment evidence still matches Board's observation at enqueue.
+    ///
+    /// # Errors
+    /// Invalid identities, unavailable relay state, or an uncertain response.
+    #[implements("FR-078-AC-6", "FR-078-AC-14")]
+    pub fn recover_codex_wake_guarded(
+        &mut self,
+        recovery: &RecoveryRequest,
+        watcher: &WorkBinding,
+        recipient: &WorkBinding,
+        idle: bool,
+        completion: &CodexWakeCompletion,
+        guard: CodexWakeChildGuard<'_>,
+    ) -> Result<RecoveryOutcome> {
+        self.recover_codex_wake_inner(recovery, watcher, recipient, idle, completion, Some(guard))
+    }
+
+    fn recover_codex_wake_inner(
+        &mut self,
+        recovery: &RecoveryRequest,
+        watcher: &WorkBinding,
+        recipient: &WorkBinding,
+        idle: bool,
+        completion: &CodexWakeCompletion,
+        guard: Option<CodexWakeChildGuard<'_>>,
+    ) -> Result<RecoveryOutcome> {
         let key = self.codex_wake_lane_key(&recovery.lane)?;
         let route = WakeRoute::configured()?;
+        if guard.is_some() && route != WakeRoute::Scoped {
+            return Ok(RecoveryOutcome::Refused);
+        }
         let ready = self.ready_for_route(route, &recovery.program, &recovery.lane, watcher)?;
         let mut keys = self.codex_wake_watch_keys(&key, &recovery.program, watcher, recipient);
         keys.extend(ready.as_ref().map(|ready| ready.key.clone()));
-        self.watched_handoff(&keys, |relay| {
-            let record =
-                relay.current_codex_wake(&key, &recovery.lane, &completion.lease_id, route)?;
-            match record.as_ref().and_then(StoredLease::v1) {
-                Some(lease)
-                    if lease.watcher == *watcher
-                        && lease.recipient == *recipient
-                        && lease.matches_completion(
-                            recovery,
-                            completion,
-                            relay.relay_now_ms()?,
-                        ) =>
-                {
-                    let Some(claim) = lease.claim(&completion.terminal_state) else {
-                        return Ok(RecoveryOutcome::Refused);
-                    };
-                    let recovery = RecoveryRequest {
-                        claim,
-                        ..recovery.clone()
-                    };
-                    let deadline = lease
-                        .expires_at_ms
-                        .min(completion.finished_at_ms.saturating_add(LEASE_MS));
-                    let delivery = WakeDelivery {
-                        deadline,
-                        scoped: ready.as_ref().map(|ready| ScopedWakeDelivery {
-                            ready,
-                            lease_key: &key,
-                            lease_id: &lease.id,
-                            lease_record: "",
-                            source_observed_at_ms: None,
-                        }),
-                    };
-                    relay.recover_work_inner(&recovery, recipient, idle, true, Some(delivery))
+        self.watched_child_wake(
+            keys,
+            &recovery.program,
+            recipient,
+            guard,
+            RecoveryOutcome::Refused,
+            |relay| {
+                let record =
+                    relay.current_codex_wake(&key, &recovery.lane, &completion.lease_id, route)?;
+                match record.as_ref().and_then(StoredLease::v1) {
+                    Some(lease)
+                        if lease.watcher == *watcher
+                            && lease.recipient == *recipient
+                            && lease.matches_completion(
+                                recovery,
+                                completion,
+                                relay.relay_now_ms()?,
+                            ) =>
+                    {
+                        let Some(claim) = lease.claim(&completion.terminal_state) else {
+                            return Ok(RecoveryOutcome::Refused);
+                        };
+                        let recovery = RecoveryRequest {
+                            claim,
+                            ..recovery.clone()
+                        };
+                        let deadline = lease
+                            .expires_at_ms
+                            .min(completion.finished_at_ms.saturating_add(LEASE_MS));
+                        let delivery = WakeDelivery {
+                            deadline,
+                            scoped: ready.as_ref().map(|ready| ScopedWakeDelivery {
+                                ready,
+                                lease_key: &key,
+                                lease_id: &lease.id,
+                                lease_record: "",
+                                source_observed_at_ms: None,
+                            }),
+                        };
+                        relay.recover_work_inner(&recovery, recipient, idle, true, Some(delivery))
+                    }
+                    _ => Ok(RecoveryOutcome::Refused),
                 }
-                _ => Ok(RecoveryOutcome::Refused),
-            }
-        })
+            },
+        )
     }
 
     #[implements("FR-078-AC-13")]

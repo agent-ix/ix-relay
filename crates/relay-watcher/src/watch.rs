@@ -3,13 +3,15 @@
 //! Kept separate from `main`'s Redis-polling loop so [`try_deliver`] can be
 //! unit-tested against a fake [`Herdr`] with no live herdr session or Redis.
 
+use std::cell::RefCell;
+
 use ix_trace_rs::implements;
 #[cfg(test)]
 use relay_core::OpenShellRecipient;
 use relay_core::{BatchId, Message, PaneId, SessionId};
 
 use crate::{
-    deliver::{BatchTarget, DeliverError, Deliverer, Route},
+    deliver::{BatchTarget, DeliverError, Deliverer, PreparedDelivery, Route},
     episodes::{EpisodeKind, Notice},
     herdr::{AgentStatus, Herdr, ProcessError},
 };
@@ -53,6 +55,17 @@ pub enum PopOutcome {
 /// `&mut Relay` can't coexist, since the borrow checker can't see that
 /// `try_deliver` only ever calls one of them.
 pub trait Inbox {
+    /// Fence the original prepared messages before any native Fleet submission.
+    fn reserve_fleet(
+        &mut self,
+        _batch: BatchId,
+        _session: &SessionId,
+        _claims: &[relay_core::delivery::DeliveryClaim],
+    ) -> Result<(), DeliverError> {
+        Err(DeliverError::NotSent(
+            "Fleet reservation is unavailable".into(),
+        ))
+    }
     /// Render using the address evidence of the actual consumer.
     fn render_prepared(&self, snapshot: &relay_core::delivery::DeliverySnapshot) -> String {
         snapshot.render(&relay_core::AddressBook::default())
@@ -273,7 +286,7 @@ impl Outcome {
                 suppressed,
                 retained,
             } => format!(
-                "{lead}: suppressed {suppressed} superseded assignment(s); retained {retained} uncertain-recipient assignment(s); nothing sent"
+                "{lead}: suppressed {suppressed} superseded assignment(s); retained {retained} pending entry(s); nothing sent"
             ),
             Self::Delivered { messages } => {
                 format!("delivered {messages} message(s) to {lead} ({pane})")
@@ -466,7 +479,16 @@ pub fn try_deliver<H: Herdr + Deliverer>(
     };
     let mut prepared = None;
     let mut preparation_failed = None;
+    let inbox = RefCell::new(inbox);
+    let mut reserve = |claims: &[relay_core::delivery::DeliveryClaim]| {
+        let session = registered_session_id
+            .ok_or_else(|| DeliverError::NotSent("Fleet native session is unavailable".into()))?;
+        inbox
+            .borrow_mut()
+            .reserve_fleet(batch.batch, session, claims)
+    };
     let mut prepare = || {
+        let mut inbox = inbox.borrow_mut();
         let snapshot = match inbox.prepare(&batch) {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -474,21 +496,86 @@ pub fn try_deliver<H: Herdr + Deliverer>(
                 return Err(error);
             }
         };
-        let text = snapshot.as_ref().map_or_else(
-            || Some(batch.rendered.clone()),
-            |snapshot| (!snapshot.messages.is_empty()).then(|| inbox.render_prepared(snapshot)),
-        );
+        let messages = snapshot
+            .as_ref()
+            .map_or(&batch.messages, |value| &value.messages);
+        let mut requires_native_turn = false;
+        if matches!(via, Via::Codex) {
+            for stamp in messages
+                .iter()
+                .filter_map(|message| message.assignment.as_deref())
+            {
+                if registered_session_id != Some(&stamp.session) || lead != stamp.recipient.as_str()
+                {
+                    return Err(DeliverError::NotSent(
+                        "Fleet assignment does not name the registered Codex recipient".into(),
+                    ));
+                }
+                requires_native_turn = true;
+            }
+        }
+        let fleet_claims = if requires_native_turn {
+            let claims = snapshot
+                .as_ref()
+                .and_then(|value| {
+                    (value.claims.len() == messages.len())
+                        .then(|| value.claims.iter().cloned().collect::<Option<Vec<_>>>())
+                        .flatten()
+                })
+                .ok_or_else(|| {
+                    DeliverError::NotSent(
+                        "Fleet preparation lacks an exact original and claim identity".into(),
+                    )
+                })?;
+            Some(claims)
+        } else {
+            None
+        };
+        let delivery = (!messages.is_empty()).then(|| PreparedDelivery {
+            text: snapshot.as_ref().map_or_else(
+                || batch.rendered.clone(),
+                |value| inbox.render_prepared(value),
+            ),
+            fleet_claims,
+        });
         prepared = snapshot;
-        Ok(text)
+        Ok(delivery)
     };
     let result = match via {
         Via::Socket => herdr.post_prepared(&target, &mut prepare),
+        Via::Codex
+            if batch.messages.iter().any(|msg| {
+                msg.assignment.is_some() || msg.from.as_str() == "ix-board-recovery"
+            }) =>
+        {
+            registered_codex_home
+                .ok_or_else(|| DeliverError::NotSent("registration missing CODEX_HOME".into()))
+                .and_then(|home| {
+                    registered_session_id
+                        .ok_or_else(|| {
+                            DeliverError::Deferred(
+                                "unverified Codex session for native work delivery".into(),
+                            )
+                        })
+                        .and_then(|_| {
+                            herdr.post_codex_prepared(
+                                &target,
+                                Some(home),
+                                &mut prepare,
+                                &mut reserve,
+                            )
+                        })
+                })
+        }
         Via::Codex => registered_codex_home
             .ok_or_else(|| DeliverError::NotSent("registration missing CODEX_HOME".into()))
-            .and_then(|home| herdr.post_codex_prepared(&target, Some(home), &mut prepare)),
+            .and_then(|home| {
+                herdr.post_codex_prepared(&target, Some(home), &mut prepare, &mut reserve)
+            }),
         Via::Terminal => herdr.deliver_to_prepared(&target, pane, &mut prepare),
         Via::OpenShell => unreachable!("OpenShell delivery has its own entry point"),
     };
+    let inbox = inbox.into_inner();
     if let Some(why) = preparation_failed {
         return Outcome::PreparationFailed { why };
     }
@@ -549,7 +636,7 @@ pub fn try_deliver_openshell<H: Herdr + Deliverer>(
             |snapshot| (!snapshot.messages.is_empty()).then(|| inbox.render_prepared(snapshot)),
         );
         prepared = snapshot;
-        Ok(text)
+        Ok(text.map(Into::into))
     });
     if let Some(why) = preparation_failed {
         return Outcome::PreparationFailed { why };
