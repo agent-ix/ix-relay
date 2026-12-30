@@ -8,8 +8,8 @@ use std::{
     str::FromStr,
 };
 
-use serde::{Deserialize, Serialize};
 use ix_trace_rs::implements;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     error::Error,
@@ -385,7 +385,13 @@ impl AddressBook {
     /// Delivery rendering from one explicit clock and authority observation.
     #[must_use]
     #[implements("FR-081-AC-1")]
-    pub fn render_delivery_at(&self, message: &Message, redelivered: bool, state: crate::delivery::AssignmentState, now: Option<i64>) -> String {
+    pub fn render_delivery_at(
+        &self,
+        message: &Message,
+        redelivered: bool,
+        state: crate::delivery::AssignmentState,
+        now: Option<i64>,
+    ) -> String {
         message.render_delivery_from_at(&self.label(&message.from), redelivered, state, now)
     }
 

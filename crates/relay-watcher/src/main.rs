@@ -1893,12 +1893,20 @@ impl RelayInbox<'_> {
 
 impl Inbox for RelayInbox<'_> {
     fn render_prepared(&self, snapshot: &relay_core::delivery::DeliverySnapshot) -> String {
-        snapshot.render(self.book.get_or_init(|| AddressBook::from_registrations(self.registry)))
+        snapshot.render(
+            self.book
+                .get_or_init(|| AddressBook::from_registrations(self.registry)),
+        )
     }
     #[implements("FR-081-AC-5")]
-    fn prepare(&mut self, batch: &PoppedBatch) -> Result<Option<relay_core::delivery::DeliverySnapshot>, DeliverError> {
-        self.relay.prepare_delivery(self.lead, batch.batch, Popper::Watcher)
-            .map(Some).map_err(|error| DeliverError::NotSent(format!("delivery preparation failed: {error}")))
+    fn prepare(
+        &mut self,
+        batch: &PoppedBatch,
+    ) -> Result<Option<relay_core::delivery::DeliverySnapshot>, DeliverError> {
+        self.relay
+            .prepare_delivery(self.lead, batch.batch, Popper::Watcher)
+            .map(Some)
+            .map_err(|error| DeliverError::NotSent(format!("delivery preparation failed: {error}")))
     }
     /// Pops `lead`'s inbox, atomically and within [`MAX_PROMPT_BYTES`] of
     /// rendered text (see [`Relay::pop_inbox_budget`]), and renders what came

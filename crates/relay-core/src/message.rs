@@ -153,11 +153,21 @@ impl Message {
     /// Verified identity rendering with the shared age and authority observation.
     #[must_use]
     #[implements("FR-081-AC-1")]
-    pub fn render_delivery_from_at(&self, sender: &str, redelivered: bool, state: crate::delivery::AssignmentState, now: Option<i64>) -> String {
+    pub fn render_delivery_from_at(
+        &self,
+        sender: &str,
+        redelivered: bool,
+        state: crate::delivery::AssignmentState,
+        now: Option<i64>,
+    ) -> String {
         let historical = self.render_from_marked(sender, redelivered);
         let text = crate::text::neutralise(&self.text);
         let prefix_len = historical.len() - text.len() - SIGNATURE_END.len();
-        format!("{}{}{SIGNATURE_END}{text}", &historical[..prefix_len], crate::delivery::notice(self, state, now))
+        format!(
+            "{}{}{SIGNATURE_END}{text}",
+            &historical[..prefix_len],
+            crate::delivery::notice(self, state, now)
+        )
     }
 }
 

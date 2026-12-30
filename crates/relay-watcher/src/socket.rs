@@ -225,23 +225,44 @@ impl<H: Herdr> Herdr for Routed<H> {
 
 impl<H: Deliverer> Deliverer for Routed<H> {
     #[implements("FR-081-AC-5")]
-    fn post_prepared(&self, target: &BatchTarget<'_>, prepare: &mut crate::deliver::Preparation<'_>) -> Result<DeliveryEvidence, DeliverError> {
-        self.socket().ok_or_else(|| DeliverError::NotSent("no socket transport".into()))?
-            .deliver_prepared(target, prepare).map_err(DeliverError::from)
+    fn post_prepared(
+        &self,
+        target: &BatchTarget<'_>,
+        prepare: &mut crate::deliver::Preparation<'_>,
+    ) -> Result<DeliveryEvidence, DeliverError> {
+        self.socket()
+            .ok_or_else(|| DeliverError::NotSent("no socket transport".into()))?
+            .deliver_prepared(target, prepare)
+            .map_err(DeliverError::from)
     }
 
     #[implements("FR-081-AC-5")]
-    fn post_codex_prepared(&self, target: &BatchTarget<'_>, home: Option<&Path>, prepare: &mut crate::deliver::Preparation<'_>) -> Result<DeliveryEvidence, DeliverError> {
-        let codex = self.codex.as_ref().ok_or_else(|| DeliverError::NotSent("no Codex app-server transport".into()))?;
+    fn post_codex_prepared(
+        &self,
+        target: &BatchTarget<'_>,
+        home: Option<&Path>,
+        prepare: &mut crate::deliver::Preparation<'_>,
+    ) -> Result<DeliveryEvidence, DeliverError> {
+        let codex = self
+            .codex
+            .as_ref()
+            .ok_or_else(|| DeliverError::NotSent("no Codex app-server transport".into()))?;
         codex.deliver_prepared(target, home, prepare)?;
         Ok(DeliveryEvidence::CodexQueued)
     }
 
     #[implements("FR-081-AC-5")]
-    fn deliver_to_prepared(&self, target: &BatchTarget<'_>, pane: &PaneId, prepare: &mut crate::deliver::Preparation<'_>) -> Result<DeliveryEvidence, DeliverError> {
+    fn deliver_to_prepared(
+        &self,
+        target: &BatchTarget<'_>,
+        pane: &PaneId,
+        prepare: &mut crate::deliver::Preparation<'_>,
+    ) -> Result<DeliveryEvidence, DeliverError> {
         match self.route(target.lead, target.kind, target.session) {
             Route::Terminal => self.herdr.deliver_to_prepared(target, pane, prepare),
-            Route::Codex | Route::Socket => Err(DeliverError::Deferred("native transport appeared; nothing typed".into())),
+            Route::Codex | Route::Socket => Err(DeliverError::Deferred(
+                "native transport appeared; nothing typed".into(),
+            )),
             Route::Wait(why) => Err(DeliverError::Deferred(why)),
         }
     }

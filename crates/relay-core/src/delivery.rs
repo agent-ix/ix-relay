@@ -94,14 +94,22 @@ impl DeliverySnapshot {
     #[must_use]
     #[implements("FR-081-AC-1", "FR-081-AC-4")]
     pub fn render(&self, book: &crate::AddressBook) -> String {
-        self.messages.iter().enumerate().map(|(index, message)| {
-            book.render_delivery_at(
-                message,
-                self.redelivered.get(index).copied().unwrap_or(false),
-                self.states.get(index).copied().unwrap_or(AssignmentState::AuthorityUncertain),
-                self.checked_at_ms,
-            )
-        }).collect::<Vec<_>>().join("\n")
+        self.messages
+            .iter()
+            .enumerate()
+            .map(|(index, message)| {
+                book.render_delivery_at(
+                    message,
+                    self.redelivered.get(index).copied().unwrap_or(false),
+                    self.states
+                        .get(index)
+                        .copied()
+                        .unwrap_or(AssignmentState::AuthorityUncertain),
+                    self.checked_at_ms,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
@@ -118,11 +126,18 @@ pub fn assignment_state(
     if !recipient_verified {
         return AssignmentState::RecipientUncertain;
     }
-    let Some(active) = active else { return AssignmentState::AuthorityUncertain; };
-    if !stamp.valid() || !active.valid() || active.revision != current_revision
-        || active.authority.is_none() || active.authority.as_ref() != current_authority
-        || active.authority != stamp.authority || active.lane != stamp.lane
-        || active.recipient != stamp.recipient || active.session != stamp.session
+    let Some(active) = active else {
+        return AssignmentState::AuthorityUncertain;
+    };
+    if !stamp.valid()
+        || !active.valid()
+        || active.revision != current_revision
+        || active.authority.is_none()
+        || active.authority.as_ref() != current_authority
+        || active.authority != stamp.authority
+        || active.lane != stamp.lane
+        || active.recipient != stamp.recipient
+        || active.session != stamp.session
     {
         return AssignmentState::AuthorityUncertain;
     }
@@ -136,7 +151,9 @@ pub fn assignment_state(
 }
 
 pub(crate) fn utc(at: i64) -> Option<String> {
-    jiff::Timestamp::from_millisecond(at).ok().map(|t| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+    jiff::Timestamp::from_millisecond(at)
+        .ok()
+        .map(|t| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
 #[implements("FR-081-AC-1")]
@@ -147,23 +164,38 @@ pub(crate) fn notice(message: &Message, state: AssignmentState, now: Option<i64>
         (Some(_), Some(_), Some(now)) if message.sent_at_ms > 0 && now > 0 => {
             let age = i128::from(now) - i128::from(message.sent_at_ms);
             if age < -i128::from(CLOCK_SKEW_MS) {
-                ("unknown".to_owned(), "; clock uncertain; verify current scope before acting")
+                (
+                    "unknown".to_owned(),
+                    "; clock uncertain; verify current scope before acting",
+                )
             } else if age < 0 {
                 ("0s".to_owned(), "; sender clock ahead")
             } else if age >= i128::from(STALE_AFTER_MS) {
-                (format!("{}s", age / 1000), "; STALE; verify current scope before acting")
+                (
+                    format!("{}s", age / 1000),
+                    "; STALE; verify current scope before acting",
+                )
             } else {
                 (format!("{}s", age / 1000), "")
             }
         }
-        _ => ("unknown".to_owned(), "; clock uncertain; verify current scope before acting"),
+        _ => (
+            "unknown".to_owned(),
+            "; clock uncertain; verify current scope before acting",
+        ),
     };
     let authority = match state {
         AssignmentState::Unmanaged => "",
         AssignmentState::Current => "; managed assignment; verify current scope before acting",
         AssignmentState::Superseded => "; SUPERSEDED; do not act",
-        AssignmentState::AuthorityUncertain => "; authority unknown; verify current scope before acting",
+        AssignmentState::AuthorityUncertain => {
+            "; authority unknown; verify current scope before acting"
+        }
         AssignmentState::RecipientUncertain => "; recipient unknown; do not act",
     };
-    format!(" (sent {}; age {age}; checked at {}{warning}{authority})", sent.as_deref().unwrap_or("unknown"), checked.as_deref().unwrap_or("unknown"))
+    format!(
+        " (sent {}; age {age}; checked at {}{warning}{authority})",
+        sent.as_deref().unwrap_or("unknown"),
+        checked.as_deref().unwrap_or("unknown")
+    )
 }

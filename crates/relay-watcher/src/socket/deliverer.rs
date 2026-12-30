@@ -1049,11 +1049,20 @@ impl SocketDeliverer {
 
     /// Run the final relay check after native socket preflight and before posting bytes.
     #[implements("FR-081-AC-5")]
-    pub fn deliver_prepared(&self, target: &BatchTarget<'_>, prepare: &mut crate::deliver::Preparation<'_>) -> Result<relay_core::receipts::DeliveryEvidence, SocketError> {
+    pub fn deliver_prepared(
+        &self,
+        target: &BatchTarget<'_>,
+        prepare: &mut crate::deliver::Preparation<'_>,
+    ) -> Result<relay_core::receipts::DeliveryEvidence, SocketError> {
         self.deliver_inner(target, "", Some(prepare))
     }
 
-    fn deliver_inner(&self, target: &BatchTarget<'_>, text: &str, prepare: Option<&mut crate::deliver::Preparation<'_>>) -> Result<relay_core::receipts::DeliveryEvidence, SocketError> {
+    fn deliver_inner(
+        &self,
+        target: &BatchTarget<'_>,
+        text: &str,
+        prepare: Option<&mut crate::deliver::Preparation<'_>>,
+    ) -> Result<relay_core::receipts::DeliveryEvidence, SocketError> {
         let result = self.attempt(target, text, prepare);
         let mut state = self.lock();
         match &result {
@@ -1180,15 +1189,23 @@ impl SocketDeliverer {
             drop(state);
             let prepared;
             let text = if let Some(prepare) = prepare {
-                prepared = crate::deliver::prepared_text(prepare).map_err(|error| SocketError::NotSent(error.to_string()))?;
+                prepared = crate::deliver::prepared_text(prepare)
+                    .map_err(|error| SocketError::NotSent(error.to_string()))?;
                 &prepared
-            } else { text };
+            } else {
+                text
+            };
             let mut state = self.lock();
             if !matches!(&state.reply, ReplyState::Bound(reply) if reply.path == reply_path && Arc::ptr_eq(&reply.shared, &shared))
-                || state.held.contains_key(lead) || state.pending.len() >= MAX_PENDING
-                || state.tick_spent + started.elapsed() + self.config.post_worst_case() > self.config.tick_budget
+                || state.held.contains_key(lead)
+                || state.pending.len() >= MAX_PENDING
+                || state.tick_spent + started.elapsed() + self.config.post_worst_case()
+                    > self.config.tick_budget
             {
-                return Err(SocketError::Postponed("socket state/budget changed during delivery preparation; nothing posted".into()));
+                return Err(SocketError::Postponed(
+                    "socket state/budget changed during delivery preparation; nothing posted"
+                        .into(),
+                ));
             }
             let content = self.content(&reply_path, target, text);
             let key = (session.to_owned(), hash_of(&content));

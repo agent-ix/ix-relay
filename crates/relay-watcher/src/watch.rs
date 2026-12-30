@@ -52,9 +52,16 @@ pub enum PopOutcome {
 /// `try_deliver` only ever calls one of them.
 pub trait Inbox {
     /// Render using the address evidence of the actual consumer.
-    fn render_prepared(&self, snapshot: &relay_core::delivery::DeliverySnapshot) -> String { snapshot.render(&relay_core::AddressBook::default()) }
+    fn render_prepared(&self, snapshot: &relay_core::delivery::DeliverySnapshot) -> String {
+        snapshot.render(&relay_core::AddressBook::default())
+    }
     /// Final authority check; a pure test inbox may retain its existing snapshot.
-    fn prepare(&mut self, _batch: &PoppedBatch) -> Result<Option<relay_core::delivery::DeliverySnapshot>, DeliverError> { Ok(None) }
+    fn prepare(
+        &mut self,
+        _batch: &PoppedBatch,
+    ) -> Result<Option<relay_core::delivery::DeliverySnapshot>, DeliverError> {
+        Ok(None)
+    }
     /// Pops the batch to deliver. Called at most once, only after both
     /// readiness checks pass.
     fn pop(&mut self) -> PopOutcome;
@@ -246,7 +253,12 @@ impl Outcome {
     /// One line describing the outcome, for the per-delivery stderr log.
     pub fn log_line(&self, lead: &str, pane: &PaneId) -> String {
         match self {
-            Self::Withheld { suppressed, retained } => format!("{lead}: suppressed {suppressed} superseded assignment(s); retained {retained} uncertain-recipient assignment(s); nothing sent"),
+            Self::Withheld {
+                suppressed,
+                retained,
+            } => format!(
+                "{lead}: suppressed {suppressed} superseded assignment(s); retained {retained} uncertain-recipient assignment(s); nothing sent"
+            ),
             Self::Delivered { messages } => {
                 format!("delivered {messages} message(s) to {lead} ({pane})")
             }
@@ -415,7 +427,10 @@ pub fn try_deliver<H: Herdr + Deliverer>(
     let mut prepared = None;
     let mut prepare = || {
         let snapshot = inbox.prepare(&batch)?;
-        let text = snapshot.as_ref().map_or_else(|| Some(batch.rendered.clone()), |snapshot| (!snapshot.messages.is_empty()).then(|| inbox.render_prepared(snapshot)));
+        let text = snapshot.as_ref().map_or_else(
+            || Some(batch.rendered.clone()),
+            |snapshot| (!snapshot.messages.is_empty()).then(|| inbox.render_prepared(snapshot)),
+        );
         prepared = snapshot;
         Ok(text)
     };
@@ -437,10 +452,24 @@ pub fn try_deliver<H: Herdr + Deliverer>(
     };
     if let Some(snapshot) = prepared {
         if snapshot.messages.is_empty() {
-            return Outcome::Withheld { suppressed: snapshot.suppressed, retained: snapshot.withheld };
+            return Outcome::Withheld {
+                suppressed: snapshot.suppressed,
+                retained: snapshot.withheld,
+            };
         }
-        let surviving = PoppedBatch { messages: snapshot.messages, ..batch.clone() };
-        conclude(herdr, lead, (via, notice), inbox, &target, &surviving, result)
+        let surviving = PoppedBatch {
+            messages: snapshot.messages,
+            ..batch.clone()
+        };
+        conclude(
+            herdr,
+            lead,
+            (via, notice),
+            inbox,
+            &target,
+            &surviving,
+            result,
+        )
     } else {
         conclude(herdr, lead, (via, notice), inbox, &target, &batch, result)
     }

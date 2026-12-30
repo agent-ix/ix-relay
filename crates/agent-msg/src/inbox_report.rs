@@ -36,7 +36,16 @@ impl InboxMessage {
             },
             text: m.text.clone(),
             sent_at_ms: m.sent_at_ms,
-            rendered: book.render_delivery_at(m, false, if m.assignment.is_some() { relay_core::delivery::AssignmentState::AuthorityUncertain } else { relay_core::delivery::AssignmentState::Unmanaged }, Some(crate::now_ms())),
+            rendered: book.render_delivery_at(
+                m,
+                false,
+                if m.assignment.is_some() {
+                    relay_core::delivery::AssignmentState::AuthorityUncertain
+                } else {
+                    relay_core::delivery::AssignmentState::Unmanaged
+                },
+                Some(crate::now_ms()),
+            ),
         }
     }
 }

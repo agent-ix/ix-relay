@@ -203,8 +203,15 @@ pub fn respond(
 
 /// Render the final shared authority/age snapshot into the harness output.
 #[ix_trace_rs::implements("FR-081-AC-1", "FR-081-AC-5")]
-pub fn respond_delivery(event: Event, snapshot: &relay_core::delivery::DeliverySnapshot, pending: usize, book: &AddressBook) -> Option<HookOutput> {
-    if snapshot.messages.is_empty() { return None; }
+pub fn respond_delivery(
+    event: Event,
+    snapshot: &relay_core::delivery::DeliverySnapshot,
+    pending: usize,
+    book: &AddressBook,
+) -> Option<HookOutput> {
+    if snapshot.messages.is_empty() {
+        return None;
+    }
     respond_text(event, snapshot.render(book), pending)
 }
 

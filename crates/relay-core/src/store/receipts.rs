@@ -55,16 +55,29 @@ pub(super) struct StoredMetadata {
     pub(super) attempt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivered: Option<DeliveryEvidence>,
-    #[serde(default, rename = "ticket_handoff", skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        rename = "ticket_handoff",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     _ticket_handoff: bool,
-    #[serde(default, rename = "handoff_scope_revision", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "handoff_scope_revision",
+        skip_serializing_if = "Option::is_none"
+    )]
     _handoff_scope_revision: Option<u64>,
-    #[serde(default, rename = "handoff_scope_attempt", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "handoff_scope_attempt",
+        skip_serializing_if = "Option::is_none"
+    )]
     _handoff_scope_attempt: Option<String>,
 }
 
 pub(super) fn pending_delivery_entry(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut stored: StoredMessage = serde_json::from_slice(bytes).map_err(|_| Error::DeliveryPreparation("managed entry is malformed"))?;
+    let mut stored: StoredMessage = serde_json::from_slice(bytes)
+        .map_err(|_| Error::DeliveryPreparation("managed entry is malformed"))?;
     if let Some(meta) = stored.metadata.as_mut() {
         meta.attempt = None;
         meta.delivered = None;
@@ -72,7 +85,10 @@ pub(super) fn pending_delivery_entry(bytes: &[u8]) -> Result<Vec<u8>> {
         meta._handoff_scope_revision = None;
     }
     let mut encoded = encode(&stored).into_bytes();
-    encoded.extend(std::iter::repeat_n(b' ', bytes.iter().rev().take_while(|b| **b == b' ').count()));
+    encoded.extend(std::iter::repeat_n(
+        b' ',
+        bytes.iter().rev().take_while(|b| **b == b' ').count(),
+    ));
     Ok(encoded)
 }
 
@@ -81,17 +97,22 @@ pub(crate) fn decode_message(bytes: &[u8]) -> std::result::Result<Message, serde
     decode_delivery_entry(bytes).map(|(message, _)| message)
 }
 
-pub(super) fn decode_delivery_entry(bytes: &[u8]) -> std::result::Result<(Message, Option<StoredMetadata>), serde_json::Error> {
+pub(super) fn decode_delivery_entry(
+    bytes: &[u8],
+) -> std::result::Result<(Message, Option<StoredMetadata>), serde_json::Error> {
     let stored: StoredMessage = serde_json::from_slice(bytes)?;
     // Metadata belongs to persistence, never to the recipient's public payload.
-    Ok((Message {
-        from: stored.from,
-        to: stored.to,
-        text: stored.text,
-        sent_at_ms: stored.sent_at_ms,
-        forwarded: stored.forwarded,
-        assignment: stored.assignment,
-    }, stored.metadata))
+    Ok((
+        Message {
+            from: stored.from,
+            to: stored.to,
+            text: stored.text,
+            sent_at_ms: stored.sent_at_ms,
+            forwarded: stored.forwarded,
+            assignment: stored.assignment,
+        },
+        stored.metadata,
+    ))
 }
 
 impl Relay {

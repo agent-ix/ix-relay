@@ -275,11 +275,22 @@ impl CodexDeliverer {
     }
 
     #[implements("FR-081-AC-5")]
-    pub(crate) fn deliver_prepared(&self, target: &BatchTarget<'_>, home: Option<&Path>, prepare: &mut crate::deliver::Preparation<'_>) -> Result<(), DeliverError> {
+    pub(crate) fn deliver_prepared(
+        &self,
+        target: &BatchTarget<'_>,
+        home: Option<&Path>,
+        prepare: &mut crate::deliver::Preparation<'_>,
+    ) -> Result<(), DeliverError> {
         self.deliver_inner(target, "", home, Some(prepare))
     }
 
-    fn deliver_inner(&self, target: &BatchTarget<'_>, text: &str, home: Option<&Path>, prepare: Option<&mut crate::deliver::Preparation<'_>>) -> Result<(), DeliverError> {
+    fn deliver_inner(
+        &self,
+        target: &BatchTarget<'_>,
+        text: &str,
+        home: Option<&Path>,
+        prepare: Option<&mut crate::deliver::Preparation<'_>>,
+    ) -> Result<(), DeliverError> {
         match self.submit(target, text, home, prepare) {
             Ok(()) => {
                 self.report(CodexCode::Queued, None, target.session);
@@ -366,9 +377,14 @@ impl CodexDeliverer {
         }
         let prepared;
         let text = if let Some(prepare) = prepare {
-            prepared = crate::deliver::prepared_text(prepare).map_err(|error| Refusal { error, observed: None })?;
+            prepared = crate::deliver::prepared_text(prepare).map_err(|error| Refusal {
+                error,
+                observed: None,
+            })?;
             &prepared
-        } else { text };
+        } else {
+            text
+        };
         if let Err(why) = write_attempt(&marker, target, session, &client_id, home) {
             return Err(match read_attempt(&marker, target, session, &client_id) {
                 Ok(true) | Err(_) => Refusal::ambiguous(why, CodexReason::AttemptRecord),

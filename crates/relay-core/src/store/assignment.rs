@@ -164,8 +164,13 @@ impl Relay {
             authority: scope.set_by.parse().ok(),
             lane: lane.parse()?,
             recipient: target.clone(),
-            session: registration.session_id.clone().ok_or_else(|| AssignError::SessionChanged(lane.clone()))?,
-            revision: expected_revision.checked_add(1).ok_or(AssignError::StaleScope)?,
+            session: registration
+                .session_id
+                .clone()
+                .ok_or_else(|| AssignError::SessionChanged(lane.clone()))?,
+            revision: expected_revision
+                .checked_add(1)
+                .ok_or(AssignError::StaleScope)?,
             digest,
         };
         let claim = encode(&stamp);

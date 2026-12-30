@@ -406,14 +406,19 @@ fn poll_lane(
     };
     let mut prepared = None;
     let mut prepare = || {
-        let snapshot = queue.prepare_delivery(&lead, batch, Popper::Watcher)
+        let snapshot = queue
+            .prepare_delivery(&lead, batch, Popper::Watcher)
             .map_err(|error| crate::deliver::DeliverError::NotSent(error.to_string()))?;
-        let text = (!snapshot.messages.is_empty()).then(|| snapshot.render(&AddressBook::default()));
+        let text =
+            (!snapshot.messages.is_empty()).then(|| snapshot.render(&AddressBook::default()));
         prepared = Some(snapshot);
         Ok(text)
     };
     let result = delivery.deliver_prepared(&target, Some(&home), &mut prepare);
-    if prepared.as_ref().is_some_and(|snapshot| snapshot.messages.is_empty()) {
+    if prepared
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.messages.is_empty())
+    {
         eprintln!("relay-watcher codex-wake: final preparation withheld all entries; nothing sent");
         return Ok(());
     }

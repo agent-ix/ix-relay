@@ -72,8 +72,8 @@ mod codex_wake;
 mod codex_wake_route;
 pub use codex_wake::{CodexWakeCompletion, CodexWakeLease, CodexWakeRequest};
 mod commit;
-mod directory;
 mod delivery;
+mod directory;
 mod fleet;
 mod handoff;
 mod health;
@@ -627,7 +627,9 @@ return added
 
     #[implements("FR-081-AC-2")]
     fn validate_external_message(msg: &Message) -> Result<()> {
-        if msg.assignment.is_some() { return Err(Error::ExternalAssignmentStamp); }
+        if msg.assignment.is_some() {
+            return Err(Error::ExternalAssignmentStamp);
+        }
         Self::validate_message(msg)
     }
 
@@ -806,7 +808,11 @@ return added
     ) -> Result<()> {
         for entry in messages {
             // The public projection is mutable; only the original bytes will be written.
-            let original = receipts::decode_message(&entry.stored).map_err(|source| Error::Decode { key: self.keys.inbox_key(agent), source })?;
+            let original =
+                receipts::decode_message(&entry.stored).map_err(|source| Error::Decode {
+                    key: self.keys.inbox_key(agent),
+                    source,
+                })?;
             Self::validate_external_message(&original)?;
             Self::validate_external_message(&entry.message)?;
         }
@@ -850,10 +856,23 @@ return added
     #[implements("FR-078-AC-3", "FR-067-AC-12")]
     pub fn pop_inbox(&mut self, agent: &AgentName, max: NonZeroUsize) -> Result<PopResult> {
         let key = self.keys.inbox_key(agent);
-        let initial: Vec<Vec<u8>> = self.conn.lrange(&key, 0, isize::try_from(max.get().saturating_sub(1)).unwrap_or(isize::MAX))?;
-        let mut watch_keys = vec![key.clone(), self.keys.agents_key(), self.keys.scope_versions_key(), self.keys.lane_scope_key(), self.keys.receipt_stream_key(), self.keys.receipt_meta_key()];
+        let initial: Vec<Vec<u8>> = self.conn.lrange(
+            &key,
+            0,
+            isize::try_from(max.get().saturating_sub(1)).unwrap_or(isize::MAX),
+        )?;
+        let mut watch_keys = vec![
+            key.clone(),
+            self.keys.agents_key(),
+            self.keys.scope_versions_key(),
+            self.keys.lane_scope_key(),
+            self.keys.receipt_stream_key(),
+            self.keys.receipt_meta_key(),
+        ];
         for entry in &initial {
-            if let Ok(message) = receipts::decode_message(entry) && let Some(stamp) = message.assignment {
+            if let Ok(message) = receipts::decode_message(entry)
+                && let Some(stamp) = message.assignment
+            {
                 watch_keys.push(self.keys.directory_key(&stamp.lane.server().parse()?));
             }
         }

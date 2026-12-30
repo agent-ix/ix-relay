@@ -840,7 +840,16 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                         out,
                         "{} {}",
                         clock(message.sent_at_ms),
-                        book.render_delivery_at(message, false, if message.assignment.is_some() { relay_core::delivery::AssignmentState::AuthorityUncertain } else { relay_core::delivery::AssignmentState::Unmanaged }, Some(now_ms()))
+                        book.render_delivery_at(
+                            message,
+                            false,
+                            if message.assignment.is_some() {
+                                relay_core::delivery::AssignmentState::AuthorityUncertain
+                            } else {
+                                relay_core::delivery::AssignmentState::Unmanaged
+                            },
+                            Some(now_ms())
+                        )
                     )?;
                 }
                 for error in &peeked.rejected {
@@ -927,7 +936,21 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 }
                 let book = display_book(&mut relay, &redial);
                 for m in &popped.messages {
-                    writeln!(out, "{} {}", clock(m.sent_at_ms), book.render_delivery_at(m, false, if m.assignment.is_some() { relay_core::delivery::AssignmentState::AuthorityUncertain } else { relay_core::delivery::AssignmentState::Unmanaged }, Some(now_ms())))?;
+                    writeln!(
+                        out,
+                        "{} {}",
+                        clock(m.sent_at_ms),
+                        book.render_delivery_at(
+                            m,
+                            false,
+                            if m.assignment.is_some() {
+                                relay_core::delivery::AssignmentState::AuthorityUncertain
+                            } else {
+                                relay_core::delivery::AssignmentState::Unmanaged
+                            },
+                            Some(now_ms())
+                        )
+                    )?;
                 }
             }
             for e in &popped.rejected {

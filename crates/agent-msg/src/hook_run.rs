@@ -198,7 +198,13 @@ pub(crate) fn hook_deadline_budget(event: Event) -> Duration {
 /// Everything the hook asks of Redis and herdr. [`RelayBus`] is the real one.
 pub(crate) trait Bus {
     /// Final shared preparation, immediately before writing context.
-    fn prepare_delivery(&mut self, _name: &AgentName, _batch: BatchId) -> relay_core::Result<Option<relay_core::delivery::DeliverySnapshot>> { Ok(None) }
+    fn prepare_delivery(
+        &mut self,
+        _name: &AgentName,
+        _batch: BatchId,
+    ) -> relay_core::Result<Option<relay_core::delivery::DeliverySnapshot>> {
+        Ok(None)
+    }
     /// Bounds every later read and write to `timeout`.
     fn set_timeout(&mut self, timeout: Duration) -> relay_core::Result<()>;
     /// Where this pane last registered, under any name.
@@ -324,8 +330,14 @@ impl Bus for RelayBus {
         )
     }
 
-    fn prepare_delivery(&mut self, name: &AgentName, batch: BatchId) -> relay_core::Result<Option<relay_core::delivery::DeliverySnapshot>> {
-        self.relay.prepare_delivery(name, batch, Popper::Hook).map(Some)
+    fn prepare_delivery(
+        &mut self,
+        name: &AgentName,
+        batch: BatchId,
+    ) -> relay_core::Result<Option<relay_core::delivery::DeliverySnapshot>> {
+        self.relay
+            .prepare_delivery(name, batch, Popper::Hook)
+            .map(Some)
     }
 
     fn ack(&mut self, name: &AgentName, batch: BatchId) -> relay_core::Result<bool> {
@@ -1090,27 +1102,49 @@ fn deliver_mail<B: Bus>(
     };
     let snapshot = if let Some(batch) = batch {
         let Some(left) = budget.remaining().filter(|left| *left >= window) else {
-            return Err(recover(bus, budget, name, Some(batch), popped.messages, HookError::BudgetExhausted { step: "preparing delivery" }));
+            return Err(recover(
+                bus,
+                budget,
+                name,
+                Some(batch),
+                popped.messages,
+                HookError::BudgetExhausted {
+                    step: "preparing delivery",
+                },
+            ));
         };
         bus.set_timeout(left).map_err(HookError::Pop)?;
         match bus.prepare_delivery(name, batch) {
             Ok(snapshot) => snapshot,
-            Err(error) => return Err(recover(bus, budget, name, Some(batch), popped.messages, HookError::Pop(error))),
+            Err(error) => {
+                return Err(recover(
+                    bus,
+                    budget,
+                    name,
+                    Some(batch),
+                    popped.messages,
+                    HookError::Pop(error),
+                ));
+            }
         }
-    } else { None };
+    } else {
+        None
+    };
     let output = if let Some(snapshot) = &snapshot {
         delivered = !snapshot.messages.is_empty();
         if snapshot.suppressed > 0 || snapshot.withheld > 0 {
             rec.note(Stage::Decode, ErrorKind::Corrupt, format_args!("agent-msg hook: suppressed {} superseded assignment(s); retained {} uncertain-recipient assignment(s)", snapshot.suppressed, snapshot.withheld));
         }
         hook::respond_delivery(event, snapshot, popped.pending + snapshot.withheld, &book)
-    } else { hook::respond(
-        event,
-        &popped.messages,
-        &popped.redelivered,
-        popped.pending,
-        &book,
-    ) };
+    } else {
+        hook::respond(
+            event,
+            &popped.messages,
+            &popped.redelivered,
+            popped.pending,
+            &book,
+        )
+    };
     if let Some(output) = output {
         let bytes = match serde_json::to_vec(&output) {
             Ok(bytes) => bytes,
@@ -1136,7 +1170,11 @@ fn deliver_mail<B: Bus>(
             ));
         }
     }
-    if let Some(batch) = batch.filter(|_| snapshot.as_ref().is_none_or(|snapshot| !snapshot.messages.is_empty())) {
+    if let Some(batch) = batch.filter(|_| {
+        snapshot
+            .as_ref()
+            .is_none_or(|snapshot| !snapshot.messages.is_empty())
+    }) {
         acknowledge(bus, budget, name, batch, rec);
     }
 
