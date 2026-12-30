@@ -16,11 +16,13 @@ The relay SHALL verify the intended recipient and arbitrate one claim per
 assignment and obligation transition across Stop, watcher and tick callers.
 The board evaluates actionable evidence. A reminder only requests a fresh check.
 
-An explicitly enabled Codex recovery watcher can register an independently
-observed running build with an expiring lease for one recipient, ticket and
-attempt. Relay verifies the coordinator, recipient, program and assignment
-before issuing the lease. A wake requires terminal evidence for that same
-attempt and spends the existing recovery claim in the guarded enqueue.
+An explicitly enabled Codex recovery watcher can register a build with an
+expiring lease. Version 1 binds a verified running attempt. Version 2 binds
+an accepted, nonterminal request from an exact provider host and store to its
+case, ticket, assignment epoch, and native thread. The versions share one
+slot per lane. An existing version 1 wait uses its original lease and claim
+through settlement. Once its claim is spent and its scoped mailbox for that
+recipient has drained, Board can release the exact settled lease.
 
 A verified Claude Code or Codex coordinator can opt into a separate build-wake
 queue for an explicit list of local Codex recipient lanes. The scoped consumer
@@ -54,7 +56,19 @@ result readback are separate observations.
 On a later observation of the same still-running attempt, Board may renew the
 rebound lease. Relay compares the exact live lease, verifies current authority
 and confirms that no terminal claim was spent. Renewal changes observation and
-expiry fields only. An expired lease cannot be recreated by renewal.
+expiry fields only. An expired lease cannot be recreated by renewal. Version 2
+can renew while the exact request remains queued, admitted, or running.
+
+For version 2, Relay binds the job and attempt handles together after Board
+verifies admission. An identical binding retains the first admission evidence.
+Board verifies the original accepted Stop and the terminal event's order in
+the same provider log. Relay compares the exact current lease, request, scope,
+program, native recipient, and readiness at claim time. A terminal result from
+an admitted request must match the bound pair. A proved pre-admission
+cancellation or refusal must have no pair. The delivery claim belongs to the
+original request, so changes to admission, process, or reported outcome do not
+grant a second delivery. The scoped reminder carries the exact lease selector
+for Board readback.
 
 ## Acceptance Criteria
 

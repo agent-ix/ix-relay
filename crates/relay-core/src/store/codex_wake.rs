@@ -22,6 +22,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+mod v2;
+pub use v2::{
+    CodexWakeAdmission, CodexWakeAdmissionEvidence, CodexWakeCompletionV2, CodexWakeLeaseV2,
+    CodexWakeProvider, CodexWakeRegistration, CodexWakeRequestV2, CodexWakeTerminalAdmission,
+};
+
 const LEASE_MS: i64 = 65_000;
 const SOURCE_AGE_MS: i64 = 10_000;
 const TERMINAL_STATES: [&str; 6] = [
@@ -116,11 +122,45 @@ pub struct CodexWakeLease {
 
 // Keep the legacy record and public Board wire unchanged. The scoped envelope makes
 // an older producer reject this lease instead of sending it to the ordinary inbox.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 enum StoredLease {
     Scoped { scoped: CodexWakeLease },
+    V2 { scoped: CodexWakeLeaseV2 },
     Shared(CodexWakeLease),
+}
+
+struct WakeAssignment<'a> {
+    program: &'a str,
+    program_revision: u64,
+    lane: &'a str,
+    scope_set_at_ms: i64,
+    ticket: &'a str,
+    ticket_epoch_ms: i64,
+}
+
+impl<'a> From<&'a CodexWakeRequest> for WakeAssignment<'a> {
+    fn from(request: &'a CodexWakeRequest) -> Self {
+        Self {
+            program: &request.program,
+            program_revision: request.program_revision,
+            lane: &request.lane,
+            scope_set_at_ms: request.scope_set_at_ms,
+            ticket: &request.ticket,
+            ticket_epoch_ms: request.ticket_epoch_ms,
+        }
+    }
+}
+
+struct LeaseView<'a> {
+    id: &'a str,
+    request: WakeAssignment<'a>,
+    watcher: &'a WorkBinding,
+    recipient: &'a WorkBinding,
+    scope_revision: u64,
+    retained_tickets: &'a [String],
+    source_observed_at_ms: i64,
+    expires_at_ms: i64,
 }
 
 impl StoredLease {
@@ -131,21 +171,46 @@ impl StoredLease {
         }
     }
 
-    fn lease(&self) -> &CodexWakeLease {
+    fn view(&self) -> LeaseView<'_> {
         match self {
-            Self::Scoped { scoped } | Self::Shared(scoped) => scoped,
+            Self::Scoped { scoped } | Self::Shared(scoped) => LeaseView {
+                id: &scoped.id,
+                request: (&scoped.request).into(),
+                watcher: &scoped.watcher,
+                recipient: &scoped.recipient,
+                scope_revision: scoped.scope_revision,
+                retained_tickets: &scoped.retained_tickets,
+                source_observed_at_ms: scoped.request.observed_at_ms,
+                expires_at_ms: scoped.expires_at_ms,
+            },
+            Self::V2 { scoped } => scoped.view(),
         }
     }
 
-    fn into_lease(self) -> CodexWakeLease {
+    fn v1(&self) -> Option<&CodexWakeLease> {
         match self {
-            Self::Scoped { scoped } | Self::Shared(scoped) => scoped,
+            Self::Scoped { scoped } | Self::Shared(scoped) => Some(scoped),
+            Self::V2 { .. } => None,
+        }
+    }
+
+    fn into_v1(self) -> Option<CodexWakeLease> {
+        match self.into_registration() {
+            CodexWakeRegistration::V1(lease) => Some(lease),
+            CodexWakeRegistration::V2(_) => None,
+        }
+    }
+
+    fn into_registration(self) -> CodexWakeRegistration {
+        match self {
+            Self::Scoped { scoped } | Self::Shared(scoped) => CodexWakeRegistration::V1(scoped),
+            Self::V2 { scoped } => CodexWakeRegistration::V2(scoped),
         }
     }
 
     fn route(&self) -> WakeRoute {
         match self {
-            Self::Scoped { .. } => WakeRoute::Scoped,
+            Self::Scoped { .. } | Self::V2 { .. } => WakeRoute::Scoped,
             Self::Shared(_) => WakeRoute::Shared,
         }
     }
@@ -287,20 +352,21 @@ impl Relay {
             {
                 return Ok(None);
             }
-            let Some(scope) = relay.codex_wake_authority(request, watcher, recipient)? else {
+            let Some(scope) = relay.codex_wake_authority(&request.into(), watcher, recipient)?
+            else {
                 return Ok(None);
             };
             let now = relay.relay_now_ms()?;
             let prior = relay.codex_wake_record(&key)?;
-            if prior
-                .as_ref()
-                .is_some_and(|record| record.route() != route && record.lease().expires_at_ms > now)
-            {
+            if prior.as_ref().is_some_and(|record| {
+                (record.route() != route || record.v1().is_none())
+                    && record.view().expires_at_ms > now
+            }) {
                 return Ok(None);
             }
             let id = prior
                 .as_ref()
-                .map(StoredLease::lease)
+                .and_then(StoredLease::v1)
                 .filter(|lease| lease.expires_at_ms > now)
                 .filter(|lease| lease.matches_renewal(request, watcher, recipient, scope.revision))
                 .map_or_else(
@@ -323,9 +389,10 @@ impl Relay {
                 expires_at_ms: now.saturating_add(LEASE_MS),
             };
             let record = StoredLease::new(lease, route);
-            Ok(relay
-                .commit_codex_wake(&key, &record, ready.as_ref(), None)?
-                .then(|| record.into_lease()))
+            if !relay.commit_codex_wake(&key, &record, ready.as_ref(), None)? {
+                return Ok(None);
+            }
+            Ok(record.into_v1())
         })
     }
 
@@ -336,7 +403,7 @@ impl Relay {
         ready: Option<&ScopedWakeReady>,
         expected: Option<&StoredLease>,
     ) -> Result<bool> {
-        let lease = record.lease();
+        let lease = record.view();
         let committed: Option<(i64,)> = redis::pipe()
             .atomic()
             .cmd("EVAL")
@@ -345,12 +412,12 @@ impl Relay {
             .arg(key)
             .arg(ready.map_or(key, |ready| &ready.key))
             .arg(encode(record))
-            .arg(lease.request.observed_at_ms)
+            .arg(lease.source_observed_at_ms)
             .arg(SOURCE_AGE_MS)
             .arg(lease.expires_at_ms)
             .arg(ready.map_or("", |ready| &ready.owner))
             .arg(expected.map_or_else(String::new, encode))
-            .arg(expected.map_or(0, |expected| expected.lease().expires_at_ms))
+            .arg(expected.map_or(0, |expected| expected.view().expires_at_ms))
             .query(&mut self.conn)?;
         Ok(committed == Some((1,)))
     }
@@ -385,12 +452,12 @@ impl Relay {
             };
             let now = relay.relay_now_ms()?;
             if stored.route() != WakeRoute::Scoped
-                || stored.lease() != expected
+                || stored.v1() != Some(expected)
                 || now >= expected.expires_at_ms
                 || !request.fresh(now)
                 || !relay.scoped_codex_wake_ready_now(&ready)?
                 || !relay
-                    .codex_wake_authority(request, watcher, recipient)?
+                    .codex_wake_authority(&request.into(), watcher, recipient)?
                     .is_some_and(|scope| {
                         scope.has_ticket_epochs
                             && scope.revision == expected.scope_revision
@@ -416,9 +483,10 @@ impl Relay {
                 },
                 WakeRoute::Scoped,
             );
-            Ok(relay
-                .commit_codex_wake(&key, &record, Some(&ready), Some(&stored))?
-                .then(|| record.into_lease()))
+            if !relay.commit_codex_wake(&key, &record, Some(&ready), Some(&stored))? {
+                return Ok(None);
+            }
+            Ok(record.into_v1())
         })
     }
 
@@ -455,11 +523,11 @@ impl Relay {
                 return Ok(None);
             };
             if stored.route() != WakeRoute::Scoped
-                || stored.lease() != expected
+                || stored.v1() != Some(expected)
                 || expected.expires_at_ms <= relay.relay_now_ms()?
                 || !relay.scoped_codex_wake_ready_now(&ready)?
                 || !relay
-                    .codex_wake_authority(request, watcher, replacement)?
+                    .codex_wake_authority(&request.into(), watcher, replacement)?
                     .is_some_and(|scope| {
                         scope.has_ticket_epochs
                             && scope.revision == expected.scope_revision
@@ -470,7 +538,7 @@ impl Relay {
             }
             let rebound = CodexWakeLease {
                 recipient: replacement.clone(),
-                ..stored.into_lease()
+                ..expected.clone()
             };
             let record = StoredLease::new(rebound, WakeRoute::Scoped);
             let committed: Option<(Option<String>,)> = redis::pipe()
@@ -481,9 +549,10 @@ impl Relay {
                 .arg("XX")
                 .arg("KEEPTTL")
                 .query(&mut relay.conn)?;
-            Ok(committed
-                .and_then(|(reply,)| reply)
-                .map(|_| record.into_lease()))
+            if committed.and_then(|(reply,)| reply).is_none() {
+                return Ok(None);
+            }
+            Ok(record.into_v1())
         })
     }
 
@@ -494,7 +563,7 @@ impl Relay {
     #[implements("FR-078-AC-1", "FR-078-AC-4", "FR-078-AC-5")]
     pub fn read_codex_wake(&mut self, lane: &str, id: &str) -> Result<Option<CodexWakeLease>> {
         let record = self.read_codex_wake_record(lane, Some(id))?;
-        Ok(record.map(StoredLease::into_lease))
+        Ok(record.and_then(StoredLease::into_v1))
     }
 
     /// Tests whether independently verified local resume evidence can retain an
@@ -547,7 +616,7 @@ impl Relay {
             observed,
             program,
             &[sequence.clone(), committed.clone()],
-            |relay, key, lease, ready, current, raw| {
+            |relay, key, record, ready, current, raw| {
                 if current != *seen
                     || !place.herdr_ids.as_ref().is_some_and(|ids| {
                         ids.pane == observed.pane && ids.session_id == observed.session
@@ -596,8 +665,8 @@ impl Relay {
                     .arg(&directory)
                     .arg(relay.keys.agents_key())
                     .arg(relay.keys.openshell_lanes_key())
-                    .arg(lease.expires_at_ms)
-                    .arg(encode(&StoredLease::new(lease.clone(), WakeRoute::Scoped)))
+                    .arg(record.view().expires_at_ms)
+                    .arg(encode(record))
                     .arg(&ready.owner)
                     .arg(revision)
                     .arg(&snapshot)
@@ -620,7 +689,7 @@ impl Relay {
         on_verified: impl FnOnce(
             &mut Self,
             &str,
-            &CodexWakeLease,
+            &StoredLease,
             &ScopedWakeReady,
             Registration,
             Vec<u8>,
@@ -632,7 +701,7 @@ impl Relay {
         let Some(candidate) = self.codex_wake_record(&key)? else {
             return Ok(None);
         };
-        let lease = candidate.lease();
+        let lease = candidate.view();
         if candidate.route() != WakeRoute::Scoped
             || observed.kind != "codex"
             || lease.request.program != program
@@ -645,9 +714,9 @@ impl Relay {
             return Ok(None);
         }
         let request = &lease.request;
-        let watcher = &lease.watcher;
-        let ready = self.scoped_codex_wake_ready(&request.program, &request.lane, watcher)?;
-        let mut keys = self.codex_wake_watch_keys(&key, &request.program, watcher, observed);
+        let watcher = lease.watcher;
+        let ready = self.scoped_codex_wake_ready(request.program, request.lane, watcher)?;
+        let mut keys = self.codex_wake_watch_keys(&key, request.program, watcher, observed);
         keys.push(ready.key.clone());
         keys.push(self.keys.openshell_lanes_key());
         keys.extend_from_slice(extra_keys);
@@ -655,8 +724,7 @@ impl Relay {
             let Some(current) = relay.codex_wake_record(&key)? else {
                 return Ok(None);
             };
-            if current.route() != WakeRoute::Scoped
-                || current.lease() != lease
+            if current != candidate
                 || lease.expires_at_ms <= relay.relay_now_ms()?
                 || !relay.scoped_codex_wake_ready_now(&ready)?
                 || !relay.codex_wake_watcher_current(request, watcher)?
@@ -691,7 +759,7 @@ impl Relay {
             {
                 return Ok(None);
             }
-            on_verified(relay, &key, lease, &ready, registration, raw)
+            on_verified(relay, &key, &current, &ready, registration, raw)
         })
     }
 
@@ -710,11 +778,11 @@ impl Relay {
         let Some(record) = self.read_codex_wake_record(lane, None)? else {
             return Ok(None);
         };
-        let lease = record.lease();
+        let lease = record.view();
         Ok((record.route() == WakeRoute::Scoped
             && lease.request.program == program
-            && &lease.watcher == coordinator)
-            .then(|| record.into_lease().recipient))
+            && lease.watcher == coordinator)
+            .then(|| lease.recipient.clone()))
     }
 
     fn read_codex_wake_record(
@@ -726,26 +794,22 @@ impl Relay {
         let Some(candidate) = self.codex_wake_record(&key)? else {
             return Ok(None);
         };
-        let lease = candidate.lease();
+        let lease = candidate.view();
         if id.is_some_and(|id| lease.id != id) {
             return Ok(None);
         }
-        let mut keys = self.codex_wake_watch_keys(
-            &key,
-            &lease.request.program,
-            &lease.watcher,
-            &lease.recipient,
-        );
+        let mut keys =
+            self.codex_wake_watch_keys(&key, lease.request.program, lease.watcher, lease.recipient);
         let ready = self.ready_for_route(
             candidate.route(),
-            &lease.request.program,
+            lease.request.program,
             lane,
-            &lease.watcher,
+            lease.watcher,
         )?;
         keys.extend(ready.as_ref().map(|ready| ready.key.clone()));
         self.watched_handoff(&keys, |relay| {
             let Some(current) =
-                relay.current_codex_wake(&key, lane, &lease.id, candidate.route())?
+                relay.current_codex_wake(&key, lane, lease.id, candidate.route())?
             else {
                 return Ok(None);
             };
@@ -773,16 +837,17 @@ impl Relay {
         let Some(record) = self.codex_wake_record(key)? else {
             return Ok(None);
         };
-        let lease = record.lease();
+        let lease = record.view();
         if record.route() != route
             || lease.id != id
             || lease.expires_at_ms <= self.relay_now_ms()?
             || !lease.request.lane.eq_ignore_ascii_case(lane)
             || !self
-                .codex_wake_authority(&lease.request, &lease.watcher, &lease.recipient)?
+                .codex_wake_authority(&lease.request, lease.watcher, lease.recipient)?
                 .is_some_and(|scope| {
                     scope.revision == lease.scope_revision
                         && scope.retained_tickets == lease.retained_tickets
+                        && (record.v1().is_some() || scope.has_ticket_epochs)
                 })
         {
             return Ok(None);
@@ -816,10 +881,9 @@ impl Relay {
         let mut keys = self.codex_wake_watch_keys(&key, &recovery.program, watcher, recipient);
         keys.extend(ready.as_ref().map(|ready| ready.key.clone()));
         self.watched_handoff(&keys, |relay| {
-            match relay
-                .current_codex_wake(&key, &recovery.lane, &completion.lease_id, route)?
-                .map(StoredLease::into_lease)
-            {
+            let record =
+                relay.current_codex_wake(&key, &recovery.lane, &completion.lease_id, route)?;
+            match record.as_ref().and_then(StoredLease::v1) {
                 Some(lease)
                     if lease.watcher == *watcher
                         && lease.recipient == *recipient
@@ -845,6 +909,8 @@ impl Relay {
                             ready,
                             lease_key: &key,
                             lease_id: &lease.id,
+                            lease_record: "",
+                            source_observed_at_ms: None,
                         }),
                     };
                     relay.recover_work_inner(&recovery, recipient, idle, true, Some(delivery))
@@ -863,17 +929,17 @@ impl Relay {
         let Some(record) = self.codex_wake_record(key)? else {
             return Ok(false);
         };
-        let lease = record.lease();
-        Ok(lease.recipient == *binding
+        let lease = record.view();
+        Ok(lease.recipient == binding
             && lease.request.program == request.program
             && lease.request.program_revision == request.program_revision
             && lease.request.scope_set_at_ms == request.scope_set_at_ms
             && lease.request.ticket == request.ticket
             && lease.expires_at_ms > self.relay_now_ms()?
-            && TERMINAL_STATES.iter().any(|state| {
-                lease
-                    .claim(state)
-                    .is_some_and(|claim| claim == request.claim)
+            && record.v1().is_none_or(|v1| {
+                TERMINAL_STATES
+                    .iter()
+                    .any(|state| v1.claim(state).is_some_and(|claim| claim == request.claim))
             }))
     }
 
@@ -923,13 +989,13 @@ impl Relay {
 
     fn codex_wake_authority(
         &mut self,
-        request: &CodexWakeRequest,
+        request: &WakeAssignment<'_>,
         watcher: &WorkBinding,
         recipient: &WorkBinding,
     ) -> Result<Option<WakeScope>> {
         watcher.validate()?;
         recipient.validate()?;
-        if recipient.kind != "codex" || !recipient.address.eq_ignore_ascii_case(&request.lane) {
+        if recipient.kind != "codex" || !recipient.address.eq_ignore_ascii_case(request.lane) {
             return Ok(None);
         }
         if !self.codex_wake_watcher_current(request, watcher)?
@@ -942,12 +1008,12 @@ impl Relay {
 
     fn codex_wake_watcher_current(
         &mut self,
-        request: &CodexWakeRequest,
+        request: &WakeAssignment<'_>,
         watcher: &WorkBinding,
     ) -> Result<bool> {
-        let address = crate::assignment::lane_address(&request.lane)?;
+        let address = crate::assignment::lane_address(request.lane)?;
         Ok(
-            self.codex_wake_program_revision(&request.program, &address, watcher)?
+            self.codex_wake_program_revision(request.program, &address, watcher)?
                 == Some(request.program_revision)
                 && self.codex_wake_session_current(watcher)?,
         )
@@ -973,8 +1039,8 @@ impl Relay {
         }
     }
 
-    fn codex_wake_scope(&mut self, request: &CodexWakeRequest) -> Result<Option<WakeScope>> {
-        let (scope, revision) = self.watched_scope_versioned(&request.lane)?;
+    fn codex_wake_scope(&mut self, request: &WakeAssignment<'_>) -> Result<Option<WakeScope>> {
+        let (scope, revision) = self.watched_scope_versioned(request.lane)?;
         let Some(scope) = scope else { return Ok(None) };
         if scope.set_at_ms != request.scope_set_at_ms
             || !scope.refs.iter().all(|reference| {
@@ -990,7 +1056,7 @@ impl Relay {
         {
             return Ok(None);
         }
-        let lane = self.scope_lane(&request.lane)?;
+        let lane = self.scope_lane(request.lane)?;
         let key = self.keys.scope_versions_key();
         let raw: Option<Vec<u8>> = redis::cmd("HGET")
             .arg(&key)
@@ -1008,7 +1074,7 @@ impl Relay {
                 if epochs.revision != revision.to_string()
                     || epochs.set_at_ms != scope.set_at_ms
                     || epochs.tickets.len() != tickets.len()
-                    || epochs.tickets.get(&request.ticket).copied() != Some(request.ticket_epoch_ms)
+                    || epochs.tickets.get(request.ticket).copied() != Some(request.ticket_epoch_ms)
                 {
                     return Ok(None);
                 }

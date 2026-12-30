@@ -2,14 +2,20 @@
 -- session pause, ordinary in-flight, last activity, watcher, work events, watcher capability,
 -- ordinary inbox, delivery in-flight, scoped readiness, scoped lease.
 -- ARGV: request, target, proof, scope lane, folded lane, spellings, message, log cap,
--- program revision, recovery folds, wake deadline, scoped owner, scoped lease id,
--- and the final two delivery receipt keys.
+-- program revision, recovery folds, wake deadline, scoped owner, scoped lease ID,
+-- exact scoped lease, terminal source observation, and the two delivery receipt keys.
 local r, target, lane, key = cjson.decode(ARGV[1]), ARGV[2], ARGV[4], ARGV[5]
 local now, spellings = now_ms(''), cjson.decode(ARGV[6])
 local scoped = ARGV[12] ~= ''
+local terminal_source = tonumber(ARGV[15])
 if now < r.observed_at_ms or now - r.observed_at_ms > 10000
     or redis.call('HGET', KEYS[3], target) ~= ARGV[3]
     or redis.call('HGET', KEYS[7], 'revision') ~= ARGV[9] then return 0 end
+if scoped and terminal_source > 0 then
+    if now >= tonumber(ARGV[11]) or terminal_source > now or now - terminal_source > 10000
+        or redis.call('GET', KEYS[16]) ~= ARGV[12]
+        or redis.call('GET', KEYS[17]) ~= ARGV[14] then return 0 end
+end
 local registrations = redis.call('HGETALL', KEYS[3])
 for i = 1, #registrations, 2 do
     if registrations[i] ~= target then
@@ -78,6 +84,7 @@ if r.mode == 'wake' then
         program_revision=ARGV[9], pane=r.pane, session=r.session,
         activity=redis.sha1hex(activity), keys={KEYS[3],KEYS[4],KEYS[6],KEYS[7],KEYS[8],KEYS[10]}}
     if scoped then
+        if terminal_source > 0 then fence.until_ms = math.min(fence.until_ms, tonumber(ARGV[11])) end
         fence.route = {ready=KEYS[16], owner=ARGV[12], lease=KEYS[17], lease_id=ARGV[13],
             ordinary_inbox=KEYS[14], ordinary_inflight=KEYS[9]}
     end

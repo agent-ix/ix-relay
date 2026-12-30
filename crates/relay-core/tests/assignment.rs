@@ -12,6 +12,9 @@ use relay_test_support::Bus;
 #[path = "fixtures/redis_fault.rs"]
 mod redis_fault;
 
+#[path = "fixtures/codex_wake_v2.rs"]
+mod codex_wake_v2;
+
 const LANE: &str = "host-c:SWM:code";
 
 fn approval(bus: &mut Bus) -> relay_core::ProgramDoc {
@@ -796,7 +799,7 @@ mod recovery {
         (reg, bound, req)
     }
 
-    fn codex_build_fixture(
+    pub(super) fn codex_build_fixture(
         bus: &mut Bus,
     ) -> (
         Registration,
