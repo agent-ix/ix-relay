@@ -416,6 +416,20 @@ operating_contract:
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
+    - id: m20_step_052
+      operation: m20_step_052
+      event: ix://agent-ix/ix-relay/E101
+      actor: actor_native_recipient_or_verified_observer
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
+    - id: m20_step_053
+      operation: m20_step_053
+      event: ix://agent-ix/ix-relay/E101
+      actor: actor_native_recipient_or_verified_observer
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
   guards:
     - clause: m20_guard_001
       evidence:
@@ -765,6 +779,42 @@ operating_contract:
           authority: ix://agent-ix/ix-board/FR-1572
           freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
       on_unknown: wait-for-evidence
+    - clause: m20_guard_052
+      evidence:
+        - fact: ix://agent-ix/ix-relay/E101
+          authority: ix://agent-ix/ix-relay/E101
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/ix-relay/E137
+          authority: ix://agent-ix/ix-runtime/M34
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/ix-relay/E370
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/ix-relay/E371
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/dev-team/E001
+          authority: ix://agent-ix/ix-board/FR-1572
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+      on_unknown: wait-for-evidence
+    - clause: m20_guard_053
+      evidence:
+        - fact: ix://agent-ix/ix-relay/E101
+          authority: ix://agent-ix/ix-relay/E101
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/ix-relay/E137
+          authority: ix://agent-ix/ix-runtime/M34
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/ix-relay/E370
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/ix-relay/E371
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/dev-team/E001
+          authority: ix://agent-ix/ix-board/FR-1572
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+      on_unknown: wait-for-evidence
   clocks:
     - id: managed_proof
       authority: ix://agent-ix/ix-relay/FR-1583
@@ -829,6 +879,7 @@ This draft binds catalogue events through the merged SWM-1545 operating contract
 | scope_mismatch_before_submit | Boolean | 0..1 | |
 | scope_after_submit | Boolean | 0..1 | |
 | scope_unknown_before_submit | Boolean | 0..1 | |
+| r04_consumption_without_ack | Boolean | 0..1 | |
 
 The E101 issuer rule names only the native recipient or an independent verified observer. The Relay controller consumes that evidence and compares it with current assignment and generation before commit.
 
@@ -1142,6 +1193,18 @@ self.scope_mismatch_before_submit = true and self.authority_result = "assignment
 self.scope_after_submit = true and (self.authority_result = "assignment_scope_mismatch" or self.authority_result = "authority_uncertain")
 ```
 
+### m20_guard_052
+
+```filament
+self.r04_consumption_without_ack = true and self.assignment_scope_current = true
+```
+
+### m20_guard_053
+
+```filament
+self.r04_consumption_without_ack = true and self.assignment_scope_current = true
+```
+
 ## Operations
 
 ### m20_step_001
@@ -1450,6 +1513,18 @@ Generic assignment scope reconciliation. M34 has claimed the protected call or s
 
 Pre: m20_guard_051
 
+### m20_step_052
+
+Source `M20-T24`. Without an E148 acceptance, verify the original durable M34 R04 reservation and qualified provider lookup. Match original input, provider operation ID, Relay attempt and exact current declared and native scope. Bind the operation once when admitting E101. A conflicting ID refuses and no E148 or E098 is synthesized.
+
+Pre: m20_guard_052
+
+### m20_step_053
+
+Source `M20-T24`. Without an E148 acceptance, verify the original durable M34 R04 reservation and qualified provider lookup. Match original input, provider operation ID, Relay attempt and exact current declared and native scope. Bind the operation once when admitting E101. A conflicting ID refuses and no E148 or E098 is synthesized.
+
+Pre: m20_guard_053
+
 ## States
 
 | State | Description |
@@ -1522,6 +1597,8 @@ Pre: m20_guard_051
 | AuthorityUncertain | Failed | m20_step_049 | m20_guard_049 | |
 | RecipientUncertain | Failed | m20_step_050 | m20_guard_050 | |
 | Reserved | Reserved | m20_step_051 | m20_guard_051 | |
+| Reserved | Consumed | m20_step_052 | m20_guard_052 | |
+| Submitted | Consumed | m20_step_053 | m20_guard_053 | |
 
 ## Unbound source rows
 
