@@ -2221,7 +2221,7 @@ fn tick<H: Herdr + Deliverer>(
     state.last_len.retain(|name, _| seen.contains(name));
     state.last_examined.retain(|name, _| seen.contains(name));
     state.otlp.tick_took(started.elapsed());
-    prune_unbound(relay, herdr, machine, &mut regs)?;
+    prune_unbound(relay, herdr, machine, &mut regs, log)?;
     state.registry = Some((read_at, regs));
     prune_refused(relay, herdr, machine, state)?;
     state.dead_letter_cursor = relay.retain_dead_letters(state.dead_letter_cursor)?;
@@ -2448,6 +2448,7 @@ fn prune_unbound(
     herdr: &impl Herdr,
     machine: &MachineName,
     regs: &mut Vec<relay_core::Registration>,
+    log: &mut impl FnMut(String),
 ) -> relay_core::Result<()> {
     let mut removed = HashSet::new();
     for reg in regs
@@ -2459,13 +2460,47 @@ fn prune_unbound(
                 .session_id
                 .as_ref()
                 .is_some_and(|session| herdr.session_alive(session))
-            || relay.inbox_len(&reg.name)? > 0
-            || relay.inflight_len(&reg.name)? > 0
         {
             continue;
         }
-        if relay.prune_if_empty(&reg.name, reg.last_seen_ms)?.is_some() {
-            removed.insert(reg.name.clone());
+        let inbox_len = match relay.inbox_len(&reg.name) {
+            Ok(len) => len,
+            Err(error) if error.is_connection() => return Err(error),
+            Err(error) => {
+                log(format!(
+                    "{}: cannot inspect inbox while pruning an unbound registration: {error}",
+                    reg.name
+                ));
+                continue;
+            }
+        };
+        if inbox_len > 0 {
+            continue;
+        }
+        let inflight_len = match relay.inflight_len(&reg.name) {
+            Ok(len) => len,
+            Err(error) if error.is_connection() => return Err(error),
+            Err(error) => {
+                log(format!(
+                    "{}: cannot inspect in-flight mail while pruning an unbound registration: {error}",
+                    reg.name
+                ));
+                continue;
+            }
+        };
+        if inflight_len > 0 {
+            continue;
+        }
+        match relay.prune_if_empty(&reg.name, reg.last_seen_ms) {
+            Ok(Some(_)) => {
+                removed.insert(reg.name.clone());
+            }
+            Ok(None) => {}
+            Err(error) if error.is_connection() => return Err(error),
+            Err(error) => log(format!(
+                "{}: cannot prune unbound registration: {error}",
+                reg.name
+            )),
         }
     }
     regs.retain(|reg| !removed.contains(&reg.name));
@@ -4488,25 +4523,6 @@ mod tests {
             test_prefix("native-unreadable-lease-does-not-block-tick"),
             native_reg.name
         );
-        let prefix = test_prefix("native-unreadable-lease-does-not-block-tick");
-        assert_eq!(
-            raw_command(
-                &url,
-                &["HDEL", &format!("{prefix}agents"), native_reg.name.as_str()]
-            ),
-            ":1"
-        );
-        assert_eq!(
-            raw_command(
-                &url,
-                &[
-                    "HDEL",
-                    &format!("{prefix}openshell:recipients"),
-                    native_reg.name.as_str(),
-                ]
-            ),
-            ":1"
-        );
         assert_eq!(
             raw_command(&url, &["SET", &inflight_key, "wrong-type"]),
             "+OK"
@@ -4573,6 +4589,11 @@ mod tests {
         assert!(
             logs.iter()
                 .any(|line| line.contains("watcher lease renewal failed"))
+        );
+        assert!(
+            logs.iter()
+                .any(|line| line.contains("cannot inspect in-flight mail while pruning")),
+            "prune_unbound isolates the unreadable native registration: {logs:?}"
         );
         assert!(state.native_pending.is_some());
         raw_command(&url, &["DEL", &inflight_key]);
@@ -6200,6 +6221,7 @@ mod tests {
             &PruneStubHerdr { answer: None },
             &"node-a".parse().unwrap(),
             &mut regs,
+            &mut |_| {},
         )
         .unwrap();
         assert!(relay.agent(&"old".parse().unwrap()).unwrap().is_none());
