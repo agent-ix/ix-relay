@@ -2851,6 +2851,7 @@ dependencies = [
  "relay-core 0.13.3",
  "relay-ops",
  "relay-test-support",
+ "rusqlite",
  "serde",
  "serde_json",
  "signal-hook",

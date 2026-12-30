@@ -61,7 +61,7 @@ pub use lane_registry::{
 };
 pub use message::{
     CLAUDE_KIND, CLAUDE_OPERATOR_CLAIM_KIND, CLAUDE_OPERATOR_DISPLACED_KIND, Message,
-    OPENSHELL_KIND, Registration, tries_socket,
+    OPENSHELL_KIND, Registration, RenderedMessage, rendered_messages, tries_socket,
 };
 pub use name::{AgentName, Target};
 pub use openshell::{

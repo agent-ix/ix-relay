@@ -141,6 +141,8 @@ struct Cli {
 enum Command {
     /// Deliver build wakes for explicit lanes of a single program.
     CodexWake(scoped_wake::Args),
+    /// List or remove ix-relay messages waiting unread in this host's Codex queues.
+    CodexQueue(codex::queue_admin::Args),
 }
 
 /// The decodable registrations of `list`, logging each undecodable record once
@@ -1260,8 +1262,10 @@ fn refresh_places(
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Some(Command::CodexWake(args)) = cli.command {
-        return scoped_wake::run(args, cli.url, cli.prefix);
+    match cli.command {
+        Some(Command::CodexWake(args)) => return scoped_wake::run(args, cli.url, cli.prefix),
+        Some(Command::CodexQueue(args)) => return codex::queue_admin::run(&args),
+        None => {}
     }
     // `~/.ix/relay/config.toml` (AGE-2017), resolved flag > env > file >
     // default. Unlike `agent-msg hook`, nothing here needs to survive a

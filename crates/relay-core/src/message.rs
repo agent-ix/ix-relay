@@ -47,6 +47,40 @@ pub(crate) const WEIGHT_SLACK: usize = SIGNATURE_PREFIX.len()
     + MESSAGE_SEPARATOR
     - MIN_STORED_FIXED_BYTES;
 
+/// One message read back out of rendered text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderedMessage<'a> {
+    /// Everything between the signature prefix and the text: the sender, its
+    /// marks and the delivery notice.
+    pub signature: &'a str,
+    /// The first line of the sender's text.
+    pub first_line: &'a str,
+}
+
+/// The messages in `text`, when all of it was rendered by the relay: it starts
+/// with a signature. Empty for any other text.
+///
+/// Rendering indents every continuation line, so a line that starts with the
+/// signature prefix is always a message of its own, never a sender's text.
+#[must_use]
+#[implements("FR-075-AC-11")]
+pub fn rendered_messages(text: &str) -> Vec<RenderedMessage<'_>> {
+    if !text.starts_with(SIGNATURE_PREFIX) {
+        return Vec::new();
+    }
+    text.lines()
+        .filter_map(|line| {
+            let (signature, first_line) = line
+                .strip_prefix(SIGNATURE_PREFIX)?
+                .split_once(SIGNATURE_END)?;
+            Some(RenderedMessage {
+                signature,
+                first_line,
+            })
+        })
+        .collect()
+}
+
 /// One message from one lead to one lead or to all of them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

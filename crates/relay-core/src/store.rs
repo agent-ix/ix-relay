@@ -57,7 +57,8 @@ fn openshell_run_token_verifier(token: &str) -> String {
     verifier.push_str("sha256:");
     for byte in digest {
         use std::fmt::Write as _;
-        write!(&mut verifier, "{byte:02x}").expect("writing into String cannot fail");
+        // Writing into a String cannot fail.
+        let _ = write!(&mut verifier, "{byte:02x}");
     }
     verifier
 }

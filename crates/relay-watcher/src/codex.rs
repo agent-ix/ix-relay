@@ -36,6 +36,7 @@ struct CodexError {
 use relay_core::{BatchId, SessionId};
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod queue_admin;
 mod queue_server;
 mod wire;
 use queue_server::QueueServer;
@@ -50,8 +51,8 @@ use tungstenite::{
 use uuid::Uuid;
 use wire::{
     ClientCapabilities, ClientInfo, InitializeParams, InitializeResult, QueueAddParams,
-    QueueAddResult, QueueInput, QueuedSubmission, RowsResult, RpcRequest, RpcResponse,
-    ThreadParams, TurnRow,
+    QueueAddResult, QueueDeleteParams, QueueDeleteResult, QueueInput, QueuedSubmission, RowsResult,
+    RpcRequest, RpcResponse, ThreadParams, TurnRow,
 };
 
 use crate::deliver::{BatchTarget, DeliverError, SettleAction, Settlement};
@@ -147,10 +148,7 @@ enum Search {
 impl CodexDeliverer {
     /// Resolves the local app-server socket path from `CODEX_HOME`.
     pub(crate) fn from_env() -> Result<Self, String> {
-        let home = std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
-            .ok_or_else(|| "neither CODEX_HOME nor HOME is set".to_owned())?;
+        let home = codex_home()?;
         let state_dir = relay_core::config::state_dir()
             .ok_or_else(|| "ix-relay state directory is unavailable".to_owned())?;
         Ok(Self::with_dirs(&home, state_dir))
@@ -158,9 +156,7 @@ impl CodexDeliverer {
 
     fn with_dirs(home: &Path, state_dir: PathBuf) -> Self {
         Self {
-            socket_path: home
-                .join("app-server-control")
-                .join("app-server-control.sock"),
+            socket_path: control_socket(home),
             state_dir,
             client_namespace: CLIENT_NAMESPACE,
             search_budget: SEARCH_BUDGET,
@@ -596,45 +592,11 @@ impl CodexDeliverer {
     }
 
     fn connect(&self, endpoint: &Path) -> Result<WebSocket<UnixStream>, CodexError> {
-        let stream = UnixStream::connect(endpoint).map_err(|error| {
-            let code = if error.kind() == std::io::ErrorKind::NotFound {
-                CodexCode::EndpointMissing
-            } else {
-                CodexCode::ConnectionFailed
-            };
-            self.report(code, None, None);
-            CodexError {
-                code,
-                source: Box::new(error),
+        open(endpoint).inspect_err(|error| {
+            if error.code != CodexCode::ProtocolIncompatible {
+                self.report(error.code, None, None);
             }
-        })?;
-        stream
-            .set_read_timeout(Some(RPC_TIMEOUT))
-            .map_err(|error| CodexError {
-                code: CodexCode::ConnectionFailed,
-                source: Box::new(error),
-            })?;
-        stream
-            .set_write_timeout(Some(RPC_TIMEOUT))
-            .map_err(|error| CodexError {
-                code: CodexCode::ConnectionFailed,
-                source: Box::new(error),
-            })?;
-        let request = "ws://localhost/"
-            .into_client_request()
-            .map_err(|error| CodexError {
-                code: CodexCode::ProtocolIncompatible,
-                source: Box::new(error),
-            })?;
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_FRAME_BYTES))
-            .max_frame_size(Some(MAX_FRAME_BYTES));
-        client_with_config(request, stream, Some(config))
-            .map(|(socket, _response)| socket)
-            .map_err(|error| CodexError {
-                code: CodexCode::ProtocolIncompatible,
-                source: Box::new(error),
-            })
+        })
     }
 
     fn attempt_path(&self, lead: &str, batch: BatchId) -> PathBuf {
@@ -686,6 +648,98 @@ impl CodexDeliverer {
         (attempt.client_message_id == expected && path.file_stem()?.to_str()? == expected)
             .then_some(attempt)
     }
+}
+
+/// `CODEX_HOME`, or the standard `~/.codex`.
+fn codex_home() -> Result<PathBuf, String> {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
+        .ok_or_else(|| "neither CODEX_HOME nor HOME is set".to_owned())
+}
+
+fn control_socket(home: &Path) -> PathBuf {
+    home.join("app-server-control")
+        .join("app-server-control.sock")
+}
+
+/// Opens the app-server WebSocket; every read and write is bounded by
+/// [`RPC_TIMEOUT`].
+fn open(endpoint: &Path) -> Result<WebSocket<UnixStream>, CodexError> {
+    let failed = |code| {
+        move |error: io::Error| CodexError {
+            code,
+            source: Box::new(error),
+        }
+    };
+    let stream = UnixStream::connect(endpoint).map_err(|error| {
+        let code = if error.kind() == ErrorKind::NotFound {
+            CodexCode::EndpointMissing
+        } else {
+            CodexCode::ConnectionFailed
+        };
+        failed(code)(error)
+    })?;
+    stream
+        .set_read_timeout(Some(RPC_TIMEOUT))
+        .and_then(|()| stream.set_write_timeout(Some(RPC_TIMEOUT)))
+        .map_err(failed(CodexCode::ConnectionFailed))?;
+    let request = "ws://localhost/"
+        .into_client_request()
+        .map_err(|error| CodexError {
+            code: CodexCode::ProtocolIncompatible,
+            source: Box::new(error),
+        })?;
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME_BYTES))
+        .max_frame_size(Some(MAX_FRAME_BYTES));
+    client_with_config(request, stream, Some(config))
+        .map(|(socket, _response)| socket)
+        .map_err(|error| CodexError {
+            code: CodexCode::ProtocolIncompatible,
+            source: Box::new(error),
+        })
+}
+
+/// Removes one item from a thread's queue. `false` means it had already left:
+/// the daemon started it or somebody else removed it.
+#[implements("FR-075-AC-11")]
+fn queue_delete(
+    socket: &mut WebSocket<UnixStream>,
+    thread: &str,
+    item: &str,
+) -> Result<bool, RpcError> {
+    let params = QueueDeleteParams {
+        thread_id: thread,
+        queued_submission_id: item,
+    };
+    rpc::<_, QueueDeleteResult>(socket, "thread/queue/delete", &params).map(|r| r.deleted)
+}
+
+/// Whether a queued item was put there by a relay watcher: it carries the
+/// relay's client id shape (UUID version 5; Codex's own clients use others)
+/// and nothing but relay-rendered text.
+#[implements("FR-075-AC-11")]
+fn relay_text(item: &QueuedSubmission) -> Option<&str> {
+    let id = Uuid::parse_str(&item.client_user_message_id).ok()?;
+    let [input] = item.input.as_slice() else {
+        return None;
+    };
+    let text = input.get("text").and_then(Value::as_str)?;
+    (id.get_version_num() == 5
+        && input.get("type").and_then(Value::as_str) == Some("text")
+        && !relay_core::rendered_messages(text).is_empty())
+    .then_some(text)
+}
+
+/// When Codex queued an item, from its time-ordered (version 7) id.
+#[implements("FR-075-AC-11")]
+fn queued_at_ms(item: &str) -> Option<i64> {
+    let (seconds, nanos) = Uuid::parse_str(item).ok()?.get_timestamp()?.to_unix();
+    i64::try_from(seconds)
+        .ok()?
+        .checked_mul(1000)?
+        .checked_add(i64::from(nanos / 1_000_000))
 }
 
 /// Sends the batch to the daemon queue after its attempt record is durable.
