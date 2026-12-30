@@ -1015,6 +1015,7 @@ mod recovery {
                 codex_build_fixture(&mut bus);
             let prefix = bus.relay.scoped_codex_wake_prefix("SWM").unwrap();
             let ready_key = format!("{prefix}ready:{}", LANE.to_lowercase());
+            let scoped_inbox = format!("{prefix}inbox:{}", recipient.name);
             let lease_key = bus.key("codex-wake:host-c:swm:code");
             let mut scoped = bus.another_connection().with_prefix(prefix);
             let mut unrelated = bus
@@ -1181,6 +1182,27 @@ mod recovery {
                     );
                     assert_eq!(complete(&mut bus), RecoveryOutcome::Duplicate);
 
+                    for (index, recovery) in [serde_json::json!(true), serde_json::Value::Null]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let mut entry =
+                            serde_json::to_value(message(&recipient, "malformed wake")).unwrap();
+                        entry["from"] = serde_json::json!("ix-board-recovery");
+                        entry["_relay"] = serde_json::json!({
+                            "original": format!("malformed/{index}"),
+                            "recipient": recipient.name.as_str(),
+                            "recovery": recovery,
+                        });
+                        let _: () =
+                            redis::Commands::lpush(&mut bus.raw, &scoped_inbox, entry.to_string())
+                                .unwrap();
+                        let removed = pop(&mut scoped, scoped_claim);
+                        assert!(removed.messages.is_empty());
+                        assert!(removed.batch.is_none());
+                        assert_eq!(removed.pending, 1);
+                    }
+
                     let claimed = pop(&mut scoped, scoped_claim);
                     assert_eq!(claimed.messages.len(), 1, "{claimed:?}");
                     assert_eq!(claimed.messages[0].from.as_str(), "ix-board-recovery");
@@ -1224,14 +1246,23 @@ mod recovery {
                 page_size: 20,
                 after: None,
             };
-            let outcomes: Vec<_> = scoped
+            let (malformed, wakes): (Vec<_>, Vec<_>) = scoped
                 .receipt_export(&receipts)
                 .unwrap()
                 .events
                 .into_iter()
-                .map(|row| row.event.outcome)
-                .collect();
+                .partition(|row| row.event.original_id.starts_with("malformed/"));
+            let outcomes: Vec<_> = wakes.into_iter().map(|row| row.event.outcome).collect();
             if matches!(end, End::Delivered) {
+                assert_eq!(malformed.len(), 2);
+                for row in malformed {
+                    assert_eq!(row.event.outcome, ReceiptOutcome::Removed);
+                    assert_eq!(
+                        row.event.reason.as_deref(),
+                        Some("unexpected_scoped_message")
+                    );
+                    assert!(row.event.attempt_id.is_none());
+                }
                 assert_eq!(
                     outcomes,
                     [

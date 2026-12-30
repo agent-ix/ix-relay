@@ -114,12 +114,12 @@ and are checked again when taken from the inbox.
 
 ## Run a scoped Codex build-wake consumer
 
-A verified coordinator can launch a separate consumer on the same relay bus for
-one program and an explicit list of local lanes. The shared relay-watcher
-continues to deliver ordinary messages from the regular session inboxes. The
-consumer owns a separate build-wake queue and keeps its delivery attempt state
-in a private directory. Keep that directory when restarting the consumer so it
-can reconcile an attempted native delivery.
+A verified Claude Code or Codex coordinator can launch a separate consumer on
+the same relay bus for one program and an explicit list of local Codex recipient
+lanes. The shared relay-watcher continues to deliver ordinary messages from the
+regular session inboxes. The consumer owns a separate build-wake queue and keeps
+its delivery attempt state in a private directory. Keep that directory when
+restarting the consumer so it can reconcile an attempted native delivery.
 
 Start the scoped consumer from the verified coordinator session and use a Board
 build linked against the scoped relay core. Set `IX_RELAY_CODEX_WAKE_ROUTE=scoped`
@@ -127,6 +127,12 @@ on the coordinator's Board build recovery watchers for the selected lanes. The
 program, lane and current coordinator must match the scoped consumer's readiness
 entry. A missing or stale entry prevents the scoped wake. The regular session
 inbox remains outside this route even when the scoped consumer is unavailable.
+
+A valid wake waits at the head of the scoped queue while the recipient has
+ordinary mail queued or in flight. Stale or malformed wakes are removed and
+recorded in the scoped receipts without claiming delivery. An abandoned stale
+wake with no live delivery lease cannot keep the coordinator from appending an
+approved ticket.
 
 For an acceptance run, correlate the completed build with the scoped relay
 delivery and acknowledgement receipts and with the next turn in the original
