@@ -951,3 +951,146 @@ fn a_legacy_opaque_claim_retry_keeps_the_original_scope_without_restamping_old_m
         "retry must not invent provenance for old mail"
     );
 }
+
+#[test]
+#[trace("FR-075-AC-16")]
+fn only_the_current_order_is_taken_and_the_rest_of_the_inbox_keeps_its_order() {
+    let Some((mut bus, receiver, _sender)) = setup("current-order") else {
+        return;
+    };
+    let send = |bus: &mut Bus, text: &str| {
+        bus.relay.send(&message(&receiver.name, text)).unwrap();
+    };
+    assert!(
+        bus.relay
+            .waiting_order(&receiver.name, &LANE.parse().unwrap())
+            .unwrap()
+            .is_none()
+    );
+    send(&mut bus, "notice 1");
+    for (revision, order) in ["order A", "order B", "order C"].into_iter().enumerate() {
+        bus.relay
+            .assign(
+                LANE,
+                &scope(AUTHOR, &format!("A-{revision}")),
+                &message(&receiver.name, order),
+                u64::try_from(revision).unwrap(),
+            )
+            .unwrap();
+        send(&mut bus, &format!("notice after {order}"));
+    }
+    let order = bus
+        .relay
+        .waiting_order(&receiver.name, &LANE.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(order.message.text, "order C");
+    let claimed = bus
+        .relay
+        .claim_order(&receiver.name, &order, Claim::new(Popper::Watcher))
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.message.text, "order C");
+    assert!(
+        bus.relay
+            .claim_order(&receiver.name, &order, Claim::new(Popper::Watcher))
+            .unwrap()
+            .is_none(),
+        "an order is taken once"
+    );
+    assert!(
+        bus.relay
+            .waiting_order(&receiver.name, &LANE.parse().unwrap())
+            .unwrap()
+            .is_none()
+    );
+    let snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, claimed.batch, Popper::Watcher)
+        .unwrap();
+    assert_eq!(snapshot.messages.len(), 1);
+    assert_eq!(snapshot.states, [AssignmentState::Current]);
+    assert!(
+        bus.relay
+            .ack_delivered(
+                &receiver.name,
+                claimed.batch,
+                Popper::Watcher,
+                DeliveryEvidence::CodexQueued
+            )
+            .unwrap()
+    );
+    let rest = claim(&mut bus, &receiver);
+    let snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, rest.batch.unwrap(), Popper::Watcher)
+        .unwrap();
+    assert_eq!(snapshot.suppressed, 2, "orders A and B are never delivered");
+    assert_eq!(
+        snapshot
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "notice 1",
+            "notice after order A",
+            "notice after order B",
+            "notice after order C"
+        ]
+    );
+}
+
+#[test]
+#[trace("FR-075-AC-15", "FR-075-AC-16")]
+fn an_order_counts_only_from_the_orchestrator_of_a_program_that_holds_the_lane() {
+    let Some((mut bus, receiver, _sender)) = setup("order-authority") else {
+        return;
+    };
+    let text = "ASSIGNMENT for lane fixture:work:code: do A-9 now";
+    bus.relay.send(&message(&receiver.name, text)).unwrap();
+    assert!(
+        bus.relay
+            .waiting_order(&receiver.name, &LANE.parse().unwrap())
+            .unwrap()
+            .is_none(),
+        "assignment text is not an assignment order"
+    );
+    bus.relay
+        .assign(
+            LANE,
+            &scope(AUTHOR, "A-1"),
+            &message(&receiver.name, "take A-1"),
+            0,
+        )
+        .unwrap();
+    let order = bus
+        .relay
+        .waiting_order(&receiver.name, &LANE.parse().unwrap())
+        .unwrap()
+        .unwrap()
+        .message;
+    let mut allowed = |name: &str, orchestrator: &str, lane: &str| {
+        bus.relay
+            .put_program_doc(
+                name,
+                None,
+                &serde_json::json!({"orchestrator": orchestrator, "lanes": [{"address": lane}]}),
+                AUTHOR,
+            )
+            .unwrap();
+        bus.relay.order_from_orchestrator(&order).unwrap()
+    };
+    assert!(!allowed("OTHER-ORCHESTRATOR", "fixture:work:other", LANE));
+    assert!(!allowed("OTHER-LANE", AUTHOR, "fixture:work:docs"));
+    assert!(allowed("OWNER", AUTHOR, LANE));
+    let mut relayed = order.clone();
+    relayed.from = "fixture:work:docs".parse().unwrap();
+    assert!(
+        !bus.relay.order_from_orchestrator(&relayed).unwrap(),
+        "another sender's order is refused"
+    );
+    let mut plain = order;
+    plain.assignment = None;
+    assert!(!bus.relay.order_from_orchestrator(&plain).unwrap());
+}

@@ -104,7 +104,37 @@ pub struct Message {
     pub assignment: Option<Box<crate::delivery::ManagedAssignmentStamp>>,
 }
 
+/// What a message is, read from its typed envelope and never from its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    /// Mail from one lead to another: a question, reply, notice, report or wake.
+    /// What an older sender, or one that writes an assignment as text, sends.
+    Message,
+    /// Mail sent to a prior session of the recipient's address and moved here.
+    Forwarded,
+    /// The managed assignment order that [`crate::Relay::assign`] alone can write.
+    AssignmentOrder,
+}
+
+impl EventKind {
+    /// Every kind, for a caller that must decide about each one.
+    pub const ALL: [Self; 3] = [Self::Message, Self::Forwarded, Self::AssignmentOrder];
+}
+
 impl Message {
+    /// This message's [`EventKind`].
+    #[must_use]
+    #[implements("FR-075-AC-15")]
+    pub fn event_kind(&self) -> EventKind {
+        if self.assignment.is_some() {
+            EventKind::AssignmentOrder
+        } else if self.forwarded {
+            EventKind::Forwarded
+        } else {
+            EventKind::Message
+        }
+    }
+
     /// The line an agent sees. It is signed, because text injected into a session
     /// otherwise reads as if the user typed it.
     ///

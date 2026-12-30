@@ -60,7 +60,7 @@ pub use lane_registry::{
     LaneError, LanePause, LaneWriter, PauseEnd, ServerCapacity, ServerCapacityError,
 };
 pub use message::{
-    CLAUDE_KIND, CLAUDE_OPERATOR_CLAIM_KIND, CLAUDE_OPERATOR_DISPLACED_KIND, Message,
+    CLAUDE_KIND, CLAUDE_OPERATOR_CLAIM_KIND, CLAUDE_OPERATOR_DISPLACED_KIND, EventKind, Message,
     OPENSHELL_KIND, Registration, RenderedMessage, rendered_messages, tries_socket,
 };
 pub use name::{AgentName, Target};
@@ -77,17 +77,17 @@ pub use status::{
 };
 pub use store::{
     AgentList, AgentSlot, BACKLOG_SCAN_BOUND, Backlog, BatchId, BudgetPopResult, Buried, Claim,
-    CodexWakeAdmission, CodexWakeAdmissionEvidence, CodexWakeChildGuard, CodexWakeCompletion,
-    CodexWakeCompletionV2, CodexWakeLease, CodexWakeLeaseV2, CodexWakeProvider,
-    CodexWakeRegistration, CodexWakeRequest, CodexWakeRequestV2, CodexWakeTerminalAdmission,
-    CommitOutcome, DEAD_LETTER_CAP, DEFAULT_PREFIX, DIRECTORY_LEASE, DirectoryRead,
-    DirectoryRecipient, HERDR_FAILED_TTL_SECS, HOOK_LEASE, Heartbeats, HookHealth, HookHealthEntry,
-    INFLIGHT_ROW_OVERHEAD, IdentityCommit, InboxOverview, LaneLists, LeadBacklog, LeadOverview,
-    LeaseState, MAX_HEARTBEAT_KEYS, MAX_INFLIGHT_BATCHES, MAX_INFLIGHT_BYTES, MAX_LEASE,
-    MAX_MESSAGE_BYTES, MAX_REDELIVERIES, Moves, Now, PanesReplaced, PeekResult, PlaceRefresh,
-    PopResult, Popper, Reaped, RecipientProbe, RecoveryMode, RecoveryOutcome, RecoveryRequest,
-    Relay, ReplyOutcome, Salvage, Salvaged, ScanCut, SessionProbe, SkippedRegistration, Sweep,
-    WATCHER_LEASE,
+    ClaimedOrder, CodexWakeAdmission, CodexWakeAdmissionEvidence, CodexWakeChildGuard,
+    CodexWakeCompletion, CodexWakeCompletionV2, CodexWakeLease, CodexWakeLeaseV2,
+    CodexWakeProvider, CodexWakeRegistration, CodexWakeRequest, CodexWakeRequestV2,
+    CodexWakeTerminalAdmission, CommitOutcome, DEAD_LETTER_CAP, DEFAULT_PREFIX, DIRECTORY_LEASE,
+    DirectoryRead, DirectoryRecipient, HERDR_FAILED_TTL_SECS, HOOK_LEASE, Heartbeats, HookHealth,
+    HookHealthEntry, INFLIGHT_ROW_OVERHEAD, IdentityCommit, InboxOverview, LaneLists, LeadBacklog,
+    LeadOverview, LeaseState, MAX_HEARTBEAT_KEYS, MAX_INFLIGHT_BATCHES, MAX_INFLIGHT_BYTES,
+    MAX_LEASE, MAX_MESSAGE_BYTES, MAX_REDELIVERIES, Moves, Now, PanesReplaced, PeekResult,
+    PlaceRefresh, PopResult, Popper, Reaped, RecipientProbe, RecoveryMode, RecoveryOutcome,
+    RecoveryRequest, Relay, ReplyOutcome, Salvage, Salvaged, ScanCut, SessionProbe,
+    SkippedRegistration, Sweep, WATCHER_LEASE, WaitingOrder,
 };
 
 /// Native Codex delivery health shared with doctor.

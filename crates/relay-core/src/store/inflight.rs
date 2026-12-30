@@ -308,6 +308,11 @@ impl Claim {
     pub const fn lease(&self) -> Duration {
         self.lease
     }
+
+    /// The popper as an in-flight row names it.
+    pub(super) fn popper_letter(self) -> String {
+        self.popper.letter().to_string()
+    }
 }
 
 /// The id of one popped batch: what an acknowledgement names.

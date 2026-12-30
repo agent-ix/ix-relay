@@ -347,6 +347,7 @@ mod inflight_fault_tests;
 mod keys;
 mod lane;
 mod moves;
+mod orders;
 #[cfg(test)]
 mod pop_budget_tests;
 mod program;
@@ -375,6 +376,7 @@ pub use inflight::{
     MAX_REDELIVERIES, Now, Popper, Reaped, Sweep, WATCHER_LEASE,
 };
 pub use moves::{Moves, PanesReplaced, PlaceRefresh};
+pub use orders::{ClaimedOrder, WaitingOrder};
 pub use scan::ScanCut;
 pub use status::ReplyOutcome;
 pub use stranded::Buried;
