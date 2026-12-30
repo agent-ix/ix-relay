@@ -999,6 +999,12 @@ fn refresh_places(
         if reg.machine != *machine {
             continue;
         }
+        // Native OpenShell places are verified by their current lane registration,
+        // not by a Herdr pane. `last_verified` has already carried their directory
+        // entry above; do not erase the place from the registry here.
+        if reg.kind == relay_core::OPENSHELL_KIND {
+            continue;
+        }
         if !relink::pane_has_current_location(reg, &layout) {
             if protected.contains(&reg.name) {
                 continue;
@@ -2718,6 +2724,59 @@ mod tests {
         fn deliver(&self, _pane: &PaneId, _text: &str) -> Result<(), DeliverError> {
             Ok(())
         }
+    }
+
+    #[test]
+    #[trace("SWM-1465")]
+    fn native_openshell_place_survives_refresh_and_remains_unique_directory_recipient() {
+        let Some(mut relay) = test_relay("native-openshell-place-refresh") else {
+            eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
+            return;
+        };
+        let machine: MachineName = "here".parse().unwrap();
+        let (mut registration, mut recipient) = native_registration(
+            "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            "native-lane",
+            "sandbox-native-lane",
+        );
+        registration.place = Some(relay_core::Place {
+            workspace: "dev".into(),
+            tab: "lane".into(),
+            herdr_ids: None,
+        });
+        recipient.lane = "here:dev:lane".into();
+        relay
+            .register_openshell(&registration, &recipient, &[])
+            .unwrap();
+        let lane = registration.full_address().unwrap();
+        let mut cached = vec![registration.clone()];
+        let mut state = WatcherState::default();
+
+        refresh_places(
+            &mut relay,
+            &ViewHerdr(Some(relay_ops::find::MachineView {
+                machine: machine.clone(),
+                agents: vec![],
+                workspaces: vec![],
+                tabs: vec![],
+                dropped: 0,
+            })),
+            &mut cached,
+            &machine,
+            &mut state,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(
+            cached[0].place, registration.place,
+            "a native OpenShell placement has no Herdr pane to invalidate"
+        );
+        let relay_core::DirectoryRead::Unique(current) = relay.directory_recipient(&lane).unwrap()
+        else {
+            panic!("the native OpenShell lane remains a unique directory recipient");
+        };
+        assert_eq!(current.registration.place, registration.place);
     }
 
     #[test]
