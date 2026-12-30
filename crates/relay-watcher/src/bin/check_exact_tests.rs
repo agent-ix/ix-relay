@@ -11,7 +11,8 @@ const SELECTORS: &[&str] = &[
     "tests::unreadable_native_lease_renewal_does_not_block_ordinary_delivery_or_heartbeat",
     "tests::persisted_codex_homes_route_private_bus_delivery_and_a_missing_one_means_the_standard_home",
     "tests::native_worker_queue_is_bounded_and_dispatch_never_waits_for_capacity",
-    "watch::tests::codex_delivery_uses_each_registration_home_and_finds_a_missing_one",
+    "watch::tests::codex_delivery_uses_each_registration_home",
+    "watch::tests::each_home_resolution_outcome_delivers_to_one_home_or_keeps_the_mail",
 ];
 const REDIS_SELECTORS: &[&str] = &[
     "tests::unanswered_native_delivery_times_out_without_blocking_tick_heartbeat_or_herdr",

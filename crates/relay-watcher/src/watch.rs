@@ -1536,7 +1536,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_delivery_uses_each_registration_home_and_finds_a_missing_one() {
+    fn codex_delivery_uses_each_registration_home() {
         for (lead, home) in [
             ("lead-a", std::path::Path::new("/private/home-a")),
             ("lead-b", std::path::Path::new("/private/home-b")),
@@ -1560,56 +1560,113 @@ mod tests {
             assert_eq!(outcome, Outcome::Delivered { messages: 1 });
             assert_eq!(herdr.queue_homes.borrow().as_slice(), &[home.to_path_buf()]);
         }
+    }
 
-        // Registered without a home: the home of the verified live process, or the shared
-        // daemon's when this host cannot tell. A process that is not verified decides
-        // nothing, and the mail waits.
-        let deliver_without_home = |process: Result<Option<&str>, ()>, shared: Option<&str>| {
+    /// Every way the home of a lane can be known or not known, and what becomes of its mail.
+    /// Mail goes to one home only; without a sure one it is kept, never acknowledged and
+    /// never dead-lettered.
+    #[test]
+    #[trace("FR-075-AC-4", "FR-075-AC-10", "FR-075-AC-15")]
+    fn each_home_resolution_outcome_delivers_to_one_home_or_keeps_the_mail() {
+        #[derive(Debug, PartialEq)]
+        enum Fate {
+            Delivered,
+            /// Never popped.
+            InInbox,
+            /// Popped and put back.
+            Requeued,
+            /// Kept for reconciliation.
+            InFlight,
+        }
+        use Fate::{Delivered, InFlight, InInbox, Requeued};
+        type Live = Result<Option<&'static str>, DeliverError>;
+        /// Sender, registered home, home of the live process, answer of the transport, homes
+        /// the mail is offered to, and what becomes of it.
+        type Row = (
+            &'static str,
+            Option<&'static str>,
+            Live,
+            Option<DeliverError>,
+            &'static [&'static str],
+            Fate,
+        );
+        let unverified = || Err(DeliverError::Deferred("another process".into()));
+        let slow = || Err(DeliverError::Postponed("Herdr is slow".into()));
+        let refused = || Some(DeliverError::NotSent("no server for this home".into()));
+        let unanswered = || Some(DeliverError::Ambiguous("the answer was lost".into()));
+        let (mail, wake) = ("qsl-lead", "ix-board-recovery");
+        #[rustfmt::skip]
+        let rows: Vec<Row> = vec![
+            // A registered home was verified at enrollment, so ordinary mail asks no process.
+            (mail, Some("/own"), unverified(), None, &["/own"], Delivered),
+            (mail, Some("/own"), slow(), None, &["/own"], Delivered),
+            // Work for one exact process is checked against it.
+            (wake, Some("/own"), Ok(Some("/own")), None, &["/own"], Delivered),
+            (wake, Some("/own"), Ok(Some("/other")), None, &[], Requeued),
+            (wake, Some("/own"), unverified(), None, &[], Requeued),
+            (wake, Some("/own"), slow(), None, &[], Requeued),
+            // Without a registered home the live process decides.
+            (mail, None, Ok(Some("/own")), None, &["/own"], Delivered),
+            (mail, None, Ok(Some("/standard")), None, &["/standard"], Delivered),
+            (wake, None, Ok(Some("/own")), None, &["/own"], Delivered),
+            (mail, None, unverified(), None, &[], InInbox),
+            (mail, None, slow(), None, &[], InInbox),
+            (wake, None, unverified(), None, &[], InInbox),
+            (wake, None, slow(), None, &[], InInbox),
+            // This host cannot read the home of a process.
+            (mail, None, Ok(None), None, &["/standard"], Delivered),
+            // No app server can be started for the home, as on macOS.
+            (mail, Some("/own"), Ok(None), refused(), &["/own"], Requeued),
+            (mail, None, Ok(Some("/own")), refused(), &["/own"], Requeued),
+            // The attempt is open: a restart, or a history that is not read to its end.
+            (mail, Some("/own"), Ok(None), unanswered(), &["/own"], InFlight),
+            (mail, None, Ok(Some("/own")), unanswered(), &["/own"], InFlight),
+        ];
+        for (sender, registered, live, answer, homes, fate) in rows {
+            let row = format!("{sender} {registered:?} {live:?} {answer:?}");
+            let named = [live.as_ref().err(), answer.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(ToString::to_string)
+                .next();
             let mut herdr = FakeHerdr::with_gets(Vec::new());
             herdr.route = Route::Codex;
-            *herdr.foreground_codex_home.borrow_mut() = match process {
-                Ok(home) => Ok(home.map(Into::into)),
-                Err(()) => Err(DeliverError::Deferred("another process".into())),
-            };
-            herdr.shared_codex_home = shared.map(Into::into);
-            let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("hello")));
+            herdr.shared_codex_home = Some("/standard".into());
+            herdr.post_result = answer;
+            *herdr.foreground_codex_home.borrow_mut() = live.map(|home| home.map(Into::into));
+            let mut popped = batch("hello");
+            popped.messages[0].from = sender.parse().unwrap();
+            let mut inbox = FakeInbox::once(PopOutcome::Popped(popped));
             let outcome = try_deliver(
                 &herdr,
                 DeliveryContext {
-                    lead: "lead-without-home",
+                    lead: "lead",
                     kind: "codex",
                     pane: &"w1:p1".parse().unwrap(),
                     registered_session_id: Some(&SID.parse().unwrap()),
-                    registered_codex_home: None,
+                    registered_codex_home: registered.map(std::path::Path::new),
                 },
                 Notice::Needed,
                 false,
                 &mut inbox,
             );
-            (outcome, herdr.queue_homes.into_inner(), inbox.pops.len())
-        };
-        let delivered = || Outcome::Delivered { messages: 1 };
-        assert_eq!(
-            deliver_without_home(Ok(Some("/own")), Some("/standard")),
-            (delivered(), vec!["/own".into()], 0)
-        );
-        assert_eq!(
-            deliver_without_home(Ok(None), Some("/standard")),
-            (delivered(), vec!["/standard".into()], 0)
-        );
-        let (outcome, homes, unpopped) = deliver_without_home(Err(()), Some("/standard"));
-        assert!(
-            matches!(&outcome, Outcome::CodexWaiting { why } if why.contains("another process")),
-            "{outcome:?}"
-        );
-        assert!(homes.is_empty());
-        assert_eq!(unpopped, 1, "the mail stays in the inbox");
-        let (outcome, homes, _) = deliver_without_home(Ok(None), None);
-        assert!(matches!(
-            outcome,
-            Outcome::SocketNotSent { requeued: 1, .. }
-        ));
-        assert!(homes.is_empty());
+            let seen = match (inbox.pops.len(), inbox.acked.len(), inbox.requeued.len()) {
+                (1, 0, 0) => InInbox,
+                (0, 1, 0) => Delivered,
+                (0, 0, 1) => Requeued,
+                (0, 0, 0) => InFlight,
+                other => panic!("{row}: {other:?}"),
+            };
+            assert_eq!(seen, fate, "{row}: {outcome:?}");
+            assert!(inbox.dead.is_empty(), "{row}");
+            let homes: Vec<std::path::PathBuf> = homes.iter().map(Into::into).collect();
+            assert_eq!(herdr.queue_homes.into_inner(), homes, "{row}");
+            // A tick whose time is spent says nothing about the lane.
+            let quiet = fate == Delivered || matches!(outcome, Outcome::SocketPostponed { .. });
+            if let Some(why) = named.filter(|_| !quiet) {
+                assert!(format!("{outcome:?}").contains(&why), "{row}: {outcome:?}");
+            }
+        }
     }
 
     #[test]

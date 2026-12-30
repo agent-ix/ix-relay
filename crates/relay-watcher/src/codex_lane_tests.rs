@@ -1146,7 +1146,9 @@ fn an_answer_from_the_home_a_lane_left_hands_nothing_over() {
             batch: BatchId::new(batch),
             senders: "sender",
         };
-        codex.deliver_prepared(&target, Some(home), &mut || Ok(Some("mail".into())))
+        codex.deliver_prepared(&target, Some(home), &mut || {
+            Ok(Some("mail".to_owned().into()))
+        })
     };
     let queued = || daemon.lock().unwrap().threads[session.as_str()].queue.len();
 
