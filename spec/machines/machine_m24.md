@@ -767,6 +767,7 @@ This draft binds catalogue events through the merged SWM-1545 operating contract
 | evidence_042 | Boolean | 0..1 | |
 | evidence_046 | Boolean | 0..1 | |
 | claim_class | String | 0..1 | minLength: 1 |
+| runtime_wait_outcome | String | 0..1 | minLength: 1 |
 | p19_outcome | String | 0..1 | minLength: 1 |
 | successor_custody | String | 0..1 | minLength: 1 |
 
@@ -827,7 +828,7 @@ self.evidence_008 = true and self.p19_outcome = "final_no_effect_for_settlement"
 ### m24_guard_009
 
 ```filament
-self.evidence_009 = true
+self.evidence_009 = true and self.runtime_wait_outcome = "failed"
 ```
 
 ### m24_guard_010
@@ -1086,7 +1087,7 @@ Pre: m24_guard_008
 
 ### m24_step_009
 
-Source `M24-T17`. Project exact Runtime terminal E127 for the original wait and accepted custody. Record the declared recovery disposition and keep original claim/key/receipt for reconciliation. Terminal registration forbids new claim and submit.
+Source `M24-T17`. Project only exact Runtime E127 with `failed` disposition for the original wait, accepted custody, terminal revision and named recovery. If E127 says `resumed`, retain custody until exact E126 verifies resume. Keep original claim/key/receipt for reconciliation. Terminal registration forbids a new claim or submit.
 
 Pre: m24_guard_009
 

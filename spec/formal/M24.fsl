@@ -196,6 +196,20 @@ function subsequentClaimCases using v(): Boolean pure {
     and not maySubmit(true, true, true, false)
 }
 
+enum RuntimeDisposition { Failed, Resumed, Lost }
+
+function projectDeliveredFailure using v(exactRuntimeWait: Boolean, disposition: RuntimeDisposition): Phase pure {
+  if exactRuntimeWait and disposition = RuntimeDisposition::Failed
+  then Phase::Failed else Phase::Delivered
+}
+
+function runtimeDispositionCases using v(): Boolean pure {
+  projectDeliveredFailure(true, RuntimeDisposition::Failed) = Phase::Failed
+    and projectDeliveredFailure(true, RuntimeDisposition::Resumed) = Phase::Delivered
+    and projectDeliveredFailure(true, RuntimeDisposition::Lost) = Phase::Delivered
+    and projectDeliveredFailure(false, RuntimeDisposition::Failed) = Phase::Delivered
+}
+
 function checkWake using v(): Boolean pure {
-  preDeliveryAndResume() and custodyCases() and claimJoinCases() and subsequentClaimCases()
+  preDeliveryAndResume() and custodyCases() and claimJoinCases() and subsequentClaimCases() and runtimeDispositionCases()
 }
