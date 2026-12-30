@@ -48,10 +48,12 @@ impl Relay {
         let inflight = self.keys.inflight_key(agent);
         let holding = self.keys.codex_fleet_key(agent);
         let unresolved = self.keys.codex_fleet_unresolved_key(agent, session);
+        let owner = fleet_owner(batch, claims);
         let mut keys = self.fleet_receipt_keys(agent, claims);
         keys.extend([inflight.clone(), holding.clone(), unresolved.clone()]);
         self.watched_handoff(&keys, |relay| {
-            if relay.conn.exists::<_, bool>(&unresolved)? {
+            let prior: Option<String> = relay.conn.get(&unresolved)?;
+            if prior.as_ref().is_some_and(|prior| prior != &owner) {
                 return Err(INVALID_CLAIM);
             }
             let active: Vec<Vec<u8>> = relay.conn.lrange(&inflight, 0, -1)?;
@@ -67,16 +69,20 @@ impl Relay {
             for claim in claims {
                 let saved = relay.codex_fleet_receipt(agent, claim)?;
                 if let Some(saved) = saved {
+                    if prior.is_none() {
+                        return Err(INVALID_CLAIM);
+                    }
                     require_receipt(&saved, batch, session)?;
                     let held = relay
                         .held_fleet_row(agent, batch, session, claim)?
                         .ok_or(INVALID_CLAIM)?;
-                    managed |= relay.check_fleet_body(
-                        agent,
-                        session,
-                        held_body(&held, agent, batch, claim)?,
-                    )?;
+                    let body = held_body(&held, agent, batch, claim)?;
+                    relay.watch_assignment_proofs([body])?;
+                    managed |= relay.check_fleet_body(agent, session, body)?;
                     continue;
+                }
+                if prior.is_some() {
+                    return Err(INVALID_CLAIM);
                 }
                 let mut candidates = active.iter().filter_map(|row| {
                     let body = claimed_body(row, batch, Popper::Watcher)?;
@@ -121,7 +127,7 @@ impl Relay {
             if !managed {
                 return Err(INVALID_CLAIM);
             }
-            txn.cmd("PING").ignore();
+            txn.set(&unresolved, &owner).ignore();
             relay.execute_handoff(&txn)
         })
     }
@@ -138,10 +144,13 @@ impl Relay {
         validate_claims(claims)?;
         let inbox = self.keys.inbox_key(agent);
         let holding = self.keys.codex_fleet_key(agent);
+        let unresolved = self.keys.codex_fleet_unresolved_key(agent, session);
+        let owner = fleet_owner(batch, claims);
         let mut keys = self.fleet_receipt_keys(agent, claims);
         keys.extend([
             inbox.clone(),
             holding.clone(),
+            unresolved.clone(),
             self.keys.receipt_stream_key(),
             self.keys.receipt_meta_key(),
         ]);
@@ -151,43 +160,51 @@ impl Relay {
             txn.atomic();
             let mut events = Vec::new();
             let mut restored = 0;
+            let mut pending_rows = Vec::new();
             relay.key_type(&inbox, "list")?;
             for claim in claims {
-                let held = relay.held_fleet_row(agent, batch, session, claim)?;
-                let existing = relay.codex_fleet_receipt(agent, claim)?;
-                match (held, existing) {
-                    (None, None) => {}
-                    (None, Some(record)) if record.failure.as_deref() == Some(UNSENT) => {
-                        require_receipt(&record, batch, session)?;
-                        restored += 1;
-                    }
-                    (Some(held), Some(mut record)) => {
-                        require_receipt(&record, batch, session)?;
-                        if record.acceptance.is_some()
-                            || record.consumed.is_some()
-                            || record.failure.is_some()
-                        {
-                            return Err(INVALID_CLAIM);
-                        }
-                        let body = held_body(&held, agent, batch, claim)?;
-                        let pending = pending_delivery_entry(body)?;
-                        events.push(legacy_event(
-                            &record,
-                            body,
-                            now,
-                            "requeued",
-                            ReceiptOutcome::Requeued,
-                            None,
-                            Some(UNSENT),
-                        )?);
-                        record.failure = Some(UNSENT.into());
-                        relay.write_fleet_receipt(&mut txn, &record);
-                        relay.release_fleet_row(&mut txn, agent, claim);
-                        txn.lpush(&inbox, pending).ignore();
-                        restored += 1;
-                    }
-                    _ => return Err(INVALID_CLAIM),
+                let Some(mut record) = relay.codex_fleet_receipt(agent, claim)? else {
+                    continue;
+                };
+                require_receipt(&record, batch, session)?;
+                if record.failure.as_deref() == Some(UNSENT) {
+                    restored += 1;
+                    continue;
                 }
+                if record.acceptance.is_some()
+                    || record.consumed.is_some()
+                    || record.failure.is_some()
+                {
+                    return Err(INVALID_CLAIM);
+                }
+                let held = relay
+                    .held_fleet_row(agent, batch, session, claim)?
+                    .ok_or(INVALID_CLAIM)?;
+                let body = held_body(&held, agent, batch, claim)?;
+                pending_rows.push(pending_delivery_entry(body)?);
+                events.push(legacy_event(
+                    &record,
+                    body,
+                    now,
+                    "requeued",
+                    ReceiptOutcome::Requeued,
+                    None,
+                    Some(UNSENT),
+                )?);
+                record.failure = Some(UNSENT.into());
+                relay.write_fleet_receipt(&mut txn, &record);
+                relay.release_fleet_row(&mut txn, agent, claim);
+                restored += 1;
+            }
+            if !pending_rows.is_empty() {
+                let prior: Option<String> = relay.conn.get(&unresolved)?;
+                if prior.as_ref() != Some(&owner) {
+                    return Err(INVALID_CLAIM);
+                }
+                for row in pending_rows.iter().rev() {
+                    txn.lpush(&inbox, row).ignore();
+                }
+                txn.del(&unresolved).ignore();
             }
             relay.append_handoff_receipts(&mut txn, &events)?;
             txn.cmd("PING").ignore();
@@ -273,6 +290,7 @@ impl Relay {
         }
         let dead = self.keys.dead_letter_key(agent);
         let unresolved = self.keys.codex_fleet_unresolved_key(agent, session);
+        let owner = fleet_owner(batch, claims);
         let mut keys = self.fleet_receipt_keys(agent, claims);
         keys.extend([
             self.keys.codex_fleet_key(agent),
@@ -287,6 +305,8 @@ impl Relay {
             let mut txn = redis::pipe();
             txn.atomic();
             let mut buried = Vec::new();
+            let current: Option<String> = relay.conn.get(&unresolved)?;
+            let mut release_owner = false;
             for claim in claims {
                 let mut record = relay
                     .codex_fleet_receipt(agent, claim)?
@@ -303,10 +323,14 @@ impl Relay {
                     }
                     continue;
                 }
+                if current.as_ref() != Some(&owner) {
+                    return Err(INVALID_CLAIM);
+                }
                 let held = held.ok_or(INVALID_CLAIM)?;
                 let body = held_body(&held, agent, batch, claim)?;
                 match settlement {
                     Ok(turn) => {
+                        release_owner = true;
                         record.consumed = Some(turn);
                         events.push(legacy_event(
                             &record,
@@ -323,11 +347,6 @@ impl Relay {
                             return Err(INVALID_CLAIM);
                         }
                         record.failure = Some(reason.code().into());
-                        let prior: Option<u64> = relay.conn.get(&unresolved)?;
-                        if prior.is_some_and(|prior| prior != batch.get()) {
-                            return Err(INVALID_CLAIM);
-                        }
-                        txn.set(&unresolved, batch.get()).ignore();
                         events.push(legacy_event(
                             &record,
                             body,
@@ -347,6 +366,9 @@ impl Relay {
                 }
                 relay.write_fleet_receipt(&mut txn, &record);
                 relay.release_fleet_row(&mut txn, agent, claim);
+            }
+            if release_owner {
+                txn.del(&unresolved).ignore();
             }
             if !buried.is_empty() {
                 relay.key_type(&dead, "list")?;
@@ -378,6 +400,7 @@ impl Relay {
         validate_claims(claims)?;
         require_observation(session, turn.session, turn.first_observed_at_ms)?;
         let unresolved = self.keys.codex_fleet_unresolved_key(agent, session);
+        let owner = fleet_owner(batch, claims);
         let mut keys = self.fleet_receipt_keys(agent, claims);
         keys.push(unresolved.clone());
         self.watched_handoff(&keys, |relay| {
@@ -396,8 +419,8 @@ impl Relay {
                         return Err(INVALID_CLAIM);
                     }
                 } else {
-                    let active: Option<u64> = relay.conn.get(&unresolved)?;
-                    if active != Some(batch.get()) {
+                    let active: Option<String> = relay.conn.get(&unresolved)?;
+                    if active.as_ref() != Some(&owner) {
                         return Err(INVALID_CLAIM);
                     }
                     record.observed_late = Some(turn);
@@ -513,6 +536,10 @@ impl Relay {
 
 fn binding(batch: BatchId, session: &SessionId, claim: &DeliveryClaim) -> String {
     format!("{batch}/{session}/{}", claim.attempt_id)
+}
+
+fn fleet_owner(batch: BatchId, claims: &[DeliveryClaim]) -> String {
+    encode(&(batch.get(), claims))
 }
 
 fn validate_claims(claims: &[DeliveryClaim]) -> Result<()> {

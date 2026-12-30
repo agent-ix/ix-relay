@@ -512,13 +512,45 @@ fn codex_fleet_unresolved_guard_defers_only_managed_mail_until_late_proof() {
     bus.relay
         .reserve_codex_fleet(agent, batch, session, &claims)
         .unwrap();
-    let reason = DeadLetterReason::CodexAcceptanceUnverified;
+    assert!(
+        bus.relay
+            .release_unsent_codex_fleet(
+                agent,
+                relay_core::BatchId::new(batch.get() + 1),
+                session,
+                &claims
+            )
+            .is_err()
+    );
     assert_eq!(
         bus.relay
-            .settle_codex_fleet(agent, batch, session, &claims, Err(reason))
+            .release_unsent_codex_fleet(agent, batch, session, &claims)
             .unwrap(),
         1
     );
+    let successor = claim(&mut bus, &receiver).batch.unwrap();
+    let successor_claims: Vec<_> = bus
+        .relay
+        .prepare_delivery(agent, successor, Popper::Watcher)
+        .unwrap()
+        .claims
+        .into_iter()
+        .collect::<Option<_>>()
+        .unwrap();
+    assert_eq!(successor_claims[0].original_id, claims[0].original_id);
+    assert_ne!(successor_claims[0].attempt_id, claims[0].attempt_id);
+    bus.relay
+        .reserve_codex_fleet(agent, successor, session, &successor_claims)
+        .unwrap();
+    // A lost reply to the older unsent release cannot clear the successor's ownership.
+    assert_eq!(
+        bus.relay
+            .release_unsent_codex_fleet(agent, batch, session, &claims)
+            .unwrap(),
+        1
+    );
+    let (batch, claims) = (successor, successor_claims);
+    let reason = DeadLetterReason::CodexAcceptanceUnverified;
     bus.relay
         .assign(
             LANE,
@@ -536,6 +568,12 @@ fn codex_fleet_unresolved_guard_defers_only_managed_mail_until_late_proof() {
         .unwrap();
     assert_eq!(plain.messages.len(), 1);
     assert_eq!(plain.messages[0].text, "unrelated remains deliverable");
+    assert_eq!(
+        bus.relay
+            .settle_codex_fleet(agent, batch, session, &claims, Err(reason))
+            .unwrap(),
+        1
+    );
     bus.relay
         .send(&message(agent, "unrelated watcher mail"))
         .unwrap();

@@ -78,6 +78,7 @@ const SEARCH_BUDGET: Duration = Duration::from_secs(2);
 const CLOCK_TOLERANCE_MS: i64 = 5 * 60 * 1000;
 const MAX_PENDING_ATTEMPTS: usize = 256;
 const MAX_ATTEMPT_RECORD_BYTES: u64 = 20 * 1024;
+const MAX_FLEET_CURSOR_BYTES: usize = 512;
 const MAX_RECONCILE_PER_TICK: usize = 1;
 const PENDING_RENEW_LEASE: Duration = Duration::from_secs(120);
 const FLEET_TURN_TIMEOUT_MS: i64 = 45_000;
@@ -564,12 +565,15 @@ impl CodexDeliverer {
         if home.is_some_and(|home| !QueueServer::matches_home(socket.get_ref(), home)) {
             return Err(CodexReason::ResponseMalformed);
         }
-        let resume = self
-            .cursors
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(client_id)
-            .cloned();
+        let resume = if let Some(fleet) = &attempt.fleet {
+            fleet.positive_cursor.clone()
+        } else {
+            self.cursors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(client_id)
+                .cloned()
+        };
         let deadline = Instant::now() + self.search_budget;
         let mut verify_queue = |id: &str| {
             let Some(fleet) = &attempt.fleet else {
@@ -614,6 +618,12 @@ impl CodexDeliverer {
                 verify_queue: &mut verify_queue,
             }),
         );
+        if attempt.fleet.is_some() {
+            if let Ok(search) = &result {
+                self.write_fleet_cursor(marker, search)?;
+            }
+            return result.map_err(|why| why.reason());
+        }
         let mut cursors = self.cursors.lock().unwrap_or_else(PoisonError::into_inner);
         match &result {
             Ok(Search::Unfinished {
@@ -632,6 +642,27 @@ impl CodexDeliverer {
             }
         }
         result.map_err(|why| why.reason())
+    }
+
+    fn write_fleet_cursor(&self, marker: &Path, search: &Search) -> Result<(), CodexReason> {
+        let mut saved = self
+            .read_pending_attempt(marker)
+            .ok_or(CodexReason::AttemptRecord)?;
+        let fleet = saved.fleet.as_mut().ok_or(CodexReason::AttemptRecord)?;
+        let wanted = match search {
+            Search::Unfinished {
+                cursor: Some(cursor),
+                ..
+            } if !cursor.is_empty() && cursor.len() <= MAX_FLEET_CURSOR_BYTES => {
+                Some(cursor.as_str())
+            }
+            _ => None,
+        };
+        if fleet.positive_cursor.as_deref() != wanted {
+            fleet.positive_cursor = wanted.map(str::to_owned);
+            replace_attempt(marker, &saved).map_err(|_| CodexReason::AttemptRecord)?;
+        }
+        Ok(())
     }
 
     fn forget(&self, client_id: &str) {
@@ -1128,6 +1159,8 @@ struct FleetAttempt {
     settled_at_ms: Option<i64>,
     late_turn: Option<CodexTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    positive_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     disposition: Option<FleetDisposition>,
 }
 
@@ -1141,6 +1174,7 @@ impl FleetAttempt {
             armed: false,
             settled_at_ms: None,
             late_turn: None,
+            positive_cursor: None,
             disposition: None,
         }
     }
@@ -2378,12 +2412,8 @@ mod tests {
             original_id: "native-original".into(),
             attempt_id: "native-claim".into(),
         });
+        fleet.positive_cursor = Some("page-3".into());
         write_attempt(&marker, &attempt).unwrap();
-        delivery
-            .cursors
-            .lock()
-            .unwrap()
-            .insert(client.clone(), "page-3".into());
         let daemon = replay_daemon_with_queue(
             UnixListener::bind(&delivery.socket_path).unwrap(),
             1,
@@ -2420,7 +2450,7 @@ mod tests {
             UnixListener::bind(&restarted.socket_path).unwrap(),
             1,
             client.clone(),
-            vec![serde_json::json!({"data":[]}).to_string()],
+            vec![serde_json::json!({"data":[]}).to_string(); 2],
             serde_json::json!({"data":[]}),
         );
         let expired = restarted.settle().remove(0);
@@ -2481,10 +2511,13 @@ mod tests {
         let session: SessionId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
         let target = replay_target(&session);
         let client = delivery.client_message_id(target.lead, target.batch);
-        let marker = delivery.attempt_path(target.lead, target.batch);
+        let marker = delivery
+            .attempt_path(target.lead, target.batch)
+            .with_extension("late");
         let mut attempt = CodexAttempt::new(&target, &session, &client, None, true);
         let fleet = attempt.fleet.as_mut().unwrap();
         fleet.armed = true;
+        fleet.settled_at_ms = Some(crate::now_ms());
         fleet.input_sha256 = Sha256::digest(b"exact Fleet work").into();
         write_attempt(&marker, &attempt).unwrap();
         let turn = "22222222-2222-4333-8444-666666666666";
@@ -2505,7 +2538,10 @@ mod tests {
             serde_json::json!({"data":[]}),
         );
         for cursor in ["page-2", "page-3"] {
-            let search = delivery.reconcile(&session, &attempt, &marker).unwrap();
+            let mut restarted = CodexDeliverer::at_home(directory.path().to_owned());
+            restarted.search_budget = Duration::ZERO;
+            let durable = restarted.read_pending_attempt(&marker).unwrap();
+            let search = restarted.reconcile(&session, &durable, &marker).unwrap();
             assert_eq!(
                 search,
                 Search::Unfinished {
@@ -2513,9 +2549,23 @@ mod tests {
                     queued: None
                 }
             );
+            assert_eq!(
+                restarted
+                    .read_pending_attempt(&marker)
+                    .unwrap()
+                    .fleet
+                    .unwrap()
+                    .positive_cursor
+                    .as_deref(),
+                Some(cursor)
+            );
+            assert!(restarted.cursors.lock().unwrap().is_empty());
         }
+        let mut restarted = CodexDeliverer::at_home(directory.path().to_owned());
+        restarted.search_budget = Duration::ZERO;
+        let durable = restarted.read_pending_attempt(&marker).unwrap();
         assert_eq!(
-            delivery.reconcile(&session, &attempt, &marker).unwrap(),
+            restarted.reconcile(&session, &durable, &marker).unwrap(),
             Search::Consumed(turn.parse().unwrap())
         );
         assert_eq!(

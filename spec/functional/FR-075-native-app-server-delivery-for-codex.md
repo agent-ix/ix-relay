@@ -45,14 +45,17 @@ SHA-256 fingerprint of the exact native text input. Redis moves the original cla
 rows atomically into exclusive Fleet custody after verifying the current assignment.
 Ordinary pops and reaping can only reach inbox and in-flight rows. Deploy the new
 Hook and watcher together for managed Codex lanes. The Hook lets the watcher handle
-Fleet originals and continues delivering unrelated mail.
+Fleet originals and continues delivering unrelated mail. Redis reserves the same
+native session against later Fleet input when it takes custody. The watcher can
+defer other deliveries to that lead while settling the active submission. The Hook
+and plain inbox can continue handling unrelated mail.
 
 Queue acceptance preserves Fleet custody. The watcher reads the assigned
 thread's full native history for a user item with both the original client message ID
 and the exact input fingerprint. The success receipt records the native session, turn,
 and client message ID on the original Relay receipt and attempt. A scan that stops
 before reading a contiguous history interval cannot prove absence. The watcher also
-resumes older reads for exact positive evidence. `agent-msg fleet-receipt --recipient
+persists each original's older-history cursor for exact positive evidence. `agent-msg fleet-receipt --recipient
 AGENT --original ID --attempt ID` returns the separate schema 1 record. It shows
 queue acceptance and native consumption independently. The recorded time is the
 watcher's first verified observation, which may be later than the provider event.
@@ -68,7 +71,8 @@ with known acceptance and no exact turn by the deadline yields
 `codex_consumption_unverified` identify evidence gaps. The `observed_late` receipt
 field records a matching turn first verified after the deadline. Until the old
 submission is shown to have reached its native turn, Redis withholds later Fleet
-assignments for that same native session. Other mail continues to flow.
+assignments for that same native session. After the active attempt ends, this hold
+applies only to managed Fleet mail.
 
 Redis commits settlement, receipt changes, and release of Fleet custody in the same
 transaction. A repeated settlement reads back the exact committed decision after a
