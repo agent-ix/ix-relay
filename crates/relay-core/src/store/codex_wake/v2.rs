@@ -9,6 +9,7 @@ use super::{
     StoredLease, TERMINAL_STATES, WakeAssignment, WakeDelivery, WakeRoute, WorkBinding, encode,
 };
 use crate::store::keys::Keys;
+use ix_trace_rs::implements;
 use redis::Commands;
 use serde::{Deserialize, Serialize};
 
@@ -327,6 +328,7 @@ impl Relay {
     ///
     /// # Errors
     /// Invalid identities, unavailable Relay state, or an uncertain transaction response.
+    #[implements("FR-078-AC-11")]
     pub fn release_settled_codex_wake(&mut self, expected: &CodexWakeRegistration) -> Result<bool> {
         let record = match expected {
             CodexWakeRegistration::V1(lease) => StoredLease::new(lease.clone(), WakeRoute::Scoped),
@@ -374,6 +376,7 @@ impl Relay {
     ///
     /// # Errors
     /// Invalid identities, unavailable Relay state, or an uncertain transaction response.
+    #[implements("FR-078-AC-11")]
     pub fn register_codex_wake_v2(
         &mut self,
         request: &CodexWakeRequestV2,
@@ -451,6 +454,7 @@ impl Relay {
     ///
     /// # Errors
     /// Invalid identities, unavailable Relay state, or an uncertain transaction response.
+    #[implements("FR-078-AC-12")]
     pub fn bind_codex_wake_admission_v2(
         &mut self,
         expected: &CodexWakeLeaseV2,
@@ -480,6 +484,7 @@ impl Relay {
     ///
     /// # Errors
     /// Invalid identities, unavailable Relay state, or an uncertain transaction response.
+    #[implements("FR-078-AC-10")]
     pub fn renew_scoped_codex_wake_lease_v2(
         &mut self,
         expected: &CodexWakeLeaseV2,
@@ -523,6 +528,7 @@ impl Relay {
     ///
     /// # Errors
     /// Invalid identities, unavailable Relay state, or an uncertain transaction response.
+    #[implements("FR-078-AC-8")]
     pub fn rebind_scoped_codex_wake_v2(
         &mut self,
         expected: &CodexWakeLeaseV2,
@@ -623,6 +629,7 @@ impl Relay {
     ///
     /// # Errors
     /// Invalid identities, unavailable Relay state, or an uncertain transaction response.
+    #[implements("FR-078-AC-13")]
     pub fn recover_codex_wake_v2(
         &mut self,
         recovery: &RecoveryRequest,

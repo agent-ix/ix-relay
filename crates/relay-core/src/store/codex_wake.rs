@@ -920,6 +920,7 @@ impl Relay {
         })
     }
 
+    #[implements("FR-078-AC-13")]
     pub(super) fn blocks_plain_codex_wake(
         &mut self,
         key: &str,
@@ -930,16 +931,31 @@ impl Relay {
             return Ok(false);
         };
         let lease = record.view();
-        Ok(lease.recipient == binding
-            && lease.request.program == request.program
-            && lease.request.program_revision == request.program_revision
-            && lease.request.scope_set_at_ms == request.scope_set_at_ms
-            && lease.request.ticket == request.ticket
-            && lease.expires_at_ms > self.relay_now_ms()?
-            && record.v1().is_none_or(|v1| {
-                TERMINAL_STATES
+        if lease.request.program != request.program
+            || lease.request.program_revision != request.program_revision
+            || lease.request.scope_set_at_ms != request.scope_set_at_ms
+            || lease.request.ticket != request.ticket
+            || lease.expires_at_ms <= self.relay_now_ms()?
+        {
+            return Ok(false);
+        }
+        if let Some(v1) = record.v1() {
+            return Ok(lease.recipient == binding
+                && TERMINAL_STATES
                     .iter()
-                    .any(|state| v1.claim(state).is_some_and(|claim| claim == request.claim))
+                    .any(|state| v1.claim(state).is_some_and(|claim| claim == request.claim)));
+        }
+        // The scoped route follows the native thread. A successor cannot spend
+        // a generic claim while the exact wait still names its predecessor PID.
+        let native_thread = WorkBinding {
+            process_id: binding.process_id,
+            ..lease.recipient.clone()
+        };
+        Ok(*binding == native_thread
+            && self.codex_wake_scope(&lease.request)?.is_some_and(|scope| {
+                scope.has_ticket_epochs
+                    && scope.revision == lease.scope_revision
+                    && scope.retained_tickets == lease.retained_tickets
             }))
     }
 

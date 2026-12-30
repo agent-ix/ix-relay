@@ -100,6 +100,13 @@ fn terminal(
 }
 
 #[test]
+#[trace(
+    "FR-078-AC-8",
+    "FR-078-AC-10",
+    "FR-078-AC-11",
+    "FR-078-AC-12",
+    "FR-078-AC-13"
+)]
 fn queued_request_reconciles_admission_and_wakes_once_after_rebind() {
     if !scoped("codex_wake_v2::queued_request_reconciles_admission_and_wakes_once_after_rebind") {
         return;
@@ -248,6 +255,25 @@ fn queued_request_reconciles_admission_and_wakes_once_after_rebind() {
         process_id: original.process_id + 1,
         ..original.clone()
     };
+    let before_rebind = RecoveryRequest {
+        process_id: successor.process_id,
+        observed_at_ms: bus.relay.relay_now_ms().unwrap(),
+        ..recovery.clone()
+    };
+    assert_eq!(
+        bus.relay
+            .scoped_codex_wake_recipient("SWM", LANE, &watcher)
+            .unwrap(),
+        Some(original)
+    );
+    assert_eq!(
+        bus.relay
+            .recover_work(&before_rebind, &successor, true)
+            .unwrap(),
+        RecoveryOutcome::Refused,
+        "the same native thread retains its scoped route before the new PID is bound"
+    );
+    assert!(bus.relay.recovery_spent(LANE).unwrap().is_empty());
     let foreign = WorkBinding {
         session: "foreign-session".parse().unwrap(),
         ..successor.clone()
@@ -381,6 +407,7 @@ fn queued_request_reconciles_admission_and_wakes_once_after_rebind() {
 }
 
 #[test]
+#[trace("FR-078-AC-13")]
 fn exact_queued_cancel_or_refusal_needs_no_admission_pair() {
     if !scoped("codex_wake_v2::exact_queued_cancel_or_refusal_needs_no_admission_pair") {
         return;
@@ -463,6 +490,7 @@ fn exact_queued_cancel_or_refusal_needs_no_admission_pair() {
 }
 
 #[test]
+#[trace("FR-078-AC-10")]
 fn v2_expiry_during_renewal_does_not_recreate_the_accepted_wait() {
     if !scoped("codex_wake_v2::v2_expiry_during_renewal_does_not_recreate_the_accepted_wait") {
         return;
@@ -538,6 +566,7 @@ fn v2_expiry_during_renewal_does_not_recreate_the_accepted_wait() {
 }
 
 #[test]
+#[trace("FR-078-AC-11")]
 fn v1_scoped_wait_releases_its_slot_after_its_own_delivery_is_settled() {
     if !scoped("codex_wake_v2::v1_scoped_wait_releases_its_slot_after_its_own_delivery_is_settled")
     {
