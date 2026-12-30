@@ -4,9 +4,9 @@
 //! unit-tested against a fake [`Herdr`] with no live herdr session or Redis.
 
 use ix_trace_rs::implements;
-use relay_core::{BatchId, Message, PaneId, SessionId};
 #[cfg(test)]
 use relay_core::OpenShellRecipient;
+use relay_core::{BatchId, Message, PaneId, SessionId};
 
 use crate::{
     deliver::{BatchTarget, DeliverError, Deliverer, Route},
