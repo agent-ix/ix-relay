@@ -3958,23 +3958,25 @@ mod tests {
         };
         let result = prepare_native_task(&mut relay, &task);
         assert!(matches!(result, Err(DeliverError::Deferred(_))));
-        let mut state = WatcherState::default();
-        state.native_pending = Some(NativePending {
-            lead: registration.name.clone(),
-            batch: PoppedBatch {
-                batch: task.batch,
-                messages: popped.messages,
-                rendered: String::new(),
-                senders: String::new(),
-            },
-            thread_id: recipient.thread_id,
-            original_ids: popped.original_ids,
-            completion: Some(
-                result
-                    .map(|_| unreachable!("failed preparation never reports provider acceptance")),
-            ),
-            reply_sent: HashSet::new(),
-        });
+        let mut state =
+            WatcherState {
+                native_pending: Some(NativePending {
+                    lead: registration.name.clone(),
+                    batch: PoppedBatch {
+                        batch: task.batch,
+                        messages: popped.messages,
+                        rendered: String::new(),
+                        senders: String::new(),
+                    },
+                    thread_id: recipient.thread_id,
+                    original_ids: popped.original_ids,
+                    completion: Some(result.map(|_| {
+                        unreachable!("failed preparation never reports provider acceptance")
+                    })),
+                    reply_sent: HashSet::new(),
+                }),
+                ..Default::default()
+            };
         settle_native_pending(&mut relay, &mut state, &mut |_| {});
         assert_eq!(relay.inflight_len(&registration.name).unwrap(), 1);
         assert_eq!(relay.inbox_len(&registration.name).unwrap(), 0);
