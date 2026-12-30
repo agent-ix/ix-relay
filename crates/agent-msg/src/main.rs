@@ -260,6 +260,15 @@ enum Cmd {
         #[arg(long, requires = "receipts")]
         after: Option<String>,
     },
+    /// Read the versioned native Fleet receipt for one exact original and claim.
+    FleetReceipt {
+        #[arg(long)]
+        recipient: relay_core::AgentName,
+        #[arg(long)]
+        original: String,
+        #[arg(long)]
+        attempt: String,
+    },
     /// Register yourself by hand. Hooks do this on session start.
     Register {
         /// Harness kind.
@@ -1171,6 +1180,18 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                     }
                 }
             }
+        }
+        Cmd::FleetReceipt {
+            recipient,
+            original,
+            attempt,
+        } => {
+            let claim = relay_core::delivery::DeliveryClaim {
+                original_id: original,
+                attempt_id: attempt,
+            };
+            let receipt = relay.codex_fleet_receipt(&recipient, &claim)?;
+            json::write_line(&mut out, &receipt)?;
         }
         Cmd::Register {
             kind,
@@ -2491,8 +2512,7 @@ mod unregister_cli_tests {
     #[test]
     #[trace("FR-19430-AC-8")]
     fn run_token_lock_serializes_sidecar_and_registration_updates() {
-        use std::sync::mpsc;
-        use std::time::Duration;
+        use std::{sync::mpsc, time::Duration};
 
         let handle = tempfile::NamedTempFile::new().unwrap();
         let first = lock_openshell_run_token(handle.path()).unwrap();

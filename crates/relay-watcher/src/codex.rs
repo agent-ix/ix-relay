@@ -23,7 +23,10 @@ use std::{
 };
 
 use ix_trace_rs::implements;
-use relay_core::codex_status::{CodexCode, CodexReason, CodexSession, CodexStatus};
+use relay_core::{
+    codex_status::{CodexCode, CodexReason, CodexSession, CodexStatus},
+    receipts::{CodexQueueAcceptance, CodexTurn, DeadLetterReason},
+};
 
 #[derive(Debug, thiserror::Error)]
 #[error("{code:?}: {source}")]
@@ -35,7 +38,9 @@ struct CodexError {
 
 use relay_core::{BatchId, SessionId};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
+mod fleet;
 mod queue_server;
 mod wire;
 use queue_server::QueueServer;
@@ -54,12 +59,16 @@ use wire::{
     ThreadParams, TurnRow,
 };
 
-use crate::deliver::{BatchTarget, DeliverError, SettleAction, Settlement};
+use crate::deliver::{
+    BatchTarget, DeliverError, FleetReserve, FleetSettlement, SettleAction, Settlement,
+};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Rows requested per queue or history page.
 const PAGE_LIMIT: u32 = 100;
+/// Full history includes all native items, so request smaller Fleet pages.
+const FLEET_TURN_PAGE_LIMIT: u32 = 8;
 /// How long one reconciliation search keeps starting requests. A request
 /// started before the budget ends may take one more [`RPC_TIMEOUT`].
 const SEARCH_BUDGET: Duration = Duration::from_secs(2);
@@ -68,8 +77,11 @@ const SEARCH_BUDGET: Duration = Duration::from_secs(2);
 /// the two.
 const CLOCK_TOLERANCE_MS: i64 = 5 * 60 * 1000;
 const MAX_PENDING_ATTEMPTS: usize = 256;
+const MAX_ATTEMPT_RECORD_BYTES: u64 = 20 * 1024;
+const MAX_FLEET_CURSOR_BYTES: usize = 512;
 const MAX_RECONCILE_PER_TICK: usize = 1;
 const PENDING_RENEW_LEASE: Duration = Duration::from_secs(120);
+const FLEET_TURN_TIMEOUT_MS: i64 = 45_000;
 const CLIENT_NAMESPACE: Uuid = Uuid::from_u128(0x66d7_0f4d_a9d4_4d34_9dce_2d7f_11e3_a508);
 
 /// Native Codex app-server transport. Its endpoint follows this process's
@@ -81,6 +93,7 @@ pub(crate) struct CodexDeliverer {
     client_namespace: Uuid,
     search_budget: Duration,
     next_reconcile: Arc<AtomicUsize>,
+    next_late_entry: Arc<Mutex<Option<fs::ReadDir>>>,
     next_health_ms: Arc<AtomicI64>,
     observations: Arc<Mutex<BTreeMap<String, CodexSession>>>,
     /// History cursor an unfinished search resumes from, by client message id.
@@ -129,19 +142,38 @@ impl Refusal {
             Some(reason),
         )
     }
+
+    fn pending_turn() -> Self {
+        Self {
+            error: DeliverError::Pending(
+                "Fleet assignment awaits its exact native Codex turn".into(),
+            ),
+            observed: None,
+        }
+    }
 }
 
 /// What a search for a recorded attempt established.
 #[derive(Debug, PartialEq, Eq)]
 enum Search {
     /// The client id is in the queue, or in a turn not older than the attempt.
-    Found,
+    Accepted,
+    /// The exact Fleet client user message and its native turn.
+    Consumed(Uuid),
     /// The whole queue and every turn that could hold the attempt were read
     /// without a match.
-    Absent,
+    Absent { queued: Option<String> },
     /// The budget ran out first. History resumes from this cursor next time,
     /// or from the newest turn when there is none.
-    Unfinished(Option<String>),
+    Unfinished {
+        cursor: Option<String>,
+        queued: Option<String>,
+    },
+}
+
+struct FleetSearch<'a> {
+    digest: &'a [u8; 32],
+    verify_queue: &'a mut dyn FnMut(&str) -> Result<(), RpcError>,
 }
 
 impl CodexDeliverer {
@@ -165,6 +197,7 @@ impl CodexDeliverer {
             client_namespace: CLIENT_NAMESPACE,
             search_budget: SEARCH_BUDGET,
             next_reconcile: Arc::new(AtomicUsize::new(0)),
+            next_late_entry: Arc::default(),
             next_health_ms: Arc::new(AtomicI64::new(0)),
             observations: Arc::default(),
             cursors: Arc::default(),
@@ -271,7 +304,7 @@ impl CodexDeliverer {
         text: &str,
         home: Option<&Path>,
     ) -> Result<(), DeliverError> {
-        self.deliver_inner(target, text, home, None)
+        self.deliver_inner(target, text, home, None, None)
     }
 
     #[implements("FR-081-AC-5")]
@@ -281,7 +314,17 @@ impl CodexDeliverer {
         home: Option<&Path>,
         prepare: &mut crate::deliver::Preparation<'_>,
     ) -> Result<(), DeliverError> {
-        self.deliver_inner(target, "", home, Some(prepare))
+        self.deliver_inner(target, "", home, Some(prepare), None)
+    }
+
+    pub(crate) fn deliver_with_fleet_reservation(
+        &self,
+        target: &BatchTarget<'_>,
+        home: Option<&Path>,
+        prepare: &mut crate::deliver::Preparation<'_>,
+        reserve: &mut FleetReserve<'_>,
+    ) -> Result<(), DeliverError> {
+        self.deliver_inner(target, "", home, Some(prepare), Some(reserve))
     }
 
     fn deliver_inner(
@@ -290,8 +333,9 @@ impl CodexDeliverer {
         text: &str,
         home: Option<&Path>,
         prepare: Option<&mut crate::deliver::Preparation<'_>>,
+        reserve: Option<&mut FleetReserve<'_>>,
     ) -> Result<(), DeliverError> {
-        match self.submit(target, text, home, prepare) {
+        match self.submit(target, text, home, prepare, reserve) {
             Ok(()) => {
                 self.report(CodexCode::Queued, None, target.session);
                 Ok(())
@@ -321,6 +365,7 @@ impl CodexDeliverer {
         text: &str,
         home: Option<&Path>,
         prepare: Option<&mut crate::deliver::Preparation<'_>>,
+        reserve: Option<&mut FleetReserve<'_>>,
     ) -> Result<(), Refusal> {
         let session = target.session.ok_or_else(|| Refusal {
             error: DeliverError::NotSent(
@@ -333,7 +378,7 @@ impl CodexDeliverer {
         let prior_attempt = read_attempt(&marker, target, session, &client_id)
             .map_err(|why| Refusal::ambiguous(why, CodexReason::AttemptRecord))?;
         if prior_attempt {
-            return self.resolve_prior(session, &client_id, &marker);
+            return self.resolve_prior(session, &marker);
         }
         let pending = self.pending_attempts();
         if pending
@@ -375,43 +420,114 @@ impl CodexDeliverer {
                 None,
             ));
         }
-        let prepared;
-        let text = if let Some(prepare) = prepare {
-            prepared = crate::deliver::prepared_text(prepare).map_err(|error| Refusal {
+        let prepared = prepare
+            .map(|prepare| prepare())
+            .transpose()
+            .map_err(|error| Refusal {
                 error,
                 observed: None,
             })?;
-            &prepared
-        } else {
-            text
-        };
-        if let Err(why) = write_attempt(&marker, target, session, &client_id, home) {
+        if matches!(prepared, Some(None)) {
+            return Err(Refusal {
+                error: DeliverError::NotSent("delivery preparation withheld every entry".into()),
+                observed: None,
+            });
+        }
+        let prepared = prepared.flatten();
+        let text = prepared
+            .as_ref()
+            .map_or(text, |prepared| prepared.text.as_str());
+        let mut attempt = CodexAttempt::new(target, session, &client_id, home, false);
+        if let Some(claims) = prepared
+            .as_ref()
+            .and_then(|value| value.fleet_claims.as_ref())
+        {
+            attempt.fleet = Some(FleetAttempt {
+                claims: claims.clone(),
+                input_sha256: Sha256::digest(text.as_bytes()).into(),
+                ..FleetAttempt::new()
+            });
+        }
+        if let Err(why) = write_attempt(&marker, &attempt) {
             return Err(match read_attempt(&marker, target, session, &client_id) {
                 Ok(true) | Err(_) => Refusal::ambiguous(why, CodexReason::AttemptRecord),
                 Ok(false) => Refusal::refused(why, CodexReason::AttemptRecord),
             });
         }
-        queue_add(&mut socket, session, &client_id, text, &marker)
+        if let Some(fleet) = &mut attempt.fleet {
+            if reserve.is_none_or(|reserve| reserve(&fleet.claims).is_err()) {
+                return Err(Refusal::pending_turn());
+            }
+            fleet.started_at_ms = crate::now_ms();
+            fleet.armed = true;
+            replace_attempt(&marker, &attempt)
+                .map_err(|why| Refusal::ambiguous(why, CodexReason::AttemptRecord))?;
+        }
+        let result = queue_add(
+            &mut socket,
+            session,
+            &client_id,
+            text,
+            attempt.fleet.as_ref().map(|fleet| &fleet.input_sha256),
+        );
+        let queued_id = match result {
+            Ok(queued) => queued,
+            Err(refusal) if matches!(refusal.error, DeliverError::NotSent(_)) => {
+                if let Some(fleet) = &mut attempt.fleet {
+                    fleet.armed = false;
+                    replace_attempt(&marker, &attempt)
+                        .map_err(|why| Refusal::ambiguous(why, CodexReason::AttemptRecord))?;
+                    return Err(Refusal::pending_turn());
+                }
+                remove_attempt(&marker)
+                    .map_err(|why| Refusal::ambiguous(why, CodexReason::AttemptRecord))?;
+                return Err(refusal);
+            }
+            Err(refusal) => return Err(refusal),
+        };
+        if let Some(fleet) = &mut attempt.fleet {
+            if queued_id.parse::<Uuid>().is_err() {
+                return Err(Refusal::ambiguous(
+                    "Codex Fleet queue item ID is not a native UUID",
+                    CodexReason::ResponseMalformed,
+                ));
+            }
+            let observed = crate::now_ms();
+            fleet.accepted = Some(FleetAcceptance::new(queued_id, observed, observed));
+            replace_attempt(&marker, &attempt)
+                .map_err(|why| Refusal::ambiguous(why, CodexReason::AttemptRecord))?;
+            self.report(CodexCode::Queued, None, Some(session));
+            return Err(Refusal::pending_turn());
+        }
+        Ok(())
     }
 
     /// Settles a batch that already has an attempt record without sending it
     /// again: confirmed acceptance succeeds, anything else stays in flight.
     #[implements("FR-075-AC-3", "FR-075-AC-4")]
-    fn resolve_prior(
-        &self,
-        session: &SessionId,
-        client_id: &str,
-        marker: &Path,
-    ) -> Result<(), Refusal> {
-        match self.reconcile(session, client_id, marker) {
-            Ok(Search::Found) => Ok(()),
-            Ok(Search::Absent) => Err(Refusal::ambiguous(
+    fn resolve_prior(&self, session: &SessionId, marker: &Path) -> Result<(), Refusal> {
+        let attempt = self.read_pending_attempt(marker).ok_or_else(|| {
+            Refusal::ambiguous(
+                "Codex attempt record is unavailable",
+                CodexReason::AttemptRecord,
+            )
+        })?;
+        if attempt.fleet.is_some() {
+            return Err(Refusal::pending_turn());
+        }
+        match self.reconcile(session, &attempt, marker) {
+            Ok(Search::Accepted) => Ok(()),
+            Ok(Search::Absent { .. }) => Err(Refusal::ambiguous(
                 "a previous Codex queue attempt is not yet visible in queue or history",
                 CodexReason::NotFound,
             )),
-            Ok(Search::Unfinished(_)) => Err(Refusal::ambiguous(
+            Ok(Search::Unfinished { .. }) => Err(Refusal::ambiguous(
                 "the search for a previous Codex queue attempt continues next tick",
                 CodexReason::SearchUnfinished,
+            )),
+            Ok(Search::Consumed(_)) => Err(Refusal::ambiguous(
+                "unexpected native turn evidence for ordinary Codex delivery",
+                CodexReason::ResponseMalformed,
             )),
             Err(reason) => Err(Refusal::ambiguous(
                 format!(
@@ -430,13 +546,11 @@ impl CodexDeliverer {
     fn reconcile(
         &self,
         session: &SessionId,
-        client_id: &str,
+        attempt: &CodexAttempt,
         marker: &Path,
     ) -> Result<Search, CodexReason> {
-        let saved = self
-            .read_pending_attempt(marker)
-            .ok_or(CodexReason::AttemptRecord)?;
-        let home = saved.home.as_deref();
+        let client_id = &attempt.client_message_id;
+        let home = attempt.home.as_deref();
         let server = home
             .map(QueueServer::start)
             .transpose()
@@ -451,24 +565,71 @@ impl CodexDeliverer {
         if home.is_some_and(|home| !QueueServer::matches_home(socket.get_ref(), home)) {
             return Err(CodexReason::ResponseMalformed);
         }
-        let resume = self
-            .cursors
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(client_id)
-            .cloned();
+        let resume = if let Some(fleet) = &attempt.fleet {
+            fleet.positive_cursor.clone()
+        } else {
+            self.cursors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(client_id)
+                .cloned()
+        };
         let deadline = Instant::now() + self.search_budget;
+        let mut verify_queue = |id: &str| {
+            let Some(fleet) = &attempt.fleet else {
+                return Ok(());
+            };
+            if let Some(known) = &fleet.accepted {
+                if known.queued_id != id {
+                    return Err(RpcError::Uncertain {
+                        reason: CodexReason::ClientIdMismatch,
+                        why: "Fleet client ID appeared under a different queue item".into(),
+                    });
+                }
+                return Ok(());
+            }
+            let mut saved = attempt.clone();
+            saved.fleet = Some(FleetAttempt {
+                accepted: Some(FleetAcceptance::new(
+                    id.into(),
+                    fleet.started_at_ms,
+                    crate::now_ms(),
+                )),
+                ..fleet.clone()
+            });
+            replace_attempt(marker, &saved).map_err(|why| RpcError::Uncertain {
+                reason: CodexReason::AttemptRecord,
+                why,
+            })
+        };
         let result = search(
             &mut socket,
             session,
             client_id,
-            recorded_ms(marker),
+            if attempt.fleet.is_none() {
+                recorded_ms(marker)
+            } else {
+                None
+            },
             resume,
             deadline,
+            attempt.fleet.as_ref().map(|fleet| FleetSearch {
+                digest: &fleet.input_sha256,
+                verify_queue: &mut verify_queue,
+            }),
         );
+        if attempt.fleet.is_some() {
+            if let Ok(search) = &result {
+                self.write_fleet_cursor(marker, search)?;
+            }
+            return result.map_err(|why| why.reason());
+        }
         let mut cursors = self.cursors.lock().unwrap_or_else(PoisonError::into_inner);
         match &result {
-            Ok(Search::Unfinished(Some(cursor))) => {
+            Ok(Search::Unfinished {
+                cursor: Some(cursor),
+                ..
+            }) => {
                 if cursors.len() >= MAX_PENDING_ATTEMPTS && !cursors.contains_key(client_id) {
                     cursors.pop_first();
                 }
@@ -481,6 +642,31 @@ impl CodexDeliverer {
             }
         }
         result.map_err(|why| why.reason())
+    }
+
+    fn write_fleet_cursor(&self, marker: &Path, search: &Search) -> Result<(), CodexReason> {
+        // Preserve the discovery path until the caller saves exact turn evidence.
+        if matches!(search, Search::Consumed(_)) {
+            return Ok(());
+        }
+        let mut saved = self
+            .read_pending_attempt(marker)
+            .ok_or(CodexReason::AttemptRecord)?;
+        let fleet = saved.fleet.as_mut().ok_or(CodexReason::AttemptRecord)?;
+        let wanted = match search {
+            Search::Unfinished {
+                cursor: Some(cursor),
+                ..
+            } if !cursor.is_empty() && cursor.len() <= MAX_FLEET_CURSOR_BYTES => {
+                Some(cursor.as_str())
+            }
+            _ => None,
+        };
+        if fleet.positive_cursor.as_deref() != wanted {
+            fleet.positive_cursor = wanted.map(str::to_owned);
+            replace_attempt(marker, &saved).map_err(|_| CodexReason::AttemptRecord)?;
+        }
+        Ok(())
     }
 
     fn forget(&self, client_id: &str) {
@@ -520,7 +706,9 @@ impl CodexDeliverer {
         if attempts.is_empty() {
             self.health();
         }
-        self.settle_attempts(&attempts)
+        let mut settlements = self.settle_attempts(&attempts);
+        settlements.extend(self.settle_late_fleet());
+        settlements
     }
 
     /// Reconcile only this currently verified session and its own native queue.
@@ -563,15 +751,35 @@ impl CodexDeliverer {
             let Some(settlement) = settlements.get_mut(index) else {
                 continue;
             };
-            let reason = match self.reconcile(&session, &attempt.client_message_id, path) {
-                Ok(Search::Found) => {
+            if let Some(fleet) = &attempt.fleet {
+                if !fleet.armed {
+                    settlement.action = SettleAction::ReleaseUnsentFleet;
+                    settlement.why = "Fleet preflight never submitted a native queue item".into();
+                } else if let Some(disposition) = &fleet.disposition {
+                    self.apply_fleet_disposition(settlement, &session, disposition);
+                } else {
+                    let observed = self.reconcile(&session, attempt, path);
+                    if let Some(recorded) = self.read_pending_attempt(path) {
+                        self.settle_fleet(settlement, &recorded, &session, path, observed);
+                    }
+                }
+                if let Some(recorded) = self.read_pending_attempt(path)
+                    && let Some(acceptance) = recorded.fleet_acceptance(false)
+                {
+                    *settlement = acceptance;
+                }
+                continue;
+            }
+            let reason = match self.reconcile(&session, attempt, path) {
+                Ok(Search::Accepted) => {
                     self.report(CodexCode::Queued, None, Some(&session));
                     settlement.action = SettleAction::AckQueued;
                     settlement.why = "Codex queue/history confirms the batch was accepted".into();
                     continue;
                 }
-                Ok(Search::Absent) => CodexReason::NotFound,
-                Ok(Search::Unfinished(_)) => CodexReason::SearchUnfinished,
+                Ok(Search::Absent { .. }) => CodexReason::NotFound,
+                Ok(Search::Unfinished { .. }) => CodexReason::SearchUnfinished,
+                Ok(Search::Consumed(_)) => CodexReason::ResponseMalformed,
                 Err(reason) => reason,
             };
             self.report(CodexCode::AcceptanceUnknown, Some(reason), Some(&session));
@@ -583,14 +791,180 @@ impl CodexDeliverer {
         settlements
     }
 
+    fn settle_fleet(
+        &self,
+        settlement: &mut Settlement,
+        attempt: &CodexAttempt,
+        session: &SessionId,
+        path: &Path,
+        observed: Result<Search, CodexReason>,
+    ) {
+        let Some(mut fleet) = attempt.fleet.clone() else {
+            return;
+        };
+        let queued = match &observed {
+            Ok(Search::Absent { queued } | Search::Unfinished { queued, .. }) => queued.as_ref(),
+            _ => None,
+        };
+        let acceptance_discovered = fleet.accepted.is_none() && queued.is_some();
+        if acceptance_discovered {
+            fleet.accepted = queued.map(|queued_id| {
+                FleetAcceptance::new(queued_id.clone(), fleet.started_at_ms, crate::now_ms())
+            });
+        }
+        let deadline = fleet
+            .accepted
+            .as_ref()
+            .map_or(fleet.started_at_ms, |accepted| accepted.at_ms)
+            .saturating_add(FLEET_TURN_TIMEOUT_MS);
+        let observed_at = crate::now_ms();
+        let before_deadline = observed_at < deadline;
+        fleet.disposition = if let Ok(Search::Consumed(turn)) = observed
+            && let Ok(session_id) = session.as_str().parse()
+            && let Ok(client_message) = attempt.client_message_id.parse()
+        {
+            let evidence = CodexTurn {
+                session: session_id,
+                turn,
+                client_message,
+                first_observed_at_ms: observed_at,
+            };
+            if !before_deadline {
+                fleet.late_turn = Some(evidence);
+                Some(FleetDisposition::TurnObservedLate(turn.to_string()))
+            } else {
+                Some(FleetDisposition::Consumed(evidence))
+            }
+        } else if before_deadline {
+            settlement.why = "Fleet assignment awaits its exact native Codex turn".into();
+            if fleet.accepted.is_some() {
+                self.report(CodexCode::Queued, None, Some(session));
+            }
+            None
+        } else {
+            Some(match observed {
+                _ if fleet.accepted.is_none() => FleetDisposition::AcceptanceUnverified,
+                Ok(Search::Absent { .. }) => FleetDisposition::AcceptedNotConsumed,
+                _ => FleetDisposition::ConsumptionUnverified,
+            })
+        };
+        if fleet.disposition.is_some() || acceptance_discovered {
+            let mut saved = attempt.clone();
+            saved.fleet = Some(fleet.clone());
+            if let Err(error) = replace_attempt(path, &saved) {
+                self.report(
+                    CodexCode::AcceptanceUnknown,
+                    Some(CodexReason::AttemptRecord),
+                    Some(session),
+                );
+                settlement.why = error;
+                return;
+            }
+        }
+        if let Some(disposition) = &fleet.disposition {
+            self.apply_fleet_disposition(settlement, session, disposition);
+        }
+    }
+
+    fn apply_fleet_disposition(
+        &self,
+        settlement: &mut Settlement,
+        session: &SessionId,
+        disposition: &FleetDisposition,
+    ) {
+        let (reason, status) = match disposition {
+            FleetDisposition::Consumed(turn) => {
+                self.report(CodexCode::Consumed, None, Some(session));
+                settlement.action = SettleAction::AckCodexTurn(*turn);
+                settlement.why = format!(
+                    "Codex native turn {} contains the Fleet assignment",
+                    turn.turn
+                );
+                return;
+            }
+            FleetDisposition::AcceptedNotConsumed => (
+                DeadLetterReason::CodexAcceptedNotConsumed,
+                CodexReason::AcceptedNotConsumed,
+            ),
+            FleetDisposition::AcceptanceUnverified => (
+                DeadLetterReason::CodexAcceptanceUnverified,
+                CodexReason::FleetAcceptanceUnverified,
+            ),
+            FleetDisposition::TurnObservedLate(turn) => {
+                settlement.why = format!("{} ({turn})", CodexReason::TurnObservedLate.describe());
+                (
+                    DeadLetterReason::CodexTurnObservedLate,
+                    CodexReason::TurnObservedLate,
+                )
+            }
+            FleetDisposition::ConsumptionUnverified => (
+                DeadLetterReason::CodexConsumptionUnverified,
+                CodexReason::ConsumptionUnverified,
+            ),
+        };
+        self.report(CodexCode::AcceptanceUnknown, Some(status), Some(session));
+        settlement.action = SettleAction::DeadLetter;
+        settlement.dead_letter_reason = Some(reason);
+        if reason != DeadLetterReason::CodexTurnObservedLate {
+            settlement.why = status.describe().into();
+        }
+    }
+
     /// Clears the record of a confirmed attempt once Redis answered its
     /// acknowledgment. Zero rows moved means the batch already left flight (its
     /// lease expired and the store reaped it for marked redelivery), so keeping
     /// the record would only hold the lead. A failed acknowledgment keeps it.
     #[implements("FR-075-AC-3")]
     pub(crate) fn applied(&self, settlement: &Settlement, result: &Result<usize, String>) {
-        if settlement.action == SettleAction::AckQueued && result.is_ok() {
-            let _ = remove_attempt(&self.attempt_path(&settlement.lead, settlement.batch));
+        let marker = self.attempt_path(&settlement.lead, settlement.batch);
+        if result.is_err() {
+            return;
+        }
+        match settlement.action {
+            SettleAction::RecordFleetAcceptance { late, .. }
+                if result.as_ref().is_ok_and(|count| *count > 0) =>
+            {
+                let path = if late {
+                    marker.with_extension("late")
+                } else {
+                    marker
+                };
+                if let Some(mut attempt) = self.read_pending_attempt(&path)
+                    && let Some(accepted) = attempt
+                        .fleet
+                        .as_mut()
+                        .and_then(|fleet| fleet.accepted.as_mut())
+                {
+                    accepted.published = true;
+                    if let Err(why) = replace_attempt(&path, &attempt) {
+                        eprintln!("relay-watcher: {why}");
+                    }
+                }
+                return;
+            }
+            SettleAction::AckQueued | SettleAction::ReleaseUnsentFleet => {}
+            SettleAction::AckCodexTurn(_) if result.as_ref().is_ok_and(|count| *count > 0) => {}
+            SettleAction::DeadLetter
+                if settlement
+                    .dead_letter_reason
+                    .is_some_and(DeadLetterReason::codex_fleet)
+                    && result.as_ref().is_ok_and(|count| *count > 0) =>
+            {
+                if let Err(error) = self.retain_late_fleet(&marker) {
+                    eprintln!("relay-watcher: could not retain late Fleet readback: {error}");
+                    return;
+                }
+            }
+            SettleAction::RecordLateFleetTurn(_)
+                if result.as_ref().is_ok_and(|count| *count > 0) =>
+            {
+                let _ = remove_attempt(&marker.with_extension("late"));
+                self.forget(&self.client_message_id(&settlement.lead, settlement.batch));
+                return;
+            }
+            _ => return,
+        }
+        if remove_attempt(&marker).is_ok() {
             self.forget(&self.client_message_id(&settlement.lead, settlement.batch));
         }
     }
@@ -644,20 +1018,10 @@ impl CodexDeliverer {
     }
 
     fn pending_attempts(&self) -> Vec<(PathBuf, CodexAttempt)> {
-        let dir = self.state_dir.join("codex");
-        let Ok(metadata) = fs::symlink_metadata(&dir) else {
-            return Vec::new();
-        };
-        if !metadata.is_dir()
-            || metadata.uid() != nix::unistd::geteuid().as_raw()
-            || metadata.permissions().mode() & 0o077 != 0
-        {
-            return Vec::new();
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return Vec::new();
-        };
-        entries
+        self.private_attempt_directory()
+            .and_then(|dir| fs::read_dir(dir).ok())
+            .into_iter()
+            .flatten()
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| {
@@ -672,12 +1036,21 @@ impl CodexDeliverer {
             .collect()
     }
 
+    fn private_attempt_directory(&self) -> Option<PathBuf> {
+        let dir = self.state_dir.join("codex");
+        let metadata = fs::symlink_metadata(&dir).ok()?;
+        (metadata.is_dir()
+            && metadata.uid() == nix::unistd::geteuid().as_raw()
+            && metadata.permissions().mode() & 0o077 == 0)
+            .then_some(dir)
+    }
+
     fn read_pending_attempt(&self, path: &Path) -> Option<CodexAttempt> {
         let metadata = fs::symlink_metadata(path).ok()?;
         if !metadata.file_type().is_file()
             || metadata.uid() != nix::unistd::geteuid().as_raw()
             || metadata.permissions().mode() & 0o077 != 0
-            || metadata.len() > 4096
+            || metadata.len() > MAX_ATTEMPT_RECORD_BYTES
         {
             return None;
         }
@@ -695,8 +1068,8 @@ fn queue_add(
     session: &SessionId,
     client_id: &str,
     text: &str,
-    marker: &Path,
-) -> Result<(), Refusal> {
+    fleet_digest: Option<&[u8; 32]>,
+) -> Result<String, Refusal> {
     let request = QueueAddParams {
         thread_id: session.as_str(),
         input: [QueueInput::Text {
@@ -708,30 +1081,25 @@ fn queue_add(
     match rpc::<_, QueueAddResult>(socket, "thread/queue/add", &request) {
         Ok(result)
             if result.queued_submission.client_user_message_id == client_id
-                && !result.queued_submission.id.is_empty() =>
+                && !result.queued_submission.id.is_empty()
+                && fleet_digest.is_none_or(|expected| {
+                    exact_native_text(&result.queued_submission.input, expected)
+                }) =>
         {
-            Ok(())
+            Ok(result.queued_submission.id)
         }
         Ok(_) => Err(Refusal::ambiguous(
             "Codex app-server accepted a queue item with an unexpected client id",
             CodexReason::ClientIdMismatch,
         )),
-        Err(RpcError::Rejected(why)) => match remove_attempt(marker) {
-            Ok(()) => Err(Refusal::refused(why, CodexReason::RequestRefused)),
-            Err(error) => Err(Refusal::ambiguous(
-                format!(
-                    "Codex rejected the queue item but its attempt record could not be cleared: {error}"
-                ),
-                CodexReason::AttemptRecord,
-            )),
-        },
+        Err(RpcError::Rejected(why)) => Err(Refusal::refused(why, CodexReason::RequestRefused)),
         Err(error @ RpcError::Uncertain { .. }) => {
             Err(Refusal::ambiguous(error.to_string(), error.reason()))
         }
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CodexAttempt {
     lead: String,
@@ -740,6 +1108,110 @@ struct CodexAttempt {
     client_message_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     home: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fleet: Option<FleetAttempt>,
+}
+
+impl CodexAttempt {
+    fn new(
+        target: &BatchTarget<'_>,
+        session: &SessionId,
+        client_id: &str,
+        home: Option<&Path>,
+        fleet: bool,
+    ) -> Self {
+        Self {
+            lead: target.lead.to_owned(),
+            batch: target.batch.get(),
+            session: session.as_str().to_owned(),
+            client_message_id: client_id.to_owned(),
+            home: home.map(Path::to_path_buf),
+            fleet: fleet.then(FleetAttempt::new),
+        }
+    }
+
+    fn fleet_acceptance(&self, late: bool) -> Option<Settlement> {
+        let accepted = self.fleet.as_ref()?.accepted.as_ref()?;
+        if accepted.published {
+            return None;
+        }
+        let evidence = CodexQueueAcceptance {
+            session: self.session.parse().ok()?,
+            queued_submission: accepted.queued_id.parse().ok()?,
+            client_message: self.client_message_id.parse().ok()?,
+            first_observed_at_ms: accepted.observed_ms,
+        };
+        Some(Settlement {
+            lead: self.lead.clone(),
+            batch: BatchId::new(self.batch),
+            action: SettleAction::RecordFleetAcceptance { evidence, late },
+            why: "Fleet native queue acceptance observed".into(),
+            notice: None,
+            dead_letter_reason: None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FleetAttempt {
+    started_at_ms: i64,
+    accepted: Option<FleetAcceptance>,
+    claims: Vec<relay_core::delivery::DeliveryClaim>,
+    input_sha256: [u8; 32],
+    armed: bool,
+    settled_at_ms: Option<i64>,
+    late_turn: Option<CodexTurn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    positive_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disposition: Option<FleetDisposition>,
+}
+
+impl FleetAttempt {
+    fn new() -> Self {
+        Self {
+            started_at_ms: crate::now_ms(),
+            accepted: None,
+            claims: Vec::new(),
+            input_sha256: [0; 32],
+            armed: false,
+            settled_at_ms: None,
+            late_turn: None,
+            positive_cursor: None,
+            disposition: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FleetAcceptance {
+    queued_id: String,
+    at_ms: i64,
+    observed_ms: i64,
+    published: bool,
+}
+
+impl FleetAcceptance {
+    fn new(queued_id: String, at_ms: i64, observed_ms: i64) -> Self {
+        Self {
+            queued_id,
+            at_ms,
+            observed_ms,
+            published: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FleetDisposition {
+    Consumed(CodexTurn),
+    AcceptedNotConsumed,
+    AcceptanceUnverified,
+    ConsumptionUnverified,
+    TurnObservedLate(String),
 }
 
 fn read_attempt(
@@ -756,7 +1228,7 @@ fn read_attempt(
     if !metadata.file_type().is_file()
         || metadata.uid() != nix::unistd::geteuid().as_raw()
         || metadata.permissions().mode() & 0o077 != 0
-        || metadata.len() > 4096
+        || metadata.len() > MAX_ATTEMPT_RECORD_BYTES
     {
         return Err("Codex attempt record is not a private file owned by this user".into());
     }
@@ -774,21 +1246,15 @@ fn read_attempt(
     Ok(true)
 }
 
-/// When the attempt record was written: it is created once and never
-/// rewritten, so its modification time is the attempt time.
+/// When an ordinary attempt record was written. Fleet attempts carry their own
+/// start timestamp because their record is updated with provider acceptance.
 fn recorded_ms(path: &Path) -> Option<i64> {
     let modified = fs::symlink_metadata(path).ok()?.modified().ok()?;
     i64::try_from(modified.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
 }
 
 #[implements("FR-075-AC-3")]
-fn write_attempt(
-    path: &std::path::Path,
-    target: &BatchTarget<'_>,
-    session: &SessionId,
-    client_id: &str,
-    home: Option<&Path>,
-) -> Result<(), String> {
+fn write_attempt(path: &std::path::Path, attempt: &CodexAttempt) -> Result<(), String> {
     let dir = path
         .parent()
         .ok_or_else(|| "Codex attempt record has no parent directory".to_owned())?;
@@ -807,14 +1273,7 @@ fn write_attempt(
     {
         return Err("Codex state directory is not private and owned by this user".into());
     }
-    let attempt = CodexAttempt {
-        lead: target.lead.to_owned(),
-        batch: target.batch.get(),
-        session: session.as_str().to_owned(),
-        client_message_id: client_id.to_owned(),
-        home: home.map(Path::to_path_buf),
-    };
-    let bytes = serde_json::to_vec(&attempt)
+    let bytes = serde_json::to_vec(attempt)
         .map_err(|error| format!("cannot encode Codex attempt record: {error}"))?;
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -826,6 +1285,20 @@ fn write_attempt(
         .and_then(|()| file.sync_all())
         .and_then(|()| fs::File::open(dir)?.sync_all())
         .map_err(|error| format!("cannot persist Codex attempt record: {error}"))
+}
+
+fn replace_attempt(path: &Path, attempt: &CodexAttempt) -> Result<(), String> {
+    let persist = || -> io::Result<()> {
+        let dir = path
+            .parent()
+            .ok_or_else(|| io::Error::other("attempt has no parent"))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut tmp, attempt)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path).map_err(|error| error.error)?;
+        fs::File::open(dir)?.sync_all()
+    };
+    persist().map_err(|error| format!("cannot persist Codex queue acceptance: {error}"))
 }
 
 fn remove_attempt(path: &std::path::Path) -> Result<(), String> {
@@ -884,8 +1357,11 @@ fn search(
     recorded_ms: Option<i64>,
     resume: Option<String>,
     deadline: Instant,
+    mut fleet: Option<FleetSearch<'_>>,
 ) -> Result<Search, RpcError> {
+    let requires_native_turn = fleet.is_some();
     let mut queue_read = false;
+    let mut queued = None;
     let mut cursor: Option<String> = None;
     loop {
         let params = ThreadParams {
@@ -895,12 +1371,28 @@ fn search(
             cursor: cursor.as_deref(),
         };
         let page: RowsResult<QueuedSubmission> = rpc(socket, "thread/queue/list", &params)?;
-        if page
+        if let Some(entry) = page
             .data
-            .iter()
-            .any(|entry| entry.client_user_message_id == client_id)
+            .into_iter()
+            .find(|entry| entry.client_user_message_id == client_id)
         {
-            return Ok(Search::Found);
+            if !requires_native_turn {
+                return Ok(Search::Accepted);
+            }
+            if entry.id.parse::<Uuid>().is_err() {
+                return Err(RpcError::Uncertain {
+                    reason: CodexReason::ResponseMalformed,
+                    why: "Codex listed a Fleet queue item with an invalid ID".into(),
+                });
+            }
+            if let Some(fleet) = &mut fleet
+                && exact_native_text(&entry.input, fleet.digest)
+            {
+                (fleet.verify_queue)(&entry.id)?;
+                queued = Some(entry.id);
+            }
+            queue_read = true;
+            break;
         }
         match page.next_cursor {
             None => {
@@ -912,42 +1404,154 @@ fn search(
         }
     }
 
-    let exhausted = |queue_read: bool| {
+    let exhausted = |queue_read: bool, queued| {
         if queue_read {
-            Search::Absent
+            Search::Absent { queued }
         } else {
-            Search::Unfinished(None)
+            Search::Unfinished {
+                cursor: None,
+                queued,
+            }
         }
     };
-    let mut cursor = resume;
+    // A saved Fleet cursor can prove a positive on an older page. Only a fresh,
+    // contiguous walk from the head can establish absence.
+    let mut positive_cursor = None;
+    if let (Some(fleet), Some(saved)) = (&fleet, resume.as_deref()) {
+        let params = ThreadParams {
+            thread_id: session.as_str(),
+            limit: FLEET_TURN_PAGE_LIMIT,
+            items_view: Some("full"),
+            cursor: Some(saved),
+        };
+        if let Ok(page) = rpc::<_, RowsResult<TurnRow>>(socket, "thread/turns/list", &params) {
+            if let Some(turn) = fleet_turn(&page.data, client_id, fleet.digest)? {
+                return Ok(Search::Consumed(turn));
+            }
+            positive_cursor = page.next_cursor.filter(|cursor| cursor != saved);
+        }
+    }
+    let mut cursor = if requires_native_turn { None } else { resume };
+    let mut fleet_head = None;
     loop {
         let params = ThreadParams {
             thread_id: session.as_str(),
-            limit: PAGE_LIMIT,
-            items_view: Some("summary"),
+            limit: if requires_native_turn {
+                FLEET_TURN_PAGE_LIMIT
+            } else {
+                PAGE_LIMIT
+            },
+            items_view: Some(if requires_native_turn {
+                "full"
+            } else {
+                "summary"
+            }),
             cursor: cursor.as_deref(),
         };
         let page: RowsResult<TurnRow> = rpc(socket, "thread/turns/list", &params)?;
-        for turn in &page.data {
-            if recorded_ms.is_some_and(|recorded| completed_before(turn, recorded)) {
-                return Ok(exhausted(queue_read));
+        if let Some(fleet) = &fleet {
+            if let Some(turn) = fleet_turn(&page.data, client_id, fleet.digest)? {
+                return Ok(Search::Consumed(turn));
             }
-            if turn
-                .items
-                .iter()
-                .any(|item| has_client_message_id(item, client_id))
-            {
-                return Ok(Search::Found);
+        } else {
+            for turn in &page.data {
+                if recorded_ms.is_some_and(|recorded| completed_before(turn, recorded)) {
+                    return Ok(exhausted(queue_read, queued));
+                }
+                if turn
+                    .items
+                    .iter()
+                    .any(|item| has_client_message_id(item, client_id))
+                {
+                    return Ok(Search::Accepted);
+                }
             }
         }
-        cursor = page.next_cursor;
-        if cursor.is_none() {
-            return Ok(exhausted(queue_read));
+        let next = page.next_cursor.clone();
+        if requires_native_turn && cursor.is_none() {
+            fleet_head = Some((page.data, page.next_cursor));
         }
+        if next.is_none() {
+            if let Some(head) = fleet_head {
+                if Instant::now() >= deadline {
+                    return Ok(Search::Unfinished {
+                        cursor: positive_cursor,
+                        queued,
+                    });
+                }
+                let params = ThreadParams {
+                    cursor: None,
+                    ..params
+                };
+                let current: RowsResult<TurnRow> = rpc(socket, "thread/turns/list", &params)?;
+                if (current.data, current.next_cursor) != head {
+                    return Ok(Search::Unfinished {
+                        cursor: positive_cursor,
+                        queued,
+                    });
+                }
+            }
+            return Ok(exhausted(queue_read, queued));
+        }
+        cursor = next;
         if Instant::now() >= deadline {
-            return Ok(Search::Unfinished(cursor));
+            return Ok(Search::Unfinished {
+                cursor: positive_cursor.or(cursor),
+                queued,
+            });
         }
     }
+}
+
+fn fleet_turn(
+    turns: &[TurnRow],
+    client_id: &str,
+    digest: &[u8; 32],
+) -> Result<Option<Uuid>, RpcError> {
+    let matched = turns.iter().find(|turn| {
+        turn.items
+            .iter()
+            .any(|item| native_user_message(item, client_id, digest))
+    });
+    matched
+        .map(|turn| {
+            turn.id
+                .as_deref()
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(|| RpcError::Uncertain {
+                    reason: CodexReason::ResponseMalformed,
+                    why: "Codex listed the exact Fleet user item without a native turn ID".into(),
+                })
+        })
+        .transpose()
+}
+
+fn native_user_message(item: &Value, client_id: &str, digest: &[u8; 32]) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("userMessage")
+        && item.get("clientId").and_then(Value::as_str) == Some(client_id)
+        && item
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+        && item
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|content| exact_native_text(content, digest))
+}
+
+fn exact_native_text(content: &[Value], digest: &[u8; 32]) -> bool {
+    let [input] = content else {
+        return false;
+    };
+    input.get("type").and_then(Value::as_str) == Some("text")
+        && input
+            .get("text_elements")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        && input
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| <[u8; 32]>::from(Sha256::digest(text.as_bytes())) == *digest)
 }
 
 /// Whether `turn` completed before `recorded_ms`, allowing for the one-second
@@ -1283,7 +1887,11 @@ mod tests {
         let client_id = client_message_id(target.lead, target.batch);
         let delivery = CodexDeliverer::at_home(directory.path().to_owned());
         let marker = delivery.attempt_path(target.lead, target.batch);
-        write_attempt(&marker, &target, &session, &client_id, None).unwrap();
+        write_attempt(
+            &marker,
+            &CodexAttempt::new(&target, &session, &client_id, None, false),
+        )
+        .unwrap();
         let server_session = session.clone();
 
         let server = thread::spawn(move || {
@@ -1430,7 +2038,11 @@ mod tests {
         };
         let client_id = client_message_id(target.lead, target.batch);
         let marker = original.attempt_path(target.lead, target.batch);
-        write_attempt(&marker, &target, &session, &client_id, None).unwrap();
+        write_attempt(
+            &marker,
+            &CodexAttempt::new(&target, &session, &client_id, None, false),
+        )
+        .unwrap();
         drop(original);
         let restarted = CodexDeliverer::at_home(dir.path().to_owned());
         restarted.report(
@@ -1486,6 +2098,7 @@ mod tests {
     }
 
     const QUEUE_0178: &str = include_str!("../tests/fixtures/codex-0.178-queue-list.json");
+    const FIXTURE_QUEUE_ID: &str = "99999999-2222-4333-8444-555555555555";
     const TURNS_0178: [&str; 3] = [
         include_str!("../tests/fixtures/codex-0.178-turns-page-1.json"),
         include_str!("../tests/fixtures/codex-0.178-turns-page-2.json"),
@@ -1504,6 +2117,22 @@ mod tests {
         client_id: String,
         pages: Vec<String>,
     ) -> thread::JoinHandle<Vec<Value>> {
+        replay_daemon_with_queue(
+            listener,
+            connections,
+            client_id,
+            pages,
+            serde_json::from_str(QUEUE_0178).unwrap(),
+        )
+    }
+
+    fn replay_daemon_with_queue(
+        listener: UnixListener,
+        connections: usize,
+        client_id: String,
+        pages: Vec<String>,
+        queue: Value,
+    ) -> thread::JoinHandle<Vec<Value>> {
         thread::spawn(move || {
             let mut log = Vec::new();
             for _ in 0..connections {
@@ -1519,7 +2148,7 @@ mod tests {
                             "../tests/fixtures/codex-0.174-initialize.json"
                         ))
                         .unwrap(),
-                        "thread/queue/list" => serde_json::from_str(QUEUE_0178).unwrap(),
+                        "thread/queue/list" => queue.clone(),
                         "thread/turns/list" => {
                             let page = match value["params"]["cursor"].as_str() {
                                 None => 0,
@@ -1534,7 +2163,7 @@ mod tests {
                         }
                         "thread/queue/add" => serde_json::json!({
                             "queuedSubmission": {
-                                "id": "queue-2",
+                                "id": FIXTURE_QUEUE_ID,
                                 "input": value["params"]["input"].clone(),
                                 "clientUserMessageId": value["params"]["clientUserMessageId"].clone(),
                                 "responsesapiClientMetadata": null,
@@ -1563,6 +2192,428 @@ mod tests {
             session: Some(session),
             senders: "sender",
         }
+    }
+
+    #[test]
+    #[trace("FR-075-AC-11")]
+    fn fleet_queue_acceptance_waits_for_exact_native_turn_across_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let delivery = CodexDeliverer::at_home(directory.path().to_owned());
+        fs::create_dir_all(delivery.socket_path.parent().unwrap()).unwrap();
+        let listener = UnixListener::bind(&delivery.socket_path).unwrap();
+        let session: SessionId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+        let replacement: SessionId = "22222222-2222-4333-8444-555555555555".parse().unwrap();
+        let turn = "22222222-2222-4333-8444-666666666666";
+        let target = replay_target(&session);
+        let client_id = delivery.client_message_id(target.lead, target.batch);
+        let claim = relay_core::delivery::DeliveryClaim {
+            original_id: "original".into(),
+            attempt_id: "claimed".into(),
+        };
+        let text = "Fleet assignment";
+        let pages = vec![
+            serde_json::json!({"data": [{
+                "id": "22222222-2222-4333-8444-666666666667",
+                "items": [{"type":"userMessage", "id":"item-edited", "clientId":"RELAY_CLIENT_ID",
+                    "content":[{"type":"text","text":"Fleet assignment edited","text_elements":[]}]}]
+            },{
+                "id": turn,
+                "items": [
+                    {"type":"toolCall", "id":"item-0", "clientId":"RELAY_CLIENT_ID"},
+                    {"type":"userMessage", "id":"item-1", "clientId":"RELAY_CLIENT_ID",
+                        "content":[{"type":"text","text":text,"text_elements":[]}]}
+                ]
+            }]})
+            .to_string(),
+        ];
+        let daemon = replay_daemon(listener, 2, client_id.clone(), pages);
+        let marker = delivery.attempt_path(target.lead, target.batch);
+        assert!(matches!(
+            delivery.deliver_with_fleet_reservation(
+                &target,
+                None,
+                &mut || Ok(Some(crate::deliver::PreparedDelivery {
+                    text: text.into(),
+                    fleet_claims: Some(vec![claim.clone()])
+                })),
+                &mut |claims| {
+                    assert_eq!(claims, [claim.clone()]);
+                    assert!(
+                        !delivery
+                            .read_pending_attempt(&marker)
+                            .unwrap()
+                            .fleet
+                            .unwrap()
+                            .armed
+                    );
+                    Ok(())
+                }
+            ),
+            Err(DeliverError::Pending(_))
+        ));
+        let saved = delivery.read_pending_attempt(&marker).unwrap();
+        assert_eq!(
+            saved.fleet.unwrap().accepted.unwrap().queued_id,
+            FIXTURE_QUEUE_ID
+        );
+        drop(delivery);
+
+        let restarted = CodexDeliverer::at_home(directory.path().to_owned());
+        let mut rebound = target;
+        rebound.session = Some(&replacement);
+        assert!(matches!(
+            restarted.deliver(&rebound, "same batch"),
+            Err(DeliverError::Ambiguous(_))
+        ));
+        assert!(matches!(
+            restarted.deliver(&target, "same batch"),
+            Err(DeliverError::Pending(_))
+        ));
+        let acceptance = restarted.settle().remove(0);
+        let SettleAction::RecordFleetAcceptance {
+            evidence,
+            late: false,
+        } = acceptance.action
+        else {
+            panic!("unpublished queue acceptance")
+        };
+        assert_eq!(evidence.queued_submission.to_string(), FIXTURE_QUEUE_ID);
+        restarted.applied(&acceptance, &Ok(1));
+        let settlements = restarted.settle();
+        let settlement = &settlements[0];
+        let SettleAction::AckCodexTurn(native) = settlement.action else {
+            panic!("missing native consumption")
+        };
+        assert_eq!(native.session.to_string(), session.as_str());
+        assert_eq!(native.turn.to_string(), turn);
+        assert_eq!(native.client_message.to_string(), client_id);
+        assert!(native.first_observed_at_ms > 0);
+        restarted.applied(settlement, &Ok(0));
+        assert!(
+            marker.exists(),
+            "a missing Redis claim must not permit a second native add"
+        );
+        assert_eq!(
+            restarted.settle()[0].action,
+            settlement.action,
+            "retry must replay the persisted result without another provider read"
+        );
+        restarted.applied(settlement, &Ok(1));
+        assert!(!marker.exists());
+        let calls = daemon.join().unwrap();
+        assert_eq!(
+            methods(&calls)
+                .iter()
+                .filter(|method| **method == "thread/queue/add")
+                .count(),
+            1
+        );
+        assert!(
+            calls
+                .iter()
+                .filter(|call| call["params"]["threadId"].is_string())
+                .all(|call| call["params"]["threadId"] == session.as_str())
+        );
+    }
+
+    #[test]
+    #[trace("FR-075-AC-11")]
+    fn fleet_timeout_distinguishes_queue_acceptance_unverified_and_late_turn() {
+        for (observed, accepted, expected) in [
+            (
+                Ok(Search::Absent {
+                    queued: Some(FIXTURE_QUEUE_ID.into()),
+                }),
+                false,
+                DeadLetterReason::CodexAcceptedNotConsumed,
+            ),
+            (
+                Ok(Search::Absent { queued: None }),
+                true,
+                DeadLetterReason::CodexAcceptedNotConsumed,
+            ),
+            (
+                Ok(Search::Absent { queued: None }),
+                false,
+                DeadLetterReason::CodexAcceptanceUnverified,
+            ),
+            (
+                Err(CodexReason::NoResponse),
+                true,
+                DeadLetterReason::CodexConsumptionUnverified,
+            ),
+            (
+                Ok(Search::Consumed(Uuid::from_u128(49))),
+                true,
+                DeadLetterReason::CodexTurnObservedLate,
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let delivery = CodexDeliverer::at_home(directory.path().to_owned());
+            let session: SessionId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+            let target = replay_target(&session);
+            let client_id = delivery.client_message_id(target.lead, target.batch);
+            let mut attempt = CodexAttempt::new(&target, &session, &client_id, None, true);
+            let expired = crate::now_ms() - FLEET_TURN_TIMEOUT_MS;
+            attempt.fleet = Some(FleetAttempt {
+                started_at_ms: expired,
+                accepted: accepted
+                    .then(|| FleetAcceptance::new(FIXTURE_QUEUE_ID.into(), expired, expired)),
+                disposition: None,
+                armed: true,
+                ..FleetAttempt::new()
+            });
+            let marker = delivery.attempt_path(target.lead, target.batch);
+            write_attempt(&marker, &attempt).unwrap();
+            let mut settlement = Settlement {
+                lead: target.lead.into(),
+                batch: target.batch,
+                action: SettleAction::Renew(PENDING_RENEW_LEASE),
+                why: String::new(),
+                notice: None,
+                dead_letter_reason: None,
+            };
+            delivery.settle_fleet(&mut settlement, &attempt, &session, &marker, observed);
+            assert_eq!(settlement.action, SettleAction::DeadLetter);
+            assert_eq!(settlement.dead_letter_reason, Some(expected));
+            let decision = delivery.settle().remove(0);
+            if matches!(decision.action, SettleAction::RecordFleetAcceptance { .. }) {
+                delivery.applied(&decision, &Ok(1));
+            }
+            assert_eq!(delivery.settle()[0].dead_letter_reason, Some(expected));
+        }
+        let digest: [u8; 32] = Sha256::digest(b"Fleet assignment").into();
+        assert!(!native_user_message(
+            &serde_json::json!({"type":"toolCall", "id":"x", "clientId":"client"}),
+            "client",
+            &digest
+        ));
+        assert!(!native_user_message(
+            &serde_json::json!({"type":"userMessage", "id":"x", "clientId":"wrong"}),
+            "client",
+            &digest
+        ));
+    }
+
+    #[test]
+    #[trace("FR-075-AC-11")]
+    fn fleet_lost_reply_queue_proof_and_late_receipt_survive_restart_without_holding_new_mail() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut delivery = CodexDeliverer::at_home(directory.path().to_owned());
+        delivery.search_budget = Duration::ZERO;
+        fs::create_dir_all(delivery.socket_path.parent().unwrap()).unwrap();
+        let session: SessionId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+        let target = replay_target(&session);
+        let client = delivery.client_message_id(target.lead, target.batch);
+        let marker = delivery.attempt_path(target.lead, target.batch);
+        let text = "original exact Fleet body";
+        let input = serde_json::json!([{"type":"text","text":text,"text_elements":[]}]);
+        let mut attempt = CodexAttempt::new(&target, &session, &client, None, true);
+        let fleet = attempt.fleet.as_mut().unwrap();
+        fleet.armed = true;
+        fleet.input_sha256 = Sha256::digest(text.as_bytes()).into();
+        fleet.claims.push(relay_core::delivery::DeliveryClaim {
+            original_id: "native-original".into(),
+            attempt_id: "native-claim".into(),
+        });
+        fleet.positive_cursor = Some("page-3".into());
+        write_attempt(&marker, &attempt).unwrap();
+        let daemon = replay_daemon_with_queue(
+            UnixListener::bind(&delivery.socket_path).unwrap(),
+            1,
+            client.clone(),
+            vec![
+                serde_json::json!({"data":[], "nextCursor":"page-2"}).to_string(),
+                "{\"data\":[]}".into(),
+                "{\"data\":[]}".into(),
+            ],
+            serde_json::json!({"data":[{"id":FIXTURE_QUEUE_ID, "clientUserMessageId":client, "input":input}]}),
+        );
+        let queue_observed = delivery.settle().remove(0);
+        assert!(matches!(
+            queue_observed.action,
+            SettleAction::RecordFleetAcceptance { .. }
+        ));
+        delivery.applied(&queue_observed, &Ok(1));
+        let calls = daemon.join().unwrap();
+        assert_eq!(
+            history_cursors(&calls),
+            [Some("page-3"), None],
+            "positive cursor discovery cannot replace a fresh head"
+        );
+        let mut durable = delivery.read_pending_attempt(&marker).unwrap();
+        let accepted = durable.fleet.as_mut().unwrap().accepted.as_mut().unwrap();
+        assert_eq!(accepted.queued_id, FIXTURE_QUEUE_ID);
+        accepted.at_ms = crate::now_ms() - FLEET_TURN_TIMEOUT_MS;
+        replace_attempt(&marker, &durable).unwrap();
+        fs::remove_file(&delivery.socket_path).unwrap();
+        drop(delivery);
+
+        let restarted = CodexDeliverer::at_home(directory.path().to_owned());
+        let daemon = replay_daemon_with_queue(
+            UnixListener::bind(&restarted.socket_path).unwrap(),
+            1,
+            client.clone(),
+            vec![serde_json::json!({"data":[]}).to_string(); 2],
+            serde_json::json!({"data":[]}),
+        );
+        let expired = restarted.settle().remove(0);
+        assert_eq!(
+            expired.dead_letter_reason,
+            Some(DeadLetterReason::CodexAcceptedNotConsumed)
+        );
+        restarted.applied(&expired, &Ok(1));
+        assert!(!restarted.holds(target.lead, target.session));
+        assert!(marker.with_extension("late").exists());
+        assert!(!methods(&daemon.join().unwrap()).contains(&"thread/queue/add"));
+        fs::remove_file(&restarted.socket_path).unwrap();
+        drop(restarted);
+
+        let restarted = CodexDeliverer::at_home(directory.path().to_owned());
+        let turn = "22222222-2222-4333-8444-666666666666";
+        let daemon = replay_daemon_with_queue(
+            UnixListener::bind(&restarted.socket_path).unwrap(), 2, client.clone(),
+            vec![serde_json::json!({"data":[{"id":turn, "items":[{
+                "id":"native-item", "type":"userMessage", "clientId":"RELAY_CLIENT_ID", "content":input
+            }]}]}).to_string()], serde_json::json!({"data":[]}),
+        );
+        let new = BatchTarget {
+            batch: BatchId::new(target.batch.get() + 1),
+            ..target
+        };
+        assert!(restarted.deliver(&new, "unrelated mail").is_ok());
+        let late = restarted.settle_late_fleet().unwrap();
+        let SettleAction::RecordLateFleetTurn(native) = late.action else {
+            panic!("missing late native consumption")
+        };
+        assert_eq!(native.session.to_string(), session.as_str());
+        assert_eq!(native.turn.to_string(), turn);
+        assert_eq!(native.client_message.to_string(), client);
+        assert!(native.first_observed_at_ms > 0);
+        assert_eq!(
+            restarted.fleet_settlement(&late).unwrap().claims,
+            durable.fleet.unwrap().claims
+        );
+        restarted.applied(&late, &Ok(1));
+        assert!(!marker.with_extension("late").exists());
+        let calls = daemon.join().unwrap();
+        let adds: Vec<_> = calls
+            .iter()
+            .filter(|call| call["method"] == "thread/queue/add")
+            .collect();
+        assert_eq!(adds.len(), 1);
+        assert_ne!(adds[0]["params"]["clientUserMessageId"], client);
+    }
+
+    #[test]
+    #[trace("FR-075-AC-11")]
+    fn fleet_positive_discovery_crosses_history_pages_without_claiming_absence() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut delivery = CodexDeliverer::at_home(directory.path().to_owned());
+        delivery.search_budget = Duration::ZERO;
+        fs::create_dir_all(delivery.socket_path.parent().unwrap()).unwrap();
+        let session: SessionId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+        let target = replay_target(&session);
+        let client = delivery.client_message_id(target.lead, target.batch);
+        let marker = delivery
+            .attempt_path(target.lead, target.batch)
+            .with_extension("late");
+        let mut attempt = CodexAttempt::new(&target, &session, &client, None, true);
+        let fleet = attempt.fleet.as_mut().unwrap();
+        fleet.armed = true;
+        fleet.settled_at_ms = Some(crate::now_ms());
+        fleet.input_sha256 = Sha256::digest(b"exact Fleet work").into();
+        write_attempt(&marker, &attempt).unwrap();
+        let turn = "22222222-2222-4333-8444-666666666666";
+        let pages = vec![
+            serde_json::json!({"data":[], "nextCursor":"page-2"}).to_string(),
+            serde_json::json!({"data":[], "nextCursor":"page-3"}).to_string(),
+            serde_json::json!({"data":[{"id":turn, "items":[{
+                "id":"older-item", "type":"userMessage", "clientId":"RELAY_CLIENT_ID",
+                "content":[{"type":"text", "text":"exact Fleet work", "text_elements":[]}]
+            }]}]})
+            .to_string(),
+        ];
+        let daemon = replay_daemon_with_queue(
+            UnixListener::bind(&delivery.socket_path).unwrap(),
+            4,
+            client,
+            pages,
+            serde_json::json!({"data":[]}),
+        );
+        for cursor in ["page-2", "page-3"] {
+            let mut restarted = CodexDeliverer::at_home(directory.path().to_owned());
+            restarted.search_budget = Duration::ZERO;
+            let durable = restarted.read_pending_attempt(&marker).unwrap();
+            let search = restarted.reconcile(&session, &durable, &marker).unwrap();
+            assert_eq!(
+                search,
+                Search::Unfinished {
+                    cursor: Some(cursor.into()),
+                    queued: None
+                }
+            );
+            assert_eq!(
+                restarted
+                    .read_pending_attempt(&marker)
+                    .unwrap()
+                    .fleet
+                    .unwrap()
+                    .positive_cursor
+                    .as_deref(),
+                Some(cursor)
+            );
+            assert!(restarted.cursors.lock().unwrap().is_empty());
+        }
+        for _ in 0..2 {
+            // Restart after exact observation, before the disposition reaches disk.
+            let mut restarted = CodexDeliverer::at_home(directory.path().to_owned());
+            restarted.search_budget = Duration::ZERO;
+            let durable = restarted.read_pending_attempt(&marker).unwrap();
+            assert_eq!(
+                durable.fleet.as_ref().unwrap().positive_cursor.as_deref(),
+                Some("page-3")
+            );
+            assert_eq!(
+                restarted.reconcile(&session, &durable, &marker).unwrap(),
+                Search::Consumed(turn.parse().unwrap())
+            );
+        }
+        assert_eq!(
+            history_cursors(&daemon.join().unwrap()),
+            [None, Some("page-2"), None, Some("page-3"), Some("page-3")]
+        );
+    }
+
+    #[test]
+    #[trace("FR-075-AC-11")]
+    fn late_fleet_cursor_visits_every_marker_past_active_attempt_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let delivery = CodexDeliverer::at_home(directory.path().to_owned());
+        let session: SessionId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+        let count = (MAX_PENDING_ATTEMPTS + 2) as u64;
+        for index in 0..count {
+            let target = BatchTarget {
+                batch: BatchId::new(index + 1),
+                ..replay_target(&session)
+            };
+            let id = delivery.client_message_id(target.lead, target.batch);
+            let mut attempt = CodexAttempt::new(&target, &session, &id, None, true);
+            let fleet = attempt.fleet.as_mut().unwrap();
+            fleet.armed = true;
+            fleet.settled_at_ms = Some(crate::now_ms());
+            fleet.disposition = Some(FleetDisposition::AcceptedNotConsumed);
+            let path = delivery
+                .attempt_path(target.lead, target.batch)
+                .with_extension("late");
+            write_attempt(&path, &attempt).unwrap();
+        }
+        let seen: std::collections::BTreeSet<_> = (0..count)
+            .map(|_| delivery.next_late_attempt().unwrap().1.batch)
+            .collect();
+        assert_eq!(seen, (1..=count).collect());
+        assert!(delivery.next_late_attempt().is_none());
+        assert!(delivery.next_late_attempt().is_some());
     }
 
     #[test]
@@ -1617,7 +2668,11 @@ mod tests {
     ) -> PathBuf {
         let marker = delivery.attempt_path(target.lead, target.batch);
         let client_id = client_message_id(target.lead, target.batch);
-        write_attempt(&marker, target, session, &client_id, None).unwrap();
+        write_attempt(
+            &marker,
+            &CodexAttempt::new(target, session, &client_id, None, false),
+        )
+        .unwrap();
         fs::File::options()
             .write(true)
             .open(&marker)
@@ -1853,6 +2908,7 @@ mod tests {
     #[trace("FR-075-AC-3")]
     fn a_completed_turn_bounds_the_search_only_once_older_than_the_attempt() {
         let turn = |completed_at: Option<i64>| TurnRow {
+            id: None,
             items: Vec::new(),
             completed_at,
         };

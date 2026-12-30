@@ -2092,6 +2092,10 @@ impl SocketDeliverer {
                             SettleAction::Ack => "ack",
                             SettleAction::AckUnconfirmed => "ack_unconfirmed",
                             SettleAction::AckQueued => "ack_queued",
+                            SettleAction::AckCodexTurn(_)
+                            | SettleAction::RecordFleetAcceptance { .. }
+                            | SettleAction::ReleaseUnsentFleet
+                            | SettleAction::RecordLateFleetTurn(_) => return None,
                             SettleAction::Requeue => "requeue",
                             SettleAction::Redeliver => "redeliver",
                             SettleAction::DeadLetter => "dead_letter",

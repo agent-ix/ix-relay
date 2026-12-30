@@ -99,6 +99,29 @@ impl Keys {
         format!("{}inbox:{agent}", self.prefix)
     }
 
+    pub(super) fn codex_fleet_key(&self, agent: &AgentName) -> String {
+        format!("{}codex-fleet:{agent}", self.prefix)
+    }
+
+    pub(super) fn codex_fleet_receipt_key(
+        &self,
+        agent: &AgentName,
+        claim: &crate::delivery::DeliveryClaim,
+    ) -> String {
+        format!(
+            "{}codex-fleet-receipt:v1:{agent}:{}/{}",
+            self.prefix, claim.original_id, claim.attempt_id
+        )
+    }
+
+    pub(super) fn codex_fleet_unresolved_key(
+        &self,
+        agent: &AgentName,
+        session: &SessionId,
+    ) -> String {
+        format!("{}codex-fleet-unresolved:{agent}:{session}", self.prefix)
+    }
+
     pub(super) fn agents_key(&self) -> String {
         format!("{}agents", self.prefix)
     }
