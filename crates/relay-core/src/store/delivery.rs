@@ -24,13 +24,35 @@ impl Relay {
         batch: BatchId,
         popper: Popper,
     ) -> Result<DeliverySnapshot> {
+        self.prepare_delivery_for(agent, batch, popper, None)
+    }
+
+    /// Revalidates an off-tick native target and its authority at the same final boundary.
+    /// Unsupported handoff/recovery fences retain their lease without provider input.
+    #[implements("FR-081-AC-5", "FR-19430-AC-5")]
+    pub fn prepare_openshell_delivery(
+        &mut self,
+        agent: &AgentName,
+        batch: BatchId,
+        recipient: &crate::OpenShellRecipient,
+    ) -> Result<DeliverySnapshot> {
+        self.prepare_delivery_for(agent, batch, Popper::Watcher, Some(recipient))
+    }
+
+    fn prepare_delivery_for(
+        &mut self,
+        agent: &AgentName,
+        batch: BatchId,
+        popper: Popper,
+        native: Option<&crate::OpenShellRecipient>,
+    ) -> Result<DeliverySnapshot> {
         let armed = self.timeout.get();
         let deadline = Instant::now()
             .checked_add(armed)
             .ok_or(Error::DeliveryPreparation(
                 "preparation deadline is outside the clock",
             ))?;
-        let result = self.prepare_delivery_until(agent, batch, popper, deadline);
+        let result = self.prepare_delivery_until(agent, batch, popper, deadline, native);
         self.set_timeout(armed)?;
         if result.is_ok() && Instant::now() >= deadline {
             return Err(Error::DeliveryPreparation(
@@ -58,10 +80,18 @@ impl Relay {
         batch: BatchId,
         popper: Popper,
         deadline: Instant,
+        native: Option<&crate::OpenShellRecipient>,
     ) -> Result<DeliverySnapshot> {
         let inflight = self.keys.inflight_key(agent);
         let inbox = self.keys.inbox_key(agent);
         let mut keys = vec![inflight.clone(), inbox.clone()];
+        if native.is_some() {
+            keys.extend([
+                self.keys.agents_key(),
+                self.keys.openshell_recipients_key(),
+                self.keys.openshell_lanes_key(),
+            ]);
+        }
         self.preparation_timeout(deadline, 1)?;
         let initial: Vec<Vec<u8>> = self.conn.lrange(&inflight, 0, -1)?;
         for raw in &initial {
@@ -73,6 +103,8 @@ impl Relay {
                     self.keys.agents_key(),
                     self.keys.scope_versions_key(),
                     self.keys.lane_scope_key(),
+                    self.keys.openshell_recipients_key(),
+                    self.keys.openshell_lanes_key(),
                 ]);
                 keys.push(self.keys.directory_key(&stamp.lane.server().parse()?));
             }
@@ -81,6 +113,14 @@ impl Relay {
         keys.dedup();
         self.preparation_timeout(deadline, 1)?;
         self.watched_handoff(&keys, |relay| {
+            if let Some(expected) = native {
+                relay.preparation_timeout(deadline, 4)?;
+                if !relay.current_native_recipient(agent, expected)? {
+                    return Err(Error::DeliveryPreparation(
+                        "native recipient changed during preflight",
+                    ));
+                }
+            }
             relay.preparation_timeout(deadline, 2)?;
             let now = relay.relay_now_ms()?;
             let rows: Vec<Vec<u8>> = relay.conn.lrange(&inflight, 0, -1)?;
@@ -109,6 +149,15 @@ impl Relay {
                     Ok(entry) => entry,
                     Err(_) => continue,
                 };
+                if native.is_some()
+                    && metadata
+                        .as_ref()
+                        .is_some_and(|meta| meta.authority_fenced())
+                {
+                    return Err(Error::DeliveryPreparation(
+                        "native handoff or recovery fence cannot be freshly validated",
+                    ));
+                }
                 let state = match &message.assignment {
                     None => AssignmentState::Unmanaged,
                     Some(stamp) => {
@@ -210,6 +259,10 @@ impl Relay {
     ) -> Result<AssignmentState> {
         let verified = if stamp.recipient != *agent {
             false
+        } else if let Some(recipient) = self.openshell_recipient(agent)? {
+            recipient.lane.parse::<crate::Address>().ok().as_ref() == Some(&stamp.lane)
+                && recipient.thread_id == stamp.session.as_str()
+                && self.current_native_recipient(agent, &recipient)?
         } else {
             match self.directory_recipient(&stamp.lane)? {
                 DirectoryRead::Unique(proof) => {
@@ -237,6 +290,29 @@ impl Relay {
             authority.as_ref(),
             verified,
         ))
+    }
+
+    fn current_native_recipient(
+        &mut self,
+        agent: &AgentName,
+        expected: &crate::OpenShellRecipient,
+    ) -> Result<bool> {
+        expected.validate()?;
+        let current: Option<String> = self
+            .conn
+            .hget(self.keys.openshell_lanes_key(), &expected.lane)?;
+        Ok(current.as_deref() == Some(agent.as_str())
+            && self.openshell_recipient(agent)?.as_ref() == Some(expected)
+            && self.agent(agent)?.is_some_and(|registration| {
+                registration.kind == crate::OPENSHELL_KIND
+                    && registration
+                        .session_id
+                        .as_ref()
+                        .is_some_and(|session| session.as_str() == expected.thread_id)
+                    && registration
+                        .full_address()
+                        .is_some_and(|lane| lane.to_string() == expected.lane)
+            }))
     }
 }
 

@@ -75,6 +75,15 @@ pub(super) struct StoredMetadata {
     _handoff_scope_attempt: Option<String>,
 }
 
+impl StoredMetadata {
+    pub(super) fn authority_fenced(&self) -> bool {
+        self._recovery.is_some()
+            || self._ticket_handoff
+            || self._handoff_scope_revision.is_some()
+            || self._handoff_scope_attempt.is_some()
+    }
+}
+
 pub(super) fn pending_delivery_entry(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut stored: StoredMessage = serde_json::from_slice(bytes)
         .map_err(|_| Error::DeliveryPreparation("managed entry is malformed"))?;
@@ -95,6 +104,22 @@ pub(super) fn pending_delivery_entry(bytes: &[u8]) -> Result<Vec<u8>> {
 #[implements("FR-078-AC-3")]
 pub(crate) fn decode_message(bytes: &[u8]) -> std::result::Result<Message, serde_json::Error> {
     decode_delivery_entry(bytes).map(|(message, _)| message)
+}
+
+/// Decodes the public message together with its immutable original receipt ID.
+/// The ID remains internal metadata and is never added to the message payload.
+#[implements("FR-19430-AC-4")]
+pub(crate) fn decode_message_with_original(
+    bytes: &[u8],
+) -> std::result::Result<(Message, Option<String>), serde_json::Error> {
+    decode_delivery_entry(bytes).map(|(message, metadata)| {
+        (
+            message,
+            metadata
+                .map(|meta| meta.original)
+                .filter(|id| !id.is_empty()),
+        )
+    })
 }
 
 pub(super) fn decode_delivery_entry(
@@ -122,12 +147,13 @@ impl Relay {
         message: &Message,
         recipients: &[AgentName],
         publications: &[(String, String)],
+        idempotency_key: Option<&str>,
     ) -> Result<bool> {
         Self::validate_external_message(message)?;
         let mut command = redis::cmd("EVAL");
         command
             .arg(SEND_SCRIPT.as_str())
-            .arg(publications.len() + recipients.len() + 1);
+            .arg(publications.len() + recipients.len() + 2);
         for (key, _) in publications {
             command.arg(key);
         }
@@ -136,6 +162,7 @@ impl Relay {
         }
         command
             .arg(self.keys.log_key())
+            .arg(self.keys.openshell_replies_key())
             .arg(publications.len())
             .arg(recipients.len());
         for (_, publication) in publications {
@@ -145,10 +172,13 @@ impl Relay {
         for recipient in recipients {
             command.arg(recipient.as_str());
         }
-        Ok(command
+        command
             .arg(self.keys.receipt_stream_key())
             .arg(self.keys.receipt_meta_key())
-            .query(&mut self.conn)?)
+            .arg(idempotency_key.unwrap_or(""))
+            .arg("ixrelay-native-reply-v1");
+        let accepted: i64 = command.query(&mut self.conn)?;
+        Ok(accepted == 1)
     }
 
     /// Persists a transport's successful observation for an existing attempt.

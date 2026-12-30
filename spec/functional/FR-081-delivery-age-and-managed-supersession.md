@@ -52,11 +52,15 @@ relay SHALL suppress the earlier assignment without claiming delivery.
   a `Removed` receipt with reason `superseded_assignment` atomically, preserving
   mixed-batch survivors and never emitting delivery or acknowledgement for a
   suppressed entry. All-suppressed SHALL be an explicit no-send outcome.
-- Hook output, terminal, Claude socket, native/scoped Codex and plain/JSON inbox
+- Hook output, terminal, Claude socket, native/scoped Codex, OpenShell worker and plain/JSON inbox
   delivery SHALL share preparation immediately before their irreversible send
   boundary, after slow preflight. Failure or inadequate budget SHALL preserve
   definitely-unsent entries without a false ack. Pending/held/ambiguous accepted
   content SHALL retain its original evidence without a freshness-update replay.
+- The OpenShell worker SHALL revalidate its saved native recipient and run the
+  shared preparation after sandbox preflight. Supported managed assignments SHALL
+  use the same revision policy. Handoff/recovery fences that the worker cannot
+  freshly validate SHALL retain their lease without exec, reply or acknowledgement.
 - Peek SHALL remain read-only. The byte budget SHALL include the longest notice.
 
 ## Acceptance Criteria

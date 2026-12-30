@@ -322,11 +322,585 @@ impl Deliverer for RealHerdr {
         .map(|_| ())
         .map_err(DeliverError::from)
     }
+
+    fn deliver_openshell(
+        &self,
+        recipient: &relay_core::OpenShellRecipient,
+        exec_env: &[relay_core::OpenShellExecEnv],
+        text: &str,
+    ) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
+        deliver_openshell_with_runner(&herdr_cli::RealProcessRunner, recipient, exec_env, text)
+    }
+
+    fn deliver_openshell_prepared(
+        &self,
+        recipient: &relay_core::OpenShellRecipient,
+        exec_env: &[relay_core::OpenShellExecEnv],
+        prepare: &mut crate::deliver::Preparation<'_>,
+    ) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
+        deliver_openshell_prepared_with_runner(
+            &herdr_cli::RealProcessRunner,
+            recipient,
+            exec_env,
+            prepare,
+        )
+    }
+}
+
+#[implements("FR-19430-AC-2", "FR-19430-AC-5")]
+pub(super) fn deliver_openshell_with_runner(
+    runner: &impl herdr_cli::ProcessRunner,
+    recipient: &relay_core::OpenShellRecipient,
+    exec_env: &[relay_core::OpenShellExecEnv],
+    text: &str,
+) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
+    deliver_openshell_prepared_with_runner(runner, recipient, exec_env, &mut || {
+        Ok(Some(text.to_owned()))
+    })
+}
+
+#[implements("FR-081-AC-5", "FR-19430-AC-2", "FR-19430-AC-5")]
+pub(super) fn deliver_openshell_prepared_with_runner(
+    runner: &impl herdr_cli::ProcessRunner,
+    recipient: &relay_core::OpenShellRecipient,
+    exec_env: &[relay_core::OpenShellExecEnv],
+    prepare: &mut crate::deliver::Preparation<'_>,
+) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
+    recipient
+        .validate()
+        .map_err(|error| DeliverError::Undeliverable(error.to_string()))?;
+    for value in exec_env {
+        value
+            .validate()
+            .map_err(|error| DeliverError::NotSent(error.to_string()))?;
+    }
+    let scope = [
+        "--gateway",
+        recipient.gateway.as_str(),
+        "--workspace",
+        recipient.workspace.as_str(),
+    ];
+    let mut get = vec![
+        "sandbox".to_owned(),
+        "get".to_owned(),
+        recipient.sandbox_name.clone(),
+        "-o".to_owned(),
+        "json".to_owned(),
+    ];
+    get.extend(scope.iter().map(|arg| (*arg).to_owned()));
+    let get_args = get.iter().map(String::as_str).collect::<Vec<_>>();
+    let require_identity = |check_phase: bool| -> Result<(), DeliverError> {
+        let state_output = runner
+            .run("openshell", &get_args, Duration::from_secs(8))
+            .map_err(|error| DeliverError::NotSent(error.to_string()))?;
+        if !state_output.success {
+            let detail = String::from_utf8_lossy(&state_output.stderr).into_owned();
+            let lower = detail.to_ascii_lowercase();
+            if (lower.contains("status: notfound") || lower.contains("code = notfound"))
+                && lower.contains("sandbox not found")
+                && lower.contains(&recipient.sandbox_name.to_ascii_lowercase())
+            {
+                return Err(DeliverError::Undeliverable(format!(
+                    "OpenShell reports the exact sandbox absent; recipient is undeliverable: {detail}"
+                )));
+            }
+            return Err(DeliverError::NotSent(format!(
+                "OpenShell sandbox get failed: {detail}"
+            )));
+        }
+        let state: serde_json::Value =
+            serde_json::from_slice(&state_output.stdout).map_err(|error| {
+                DeliverError::NotSent(format!("invalid OpenShell sandbox get: {error}"))
+            })?;
+        let (Some(id), Some(name), Some(workspace)) = (
+            state.get("id").and_then(serde_json::Value::as_str),
+            state.get("name").and_then(serde_json::Value::as_str),
+            state.get("workspace").and_then(serde_json::Value::as_str),
+        ) else {
+            return Err(DeliverError::NotSent(
+                "OpenShell sandbox get omitted valid ID, name, or workspace; message remains queued"
+                    .into(),
+            ));
+        };
+        if id != recipient.sandbox_id
+            || name != recipient.sandbox_name
+            || workspace != recipient.workspace
+        {
+            return Err(DeliverError::Undeliverable(
+                "OpenShell sandbox identity changed; recipient is undeliverable".into(),
+            ));
+        }
+        if check_phase {
+            match state["phase"].as_str() {
+                Some("Ready") => {}
+                Some("Stopped" | "Deleted" | "Failed") => {
+                    return Err(DeliverError::Undeliverable(
+                        "OpenShell sandbox is stopped; recipient is undeliverable".into(),
+                    ));
+                }
+                phase => {
+                    return Err(DeliverError::NotSent(format!(
+                        "OpenShell sandbox is not Ready (phase {phase:?}); message remains queued"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    };
+    require_identity(true)?;
+    let text = crate::deliver::prepared_text(prepare)?;
+
+    let mut exec = vec![
+        "sandbox".to_owned(),
+        "exec".to_owned(),
+        recipient.sandbox_name.clone(),
+        "--no-tty".to_owned(),
+        "--no-login-shell".to_owned(),
+        "--workdir".to_owned(),
+        "/sandbox/work".to_owned(),
+        "--env".to_owned(),
+        "CODEX_HOME=/sandbox/.aidlc/codex".to_owned(),
+        "--env".to_owned(),
+        format!("IX_AIDLC_STOP_LANE={}", recipient.lane),
+        "--env".to_owned(),
+        format!("CODEX_THREAD_ID={}", recipient.thread_id),
+        "--gateway".to_owned(),
+        recipient.gateway.clone(),
+        "--workspace".to_owned(),
+        recipient.workspace.clone(),
+        "--".to_owned(),
+        "codex".to_owned(),
+        "exec".to_owned(),
+        "resume".to_owned(),
+        "--json".to_owned(),
+        recipient.thread_id.clone(),
+        text,
+    ];
+    let env_insert_at = exec
+        .iter()
+        .position(|arg| arg == "--gateway")
+        .expect("OpenShell exec command includes its gateway scope");
+    for value in exec_env.iter().rev() {
+        exec.splice(
+            env_insert_at..env_insert_at,
+            [
+                "--env".to_owned(),
+                format!("{}={}", value.name, value.value),
+            ],
+        );
+    }
+    let exec_args = exec.iter().map(String::as_str).collect::<Vec<_>>();
+    let output = runner
+        .run("openshell", &exec_args, Duration::from_secs(30))
+        .map_err(|error| {
+            if matches!(error, ProcessError::Spawn { .. }) {
+                DeliverError::NotSent(error.to_string())
+            } else {
+                DeliverError::Ambiguous(error.to_string())
+            }
+        })?;
+    if let Err(error) = require_identity(true) {
+        return Err(match error {
+            DeliverError::Undeliverable(detail) => DeliverError::Undeliverable(detail),
+            other => DeliverError::Ambiguous(format!(
+                "OpenShell post-exec identity check is uncertain: {other:?}"
+            )),
+        });
+    }
+    if !output.success {
+        let detail = String::from_utf8_lossy(&output.stderr).into_owned();
+        return Err(DeliverError::Ambiguous(format!(
+            "OpenShell Codex resume exited {}: {detail}",
+            output.status_code
+        )));
+    }
+    let reply = parse_completed_codex_turn(&output.stdout, &recipient.thread_id)?;
+    Ok(crate::deliver::OpenShellDelivery {
+        evidence: relay_core::receipts::DeliveryEvidence::CodexQueued,
+        reply,
+    })
+}
+
+#[implements("FR-19430-AC-4")]
+fn parse_completed_codex_turn(output: &[u8], thread_id: &str) -> Result<String, DeliverError> {
+    let text = std::str::from_utf8(output)
+        .map_err(|error| DeliverError::Ambiguous(format!("Codex output is not UTF-8: {error}")))?;
+    let mut started = false;
+    let mut turn_started = false;
+    let mut turn_completed = false;
+    let mut final_reply = None;
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let event: serde_json::Value = serde_json::from_str(line).map_err(|error| {
+            DeliverError::Ambiguous(format!("Codex emitted invalid JSONL: {error}"))
+        })?;
+        let event_type = event.get("type").and_then(serde_json::Value::as_str);
+        if event
+            .get("thread_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|observed| observed != thread_id)
+        {
+            return Err(DeliverError::Ambiguous(
+                "Codex output included an event for a different thread".into(),
+            ));
+        }
+        if (!started && event_type != Some("thread.started"))
+            || (started
+                && !turn_started
+                && !turn_completed
+                && !matches!(event_type, Some("thread.started" | "turn.started")))
+        {
+            return Err(DeliverError::Ambiguous(
+                "Codex output did not begin with one thread and turn start".into(),
+            ));
+        }
+        match event_type {
+            Some("thread.started") => {
+                if started
+                    || turn_started
+                    || event.get("thread_id").and_then(serde_json::Value::as_str) != Some(thread_id)
+                {
+                    return Err(DeliverError::Ambiguous(
+                        "Codex thread start did not match the registered handle or event order"
+                            .into(),
+                    ));
+                }
+                started = true;
+            }
+            Some("turn.started") => {
+                if !started || turn_started || turn_completed {
+                    return Err(DeliverError::Ambiguous(
+                        "Codex turn start was missing its thread or duplicated".into(),
+                    ));
+                }
+                turn_started = true;
+            }
+            Some("turn.completed") => {
+                if !turn_started || turn_completed || final_reply.is_none() {
+                    return Err(DeliverError::Ambiguous(
+                        "Codex turn completed without one active turn and final answer".into(),
+                    ));
+                }
+                turn_completed = true;
+            }
+            Some("item.completed")
+                if event
+                    .pointer("/item/type")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("agent_message")
+                    && event
+                        .pointer("/item/phase")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("final_answer") =>
+            {
+                if !turn_started || turn_completed {
+                    return Err(DeliverError::Ambiguous(
+                        "Codex final answer was outside the active turn".into(),
+                    ));
+                }
+                let Some(reply) = event
+                    .pointer("/item/text")
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    return Err(DeliverError::Ambiguous(
+                        "Codex final answer has no text".into(),
+                    ));
+                };
+                if final_reply.replace(reply.to_owned()).is_some() {
+                    return Err(DeliverError::Ambiguous(
+                        "Codex emitted more than one final answer".into(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        if turn_completed && event_type != Some("turn.completed") {
+            return Err(DeliverError::Ambiguous(
+                "Codex emitted events after the completed turn".into(),
+            ));
+        }
+    }
+    if !started || !turn_started || !turn_completed {
+        return Err(DeliverError::Ambiguous(
+            "Codex output lacks one complete thread and turn lifecycle".into(),
+        ));
+    }
+    final_reply
+        .filter(|reply| !reply.trim().is_empty())
+        .ok_or_else(|| DeliverError::Ambiguous("Codex completed without a final answer".into()))
 }
 
 #[cfg(test)]
 mod tests {
     use ix_trace_rs::trace;
+    use std::cell::RefCell;
+
+    struct OpenshellRunner {
+        outputs: RefCell<Vec<herdr_cli::Output>>,
+        calls: RefCell<Vec<Vec<String>>>,
+    }
+
+    impl herdr_cli::ProcessRunner for OpenshellRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _timeout: Duration,
+        ) -> Result<herdr_cli::Output, ProcessError> {
+            assert_eq!(program, "openshell");
+            self.calls
+                .borrow_mut()
+                .push(args.iter().map(|arg| (*arg).to_owned()).collect());
+            Ok(self.outputs.borrow_mut().remove(0))
+        }
+    }
+
+    fn runner(state: &str) -> OpenshellRunner {
+        OpenshellRunner {
+            outputs: RefCell::new(vec![
+                herdr_cli::Output {
+                    status_code: 0,
+                    success: true,
+                    stdout: state.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                },
+                herdr_cli::Output {
+                    status_code: 0,
+                    success: true,
+                stdout: br#"{"thread_id":"01a2c006-b93d-7671-b427-f0970a5fc1c3","type":"thread.started"}
+{"type":"turn.started"}
+{"item":{"text":"acknowledged","type":"agent_message","phase":"final_answer"},"type":"item.completed"}
+{"type":"turn.completed"}"#.to_vec(),
+                    stderr: Vec::new(),
+                },
+                herdr_cli::Output {
+                    status_code: 0,
+                    success: true,
+                    stdout: state.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                },
+            ]),
+            calls: RefCell::default(),
+        }
+    }
+
+    fn openshell_recipient() -> relay_core::OpenShellRecipient {
+        relay_core::OpenShellRecipient {
+            gateway: "swm1363-b".into(),
+            workspace: "default".into(),
+            sandbox_name: "swm1458-assigned".into(),
+            sandbox_id: "sandbox-123".into(),
+            thread_id: "01a2c006-b93d-7671-b427-f0970a5fc1c3".into(),
+            lane: "titan:dev:aidlc-sandbox".into(),
+        }
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-2", "FR-19430-AC-3")]
+    fn openshell_resume_pins_saved_sandbox_and_thread_identity() {
+        let recipient = openshell_recipient();
+        let exec_env = [
+            relay_core::OpenShellExecEnv {
+                name: "SSL_CERT_FILE".into(),
+                value: "/sandbox/.aidlc/fixture/cert.pem".into(),
+            },
+            relay_core::OpenShellExecEnv {
+                name: "SWM1465_FIXTURE_TOKEN".into(),
+                value: "synthetic-only-token".into(),
+            },
+            relay_core::OpenShellExecEnv {
+                name: "NO_PROXY".into(),
+                value: "127.0.0.1,localhost".into(),
+            },
+            relay_core::OpenShellExecEnv {
+                name: "no_proxy".into(),
+                value: "127.0.0.1,localhost".into(),
+            },
+        ];
+        let runner = runner(
+            r#"{"id":"sandbox-123","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#,
+        );
+        let result =
+            deliver_openshell_with_runner(&runner, &recipient, &exec_env, "please report back")
+                .unwrap();
+        assert_eq!(
+            result.evidence,
+            relay_core::receipts::DeliveryEvidence::CodexQueued
+        );
+        assert_eq!(result.reply, "acknowledged");
+        let calls = runner.calls.borrow();
+        assert_eq!(calls.len(), 3);
+        let thread_env = calls[1]
+            .iter()
+            .position(|arg| arg == "CODEX_THREAD_ID=01a2c006-b93d-7671-b427-f0970a5fc1c3")
+            .unwrap();
+        let gateway_scope = calls[1].iter().position(|arg| arg == "--gateway").unwrap();
+        assert!(thread_env < gateway_scope);
+        assert!(
+            calls[1]
+                .windows(2)
+                .any(|pair| pair[0] == "resume" && pair[1] == "--json")
+        );
+        assert!(!calls[1].iter().any(|arg| arg == "--sandbox-id"));
+        assert!(calls[1].iter().any(|arg| arg == &recipient.thread_id));
+        assert!(calls[1].iter().any(|arg| arg == "please report back"));
+        for value in &exec_env {
+            assert!(
+                calls[1]
+                    .iter()
+                    .any(|arg| arg == &format!("{}={}", value.name, value.value))
+            );
+        }
+        assert!(calls[0].iter().any(|arg| arg == "get"));
+        assert!(calls[2].iter().any(|arg| arg == "get"));
+    }
+
+    #[test]
+    #[trace("FR-081-AC-1", "FR-081-AC-5")]
+    fn openshell_final_preparation_follows_sandbox_preflight_and_withholding_never_executes() {
+        let recipient = openshell_recipient();
+        let state = r#"{"id":"sandbox-123","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#;
+        for failed in [false, true] {
+            let runner = runner(state);
+            let result =
+                deliver_openshell_prepared_with_runner(&runner, &recipient, &[], &mut || {
+                    assert_eq!(
+                        runner.calls.borrow().len(),
+                        1,
+                        "sandbox preflight precedes callback"
+                    );
+                    if failed {
+                        Err(DeliverError::Deferred("authority read failed".into()))
+                    } else {
+                        Ok(None)
+                    }
+                });
+            assert!(result.is_err());
+            assert_eq!(
+                runner.calls.borrow().len(),
+                1,
+                "no provider exec or postcheck after withholding/failure"
+            );
+        }
+        let runner = runner(state);
+        let message = relay_core::Message {
+            from: "fixture:work:plan".parse().unwrap(),
+            to: relay_core::Target::Agent("recipient".parse().unwrap()),
+            text: "left behind a long preflight".into(),
+            sent_at_ms: 1_800_000_000_000,
+            forwarded: false,
+            assignment: None,
+        };
+        let result = deliver_openshell_prepared_with_runner(&runner, &recipient, &[], &mut || {
+            assert_eq!(runner.calls.borrow().len(), 1);
+            Ok(Some(relay_core::AddressBook::default().render_delivery_at(
+                &message,
+                true,
+                relay_core::delivery::AssignmentState::Unmanaged,
+                Some(message.sent_at_ms + 86_400_000),
+            )))
+        });
+        assert!(result.is_ok());
+        let calls = runner.calls.borrow();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[1].iter().any(|arg| arg.contains("age 86400s")
+            && arg.contains("STALE")
+            && arg.contains("(redelivered)")));
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn openshell_resume_requires_completed_evidence_for_the_registered_thread() {
+        let thread = "01a2c006-b93d-7671-b427-f0970a5fc1c3";
+        let complete = format!(
+            "{{\"thread_id\":\"{thread}\",\"type\":\"thread.started\"}}\n{{\"type\":\"turn.started\"}}\n{{\"item\":{{\"text\":\"reply\",\"type\":\"agent_message\",\"phase\":\"final_answer\"}},\"type\":\"item.completed\"}}\n{{\"type\":\"turn.completed\"}}"
+        );
+        assert_eq!(
+            parse_completed_codex_turn(complete.as_bytes(), thread).unwrap(),
+            "reply"
+        );
+        assert!(
+            parse_completed_codex_turn(complete.as_bytes(), "00000000-0000-0000-0000-000000000000")
+                .is_err()
+        );
+        assert!(parse_completed_codex_turn(b"{}\n", thread).is_err());
+        let out_of_order = format!(
+            "{{\"type\":\"turn.started\"}}\n{{\"thread_id\":\"{thread}\",\"type\":\"thread.started\"}}\n"
+        );
+        assert!(parse_completed_codex_turn(out_of_order.as_bytes(), thread).is_err());
+        let duplicate_turn = format!(
+            "{{\"thread_id\":\"{thread}\",\"type\":\"thread.started\"}}\n{{\"type\":\"turn.started\"}}\n{{\"type\":\"turn.started\"}}\n"
+        );
+        assert!(parse_completed_codex_turn(duplicate_turn.as_bytes(), thread).is_err());
+    }
+
+    #[test]
+    fn openshell_replacement_is_dead_lettered_before_exec() {
+        let recipient = openshell_recipient();
+        let runner = runner(
+            r#"{"id":"replacement-id","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#,
+        );
+        let error =
+            deliver_openshell_with_runner(&runner, &recipient, &[], "do not forward").unwrap_err();
+        assert!(matches!(error, DeliverError::Undeliverable(_)));
+        assert_eq!(runner.calls.borrow().len(), 1);
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-5")]
+    fn openshell_get_without_identity_is_uncertain_and_not_terminal() {
+        let recipient = openshell_recipient();
+        for state in [
+            r#"{"name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#,
+            r#"{"id":17,"name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#,
+            r#"{"id":"sandbox-123","name":"swm1458-assigned","workspace":null,"phase":"Ready"}"#,
+        ] {
+            let runner = runner(state);
+            assert!(matches!(
+                deliver_openshell_with_runner(&runner, &recipient, &[], "message"),
+                Err(DeliverError::NotSent(_))
+            ));
+            assert_eq!(runner.calls.borrow().len(), 1);
+        }
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-5")]
+    fn openshell_exact_not_found_is_terminal_but_uncertain_get_is_not() {
+        let recipient = openshell_recipient();
+        let absent = OpenshellRunner {
+            outputs: RefCell::new(vec![herdr_cli::Output {
+                status_code: 1,
+                success: false,
+                stdout: Vec::new(),
+                stderr: format!(
+                    "rpc error: code = NotFound desc = sandbox not found: {}",
+                    recipient.sandbox_name
+                )
+                .into_bytes(),
+            }]),
+            calls: RefCell::default(),
+        };
+        assert!(matches!(
+            deliver_openshell_with_runner(&absent, &recipient, &[], "message"),
+            Err(DeliverError::Undeliverable(_))
+        ));
+        assert_eq!(absent.calls.borrow().len(), 1);
+
+        let uncertain = OpenshellRunner {
+            outputs: RefCell::new(vec![herdr_cli::Output {
+                status_code: 1,
+                success: false,
+                stdout: Vec::new(),
+                stderr: b"rpc error: code = Unavailable desc = gateway timeout".to_vec(),
+            }]),
+            calls: RefCell::default(),
+        };
+        assert!(matches!(
+            deliver_openshell_with_runner(&uncertain, &recipient, &[], "message"),
+            Err(DeliverError::NotSent(_))
+        ));
+        assert_eq!(uncertain.calls.borrow().len(), 1);
+    }
 
     use super::*;
 

@@ -70,7 +70,7 @@ pub(crate) fn observe(relay: &mut Relay, name: &AgentName, reg: &Registration) -
     Some(Observed {
         destination_present: probe.destination_present,
         machine: reg.machine.to_string(),
-        has_pane: reg.herdr_pane.is_some()
+        has_pane: (reg.kind == relay_core::OPENSHELL_KIND || reg.herdr_pane.is_some())
             && !(same_session && probe.activity_kind.as_deref() == Some("session_end")),
         waiting: probe.inbox_len,
         heartbeat: probe.heartbeat,

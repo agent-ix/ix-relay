@@ -226,6 +226,7 @@ impl ErrorKind {
             | E::EscalationAlreadyResolved(_)
             | E::EmptyDecision { .. }
             | E::InvalidSessionId { .. }
+            | E::InvalidCodexWakeRoute
             | E::InvalidId { .. }
             | E::UnsafeEscalationText { .. } => Self::Rejected,
         }

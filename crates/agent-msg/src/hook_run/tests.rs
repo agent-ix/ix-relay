@@ -342,6 +342,9 @@ impl Bus for FakeBus {
         Ok(BudgetPopResult {
             pending: w.inbox.len(),
             redelivered: vec![false; messages.len()],
+            original_ids: (0..messages.len())
+                .map(|index| Some(format!("hook-fixture-original-{index}")))
+                .collect(),
             at_cap: w.capped,
             stuck: w.stuck,
             evicted: 0,

@@ -1011,6 +1011,7 @@ fn tc_044_06_nothing_is_typed_whatever_the_socket_answers() {
             DeliverError::Ambiguous(_) => "ambiguous",
             DeliverError::Pending(_) => "pending",
             DeliverError::NotSent(_) => "not sent",
+            DeliverError::Undeliverable(_) => "undeliverable",
         });
         assert_eq!(kind, expect.err(), "{posted:?}");
         assert!(matches!(typed, Err(DeliverError::Deferred(_))), "{typed:?}");

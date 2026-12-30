@@ -103,6 +103,21 @@ impl Keys {
         format!("{}agents", self.prefix)
     }
 
+    /// OpenShell execution identity for native recipients, keyed by relay name.
+    pub(super) fn openshell_recipients_key(&self) -> String {
+        format!("{}openshell:recipients", self.prefix)
+    }
+
+    /// Current OpenShell registration name per lane; superseded queues stay intact.
+    pub(super) fn openshell_lanes_key(&self) -> String {
+        format!("{}openshell:lanes", self.prefix)
+    }
+
+    /// Idempotency markers for replies emitted by one native lead turn.
+    pub(super) fn openshell_replies_key(&self) -> String {
+        format!("{}openshell:replies", self.prefix)
+    }
+
     /// Lane address to its [`crate::LaneScope`] JSON (FR-057).
     pub(super) fn lane_scope_key(&self) -> String {
         format!("{}lane:scope", self.prefix)
@@ -343,6 +358,9 @@ mod tests {
             ("work_events_start_key", relay.work_events_start_key()),
             ("inbox_key", relay.inbox_key(&agent)),
             ("agents_key", relay.agents_key()),
+            ("openshell_recipients_key", relay.openshell_recipients_key()),
+            ("openshell_lanes_key", relay.openshell_lanes_key()),
+            ("openshell_replies_key", relay.openshell_replies_key()),
             ("lane_scope_key", relay.lane_scope_key()),
             ("scope_versions_key", relay.scope_versions_key()),
             ("scope_move_defects_key", relay.scope_move_defects_key()),
@@ -408,6 +426,9 @@ mod tests {
             ("work_events_start_key", "p:work-events-start"),
             ("inbox_key", "p:inbox:lead-a"),
             ("agents_key", "p:agents"),
+            ("openshell_recipients_key", "p:openshell:recipients"),
+            ("openshell_lanes_key", "p:openshell:lanes"),
+            ("openshell_replies_key", "p:openshell:replies"),
             ("lane_scope_key", "p:lane:scope"),
             ("scope_versions_key", "p:lane:scope-versions"),
             ("scope_move_defects_key", "p:lane:scope-move-defects"),
@@ -497,6 +518,9 @@ mod tests {
             other.work_events_start_key(),
             other.inbox_key(&agent),
             other.agents_key(),
+            other.openshell_recipients_key(),
+            other.openshell_lanes_key(),
+            other.openshell_replies_key(),
             other.lane_scope_key(),
             other.scope_versions_key(),
             other.scope_move_defects_key(),

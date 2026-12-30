@@ -88,7 +88,12 @@ impl Inbox for Counting {
         self.requeued.push(batch.messages.clone());
     }
 
-    fn dead_letter(&mut self, _batch: &PoppedBatch) {}
+    fn dead_letter(
+        &mut self,
+        _batch: &PoppedBatch,
+        _reason: relay_core::receipts::DeadLetterReason,
+    ) {
+    }
 }
 
 fn batch() -> PoppedBatch {

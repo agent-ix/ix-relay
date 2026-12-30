@@ -4,7 +4,7 @@
 //! unit-tested against a fake [`Herdr`] with no live herdr session or Redis.
 
 use ix_trace_rs::implements;
-use relay_core::{BatchId, Message, PaneId, SessionId};
+use relay_core::{BatchId, Message, OpenShellRecipient, PaneId, SessionId};
 
 use crate::{
     deliver::{BatchTarget, DeliverError, Deliverer, Route},
@@ -78,7 +78,12 @@ pub trait Inbox {
     fn requeue(&mut self, batch: &PoppedBatch);
     /// Moves `batch` to the lead's dead letters. Called only when the transport
     /// knows it will never be delivered (the receiver's user denied it).
-    fn dead_letter(&mut self, batch: &PoppedBatch);
+    fn dead_letter(&mut self, batch: &PoppedBatch, reason: relay_core::receipts::DeadLetterReason);
+    /// Sends a completed native turn's final answer to the original senders.
+    /// The correlation includes both the popped batch and the exact Codex thread.
+    fn reply(&mut self, _batch: &PoppedBatch, _thread_id: &str, _text: &str) -> bool {
+        false
+    }
 }
 
 /// What happened trying to deliver to one lead this tick.
@@ -470,6 +475,7 @@ pub fn try_deliver<H: Herdr + Deliverer>(
         }
         Via::Codex => herdr.post_codex_prepared(&target, None, &mut prepare),
         Via::Terminal => herdr.deliver_to_prepared(&target, pane, &mut prepare),
+        Via::OpenShell => unreachable!("OpenShell delivery has its own entry point"),
     };
     if let Some(why) = preparation_failed {
         return Outcome::PreparationFailed { why };
@@ -499,12 +505,84 @@ pub fn try_deliver<H: Herdr + Deliverer>(
     }
 }
 
+/// Delivers to a registered OpenShell recipient without consulting Herdr pane state.
+/// Native identity is checked by the transport from the exact saved SPAWN handle.
+pub fn try_deliver_openshell<H: Herdr + Deliverer>(
+    herdr: &H,
+    lead: &str,
+    recipient: &OpenShellRecipient,
+    exec_env: &[relay_core::OpenShellExecEnv],
+    inbox: &mut impl Inbox,
+) -> Outcome {
+    let batch = match inbox.pop() {
+        PopOutcome::Empty => return Outcome::RaceEmptied,
+        PopOutcome::AtCap => return Outcome::InflightFull,
+        PopOutcome::Failed(e) => return Outcome::PopFailed(e),
+        PopOutcome::Popped(batch) => batch,
+    };
+    let target = BatchTarget {
+        lead,
+        kind: relay_core::OPENSHELL_KIND,
+        session: None,
+        batch: batch.batch,
+        senders: &batch.senders,
+    };
+    let mut prepared = None;
+    let mut preparation_failed = None;
+    let result = herdr.deliver_openshell_prepared(recipient, exec_env, &mut || {
+        let snapshot = match inbox.prepare(&batch) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                preparation_failed = Some(error.to_string());
+                return Err(error);
+            }
+        };
+        let text = snapshot.as_ref().map_or_else(
+            || Some(batch.rendered.clone()),
+            |snapshot| (!snapshot.messages.is_empty()).then(|| inbox.render_prepared(snapshot)),
+        );
+        prepared = snapshot;
+        Ok(text)
+    });
+    if let Some(why) = preparation_failed {
+        return Outcome::PreparationFailed { why };
+    }
+    let batch = if let Some(snapshot) = prepared {
+        if snapshot.messages.is_empty() {
+            return Outcome::Withheld {
+                suppressed: snapshot.suppressed,
+                retained: snapshot.withheld,
+            };
+        }
+        PoppedBatch {
+            messages: snapshot.messages,
+            ..batch
+        }
+    } else {
+        batch
+    };
+    let result = result.map(|delivery| {
+        let _ = inbox.reply(&batch, &recipient.thread_id, &delivery.reply);
+        delivery.evidence
+    });
+    conclude(
+        herdr,
+        lead,
+        (Via::OpenShell, Notice::Done),
+        inbox,
+        &target,
+        &batch,
+        result,
+    )
+}
+
 /// The transport a popped batch was handed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Via {
     Socket,
     Codex,
     Terminal,
+    OpenShell,
 }
 
 /// The readiness checks of a lead that is about to be typed into: why nothing may
@@ -580,7 +658,7 @@ fn conclude<H: Herdr + Deliverer>(
         DeliverError::NotSent(_) => {
             inbox.requeue(batch);
             match via {
-                Via::Socket | Via::Codex => Outcome::SocketNotSent {
+                Via::Socket | Via::Codex | Via::OpenShell => Outcome::SocketNotSent {
                     requeued: messages,
                     why: error.to_string(),
                 },
@@ -591,7 +669,14 @@ fn conclude<H: Herdr + Deliverer>(
             }
         }
         DeliverError::Denied(_) => {
-            inbox.dead_letter(batch);
+            inbox.dead_letter(
+                batch,
+                relay_core::receipts::DeadLetterReason::ReceiverDenied,
+            );
+            Outcome::SocketDenied { dead: messages }
+        }
+        DeliverError::Undeliverable(_) => {
+            inbox.dead_letter(batch, relay_core::receipts::DeadLetterReason::Undeliverable);
             Outcome::SocketDenied { dead: messages }
         }
         DeliverError::Postponed(_) => {
@@ -627,6 +712,10 @@ fn conclude<H: Herdr + Deliverer>(
                     "{error}. The batch stays in flight while Codex queue and history are \
                      checked; a possible duplicate is never typed through Herdr."
                 ),
+                Via::OpenShell => format!(
+                    "{error}. The batch stays in flight because the OpenShell thread resume \
+                     outcome is unknown; it will not be sent through Herdr."
+                ),
                 Via::Terminal => format!(
                     "{error}. The batch stays in flight and is redelivered, marked, if its \
                      lease expires; see `agent-msg inbox --dead` if it never is."
@@ -634,7 +723,9 @@ fn conclude<H: Herdr + Deliverer>(
             };
             let notified = herdr.notify(&title, &body).is_ok();
             match via {
-                Via::Socket | Via::Codex => Outcome::SocketAmbiguous { error, notified },
+                Via::Socket | Via::Codex | Via::OpenShell => {
+                    Outcome::SocketAmbiguous { error, notified }
+                }
                 Via::Terminal => Outcome::PromptAmbiguous { error, notified },
             }
         }
@@ -680,6 +771,8 @@ mod tests {
         postponed: bool,
         /// The (lead, session, senders) each `deliver_to` was asked for.
         targets: RefCell<Vec<(String, Option<String>, String)>>,
+        openshell_targets: RefCell<Vec<(String, String)>>,
+        openshell_result: Option<DeliverError>,
         midturn: bool,
         codex_home: Option<std::path::PathBuf>,
         queue_homes: RefCell<Vec<std::path::PathBuf>>,
@@ -701,6 +794,8 @@ mod tests {
                 deferred: false,
                 postponed: false,
                 targets: RefCell::default(),
+                openshell_targets: RefCell::default(),
+                openshell_result: None,
                 midturn: false,
                 codex_home: None,
                 queue_homes: RefCell::default(),
@@ -808,6 +903,24 @@ mod tests {
                 .map(|()| relay_core::receipts::DeliveryEvidence::HerdrPrompt)
         }
 
+        fn deliver_openshell(
+            &self,
+            recipient: &OpenShellRecipient,
+            _exec_env: &[relay_core::OpenShellExecEnv],
+            _text: &str,
+        ) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
+            self.openshell_targets
+                .borrow_mut()
+                .push((recipient.sandbox_id.clone(), recipient.thread_id.clone()));
+            match &self.openshell_result {
+                Some(error) => Err(error.clone()),
+                None => Ok(crate::deliver::OpenShellDelivery {
+                    evidence: relay_core::receipts::DeliveryEvidence::CodexQueued,
+                    reply: "acknowledged".into(),
+                }),
+            }
+        }
+
         fn holds(&self, _lead: &str, _session: Option<&SessionId>) -> bool {
             self.holds
         }
@@ -831,6 +944,7 @@ mod tests {
             Some(DeliverError::Deferred(why())),
             Some(DeliverError::Postponed(why())),
             Some(DeliverError::Denied(why())),
+            Some(DeliverError::Undeliverable(why())),
         ] {
             let mut herdr = FakeHerdr::with_gets(Vec::new());
             herdr.route = Route::Socket;
@@ -848,7 +962,7 @@ mod tests {
                     | DeliverError::Deferred(_)
                     | DeliverError::Postponed(_),
                 ) => (0, 1, 0),
-                Some(DeliverError::Denied(_)) => (0, 0, 1),
+                Some(DeliverError::Denied(_) | DeliverError::Undeliverable(_)) => (0, 0, 1),
                 Some(
                     DeliverError::Pending(_) | DeliverError::Ambiguous(_) | DeliverError::Held(_),
                 ) => (0, 0, 0),
@@ -859,6 +973,91 @@ mod tests {
                 "{outcome:?}"
             );
         }
+    }
+
+    #[test]
+    fn openshell_delivery_uses_the_pinned_handle_and_never_types_into_herdr() {
+        let herdr = FakeHerdr::with_gets(Vec::new());
+        let recipient = OpenShellRecipient {
+            gateway: "swm1363-b".into(),
+            workspace: "default".into(),
+            sandbox_name: "swm1458-assigned".into(),
+            sandbox_id: "sandbox-id".into(),
+            thread_id: "01a2c006-b93d-7671-b427-f0970a5fc1c3".into(),
+            lane: "titan:dev:aidlc-sandbox".into(),
+        };
+        let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("mail")));
+        let outcome = try_deliver_openshell(&herdr, "native-lead", &recipient, &[], &mut inbox);
+        assert_eq!(outcome, Outcome::Delivered { messages: 1 });
+        assert_eq!(
+            *herdr.openshell_targets.borrow(),
+            vec![("sandbox-id".into(), recipient.thread_id.clone())]
+        );
+        assert!(herdr.prompts.borrow().is_empty());
+        assert_eq!(inbox.acked.len(), 1);
+        assert_eq!(inbox.replies.len(), 1);
+        assert_eq!(inbox.replies[0].1, recipient.thread_id);
+        assert_eq!(inbox.replies[0].2, "acknowledged");
+    }
+
+    #[test]
+    #[trace("FR-081-AC-4", "FR-081-AC-5")]
+    fn openshell_final_preparation_withholding_and_failure_never_send_reply_or_ack() {
+        for failure in [false, true] {
+            let herdr = FakeHerdr::with_gets(Vec::new());
+            let recipient = OpenShellRecipient {
+                gateway: "fixture".into(),
+                workspace: "default".into(),
+                sandbox_name: "fixture-native".into(),
+                sandbox_id: "immutable-fixture".into(),
+                thread_id: SID.into(),
+                lane: "fixture:work:code".into(),
+            };
+            let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("must not send")));
+            inbox.prepared = Some(if failure {
+                Err(DeliverError::NotSent("authority store unavailable".into()))
+            } else {
+                Ok(relay_core::delivery::DeliverySnapshot {
+                    suppressed: 1,
+                    ..Default::default()
+                })
+            });
+            let outcome = try_deliver_openshell(&herdr, "native-lead", &recipient, &[], &mut inbox);
+            assert!(herdr.openshell_targets.borrow().is_empty());
+            assert!(
+                inbox.acked.is_empty() && inbox.replies.is_empty() && inbox.requeued.is_empty()
+            );
+            assert!(if failure {
+                matches!(outcome, Outcome::PreparationFailed { .. })
+            } else {
+                matches!(
+                    outcome,
+                    Outcome::Withheld {
+                        suppressed: 1,
+                        retained: 0
+                    }
+                )
+            });
+        }
+    }
+
+    #[test]
+    fn stopped_openshell_target_is_dead_lettered_as_undeliverable() {
+        let mut herdr = FakeHerdr::with_gets(Vec::new());
+        herdr.openshell_result = Some(DeliverError::Undeliverable("stopped".into()));
+        let recipient = OpenShellRecipient {
+            gateway: "swm1363-b".into(),
+            workspace: "default".into(),
+            sandbox_name: "swm1458-assigned".into(),
+            sandbox_id: "sandbox-id".into(),
+            thread_id: "01a2c006-b93d-7671-b427-f0970a5fc1c3".into(),
+            lane: "titan:dev:aidlc-sandbox".into(),
+        };
+        let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("mail")));
+        let outcome = try_deliver_openshell(&herdr, "native-lead", &recipient, &[], &mut inbox);
+        assert_eq!(outcome, Outcome::SocketDenied { dead: 1 });
+        assert_eq!(inbox.dead, vec![batch("mail").batch]);
+        assert!(inbox.requeued.is_empty());
     }
 
     /// Tracing: TC-044-17
@@ -945,6 +1144,7 @@ mod tests {
         requeued: Vec<Vec<Message>>,
         acked: Vec<relay_core::BatchId>,
         dead: Vec<relay_core::BatchId>,
+        replies: Vec<(relay_core::BatchId, String, String)>,
     }
 
     impl FakeInbox {
@@ -955,6 +1155,7 @@ mod tests {
                 requeued: Vec::new(),
                 acked: Vec::new(),
                 dead: Vec::new(),
+                replies: Vec::new(),
             }
         }
 
@@ -989,8 +1190,18 @@ mod tests {
             self.requeued.push(batch.messages.clone());
         }
 
-        fn dead_letter(&mut self, batch: &PoppedBatch) {
+        fn dead_letter(
+            &mut self,
+            batch: &PoppedBatch,
+            _reason: relay_core::receipts::DeadLetterReason,
+        ) {
             self.dead.push(batch.batch);
+        }
+
+        fn reply(&mut self, batch: &PoppedBatch, thread_id: &str, text: &str) -> bool {
+            self.replies
+                .push((batch.batch, thread_id.to_owned(), text.to_owned()));
+            true
         }
     }
 

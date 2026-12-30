@@ -371,7 +371,7 @@ impl Relay {
             .into_iter()
             .map(|(machine, raw)| (self.keys.directory_key(&machine), raw))
             .collect();
-        let accepted = self.enqueue_receipted(msg, &recipients, &publications)?;
+        let accepted = self.enqueue_receipted(msg, &recipients, &publications, None)?;
         if !accepted {
             return Err(Error::DirectoryChanged);
         }
@@ -420,6 +420,7 @@ impl Relay {
                 self.keys.directory_key(&recipient.machine),
                 recipient.publication.clone(),
             )],
+            None,
         )?;
         if !accepted {
             return Err(Error::DirectoryChanged);

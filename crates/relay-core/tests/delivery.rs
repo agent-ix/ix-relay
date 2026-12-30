@@ -235,6 +235,129 @@ fn proof(bus: &mut Bus, address: &str) -> relay_core::DirectoryRecipient {
 }
 
 #[test]
+#[trace("FR-081-AC-3", "FR-081-AC-4", "FR-081-AC-5")]
+fn openshell_preparation_supports_managed_assignments_and_retains_unvalidated_fences() {
+    let Some(mut bus) = Bus::connect("openshell-final-preparation") else {
+        return;
+    };
+    let machine = "fixture".parse().unwrap();
+    let session: relay_core::SessionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse().unwrap();
+    let recipient = relay_core::OpenShellRecipient {
+        gateway: "fixture-gateway".into(),
+        workspace: "default".into(),
+        sandbox_name: "fixture-native".into(),
+        sandbox_id: "immutable-fixture-id".into(),
+        thread_id: session.to_string(),
+        lane: LANE.into(),
+    };
+    let receiver = Registration {
+        name: AgentName::for_session(&machine, &session),
+        machine,
+        kind: relay_core::OPENSHELL_KIND.into(),
+        session_id: Some(session),
+        cwd: None,
+        herdr_pane: None,
+        place: Some(Place {
+            workspace: "work".into(),
+            tab: "code".into(),
+            herdr_ids: None,
+        }),
+        last_seen_ms: 1,
+    };
+    bus.relay
+        .register_openshell(&receiver, &recipient, &[])
+        .unwrap();
+    // FR-072 is supported for the genuine native registration; absence of a Herdr
+    // pane must not turn supported work into a marker-only or silent-drop path.
+    bus.relay
+        .assign(
+            LANE,
+            &scope(AUTHOR, "A-1"),
+            &message(&receiver.name, "old native assignment"),
+            0,
+        )
+        .unwrap();
+    bus.relay
+        .assign(
+            LANE,
+            &scope(AUTHOR, "A-2"),
+            &message(&receiver.name, "new native assignment"),
+            1,
+        )
+        .unwrap();
+    let popped = claim(&mut bus, &receiver);
+    assert_eq!(popped.messages.len(), 2);
+    assert!(
+        popped.original_ids.iter().all(Option::is_some),
+        "decoder retains receipt identity alongside stamp"
+    );
+    assert!(
+        popped
+            .messages
+            .iter()
+            .all(|message| message.assignment.is_some())
+    );
+    let snapshot = bus
+        .relay
+        .prepare_openshell_delivery(&receiver.name, popped.batch.unwrap(), &recipient)
+        .unwrap();
+    assert_eq!(snapshot.suppressed, 1);
+    assert_eq!(snapshot.messages.len(), 1);
+    assert_eq!(snapshot.messages[0].text, "new native assignment");
+    assert_eq!(snapshot.states, [AssignmentState::Current]);
+    bus.relay
+        .ack(&receiver.name, popped.batch.unwrap(), Popper::Watcher)
+        .unwrap();
+
+    for fence in [
+        "recovery",
+        "ticket_handoff",
+        "handoff_scope_revision",
+        "handoff_scope_attempt",
+    ] {
+        bus.relay
+            .send(&message(&receiver.name, "retain fenced original"))
+            .unwrap();
+        let popped = claim(&mut bus, &receiver);
+        let batch = popped.batch.unwrap();
+        let key = bus.key(&format!("inflight:{}", receiver.name));
+        let rows: Vec<String> = bus.raw.lrange(&key, 0, -1).unwrap();
+        let row = rows.last().unwrap();
+        let mut parts = row.splitn(4, ' ');
+        let header = [
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+        ]
+        .join(" ");
+        let mut body: serde_json::Value = serde_json::from_str(parts.next().unwrap()).unwrap();
+        body["_relay"][fence] = match fence {
+            "ticket_handoff" => true.into(),
+            "handoff_scope_revision" => 1.into(),
+            "handoff_scope_attempt" => "fixture-attempt".into(),
+            _ => serde_json::json!({"fixture":true}),
+        };
+        let edited = format!("{header} {}", serde_json::to_string(&body).unwrap());
+        let _: () = bus.raw.lset(&key, -1, edited).unwrap();
+        let before = namespace(&mut bus);
+        assert!(
+            bus.relay
+                .prepare_openshell_delivery(&receiver.name, batch, &recipient)
+                .is_err(),
+            "fence {fence}"
+        );
+        assert_eq!(
+            namespace(&mut bus),
+            before,
+            "fence {fence}: failure must retain lease and receipt truth"
+        );
+        // Remove only this synthetic row after its no-write oracle, so it does
+        // not alter the next independent fence's claimed batch.
+        let _: () = bus.raw.del(&key).unwrap();
+    }
+}
+
+#[test]
 #[trace("FR-081-AC-2")]
 fn all_external_message_ingresses_refuse_copied_and_fabricated_stamps_before_any_write() {
     for route in [

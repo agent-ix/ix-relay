@@ -14,7 +14,7 @@ use std::fmt;
 
 use herdr_cli::ProcessError;
 use ix_trace_rs::implements;
-use relay_core::{BatchId, PaneId, SessionId};
+use relay_core::{BatchId, OpenShellRecipient, PaneId, SessionId};
 
 /// Last-boundary callback; None means suppression/withholding, never acceptance.
 pub type Preparation<'a> = dyn FnMut() -> Result<Option<String>, DeliverError> + 'a;
@@ -40,6 +40,15 @@ pub enum Route {
     /// A Claude Code session whose socket cannot take mail now, or whose lack of one
     /// cannot be shown: nothing is popped and nothing is typed. The text says why.
     Wait(String),
+}
+
+/// Verified output of one completed native Codex resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenShellDelivery {
+    /// The transport accepted the exact pinned thread turn.
+    pub evidence: relay_core::receipts::DeliveryEvidence,
+    /// The final assistant message from that same completed turn.
+    pub reply: String,
 }
 
 /// Why a delivery failed, in the only terms the caller acts on.
@@ -72,6 +81,9 @@ pub enum DeliverError {
     /// delivered. The batch is dead-lettered, and neither requeued nor typed by
     /// another transport.
     Denied(String),
+    /// The saved native destination no longer exists or no longer identifies the
+    /// same sandbox. The batch is dead-lettered as undeliverable.
+    Undeliverable(String),
 }
 
 impl fmt::Display for DeliverError {
@@ -82,7 +94,8 @@ impl fmt::Display for DeliverError {
         | Self::Held(why)
         | Self::Deferred(why)
         | Self::Postponed(why)
-        | Self::Denied(why)) = self;
+        | Self::Denied(why)
+        | Self::Undeliverable(why)) = self;
         f.write_str(why)
     }
 }
@@ -276,6 +289,27 @@ pub trait Deliverer {
     ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
         self.deliver(pane, text)
             .map(|()| relay_core::receipts::DeliveryEvidence::HerdrPrompt)
+    }
+
+    /// Delivers one batch by resuming the exact registered OpenShell Codex thread.
+    /// Implementations must verify the saved sandbox ID before invoking the thread.
+    fn deliver_openshell_prepared(
+        &self,
+        recipient: &OpenShellRecipient,
+        exec_env: &[relay_core::OpenShellExecEnv],
+        prepare: &mut Preparation<'_>,
+    ) -> Result<OpenShellDelivery, DeliverError> {
+        self.deliver_openshell(recipient, exec_env, &prepared_text(prepare)?)
+    }
+
+    /// Delivers already prepared text to the exact native thread.
+    fn deliver_openshell(
+        &self,
+        _recipient: &OpenShellRecipient,
+        _exec_env: &[relay_core::OpenShellExecEnv],
+        _text: &str,
+    ) -> Result<OpenShellDelivery, DeliverError> {
+        Err(DeliverError::NotSent("no OpenShell transport".to_owned()))
     }
 
     /// Called after the watcher confirms that Redis acknowledged a delivered batch.
