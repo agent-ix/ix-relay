@@ -1131,6 +1131,53 @@ fn commit_identity_retry_preserves_codex_home_for_the_same_session() {
     );
 }
 
+#[test]
+fn commit_identity_does_not_copy_malformed_stored_codex_homes() {
+    let Some(mut r) = relay("commit-codex-home-malformed") else {
+        return;
+    };
+    let session: SessionId = "codex-session".parse().unwrap();
+    let machine: relay_core::MachineName = "node-a".parse().unwrap();
+    let name = AgentName::for_session(&machine, &session);
+    let retry = Registration {
+        name: name.clone(),
+        machine,
+        kind: "codex".into(),
+        session_id: Some(session.clone()),
+        cwd: None,
+        codex_home: None,
+        herdr_pane: None,
+        place: None,
+        last_seen_ms: 2,
+    };
+    let url = std::env::var("IX_RELAY_TEST_URL").unwrap();
+    let mut raw = redis::Client::open(url).unwrap().get_connection().unwrap();
+    let key = format!(
+        "test:{}:commit-codex-home-malformed:agents",
+        std::process::id()
+    );
+    let malformed_previous = [
+        "17",
+        r#"{"name":"node-a:codex-session","machine":"node-a","kind":"codex","session_id":"codex-session","codex_home":42}"#,
+        r#"{"name":"node-a:codex-session","machine":"node-a","kind":"codex","session_id":"codex-session","codex_home":"relative/home"}"#,
+    ];
+    for previous in malformed_previous {
+        let _: () = redis::cmd("HSET")
+            .arg(&key)
+            .arg(name.as_str())
+            .arg(previous)
+            .query(&mut raw)
+            .unwrap();
+        r.commit_identity(&IdentityCommit {
+            registration: Some(retry.clone()),
+            session_name: Some((session.clone(), name.clone())),
+            ..IdentityCommit::default()
+        })
+        .unwrap();
+        assert_eq!(r.agent(&name).unwrap().unwrap().codex_home, None);
+    }
+}
+
 /// Tracing: TC-018-06
 /// ACs: FR-018-AC-6
 ///

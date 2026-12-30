@@ -34,8 +34,8 @@ where
     );
 }
 
-const REGISTRATION_FULL: &str = r#"{"name":"qsl-lead","machine":"node-a","kind":"claude","session_id":"sid-1","cwd":"/wörk/日本","codex_home":null,"herdr_pane":"w1:p1","place":{"workspace":"QSL","tab":"review","herdr_ids":{"workspace":"w1","tab":"w1:t1","pane":"w1:p1","session_id":"sid-1","verified_at_ms":1700000000000}},"last_seen_ms":1700000000000}"#;
-const REGISTRATION_MIN: &str = r#"{"name":"hub-lead","machine":"hub","kind":"codex","session_id":null,"cwd":null,"codex_home":null,"herdr_pane":null,"place":null,"last_seen_ms":0}"#;
+const REGISTRATION_FULL: &str = r#"{"name":"qsl-lead","machine":"node-a","kind":"claude","session_id":"sid-1","cwd":"/wörk/日本","herdr_pane":"w1:p1","place":{"workspace":"QSL","tab":"review","herdr_ids":{"workspace":"w1","tab":"w1:t1","pane":"w1:p1","session_id":"sid-1","verified_at_ms":1700000000000}},"last_seen_ms":1700000000000}"#;
+const REGISTRATION_MIN: &str = r#"{"name":"hub-lead","machine":"hub","kind":"codex","session_id":null,"cwd":null,"herdr_pane":null,"place":null,"last_seen_ms":0}"#;
 const MESSAGE_BROADCAST: &str =
     r#"{"from":"qsl-lead","to":"all","text":"hi \"q\"\n é","sent_at_ms":5}"#;
 const MESSAGE_DIRECT: &str = r#"{"from":"qsl-lead","to":"tl-lead","text":"x","sent_at_ms":-1}"#;

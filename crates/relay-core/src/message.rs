@@ -314,7 +314,7 @@ pub struct Registration {
     pub cwd: Option<String>,
     /// Verified Codex home declared by this session at registration. The
     /// watcher uses this exact home for native rollout delivery.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_home: Option<std::path::PathBuf>,
     /// The herdr pane hosting this lead (`HERDR_PANE_ID`, e.g. `w1:p1`), when known.
     ///
