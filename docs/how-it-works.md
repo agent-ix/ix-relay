@@ -69,10 +69,10 @@ A Claude Code session that has an inbox socket gets its mail from `relay-watcher
 |---|---|
 | Working | `PostToolUse` hook mid-turn, or `Stop` hook, which blocks the turn from ending while mail is pending |
 | Starting | `SessionStart` hook delivers the backlog |
-| Idle or done | Codex uses the app-server queue; otherwise `relay-watcher` types the batch in with `herdr agent prompt` |
+| Idle or done | Codex uses the app-server queue once it can read the mail next; otherwise `relay-watcher` types the batch in with `herdr agent prompt` |
 | Blocked on an approval or question dialog | The message stays queued, and the watcher shows one Herdr notification per blocked episode |
 
-The `UserPromptSubmit` hook also delivers.
+The `UserPromptSubmit` hook also delivers. It does not for a Codex prompt that the relay itself wrote.
 
 ### Hooks
 
@@ -108,7 +108,7 @@ A lead left for a hook or a dialog is looked at again every `interval_secs` (def
   <img alt="A popped batch moves from the inbox to in flight under a lease of 20 s for a hook or 60 s for the watcher. An acknowledgement ends it. An expired lease returns the batch to the inbox, up to 3 times, and the next expiry moves it to the dead-letter list." src="images/lifecycle-light.svg">
 </picture>
 
-A pop moves a batch into the lead's in-flight record in the same Redis script, so a batch is never in two places. The hook acknowledges after its output is written and flushed. The watcher acknowledges a typed batch when `herdr agent prompt` reports success, a Claude socket batch when the transcript or a `delivered` receipt confirms it, and a Codex batch when the app-server confirms it entered the thread queue.
+A pop moves a batch into the lead's in-flight record in the same Redis script, so a batch is never in two places. The hook acknowledges after its output is written and flushed. The watcher acknowledges a typed batch when `herdr agent prompt` reports success, a Claude socket batch when the transcript or a `delivered` receipt confirms it, and a Codex batch when it has left the thread queue for a turn. An assignment is acknowledged when the exact turn that holds it is found.
 
 A batch that is not acknowledged returns to the front of the inbox, in order, when its lease expires on the Redis clock. The hook reaps its own lead's expired batches inside its pop. The watcher reaps every registered lead at start-up and on each sweep.
 
@@ -174,9 +174,28 @@ When socket-first delivery is enabled, the watcher submits a Codex batch to the
 app-server WebSocket at `$CODEX_HOME/app-server-control/app-server-control.sock`
 (or `~/.codex/app-server-control/app-server-control.sock`). It uses
 `thread/queue/add` with the session ID in the verified Herdr registration. The
-app-server queue wakes a loaded idle thread and queues input for a working thread;
-the watcher does not type into Codex's chat field. Embedded `--no-daemon` servers consume the same durable queue without being
+app-server queue wakes an idle thread. Embedded `--no-daemon` servers consume the same durable queue without being
 loaded in the shared daemon. The watcher never loads a duplicate thread.
+
+Codex reads one queued item per finished turn, so mail queued for a working thread
+could be read hours later. The watcher therefore keeps mail in the relay inbox until
+the thread is not in a turn and holds no unread relay item. Age, checked-at time and
+supersession are judged at that moment. An item that Codex accepts and does not read
+within 10 seconds of a turn, or 60 seconds in any state, is removed with
+`thread/queue/delete` and returns to the inbox. Relay items that an earlier watcher
+left in the queue are removed the same way. Each removal is recorded in
+`codex-queue-pruned.jsonl` in the relay state directory. `relay-watcher codex-queue
+list` shows what is queued, and `relay-watcher codex-queue prune` removes relay items
+by age or because a later assignment replaced them.
+
+One kind of message does not wait for the end of the turn: the lane's current
+assignment order, written by `Relay::assign` and sent by the orchestrator of the
+lane's program. The watcher decides this by the message's typed kind, not by its text.
+A thread loaded in the daemon gets the order through `turn/steer`. An embedded thread
+has no control socket, so the order is typed with `herdr agent prompt`, and only while
+Herdr shows the registered session working and its input line is empty. A lane gets at
+most one such order in 10 minutes, and only the newest. The watcher never interrupts a
+turn.
 
 Use shared host tooling for boot supervision. Codex 0.174 bootstrap on macOS
 returns PID-based management and can restart an existing daemon; it does not
@@ -191,7 +210,7 @@ against the thread queue and recent history. The record is removed after Redis
 confirms acknowledgement. If the result is ambiguous, the watcher keeps the batch
 in flight, renews its lease, holds newer batches for that lead and reconciles against
 the queue and history. It never types an ambiguous batch through Herdr. An absent socket or explicit refusal before acceptance retains queued mail.
-Socket mode never falls back to Codex terminal input. An explicit `[watcher] delivery = "herdr"` disables both native socket
+Apart from that assignment order, socket mode never types into a Codex terminal. An explicit `[watcher] delivery = "herdr"` disables both native socket
 routes.
 
 ### Wire formats

@@ -3,6 +3,16 @@
 ## Unreleased
 
 - `agent-msg` can be packaged as the `ix relay` module with `make module-package`.
+- A Codex lane no longer reads replaced assignments or old mail as if it were new. Mail
+  waits in the relay inbox until the lane can read it next, and its age and authority
+  are judged then. The lane's newest assignment order reaches a running turn, at most
+  one in 10 minutes. No turn is interrupted.
+- `relay-watcher codex-queue list` and `prune` show and remove relay messages that wait
+  unread in Codex queues.
+- An assignment sent to Codex is never dead-lettered because a check ran out of time or
+  the thread's history is large.
+- Install `agent-msg` and `relay-watcher` together: the hook of an older `agent-msg`
+  would add waiting mail to a turn that an assignment order entered.
 
 ## 0.13.2
 
