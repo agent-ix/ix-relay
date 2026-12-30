@@ -932,6 +932,7 @@ fn tc_044_10_a_receipt_for_another_message_and_a_silent_connection_are_ignored()
 #[derive(Clone, Default)]
 struct FakeHerdr {
     typed: Arc<Mutex<Vec<String>>>,
+    codex_home: Option<PathBuf>,
 }
 
 impl crate::herdr::Herdr for FakeHerdr {
@@ -948,6 +949,11 @@ impl crate::herdr::Herdr for FakeHerdr {
     fn notify(&self, _t: &str, _b: &str) -> Result<(), crate::herdr::ProcessError> {
         Ok(())
     }
+    fn codex_home(&self, _pane: &PaneId, _session: &SessionId) -> Result<PathBuf, DeliverError> {
+        self.codex_home
+            .clone()
+            .ok_or_else(|| DeliverError::Deferred("test has no foreground Codex home".into()))
+    }
 }
 
 impl Deliverer for FakeHerdr {
@@ -955,6 +961,23 @@ impl Deliverer for FakeHerdr {
         self.typed.lock().unwrap().push(text.to_owned());
         Ok(())
     }
+}
+
+#[test]
+fn routed_herdr_delegates_foreground_codex_home_verification() {
+    let expected = PathBuf::from("/fixture/current-foreground-home");
+    let herdr = FakeHerdr {
+        codex_home: Some(expected.clone()),
+        ..Default::default()
+    };
+    let routed = Routed::herdr_only(herdr);
+    let pane: PaneId = "w1:p1".parse().unwrap();
+    let session: SessionId = SESSION.parse().unwrap();
+
+    assert_eq!(
+        crate::herdr::Herdr::codex_home(&routed, &pane, &session),
+        Ok(expected)
+    );
 }
 
 /// Posts one batch for a Claude lead and then asks for it to be typed, as a caller that
