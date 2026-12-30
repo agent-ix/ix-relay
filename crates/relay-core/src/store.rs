@@ -156,9 +156,9 @@ local inflight = redis.call('LRANGE', KEYS[5], 0, -1)
 local entries = {}
 for _, entry in ipairs(queued) do entries[#entries + 1] = entry end
 for _, row in ipairs(inflight) do
-    local id, who, deadline, from = parse(row)
+    local id, who, deadline, entry = parse(row)
     if not id then return { -3, 0 } end
-    entries[#entries + 1] = string.sub(row, from)
+    entries[#entries + 1] = entry
 end
 
 local now = now_ms('')
