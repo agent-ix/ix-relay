@@ -189,7 +189,9 @@ impl FakeClaude {
                     thread::sleep(Duration::from_micros(100));
                     continue;
                 };
-                if accepted_tx.send(()).is_err() { break; }
+                if accepted_tx.send(()).is_err() {
+                    break;
+                }
                 // macOS inherits the listener's nonblocking flag on accept.
                 conn.set_nonblocking(false).unwrap();
                 let mut line = String::new();
@@ -326,7 +328,10 @@ fn final_preparation_runs_without_socket_lock_and_empty_or_failed_checks_post_no
         let mut called = false;
         let mut prepare = || {
             called = true;
-            rig.claude.accepted.recv_timeout(Duration::from_secs(2)).expect("socket must connect before final preparation");
+            rig.claude
+                .accepted
+                .recv_timeout(Duration::from_secs(2))
+                .expect("socket must connect before final preparation");
             assert!(
                 rig.deliverer.state_is_free(),
                 "Redis preparation must not hold socket state"

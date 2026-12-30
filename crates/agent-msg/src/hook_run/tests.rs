@@ -1720,7 +1720,9 @@ fn final_hook_preparation_suppression_or_failure_writes_no_context_and_never_ack
 #[test]
 #[trace("FR-081-AC-5")]
 fn final_hook_preparation_budget_exhaustion_retains_the_original_lease_without_ack() {
-    let h = Harness::new().with_inbox(&["retain through a long preparation"]).with_reads(Op::Prepare, &[10_000]);
+    let h = Harness::new()
+        .with_inbox(&["retain through a long preparation"])
+        .with_reads(Op::Prepare, &[10_000]);
     h.world.borrow_mut().preparation = Some(true);
     let out = h.run(true, &mut input("Stop").as_bytes(), false);
     assert!(out.stdout.is_empty());

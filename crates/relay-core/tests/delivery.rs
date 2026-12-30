@@ -633,8 +633,12 @@ fn delivery_recovery_conflict_and_lost_committed_reply_never_return_a_successful
 #[test]
 #[trace("FR-081-AC-5")]
 fn delivery_recovery_ordinary_preparation_does_not_conflict_with_another_lanes_receipts() {
-    let Some((mut bus, receiver, sender)) = setup("unrelated-receipt-traffic") else { return; };
-    bus.relay.send(&message(&receiver.name, "ordinary queued text")).unwrap();
+    let Some((mut bus, receiver, sender)) = setup("unrelated-receipt-traffic") else {
+        return;
+    };
+    bus.relay
+        .send(&message(&receiver.name, "ordinary queued text"))
+        .unwrap();
     let popped = claim(&mut bus, &receiver);
     let mut changing = bus.another_connection();
     let other = message(&sender.name, "unrelated receipt traffic");
@@ -642,7 +646,9 @@ fn delivery_recovery_ordinary_preparation_does_not_conflict_with_another_lanes_r
         changing.send(&other).unwrap();
         false
     });
-    let snapshot = guarded.prepare_delivery(&receiver.name, popped.batch.unwrap(), Popper::Watcher).unwrap();
+    let snapshot = guarded
+        .prepare_delivery(&receiver.name, popped.batch.unwrap(), Popper::Watcher)
+        .unwrap();
     assert_eq!(snapshot.messages[0].text, "ordinary queued text");
     assert_eq!(snapshot.suppressed, 0);
     drop(guarded);
