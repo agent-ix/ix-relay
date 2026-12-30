@@ -2242,9 +2242,10 @@ mod unregister_cli_tests {
     use ix_trace_rs::trace;
 
     use super::{
-        Cli, Cmd, exact_sandbox_state, find_page_token, gateway_unreachable,
-        openshell_run_token_path, read_openshell_handle, read_openshell_run_token,
-        remove_openshell_run_token, sandbox_list_state, write_openshell_run_token,
+        Cli, Cmd, OpenShellRunTokenArtifact, exact_sandbox_state, find_page_token,
+        gateway_unreachable, openshell_command, openshell_run_token_path, read_openshell_handle,
+        read_openshell_run_token, remove_openshell_run_token, sandbox_list_state,
+        write_openshell_run_token,
     };
 
     #[test]
@@ -2339,21 +2340,19 @@ mod unregister_cli_tests {
         );
         let env = command
             .get_envs()
-            .filter_map(|(name, value)| Some((name.to_str()?, value?.to_str()?)))
+            .filter_map(|(name, value)| {
+                value.map(|value| {
+                    (
+                        name.to_string_lossy().into_owned(),
+                        value.to_string_lossy().into_owned(),
+                    )
+                })
+            })
             .collect::<std::collections::HashMap<_, _>>();
-        assert_eq!(env.get("HOME"), Some(&profile.home.as_str()));
-        assert_eq!(
-            env.get("XDG_CONFIG_HOME"),
-            Some(&profile.xdg_config_home.as_str())
-        );
-        assert_eq!(
-            env.get("XDG_DATA_HOME"),
-            Some(&profile.xdg_data_home.as_str())
-        );
-        assert_eq!(
-            env.get("XDG_STATE_HOME"),
-            Some(&profile.xdg_state_home.as_str())
-        );
+        assert_eq!(env.get("HOME"), Some(&profile.home));
+        assert_eq!(env.get("XDG_CONFIG_HOME"), Some(&profile.xdg_config_home));
+        assert_eq!(env.get("XDG_DATA_HOME"), Some(&profile.xdg_data_home));
+        assert_eq!(env.get("XDG_STATE_HOME"), Some(&profile.xdg_state_home));
     }
 
     #[test]
