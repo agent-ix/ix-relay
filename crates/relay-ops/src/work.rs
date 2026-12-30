@@ -4,9 +4,16 @@
 
 use crate::{OpsError, Result};
 use herdr_cli::{ProcessRunner, call, with_machine};
-use relay_core::{Address, MachineName, PaneId, SessionId, TabId, WorkspaceId, work::WorkBinding};
+use relay_core::codex_resume::{self, ResumeSite};
+use relay_core::{
+    Address, HerdrPlaceIds, MachineName, PaneId, Place, SessionId, TabId, WorkspaceId,
+    work::WorkBinding,
+};
 use serde::Deserialize;
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 // These are selected fields of Herdr's externally owned payload, as in find.rs.
 // Unknown fields are not a version negotiation or a second wire schema.
@@ -51,6 +58,7 @@ struct ProcessResult {
 }
 #[derive(Debug, Deserialize)]
 struct ProcessInfo {
+    pane_id: Option<PaneId>,
     // Protocol 22 permits omission; no process evidence cannot establish a binding.
     #[serde(default)]
     foreground_processes: Vec<ForegroundProcess>,
@@ -70,6 +78,9 @@ struct ForegroundProcess {
 pub struct WorkObservation {
     /// Exact session incarnation observed.
     pub binding: WorkBinding,
+    /// The native report was absent and the local launch proof supplied the thread.
+    /// The caller must require the existing canonical scoped lease before use.
+    pub declared_resume: Option<Place>,
     /// Herdr's lead lifecycle state, distinct from ticket workflow.
     pub status: String,
     /// Other observable pane agent states, paired with verified native sessions.
@@ -97,11 +108,11 @@ fn snapshot(runner: &impl ProcessRunner, remote: Option<&str>) -> Result<Snapsho
     Ok(response.snapshot)
 }
 
-fn process_identity(
+fn foreground(
     runner: &impl ProcessRunner,
     remote: Option<&str>,
     pane: &Pane,
-) -> Result<(SessionId, u32)> {
+) -> Result<(ForegroundProcess, Option<PaneId>)> {
     let response: ProcessResult = call(
         runner,
         "herdr",
@@ -112,10 +123,10 @@ fn process_identity(
         Duration::from_secs(5),
     )?;
     let kind = pane.agent.as_deref().ok_or(OpsError::WorkAgentAbsent)?;
-    let processes: Vec<_> = response
+    let mut processes = response
         .process_info
         .foreground_processes
-        .iter()
+        .into_iter()
         .filter(|p| {
             [Some(p.name.as_str()), p.argv0.as_deref()]
                 .into_iter()
@@ -125,14 +136,17 @@ fn process_identity(
                         .file_name()
                         .is_some_and(|name| name == kind)
                 })
-        })
-        .collect();
-    let [process] = processes.as_slice() else {
+        });
+    let Some(process) = processes.next() else {
         return Err(OpsError::WorkProcessAmbiguous);
     };
-    if process.pid == 0 {
+    if process.pid == 0 || processes.next().is_some() {
         return Err(OpsError::WorkProcessAmbiguous);
     }
+    Ok((process, response.process_info.pane_id))
+}
+
+fn process_session(pane: &Pane, process: &ForegroundProcess, kind: &str) -> Result<SessionId> {
     if pane.agent_session.as_ref().is_some_and(|s| s.agent != kind) {
         return Err(OpsError::WorkIdentityConflict);
     }
@@ -159,10 +173,86 @@ fn process_identity(
     if observed.is_some() && resumed.is_some() && observed != resumed {
         return Err(OpsError::WorkIdentityConflict);
     }
-    let session = observed
-        .or(resumed)
+    observed.or(resumed).ok_or(OpsError::WorkSessionUnavailable)
+}
+
+fn local_socket(runner: &impl ProcessRunner) -> Result<PathBuf> {
+    #[derive(Deserialize)]
+    struct ServerStatus {
+        running: bool,
+        compatible: bool,
+        socket: PathBuf,
+    }
+    let output = runner.run(
+        "herdr",
+        &["status", "server", "--json"],
+        Duration::from_millis(500),
+    )?;
+    let status: ServerStatus =
+        serde_json::from_slice(&output.stdout).map_err(|_| OpsError::WorkSessionUnavailable)?;
+    if !output.success || !status.running || !status.compatible || !status.socket.is_absolute() {
+        return Err(OpsError::WorkSessionUnavailable);
+    }
+    Ok(status.socket)
+}
+
+fn declared_session(
+    runner: &impl ProcessRunner,
+    site: &ResumeSite<'_>,
+    pane: &Pane,
+) -> Result<SessionId> {
+    let proof = codex_resume::verify(site)
+        .map_err(|_| OpsError::WorkSessionUnavailable)?
         .ok_or(OpsError::WorkSessionUnavailable)?;
-    Ok((session, process.pid))
+    let current = snapshot(runner, None)?;
+    let mut occupants = current.panes.iter().filter(|candidate| {
+        candidate.agent.is_some()
+            && candidate.workspace_id == pane.workspace_id
+            && candidate.tab_id == pane.tab_id
+    });
+    let Some(here) = occupants.next() else {
+        return Err(OpsError::WorkSessionReplaced);
+    };
+    let current_lane = current
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.workspace_id == here.workspace_id)
+        .and_then(|workspace| {
+            current
+                .tabs
+                .iter()
+                .find(|tab| tab.tab_id == here.tab_id)
+                .map(|tab| Address::new(site.machine.as_str(), &workspace.label, Some(&tab.label)))
+        });
+    if occupants.next().is_some()
+        || here.pane_id != pane.pane_id
+        || here.agent.as_deref() != Some("codex")
+        || current_lane.is_none_or(|address| address.to_string() != site.lane)
+        || here.agent_session.as_ref().is_some_and(|native| {
+            native.agent != "codex" || native.kind != "id" || native.value != proof.session.as_str()
+        })
+        || current.panes.iter().any(|other| {
+            other.pane_id != pane.pane_id
+                && other.agent_session.as_ref().is_some_and(|native| {
+                    native.kind == "id" && native.value == proof.session.as_str()
+                })
+        })
+    {
+        return Err(OpsError::WorkIdentityConflict);
+    }
+    let (foreground, reported_pane) = foreground(runner, None, here)?;
+    if foreground.pid != site.process_id || reported_pane.as_ref() != Some(site.pane) {
+        return Err(OpsError::WorkSessionReplaced);
+    }
+    codex_resume::verify(site)
+        .map_err(|_| OpsError::WorkSessionUnavailable)?
+        .filter(|confirmed| {
+            confirmed.session == proof.session
+                && confirmed.turn_id == proof.turn_id
+                && confirmed.home == proof.home
+        })
+        .map(|confirmed| confirmed.session)
+        .ok_or(OpsError::WorkSessionUnavailable)
 }
 
 fn observe_pane(
@@ -171,6 +261,7 @@ fn observe_pane(
     view: &Snapshot,
     pane: &Pane,
     machine: MachineName,
+    allow_declared_resume: bool,
 ) -> Result<WorkObservation> {
     let workspace = view
         .workspaces
@@ -182,17 +273,70 @@ fn observe_pane(
         .iter()
         .find(|t| t.tab_id == pane.tab_id)
         .ok_or(OpsError::WorkTargetUnavailable)?;
-    let (session, process_id) = process_identity(runner, remote, pane)?;
     let address = Address::new(machine.as_str(), &workspace.label, Some(&tab.label)).to_string();
+    let (process, reported_pane) = foreground(runner, remote, pane)?;
+    let kind = pane.agent.as_deref().ok_or(OpsError::WorkAgentAbsent)?;
+    let declared_lead = remote.is_none()
+        && kind == "codex"
+        && pane
+            .agent_session
+            .as_ref()
+            .is_none_or(|native| native.kind != "id")
+        && codex_resume::requires_resume_proof(process.pid)
+            .map_err(|_| OpsError::WorkSessionUnavailable)?;
+    let declared_resume = declared_lead && pane.agent_session.is_none();
+    if declared_lead
+        && pane
+            .agent_session
+            .as_ref()
+            .is_some_and(|native| native.kind != "id")
+    {
+        return Err(OpsError::WorkIdentityConflict);
+    }
+    let session = if declared_resume {
+        if !allow_declared_resume || reported_pane.as_ref() != Some(&pane.pane_id) {
+            return Err(OpsError::WorkSessionUnavailable);
+        }
+        let socket = local_socket(runner)?;
+        declared_session(
+            runner,
+            &ResumeSite {
+                machine: &machine,
+                lane: &address,
+                pane: &pane.pane_id,
+                socket: &socket,
+                process_id: process.pid,
+            },
+            pane,
+        )?
+    } else {
+        process_session(pane, &process, kind)?
+    };
+    let declared_resume = declared_resume.then(|| Place {
+        workspace: workspace.label.clone(),
+        tab: tab.label.clone(),
+        herdr_ids: Some(HerdrPlaceIds {
+            workspace: workspace.workspace_id.clone(),
+            tab: tab.tab_id.clone(),
+            pane: pane.pane_id.clone(),
+            session_id: session.clone(),
+            verified_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| {
+                    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+                }),
+        }),
+    });
     Ok(WorkObservation {
         binding: WorkBinding {
             machine,
             pane: pane.pane_id.clone(),
             session,
-            process_id,
-            kind: pane.agent.clone().ok_or(OpsError::WorkAgentAbsent)?,
+            process_id: process.pid,
+            kind: kind.to_owned(),
             address,
         },
+        declared_resume,
         status: pane.agent_status.clone(),
         panes: view
             .panes
@@ -217,6 +361,26 @@ pub fn resolve_work_target(
     runner: &impl ProcessRunner,
     target: Option<&str>,
     local_machine: &MachineName,
+) -> Result<WorkObservation> {
+    resolve_work_target_inner(runner, target, local_machine, false)
+}
+
+/// Resolve a work snapshot or scoped wake recipient. A declared resume can
+/// establish the native thread only locally, and only when Herdr lacks the
+/// attachment. Callers must match its existing scoped registration.
+pub fn resolve_work_snapshot_target(
+    runner: &impl ProcessRunner,
+    target: Option<&str>,
+    local_machine: &MachineName,
+) -> Result<WorkObservation> {
+    resolve_work_target_inner(runner, target, local_machine, true)
+}
+
+fn resolve_work_target_inner(
+    runner: &impl ProcessRunner,
+    target: Option<&str>,
+    local_machine: &MachineName,
+    allow_declared_resume: bool,
 ) -> Result<WorkObservation> {
     let address = target.map(str::parse::<Address>).transpose()?;
     let machine: MachineName = address
@@ -269,7 +433,14 @@ pub fn resolve_work_target(
             matches: candidates.len(),
         });
     };
-    observe_pane(runner, remote, &view, pane, machine.clone())
+    observe_pane(
+        runner,
+        remote,
+        &view,
+        pane,
+        machine.clone(),
+        allow_declared_resume,
+    )
 }
 
 /// Observes the original pane and refuses to inherit another session's reports.
@@ -285,7 +456,7 @@ pub fn observe_work_binding(
         .iter()
         .find(|p| p.pane_id == binding.pane)
         .ok_or(OpsError::WorkSessionReplaced)?;
-    let observation = observe_pane(runner, remote, &view, pane, binding.machine.clone())?;
+    let observation = observe_pane(runner, remote, &view, pane, binding.machine.clone(), false)?;
     if observation.binding.session != binding.session
         || observation.binding.process_id != binding.process_id
         || observation.binding.kind != binding.kind

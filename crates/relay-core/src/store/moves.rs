@@ -130,6 +130,46 @@ impl Relay {
         self.refresh_place_between(name, place, at_ms, record, |_| Ok(()))
     }
 
+    /// Restores exact placement for a previously enrolled scoped Codex resume.
+    /// The caller separately verifies the native proof and scoped lease. A
+    /// concurrent relink, refresh, or re-registration invalidates this write.
+    pub fn restore_codex_resume_place(
+        &mut self,
+        seen: &Registration,
+        place: &Place,
+    ) -> Result<bool> {
+        let key = self.keys.agents_key();
+        let raw: Option<Vec<u8>> = self.conn.hget(&key, seen.name.as_str())?;
+        let Some(raw) = raw else {
+            return Ok(false);
+        };
+        let current: Registration = decode_bytes(&key, &raw)?;
+        if current != *seen
+            || current.kind != "codex"
+            || !place.herdr_ids.as_ref().is_some_and(|ids| {
+                Some(&ids.pane) == current.herdr_pane.as_ref()
+                    && Some(&ids.session_id) == current.session_id.as_ref()
+            })
+        {
+            return Ok(false);
+        }
+        if current.place.as_ref() == Some(place) {
+            return Ok(true);
+        }
+        self.swap_recorded(
+            &raw,
+            &current.name,
+            &current.machine,
+            None,
+            false,
+            |_| Ok(()),
+            |members| {
+                members.insert("place".to_owned(), to_value(&key, place)?);
+                Ok(())
+            },
+        )
+    }
+
     /// Removes cached address evidence when the watcher can no longer verify
     /// this exact registration against Herdr. The whole stored record is used
     /// as a compare-and-set guard so a concurrent re-registration is untouched.

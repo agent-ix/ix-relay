@@ -10,6 +10,7 @@ pub mod activity;
 pub mod activity_spool;
 mod address;
 pub mod assignment;
+pub mod codex_resume;
 pub mod config;
 pub mod delivery;
 pub mod directory;

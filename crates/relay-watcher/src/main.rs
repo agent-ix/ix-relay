@@ -819,6 +819,66 @@ fn last_verified(
         .collect()
 }
 
+fn retain_declared_resumes(
+    relay: &mut Relay,
+    herdr: &impl Herdr,
+    view: &relay_ops::find::MachineView,
+    registered: &mut [relay_core::Registration],
+    native: &[relay_core::Registration],
+) -> relay_core::Result<Vec<relay_core::Registration>> {
+    let mut retained = Vec::new();
+    for registration in registered {
+        let Some(pane) = registration.pane_on(&view.machine) else {
+            continue;
+        };
+        let Some(session) = &registration.session_id else {
+            continue;
+        };
+        if registration.kind != "codex"
+            || registration.name != AgentName::for_session(&view.machine, session)
+            || view
+                .agents
+                .iter()
+                .any(|agent| agent.session_id.as_ref() == Some(session))
+        {
+            continue;
+        }
+        let mut occupants = view.agents.iter().filter(|agent| &agent.pane_id == pane);
+        let Some(agent) = occupants.next() else {
+            continue;
+        };
+        if agent.kind != "codex" || agent.session_id.is_some() || occupants.next().is_some() {
+            continue;
+        }
+        let Some(lane) = relay_ops::find::agent_lane(view, agent) else {
+            continue;
+        };
+        if native
+            .iter()
+            .any(|entry| entry.full_address().as_ref() == Some(&lane))
+        {
+            continue;
+        }
+        let Some(observed) = herdr.codex_resume(&lane, &view.machine) else {
+            continue;
+        };
+        let Some(place) = observed.declared_resume else {
+            continue;
+        };
+        let binding = &observed.binding;
+        if binding.pane == *pane
+            && binding.session == *session
+            && binding.address == lane.to_string()
+            && relay.retains_codex_resume_registration(binding)?
+            && relay.restore_codex_resume_place(registration, &place)?
+        {
+            registration.place = Some(place);
+            retained.push(registration.clone());
+        }
+    }
+    Ok(retained)
+}
+
 /// Keeps each local lead's registered `server:workspace[:tab[:pane]]` place true to
 /// herdr's live layout. Hooks record a place at `SessionStart` and cannot
 /// refresh it (they make no herdr calls mid-session); without this a closed
@@ -923,9 +983,10 @@ fn refresh_places(
     };
     // Reconcile all genuine Herdr sessions, including leads with no startup record.
     // Queue identity follows the session; mutable address labels never rename queues.
+    let mut resumed = HashSet::new();
     if let Some(view) = &layout.view {
         match relay_ops::enrollment::registrations(view) {
-            Ok(live) => {
+            Ok(mut live) => {
                 for registration in &live {
                     if view
                         .agents
@@ -950,6 +1011,13 @@ fn refresh_places(
                     }
                 }
                 if let Some(revision) = directory_revision {
+                    let retained = retain_declared_resumes(relay, herdr, view, regs, &live)?;
+                    resumed.extend(
+                        retained
+                            .iter()
+                            .map(|registration| registration.name.clone()),
+                    );
+                    live.extend(retained);
                     let native_current = relay.current_openshell_names()?;
                     let kept = last_verified(regs, &protected, &live, &native_current, machine);
                     let socket_alive = alive_leads(herdr, regs, machine);
@@ -996,7 +1064,7 @@ fn refresh_places(
     // the address its queued mail was written to (FR-053).
     state.stranded.observe(regs, machine);
     for reg in regs.iter_mut() {
-        if reg.machine != *machine {
+        if reg.machine != *machine || resumed.contains(&reg.name) {
             continue;
         }
         if !relink::pane_has_current_location(reg, &layout) {

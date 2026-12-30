@@ -23,10 +23,11 @@ use std::{
 
 pub use herdr_cli::ProcessError;
 use ix_trace_rs::implements;
-use relay_core::{MachineName, PaneId, Place, SessionId};
+use relay_core::{Address, MachineName, PaneId, Place, SessionId};
 use relay_ops::{
     find::{AgentGetResult as GetResult, MachineView},
     herdr_check::HerdrCheck,
+    work::WorkObservation,
 };
 
 use crate::deliver::{DeliverError, Deliverer};
@@ -153,6 +154,11 @@ pub trait Herdr {
     fn layout(&self, _machine: &MachineName) -> Result<Layout, ProcessError> {
         Ok(Layout::default())
     }
+    /// Fresh local work observation for a declared resumed lead awaiting its
+    /// native Herdr session report. A consumer must separately verify the lease.
+    fn codex_resume(&self, _lane: &Address, _machine: &MachineName) -> Option<WorkObservation> {
+        None
+    }
     /// Whether `session` is known, apart from anything herdr answers, to be held by a
     /// live process that receives through its inbox socket or waits for it. Asked only
     /// while herdr's answer cannot be relied on. The default knows of none.
@@ -264,6 +270,16 @@ impl Herdr for RealHerdr {
         ))?;
         self.dropped.store(dropped, Ordering::Relaxed);
         Ok(layout)
+    }
+
+    fn codex_resume(&self, lane: &Address, machine: &MachineName) -> Option<WorkObservation> {
+        relay_ops::work::resolve_work_snapshot_target(
+            &herdr_cli::RealProcessRunner,
+            Some(&lane.to_string()),
+            machine,
+        )
+        .ok()
+        .filter(|observed| observed.declared_resume.is_some())
     }
 
     fn check(&self) -> HerdrCheck {

@@ -13,7 +13,7 @@ use relay_core::{
     LanePause, LaneWriter, PauseEnd, Relay, SessionId, TicketId,
     work::{AgentWork, WorkStatus},
 };
-use relay_ops::work::resolve_work_target;
+use relay_ops::work::{resolve_work_snapshot_target, resolve_work_target};
 use std::{io::Write, time::Duration};
 
 #[derive(Args)]
@@ -275,10 +275,19 @@ pub(crate) fn run(
         return operator_pause(args.command, relay, settings, out);
     }
     let runner = herdr_cli::RealProcessRunner;
-    let observation = resolve_work_target(&runner, args.lead.as_deref(), &settings.machine.value)?;
+    let observation = if matches!(args.command, WorkCommand::Snapshot) {
+        resolve_work_snapshot_target(&runner, args.lead.as_deref(), &settings.machine.value)?
+    } else {
+        resolve_work_target(&runner, args.lead.as_deref(), &settings.machine.value)?
+    };
     let binding = observation.binding;
     if args.session.is_some_and(|id| id != binding.session) {
         return Err(relay_ops::OpsError::WorkSessionReplaced.into());
+    }
+    if observation.declared_resume.is_some()
+        && !relay.retains_codex_resume_registration(&binding)?
+    {
+        return Err(relay_ops::OpsError::WorkSessionUnavailable.into());
     }
     let now = crate::now_ms();
     match args.command {

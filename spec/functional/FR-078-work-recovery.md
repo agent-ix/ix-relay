@@ -35,6 +35,21 @@ registration, current coordinator, recipient, readiness, and assignment before
 changing the recipient process. Subsequent recovery requires current native
 evidence from the replacement and terminal evidence for the original attempt.
 
+A declared local code lead can have an established native Codex thread before
+Herdr reports its session. Its pinned launcher's one-use challenge ties the
+actual native shell and protected completed command to the exact role, pane,
+thread and live kernel process incarnation. The supplemental evidence can
+retain a canonical registration for the current scoped lease. It cannot enroll
+a new session, replace a contrary Herdr report or authorize ordinary inbox
+delivery. A scoped consumer names the exact original native thread. Queue
+acceptance and the receiving process's subsequent result readback are separate
+observations.
+
+On a later observation of the same still-running attempt, Board may renew the
+rebound lease. Relay compares the exact live lease, verifies current authority
+and confirms that no terminal claim was spent. Renewal changes observation and
+expiry fields only. An expired lease cannot be recreated by renewal.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -47,6 +62,8 @@ evidence from the replacement and terminal evidence for the original attempt.
 | FR-078-AC-6 | Commit a scoped wake and its receipt to the separate queue using the existing recovery claim, identity and stale-message fences. The shared watcher continues to own every regular inbox. Defer a valid wake at the head of the scoped queue while ordinary mail is queued or in flight. Remove a stale or malformed wake with an observable removal receipt and no delivery claim. The scoped consumer uses the verified recipient's native Codex queue and its durable attempt and acknowledgement protocol. Readiness and delivery evidence omit message content. | Test |
 | FR-078-AC-7 | With the existing shared watcher and the scoped consumer both running, record an accepted waiting Stop for a short build and for a build that finishes beyond the Stop readback window. For each build, verify the receiving pane stays idle until the build finishes, the scoped queue records delivery and acknowledgement, and the original Codex thread starts a new turn and reads the result. | Demonstration |
 | FR-078-AC-8 | Rebind a live declared scoped wait only from the exact current lease to a different verified Codex process of the same machine, lane, pane and thread, with the same coordinator, scoped readiness, scope revision and ticket epoch. Compare those sources and commit the recipient replacement atomically. Preserve the lease ID, attempt, delivery claim and expiration. Reject a stale lease, changed authority or scope, missing assignment epoch, and an intervening update. | Test |
+| FR-078-AC-9 | When the local declared lead has no Herdr session report, require its short-lived, single-use native shell challenge, exact successful completion in the protected native history, and current kernel process and role placement. While the original scoped lease remains current, permit the work snapshot and directory to retain only its existing canonical session. Refuse competing placement and recheck native identity and scoped authority before delivery. | Test and demonstration |
+| FR-078-AC-10 | Renew the exact current scoped lease only with a fresh observation of the same running attempt, current coordinator and recipient authority, current scope and an unspent claim. Preserve lease ID, attempt, assignment, native ownership and claim. Refuse an expired lease and authority changing before commit. | Test |
 
 ## Dependencies
 

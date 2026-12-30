@@ -892,7 +892,7 @@ mod recovery {
         format!("{:x}", Sha256::digest(encoded))
     }
 
-    #[trace("FR-078-AC-8")]
+    #[trace("FR-078-AC-8", "FR-078-AC-9", "FR-078-AC-10")]
     #[test]
     fn scoped_build_wake_rebinds_only_the_exact_live_assignment() {
         let name = "recovery::scoped_build_wake_rebinds_only_the_exact_live_assignment";
@@ -952,7 +952,7 @@ mod recovery {
             )
             .unwrap();
         request.scope_set_at_ms = assigned.scope.set_at_ms;
-        request.observed_at_ms = bus.relay.relay_now_ms().unwrap();
+        request.observed_at_ms = request.running_at_ms;
         let lease = bus
             .relay
             .register_codex_wake(&request, &watcher, &old)
@@ -983,6 +983,49 @@ mod recovery {
                 .rebind_scoped_codex_wake(&lease, &replacement)
                 .unwrap()
                 .is_none()
+        );
+        let directory_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
+        bus.relay
+            .publish_directory(&old.machine, directory_revision, &directory)
+            .unwrap();
+
+        let registered = bus.relay.agent(&recipient.name).unwrap().unwrap();
+        let place = registered.verified_place().unwrap().clone();
+        assert!(bus.relay.invalidate_place(&registered).unwrap());
+        let without_recipient: Vec<_> = directory
+            .iter()
+            .filter(|entry| entry.name != registered.name)
+            .cloned()
+            .collect();
+        let directory_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
+        bus.relay
+            .publish_directory(&old.machine, directory_revision, &without_recipient)
+            .unwrap();
+        assert!(
+            bus.relay
+                .retains_codex_resume_registration(&replacement)
+                .unwrap()
+        );
+        let other_pane = WorkBinding {
+            pane: "w21:p8".parse().unwrap(),
+            ..replacement.clone()
+        };
+        assert!(
+            !bus.relay
+                .retains_codex_resume_registration(&other_pane)
+                .unwrap()
+        );
+        assert!(
+            !bus.relay
+                .restore_codex_resume_place(&registered, &place)
+                .unwrap(),
+            "the old registry snapshot cannot write over the newer row"
+        );
+        let unplaced = bus.relay.agent(&registered.name).unwrap().unwrap();
+        assert!(
+            bus.relay
+                .restore_codex_resume_place(&unplaced, &place)
+                .unwrap()
         );
         let directory_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
         bus.relay
@@ -1083,6 +1126,71 @@ mod recovery {
             Some(replacement.clone())
         );
 
+        let next = CodexWakeRequest {
+            observed_at_ms: bus.relay.relay_now_ms().unwrap(),
+            ..request.clone()
+        };
+        assert!(next.observed_at_ms > rebound.request.observed_at_ms);
+        let different_attempt = CodexWakeRequest {
+            attempt_sha256: "b".repeat(64),
+            ..next.clone()
+        };
+        assert!(
+            bus.relay
+                .renew_scoped_codex_wake_lease(&rebound, &different_attempt)
+                .unwrap()
+                .is_none()
+        );
+        let record: Vec<u8> = redis::Commands::get(&mut bus.raw, &lease_key).unwrap();
+        let mut writer = redis::Client::open(bus.url.as_str())
+            .unwrap()
+            .get_connection()
+            .unwrap();
+        let removing = lease_key.clone();
+        let (mut guarded, proxy) =
+            redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", move || {
+                let expired: i64 = redis::cmd("PEXPIREAT")
+                    .arg(removing)
+                    .arg(1)
+                    .query(&mut writer)
+                    .unwrap();
+                assert_eq!(expired, 1);
+                false
+            });
+        let renewal = guarded.renew_scoped_codex_wake_lease(&rebound, &next);
+        drop(guarded);
+        proxy.join().unwrap();
+        assert_eq!(renewal.unwrap(), None);
+        assert_eq!(
+            redis::Commands::get::<_, Option<Vec<u8>>>(&mut bus.raw, &lease_key).unwrap(),
+            None
+        );
+
+        // Restore the fixture's exact pre-expiry bytes and deadline to exercise
+        // the success case and its unchanged claim on the same assignment.
+        let _: () = redis::cmd("SET")
+            .arg(&lease_key)
+            .arg(record)
+            .arg("PXAT")
+            .arg(original_expiry)
+            .query(&mut bus.raw)
+            .unwrap();
+        let renewed = bus
+            .relay
+            .renew_scoped_codex_wake_lease(&rebound, &next)
+            .unwrap()
+            .unwrap();
+        assert!(renewed.expires_at_ms > original_expiry);
+        assert_eq!(
+            renewed,
+            CodexWakeLease {
+                request: next,
+                observed_at_ms: renewed.observed_at_ms,
+                expires_at_ms: renewed.expires_at_ms,
+                ..rebound.clone()
+            }
+        );
+
         let completion = CodexWakeCompletion {
             lease_id: lease.id,
             attempt_sha256: request.attempt_sha256,
@@ -1112,6 +1220,17 @@ mod recovery {
             RecoveryOutcome::Duplicate
         );
         assert_eq!(bus.relay.recovery_spent(LANE).unwrap(), [accepted_claim]);
+        let next = CodexWakeRequest {
+            observed_at_ms: bus.relay.relay_now_ms().unwrap(),
+            ..renewed.request.clone()
+        };
+        assert!(next.observed_at_ms > renewed.request.observed_at_ms);
+        assert!(
+            bus.relay
+                .renew_scoped_codex_wake_lease(&renewed, &next)
+                .unwrap()
+                .is_none()
+        );
         bus.relay
             .clear_lane_scope(LANE, rebound.scope_revision)
             .unwrap();
