@@ -73,9 +73,8 @@ pub enum Readiness {
     Ready,
     /// It is in a turn. What can reach that turn, when anything can.
     Busy(Option<RunningTurn>),
-    /// An unread relay item is ahead, the session left its pane, or the answer is not in
-    /// yet: asked again next tick.
-    Held,
+    /// Something else is in the way, or the answer is not in yet: asked again next tick.
+    Held(String),
     /// The daemon did not answer.
     Unreachable(String),
 }
@@ -85,8 +84,9 @@ pub enum Readiness {
 pub enum RunningTurn {
     /// The daemon runs the turn with this id.
     Loaded(String),
-    /// A Codex process without a control socket runs it: only its terminal reaches it.
-    Embedded,
+    /// A Codex process without a control socket runs it: only its terminal reaches it. The
+    /// id is given when the turn's record is known.
+    Embedded(Option<String>),
 }
 
 /// Verified output of one completed native Codex resume.
@@ -211,6 +211,8 @@ pub enum SettleAction {
     AckUnconfirmed,
     /// The Codex app-server confirmed queue acceptance.
     AckQueued,
+    /// The turn an order was typed into shows it.
+    AckPrompt,
     /// The exact Fleet delivery started a native turn in its assigned session.
     AckCodexTurn(relay_core::receipts::CodexTurn),
     /// Record queue acceptance for the original Fleet attempt, independently of consumption.
@@ -374,13 +376,15 @@ pub trait Deliverer {
     }
 
     /// Whether the lead's Codex thread would read new mail next. Asked before a batch is
-    /// popped. `pane` makes a read of the lead's pane, for a thread the daemon cannot see running;
-    /// `order_waiting` tells whether the lane's current assignment order is in its inbox.
+    /// popped. `home` is the home the lane works in. `pane` makes a read of the lead's pane,
+    /// for a thread the daemon cannot see running. `order_waiting` tells whether the lane's
+    /// current assignment order is in its inbox.
     /// The default transport has no thread to ask.
     fn codex_readiness(
         &self,
         _lead: &str,
         _session: &SessionId,
+        _home: Option<&std::path::Path>,
         _pane: &dyn Fn() -> crate::herdr::PaneJob,
         _order_waiting: &mut dyn FnMut() -> bool,
     ) -> Readiness {
@@ -392,29 +396,20 @@ pub trait Deliverer {
         false
     }
 
-    /// Records, before the send, that an order enters a turn of this lead.
-    ///
-    /// # Errors
-    ///
-    /// [`DeliverError::NotSent`] when it cannot be recorded: nothing may be sent.
-    fn order_sending(&self, _lead: &str) -> Result<(), DeliverError> {
-        Err(DeliverError::NotSent(
-            "no record of orders into a running turn".into(),
-        ))
-    }
-
-    /// The order recorded by [`Deliverer::order_sending`] certainly did not go out.
+    /// An order for this lead could not be sent.
     fn order_unsent(&self, _lead: &str) {}
 
-    /// Adds an order to the turn `turn` that the Codex daemon runs.
+    /// Puts an order into the running turn `turn` of the lane in `pane`, whose Codex home is
+    /// `home` (FR-075-AC-17).
     ///
     /// # Errors
     ///
-    /// As [`Deliverer::post_prepared`]. The default has no daemon.
-    fn steer_prepared(
+    /// As [`Deliverer::post_prepared`]. The default reaches no running turn.
+    fn order_prepared(
         &self,
         _target: &BatchTarget<'_>,
-        _turn: &str,
+        _home: Option<&std::path::Path>,
+        _turn: (&RunningTurn, &PaneId),
         _prepare: &mut Preparation<'_>,
     ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
         Err(DeliverError::NotSent(
@@ -422,14 +417,24 @@ pub trait Deliverer {
         ))
     }
 
-    /// Types an order into the pane of a Codex process that has no control socket
-    /// (FR-075-AC-17). Only [`crate::watch`]'s order path calls it, after its checks.
+    /// The terminal calls that an order into the running turn of `pane` needs, for another
+    /// thread. The default has no terminal.
+    fn order_pane(&self, _pane: &PaneId) -> Option<Box<dyn crate::herdr::OrderPane>> {
+        None
+    }
+
+    /// The answer of `read`, the home of the Codex process in `pane`. The default waits for it.
     ///
     /// # Errors
     ///
-    /// As [`Deliverer::deliver`].
-    fn type_order(&self, _pane: &PaneId, _text: &str) -> Result<(), DeliverError> {
-        Err(DeliverError::NotSent("no terminal transport".to_owned()))
+    /// Those of `read`, and [`DeliverError::Postponed`] while the answer is not in.
+    fn codex_home_of(
+        &self,
+        _pane: &PaneId,
+        _session: &SessionId,
+        read: crate::herdr::HomeJob,
+    ) -> Result<Option<std::path::PathBuf>, DeliverError> {
+        read()
     }
 
     /// Called after the watcher confirms that Redis acknowledged a delivered batch.

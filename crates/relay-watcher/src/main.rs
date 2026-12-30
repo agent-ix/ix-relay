@@ -2043,6 +2043,22 @@ fn tick<H: Herdr + Deliverer>(
         state.retry_at.insert(name.clone(), now + state.retry_every);
         let notice = state.episodes.notice(name, now);
         let terminal_blocked = state.live.delivery_blocked();
+        let codex = reg.kind == "codex";
+        if codex {
+            match relay.peek_inbox(name, NonZeroUsize::MIN) {
+                Ok(peeked) => {
+                    if let Some(oldest) = peeked.messages.first() {
+                        let age = u64::try_from(now_ms().saturating_sub(oldest.sent_at_ms))
+                            .map_or(Duration::ZERO, Duration::from_millis);
+                        let open = herdr.open(name.as_str());
+                        state
+                            .waits
+                            .oldest(name, (oldest.sent_at_ms, age), open, now);
+                    }
+                }
+                Err(e) => per_lead(e, format_args!("{name}: reading its oldest message failed"))?,
+            }
+        }
         let mut inbox = RelayInbox {
             relay,
             lead: name,
@@ -2068,6 +2084,21 @@ fn tick<H: Herdr + Deliverer>(
             .live
             .herdr_waiting(name, outcome == Outcome::TerminalBlocked);
         match &outcome {
+            // The clock runs on the oldest message until the inbox is empty and nothing
+            // sent is unsettled; an outcome only says why.
+            Outcome::CodexWaiting { why }
+            | Outcome::SocketWaiting { why }
+            | Outcome::SocketNotSent { why, .. }
+            | Outcome::SocketDeferred { why, .. }
+            | Outcome::SocketPending(why)
+                if codex =>
+            {
+                state.waits.because(name, why)
+            }
+            Outcome::SocketHeldQuiet if codex => state
+                .waits
+                .because(name, "a batch sent earlier is not settled yet"),
+            _ if codex => {}
             Outcome::SocketWaiting { why }
             | Outcome::SocketNotSent { why, .. }
             | Outcome::SocketDeferred { why, .. } => state.waits.undelivered(name, why, now),
@@ -2296,9 +2327,14 @@ fn apply_settlements<H: Herdr + Deliverer>(
             continue;
         };
         let result = match s.action {
-            SettleAction::Ack | SettleAction::AckUnconfirmed | SettleAction::AckQueued => {
+            SettleAction::Ack
+            | SettleAction::AckUnconfirmed
+            | SettleAction::AckQueued
+            | SettleAction::AckPrompt => {
                 let evidence = if s.action == SettleAction::Ack {
                     relay_core::receipts::DeliveryEvidence::SocketConfirmed
+                } else if s.action == SettleAction::AckPrompt {
+                    relay_core::receipts::DeliveryEvidence::HerdrPrompt
                 } else if s.action == SettleAction::AckQueued {
                     relay_core::receipts::DeliveryEvidence::CodexQueued
                 } else {
@@ -2391,11 +2427,12 @@ fn apply_settlements<H: Herdr + Deliverer>(
                         | SettleAction::ReleaseFleet(_) => {
                             waits.undelivered(&lead, &s.why, Instant::now())
                         }
-                        SettleAction::Ack
-                        | SettleAction::AckUnconfirmed
-                        | SettleAction::AckQueued
-                        | SettleAction::AckCodexTurn(_) => waits.delivered(&lead),
-                        SettleAction::DeadLetter
+                        SettleAction::Ack | SettleAction::AckUnconfirmed => waits.delivered(&lead),
+                        // Other mail may wait for a Codex lane: its inbox ends the wait.
+                        SettleAction::AckQueued
+                        | SettleAction::AckPrompt
+                        | SettleAction::AckCodexTurn(_)
+                        | SettleAction::DeadLetter
                         | SettleAction::Renew(_)
                         | SettleAction::RecordFleetAcceptance(_) => {}
                     }
@@ -3049,6 +3086,14 @@ mod tests {
     }
 
     impl Herdr for HomeCapture {
+        fn codex_home(
+            &self,
+            _pane: &PaneId,
+            _session: &SessionId,
+        ) -> Result<Option<std::path::PathBuf>, DeliverError> {
+            Ok(None)
+        }
+
         fn get(&self, _pane: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
             Ok(None)
         }

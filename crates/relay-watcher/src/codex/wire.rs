@@ -131,7 +131,7 @@ pub(super) struct QueueDeleteResult {
     pub(super) deleted: bool,
 }
 
-/// One page of `thread/queue/list` or `thread/turns/list`.
+/// One page of `thread/queue/list`, `thread/turns/list` or `thread/items/list`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RowsResult<T> {
@@ -186,6 +186,24 @@ pub(super) struct TurnSteerParams<'a> {
 #[serde(rename_all = "camelCase")]
 pub(super) struct TurnSteerResult {
     pub(super) turn_id: String,
+}
+
+/// Asks for one page of everything a turn holds, oldest first.
+#[derive(Debug, Serialize)]
+#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ItemsParams<'a> {
+    pub(super) thread_id: &'a str,
+    pub(super) turn_id: &'a str,
+    pub(super) limit: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) cursor: Option<&'a str>,
+}
+
+/// One row of `thread/items/list`.
+#[derive(Debug, Deserialize)]
+pub(super) struct ItemRow {
+    pub(super) item: Value,
 }
 
 /// One turn of `thread/turns/list`, newest first by default.

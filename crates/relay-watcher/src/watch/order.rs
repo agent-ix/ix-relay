@@ -5,16 +5,16 @@
 //! Mail waits for the end of the turn. The one exception is decided by the message's
 //! typed event kind: a lane that works on a replaced assignment must hear the new one now.
 
-use ix_trace_rs::implements;
-use relay_core::{EventKind, PaneId, SessionId, receipts::DeliveryEvidence};
+use std::path::Path;
 
-use super::{Inbox, OrderPop, Outcome, Via, conclude, session_matches};
+use ix_trace_rs::implements;
+use relay_core::{EventKind, PaneId, SessionId};
+
+use super::{Inbox, OrderPop, Outcome, Via, conclude};
 use crate::{
-    deliver::{
-        BatchTarget, DeliverError, Deliverer, Preparation, Readiness, RunningTurn, prepared_text,
-    },
+    deliver::{BatchTarget, Deliverer, Readiness, RunningTurn},
     episodes::Notice,
-    herdr::{AgentStatus, Composer, Herdr},
+    herdr::Herdr,
     watch::PoppedBatch,
 };
 
@@ -29,21 +29,26 @@ pub(super) fn before_hand_over<H: Herdr + Deliverer>(
     lead: &str,
     kind: &str,
     pane: &PaneId,
-    session: Option<&SessionId>,
+    (session, home): (Option<&SessionId>, Option<&Path>),
     inbox: &mut impl Inbox,
 ) -> Option<Outcome> {
     let session = session?;
-    let readiness = herdr.codex_readiness(lead, session, &|| herdr.get_job(pane), &mut || {
-        inbox.order_waiting()
-    });
+    let readiness =
+        herdr.codex_readiness(lead, session, home, &|| herdr.get_job(pane), &mut || {
+            inbox.order_waiting()
+        });
+    let in_turn = || Outcome::CodexWaiting {
+        why: "the lane is in a turn".into(),
+    };
     let turn = match readiness {
         Readiness::Ready => return None,
         Readiness::Unreachable(why) => {
-            return Some(Outcome::SocketWaiting {
+            return Some(Outcome::CodexWaiting {
                 why: format!("the Codex daemon did not answer: {why}"),
             });
         }
-        Readiness::Held | Readiness::Busy(None) => return Some(Outcome::SocketHeldQuiet),
+        Readiness::Held(why) => return Some(Outcome::CodexWaiting { why }),
+        Readiness::Busy(None) => return Some(in_turn()),
         Readiness::Busy(Some(turn)) => turn,
     };
     let lane = Lane {
@@ -51,8 +56,9 @@ pub(super) fn before_hand_over<H: Herdr + Deliverer>(
         kind,
         pane,
         session,
+        home,
     };
-    Some(into_turn(herdr, &lane, &turn, inbox).unwrap_or(Outcome::SocketHeldQuiet))
+    Some(into_turn(herdr, &lane, &turn, inbox).unwrap_or_else(in_turn))
 }
 
 struct Lane<'a> {
@@ -60,6 +66,7 @@ struct Lane<'a> {
     kind: &'a str,
     pane: &'a PaneId,
     session: &'a SessionId,
+    home: Option<&'a Path>,
 }
 
 /// Puts the lane's current assignment order into its running turn; `None` when there is
@@ -91,7 +98,7 @@ fn into_turn<H: Herdr + Deliverer>(
         .messages
         .iter()
         .all(|message| INTO_RUNNING_TURN.contains(&message.event_kind()));
-    if !allowed || herdr.order_sending(lane.lead).is_err() {
+    if !allowed {
         inbox.requeue(&batch);
         return None;
     }
@@ -119,16 +126,7 @@ fn into_turn<H: Herdr + Deliverer>(
         prepared = snapshot;
         Ok(text.map(Into::into))
     };
-    let (via, result) = match turn {
-        RunningTurn::Loaded(id) => (Via::Codex, herdr.steer_prepared(&target, id, &mut prepare)),
-        RunningTurn::Embedded => (
-            Via::Terminal,
-            type_into(herdr, lane.pane, lane.session, &mut prepare),
-        ),
-    };
-    if matches!(result, Err(DeliverError::NotSent(_))) {
-        herdr.order_unsent(lane.lead);
-    }
+    let result = herdr.order_prepared(&target, lane.home, (turn, lane.pane), &mut prepare);
     if let Some(why) = preparation_failed {
         return Some(Outcome::PreparationFailed { why });
     }
@@ -148,41 +146,12 @@ fn into_turn<H: Herdr + Deliverer>(
     Some(conclude(
         herdr,
         lane.lead,
-        (via, Notice::Done),
+        (Via::Codex, Notice::Done),
         inbox,
         &target,
         &batch,
         result,
     ))
-}
-
-/// Types an order into the turn of a Codex process that has no control socket: only when
-/// its input line is empty and, at the last moment, the registered session works there.
-#[implements("FR-075-AC-17")]
-fn type_into<H: Herdr + Deliverer>(
-    herdr: &H,
-    pane: &PaneId,
-    session: &SessionId,
-    prepare: &mut Preparation<'_>,
-) -> Result<DeliveryEvidence, DeliverError> {
-    let refuse = |why: &str| Err(DeliverError::NotSent(why.to_owned()));
-    match herdr.composer(pane) {
-        Composer::Empty => {}
-        Composer::Draft => return refuse("the Codex input line holds a draft"),
-        Composer::Unreadable => return refuse("the Codex input line cannot be read"),
-    }
-    let text = prepared_text(prepare)?;
-    match herdr.get_now(pane) {
-        Ok(Some(live)) if !session_matches(Some(session), live.session_id.as_ref()) => {
-            return refuse("another session is in the pane");
-        }
-        Ok(Some(live)) if live.status == AgentStatus::Working => {}
-        Ok(_) => return refuse("the session is not working in its pane"),
-        Err(error) => return refuse(&format!("the pane cannot be read: {error}")),
-    }
-    herdr
-        .type_order(pane, &text)
-        .map(|()| DeliveryEvidence::HerdrPrompt)
 }
 
 #[cfg(test)]

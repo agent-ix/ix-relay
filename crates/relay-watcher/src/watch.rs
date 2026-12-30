@@ -180,6 +180,11 @@ pub enum Outcome {
         /// Why it waits.
         why: String,
     },
+    /// The lead's Codex thread cannot read new mail next: nothing is popped.
+    CodexWaiting {
+        /// Why it waits.
+        why: String,
+    },
     /// The lead is on the terminal route and nothing may be typed: herdr's output is in
     /// a shape ix-relay cannot read (FR-036). Nothing is popped.
     TerminalBlocked,
@@ -279,6 +284,7 @@ impl Outcome {
                 Some(EpisodeKind::SocketHeld)
             }
             Self::SocketWaiting { .. }
+            | Self::CodexWaiting { .. }
             | Self::SocketNotSent { .. }
             | Self::SocketDeferred { .. } => Some(EpisodeKind::SocketWaiting),
             Self::InflightFull => Some(EpisodeKind::InflightFull),
@@ -334,12 +340,15 @@ impl Outcome {
                 "{lead} ({pane}): the receiver's user denied the message; dead-lettered {dead} message(s)"
             ),
             Self::SocketHeldQuiet => format!(
-                "{lead} ({pane}): the lead cannot read new mail next, or a transport is settling a batch; mail waits in the inbox"
+                "{lead} ({pane}): a batch sent earlier is not settled yet; mail waits in the inbox"
             ),
             Self::SocketWaiting { why } => format!(
                 "{lead} ({pane}): mail waits for the inbox socket ({why}); nothing popped, \
                  nothing typed"
             ),
+            Self::CodexWaiting { why } => {
+                format!("{lead} ({pane}): mail waits in the inbox: {why}")
+            }
             Self::SocketNotSent { requeued, why } => format!(
                 "{lead} ({pane}): the inbox socket did not take the batch ({why}); put \
                  {requeued} message(s) back to post again; nothing typed"
@@ -465,13 +474,17 @@ pub fn try_deliver<H: Herdr + Deliverer>(
     if herdr.holds(lead, registered_session_id) {
         return Outcome::SocketHeldQuiet;
     }
+    let mut codex_home = None;
     let via = match herdr.route(lead, kind, registered_session_id) {
         Route::Wait(why) => return Outcome::SocketWaiting { why },
         Route::Socket => Via::Socket,
         Route::Codex => {
-            if let Some(held) =
-                order::before_hand_over(herdr, lead, kind, pane, registered_session_id, inbox)
-            {
+            match lane_codex_home(herdr, pane, registered_session_id, registered_codex_home) {
+                Ok(home) => codex_home = home,
+                Err(why) => return Outcome::CodexWaiting { why },
+            }
+            let lane = (registered_session_id, codex_home.as_deref());
+            if let Some(held) = order::before_hand_over(herdr, lead, kind, pane, lane, inbox) {
                 return held;
             }
             Via::Codex
@@ -493,9 +506,6 @@ pub fn try_deliver<H: Herdr + Deliverer>(
             Via::Terminal
         }
     };
-    let codex_home = matches!(via, Via::Codex)
-        .then(|| lane_codex_home(herdr, pane, registered_session_id, registered_codex_home))
-        .flatten();
     let batch = match inbox.pop() {
         PopOutcome::Empty => return Outcome::RaceEmptied,
         PopOutcome::AtCap => return Outcome::InflightFull,
@@ -590,7 +600,9 @@ pub fn try_deliver<H: Herdr + Deliverer>(
                                 "unverified Codex session for native work delivery".into(),
                             )
                         })
-                        .and_then(|session| herdr.codex_home(pane, session))
+                        .and_then(|session| {
+                            herdr.codex_home_of(pane, session, herdr.codex_home_job(pane, session))
+                        })
                         .and_then(|current_home| {
                             if current_home.is_some_and(|current| current != home) {
                                 return Err(DeliverError::Deferred(
@@ -722,17 +734,28 @@ pub fn try_deliver_openshell<H: Herdr + Deliverer>(
 /// recorded, or by a process that could not name it: the lane's live process then says
 /// which home it works in, and when that cannot be read it is the shared daemon's, which a
 /// Codex without `CODEX_HOME` uses. A thread that is not in that home is refused there.
+///
+/// # Errors
+///
+/// Why the home is not known: the answer is not in yet, or the process or its session could
+/// not be verified. That process may well have a home of its own, so the mail waits.
 #[implements("FR-075-AC-10")]
 fn lane_codex_home<H: Herdr + Deliverer>(
     herdr: &H,
     pane: &PaneId,
     session: Option<&SessionId>,
     registered: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
-    registered
-        .map(std::path::Path::to_owned)
-        .or_else(|| herdr.codex_home(pane, session?).ok().flatten())
-        .or_else(|| herdr.shared_codex_home())
+) -> Result<Option<std::path::PathBuf>, String> {
+    if let Some(home) = registered {
+        return Ok(Some(home.to_owned()));
+    }
+    let live = match session {
+        Some(session) => herdr
+            .codex_home_of(pane, session, herdr.codex_home_job(pane, session))
+            .map_err(|error| format!("the lane's Codex home is not known: {error}"))?,
+        None => None,
+    };
+    Ok(live.or_else(|| herdr.shared_codex_home()))
 }
 
 /// The transport a popped batch was handed to.
@@ -943,7 +966,7 @@ mod tests {
         openshell_result: Option<DeliverError>,
         midturn: bool,
         queue_homes: RefCell<Vec<std::path::PathBuf>>,
-        foreground_codex_home: RefCell<Option<std::path::PathBuf>>,
+        foreground_codex_home: RefCell<Result<Option<std::path::PathBuf>, DeliverError>>,
         shared_codex_home: Option<std::path::PathBuf>,
         codex_home_checks: RefCell<Vec<(String, String)>>,
     }
@@ -968,7 +991,9 @@ mod tests {
                 openshell_result: None,
                 midturn: false,
                 queue_homes: RefCell::default(),
-                foreground_codex_home: RefCell::default(),
+                foreground_codex_home: RefCell::new(Err(DeliverError::Deferred(
+                    "test has no foreground Codex home".into(),
+                ))),
                 shared_codex_home: None,
                 codex_home_checks: RefCell::default(),
             }
@@ -998,11 +1023,7 @@ mod tests {
             self.codex_home_checks
                 .borrow_mut()
                 .push((pane.to_string(), session.to_string()));
-            self.foreground_codex_home
-                .borrow()
-                .clone()
-                .map(Some)
-                .ok_or_else(|| DeliverError::Deferred("test has no foreground Codex home".into()))
+            self.foreground_codex_home.borrow().clone()
         }
     }
 
@@ -1301,7 +1322,7 @@ mod tests {
         let home = std::path::PathBuf::from("/fixture/dedicated-codex-home");
         let mut herdr = FakeHerdr::with_gets(Vec::new());
         herdr.route = Route::Codex;
-        herdr.foreground_codex_home.replace(Some(home.clone()));
+        *herdr.foreground_codex_home.borrow_mut() = Ok(Some(home.clone()));
         let mut wake = batch(raw);
         wake.messages[0].from = "ix-board-recovery".parse().unwrap();
         wake.rendered = raw.into();
@@ -1362,11 +1383,9 @@ mod tests {
         }));
         let mut herdr = FakeHerdr::with_gets(Vec::new());
         herdr.route = Route::Codex;
-        herdr
-            .foreground_codex_home
-            .replace(Some(std::path::PathBuf::from(
-                "/fixture/replacement-codex-home",
-            )));
+        *herdr.foreground_codex_home.borrow_mut() = Ok(Some(std::path::PathBuf::from(
+            "/fixture/replacement-codex-home",
+        )));
         let registered_home = std::path::PathBuf::from("/fixture/dedicated-codex-home");
 
         let outcome = try_deliver(
@@ -1535,11 +1554,16 @@ mod tests {
             assert_eq!(herdr.queue_homes.borrow().as_slice(), &[home.to_path_buf()]);
         }
 
-        // Registered without a home: the live process's home, then the shared daemon's.
-        let deliver_without_home = |process: Option<&str>, shared: Option<&str>| {
+        // Registered without a home: the home of the verified live process, or the shared
+        // daemon's when this host cannot tell. A process that is not verified decides
+        // nothing, and the mail waits.
+        let deliver_without_home = |process: Result<Option<&str>, ()>, shared: Option<&str>| {
             let mut herdr = FakeHerdr::with_gets(Vec::new());
             herdr.route = Route::Codex;
-            herdr.foreground_codex_home.replace(process.map(Into::into));
+            *herdr.foreground_codex_home.borrow_mut() = match process {
+                Ok(home) => Ok(home.map(Into::into)),
+                Err(()) => Err(DeliverError::Deferred("another process".into())),
+            };
             herdr.shared_codex_home = shared.map(Into::into);
             let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("hello")));
             let outcome = try_deliver(
@@ -1555,17 +1579,25 @@ mod tests {
                 false,
                 &mut inbox,
             );
-            (outcome, herdr.queue_homes.into_inner())
+            (outcome, herdr.queue_homes.into_inner(), inbox.pops.len())
         };
+        let delivered = || Outcome::Delivered { messages: 1 };
         assert_eq!(
-            deliver_without_home(Some("/own"), Some("/standard")),
-            (Outcome::Delivered { messages: 1 }, vec!["/own".into()])
+            deliver_without_home(Ok(Some("/own")), Some("/standard")),
+            (delivered(), vec!["/own".into()], 0)
         );
         assert_eq!(
-            deliver_without_home(None, Some("/standard")),
-            (Outcome::Delivered { messages: 1 }, vec!["/standard".into()])
+            deliver_without_home(Ok(None), Some("/standard")),
+            (delivered(), vec!["/standard".into()], 0)
         );
-        let (outcome, homes) = deliver_without_home(None, None);
+        let (outcome, homes, unpopped) = deliver_without_home(Err(()), Some("/standard"));
+        assert!(
+            matches!(&outcome, Outcome::CodexWaiting { why } if why.contains("another process")),
+            "{outcome:?}"
+        );
+        assert!(homes.is_empty());
+        assert_eq!(unpopped, 1, "the mail stays in the inbox");
+        let (outcome, homes, _) = deliver_without_home(Ok(None), None);
         assert!(matches!(
             outcome,
             Outcome::SocketNotSent { requeued: 1, .. }

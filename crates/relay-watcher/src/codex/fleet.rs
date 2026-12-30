@@ -126,9 +126,10 @@ impl CodexDeliverer {
         };
         let client_id = attempt.client_message_id.as_str();
         let failed = |error: RpcError| error.reason();
-        let (_server, mut socket) = self.attempt_socket(attempt.home.as_deref())?;
+        let mut opened = self.attempt_link(&attempt)?;
+        let socket = &mut opened.socket;
         let deadline = Instant::now() + self.search_budget;
-        let scan = find_queued(&mut socket, session, client_id, deadline).map_err(failed)?;
+        let scan = find_queued(socket, session, client_id, deadline).map_err(failed)?;
         if let Scan::Found(item) = &scan {
             if item.id.parse::<Uuid>().is_err() {
                 return Err(CodexReason::ResponseMalformed);
@@ -151,8 +152,8 @@ impl CodexDeliverer {
                 save(&fleet)?;
             }
             // An item that a turn took meanwhile shows in history at the next check.
-            if overdue(&mut socket, session, Some(fleet.since_ms())).map_err(failed)?
-                && queue_delete(&mut socket, session.as_str(), &item.id).map_err(failed)?
+            if overdue(socket, session, Some(fleet.since_ms())).map_err(failed)?
+                && queue_delete(socket, session.as_str(), &item.id).map_err(failed)?
             {
                 fleet.outcome = Some(FleetOutcome::Unread);
                 save(&fleet)?;
@@ -161,7 +162,7 @@ impl CodexDeliverer {
         }
         let found = self
             .history(
-                &mut socket,
+                socket,
                 session,
                 client_id,
                 Some(fleet.started_at_ms),

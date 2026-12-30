@@ -41,15 +41,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod fleet;
+mod link;
 mod off_tick;
 mod order_floor;
+mod orders;
 pub(crate) mod queue_admin;
 mod queue_server;
 mod readiness;
 mod unread;
 mod wire;
-use off_tick::{OffTick, TickWait};
+use link::Opened;
+use off_tick::{OffTick, Ran, TickWait};
 use order_floor::OrderFloor;
+use orders::{OrderAttempt, Panes};
 use queue_server::QueueServer;
 #[cfg(target_os = "linux")]
 pub(crate) use queue_server::uses_queue_home;
@@ -102,10 +106,20 @@ pub(crate) struct CodexDeliverer {
     observations: Arc<Mutex<BTreeMap<String, CodexSession>>>,
     /// History cursor an unfinished search resumes from, by client message id.
     cursors: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Item cursor per turn that a search for an order reads on from, by client message id.
+    item_cursors: Arc<Mutex<BTreeMap<String, BTreeMap<String, String>>>>,
     /// Whether an accepted batch stays in flight until Codex takes it for a turn.
     until_read: bool,
     tick_wait: TickWait,
     probes: OffTick<Result<Probe, String>>,
+    /// Connections that a readiness check of this tick opened, by session.
+    kept: Arc<Mutex<BTreeMap<String, (Instant, Opened)>>>,
+    /// Submissions on their way, by client message id.
+    sends: OffTick<Result<(), Refusal>>,
+    /// Whether an order may be typed into a lane's terminal, by session.
+    typeables: OffTick<Result<(), String>>,
+    /// Codex homes read from live processes, by pane and session.
+    homes: OffTick<Result<Option<PathBuf>, DeliverError>>,
     fates: OffTick<Fate>,
     healths: OffTick<()>,
     /// Sessions whose queue holds assignments no delivery record accounts for.
@@ -115,6 +129,7 @@ pub(crate) struct CodexDeliverer {
 
 /// A delivery that did not reach confirmed acceptance, and the session
 /// observation it leaves for doctor.
+#[derive(Debug)]
 struct Refusal {
     error: DeliverError,
     observed: Option<(CodexCode, Option<CodexReason>)>,
@@ -210,8 +225,13 @@ impl CodexDeliverer {
             next_health_ms: Arc::new(AtomicI64::new(0)),
             observations: Arc::default(),
             cursors: Arc::default(),
+            item_cursors: Arc::default(),
             until_read: true,
             probes: OffTick::new(&tick_wait, readiness::FRESH),
+            kept: Arc::default(),
+            sends: OffTick::new(&tick_wait, Duration::MAX),
+            typeables: OffTick::new(&tick_wait, readiness::FRESH),
+            homes: OffTick::new(&tick_wait, readiness::FRESH),
             fates: OffTick::new(&tick_wait, Duration::MAX),
             healths: OffTick::new(&tick_wait, Duration::MAX),
             tick_wait,
@@ -233,12 +253,6 @@ impl CodexDeliverer {
         &self.home
     }
 
-    /// Whether the shared daemon's home is `home`, under any of its names.
-    fn serves(&self, home: &Path) -> bool {
-        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
-        real(home) == real(&self.home)
-    }
-
     fn client_message_id(&self, lead: &str, batch: BatchId) -> String {
         scoped_client_message_id(&self.client_namespace, lead, batch)
     }
@@ -247,6 +261,19 @@ impl CodexDeliverer {
     #[cfg(test)]
     pub(crate) fn at_home(home: PathBuf) -> Self {
         Self::with_dirs(&home, home.join("ix-relay-state"), TickWait::patient())
+    }
+
+    /// [`CodexDeliverer::at_home`] after a restart with `CODEX_HOME` set to `home`: what it
+    /// kept is still where it was.
+    #[cfg(test)]
+    pub(crate) fn moved_to(home: &Path, kept: &Path) -> Self {
+        Self::with_dirs(home, kept.join("ix-relay-state"), TickWait::patient())
+    }
+
+    /// [`CodexDeliverer::at_home`] with the waiting time a real watcher has.
+    #[cfg(test)]
+    pub(crate) fn hurried(home: PathBuf) -> Self {
+        Self::with_dirs(&home, home.join("ix-relay-state"), TickWait::default())
     }
 
     #[implements("FR-075-AC-6")]
@@ -274,7 +301,7 @@ impl CodexDeliverer {
     }
 
     fn look(&self) {
-        match self.connect(&self.socket_path) {
+        match self.connect(&self.socket_path, MAX_FRAME_BYTES) {
             Ok(mut socket) => match initialize(&mut socket, None) {
                 Ok(()) => self.report(CodexCode::Ready, None, None),
                 Err(_) => self.report(CodexCode::ProtocolIncompatible, None, None),
@@ -292,13 +319,6 @@ impl CodexDeliverer {
     #[implements("FR-075-AC-17")]
     pub(crate) fn order_due(&self, lead: &str) -> bool {
         self.floor.due(lead, crate::now_ms())
-    }
-
-    #[implements("FR-075-AC-17")]
-    pub(crate) fn order_sending(&self, lead: &str) -> Result<(), DeliverError> {
-        self.floor
-            .sending(lead, crate::now_ms())
-            .map_err(DeliverError::NotSent)
     }
 
     #[implements("FR-075-AC-17")]
@@ -425,8 +445,7 @@ impl CodexDeliverer {
         prepare: Option<&mut crate::deliver::Preparation<'_>>,
         reserve: Option<&mut FleetReserve<'_>>,
     ) -> Result<(), Refusal> {
-        // The shared daemon answers for its own home: no server is started for it.
-        let home = home.filter(|home| !self.serves(home));
+        let home = self.lane_home(home);
         let session = target.session.ok_or_else(|| Refusal {
             error: DeliverError::NotSent(
                 "Codex registration has no verified session id".to_owned(),
@@ -438,12 +457,21 @@ impl CodexDeliverer {
         let prior_attempt = read_attempt(&marker, target, session, &client_id)
             .map_err(|why| Refusal::ambiguous(why, CodexReason::AttemptRecord))?;
         if prior_attempt {
-            return self.resolve_prior(session, &marker);
+            let (asked, session) = (self.clone(), session.clone());
+            return match self.off_tick(&client_id, move || asked.resolve_prior(&session, &marker)) {
+                Ran::Done(resolved) => resolved,
+                Ran::Unknown | Ran::NotStarted => Err(Refusal {
+                    error: DeliverError::Pending(
+                        "looking for an earlier submission of the batch".into(),
+                    ),
+                    observed: None,
+                }),
+            };
         }
         let pending = self.pending_attempts();
         if pending
             .iter()
-            .any(|(_, attempt)| attempt.lead == target.lead)
+            .any(|(_, attempt)| attempt.lead == target.lead && attempt.order.is_none())
         {
             return Err(Refusal::ambiguous(
                 "another Codex batch for this lead still needs reconciliation",
@@ -456,30 +484,7 @@ impl CodexDeliverer {
                 CodexReason::AttemptLimit,
             ));
         }
-        let server = home
-            .map(QueueServer::start)
-            .transpose()
-            .map_err(Refusal::role_socket_start)?;
-        let endpoint = server
-            .as_ref()
-            .map_or(self.socket_path.as_path(), QueueServer::socket);
-        let mut socket = self
-            .connect(endpoint)
-            .map_err(|why| Refusal::new(DeliverError::NotSent(why.to_string()), why.code, None))?;
-        initialize(&mut socket, home).map_err(|why| {
-            Refusal::new(
-                DeliverError::NotSent(why.to_string()),
-                CodexCode::ProtocolIncompatible,
-                Some(why.reason()),
-            )
-        })?;
-        if home.is_some_and(|home| !QueueServer::matches_home(socket.get_ref(), home)) {
-            return Err(Refusal::new(
-                DeliverError::NotSent("role app server opened a different queue database".into()),
-                CodexCode::ProtocolIncompatible,
-                None,
-            ));
-        }
+        let opened = self.opened(session, &home)?;
         let prepared = prepare
             .map(|prepare| prepare())
             .transpose()
@@ -497,7 +502,7 @@ impl CodexDeliverer {
         let text = prepared
             .as_ref()
             .map_or(text, |prepared| prepared.text.as_str());
-        let mut attempt = CodexAttempt::new(target, session, &client_id, home, false);
+        let mut attempt = CodexAttempt::new(target, session, &client_id, &home, false);
         if let Some(claims) = prepared
             .as_ref()
             .and_then(|value| value.fleet_claims.as_ref())
@@ -523,110 +528,52 @@ impl CodexDeliverer {
             replace_attempt(&marker, &attempt)
                 .map_err(|why| Refusal::ambiguous(why, CodexReason::AttemptRecord))?;
         }
-        let result = queue_add(
-            &mut socket,
-            session,
-            &client_id,
-            text,
-            attempt.fleet.as_ref().map(|fleet| &fleet.input_sha256),
-        );
-        let queued_id = match result {
-            Ok(queued) => queued,
-            Err(refusal) if matches!(refusal.error, DeliverError::NotSent(_)) => {
-                if let Some(fleet) = &mut attempt.fleet {
-                    fleet.armed = false;
-                    replace_attempt(&marker, &attempt)
-                        .map_err(|why| Refusal::ambiguous(why, CodexReason::AttemptRecord))?;
-                    return Err(Refusal::pending_turn());
-                }
-                remove_attempt(&marker)
-                    .map_err(|why| Refusal::ambiguous(why, CodexReason::AttemptRecord))?;
-                return Err(refusal);
-            }
-            Err(refusal) => return Err(refusal),
+        let submission = Submission {
+            asked: self.clone(),
+            opened,
+            session: session.clone(),
+            client_id: client_id.clone(),
+            marker: marker.clone(),
+            attempt,
+            text: text.to_owned(),
         };
-        if let Some(fleet) = &mut attempt.fleet {
-            if queued_id.parse::<Uuid>().is_err() {
-                return Err(Refusal::ambiguous(
-                    "Codex Fleet queue item ID is not a native UUID",
-                    CodexReason::ResponseMalformed,
-                ));
+        let fleet = submission.attempt.fleet.is_some();
+        let refusal = match self.off_tick(&client_id, move || submission.send()) {
+            Ran::Done(Ok(())) => return Ok(()),
+            Ran::Done(Err(refusal)) => refusal,
+            Ran::Unknown => {
+                return Err(Refusal {
+                    error: DeliverError::Pending("the batch is being sent to Codex".into()),
+                    observed: None,
+                });
             }
-            let observed = crate::now_ms();
-            fleet.accepted = Some(FleetAcceptance::new(queued_id, observed, observed));
-            replace_attempt(&marker, &attempt)
+            Ran::NotStarted if fleet => {
+                disarm(&marker, self.read_pending_attempt(&marker))?;
+                return Err(Refusal::pending_turn());
+            }
+            Ran::NotStarted => Refusal::refused(
+                "too many Codex submissions run at once",
+                CodexReason::AttemptLimit,
+            ),
+        };
+        if !fleet && matches!(refusal.error, DeliverError::NotSent(_)) {
+            remove_attempt(&marker)
                 .map_err(|why| Refusal::ambiguous(why, CodexReason::AttemptRecord))?;
-            self.report(CodexCode::Queued, None, Some(session));
-            return Err(Refusal::pending_turn());
         }
-        if !self.until_read {
-            return Ok(());
-        }
-        if let Err(error) = Note::queued().write(&marker) {
-            // History decides instead.
-            eprintln!("relay-watcher: cannot note a queued Codex batch: {error}");
-        }
-        Err(Refusal {
-            error: DeliverError::Pending("Codex queued the batch and has not read it yet".into()),
-            observed: Some((CodexCode::Queued, None)),
-        })
+        Err(refusal)
     }
 
-    /// Adds one order to the turn `turn` that the daemon runs. The daemon refuses it when
-    /// that turn has ended. A confirmed order is in the turn's input, so it counts as read.
-    #[implements("FR-075-AC-17", "FR-081-AC-5")]
-    pub(crate) fn steer(
+    /// Runs `job` outside the tick; a caller that is not the watcher's loop waits for it.
+    #[implements("FR-075-AC-15")]
+    fn off_tick(
         &self,
-        target: &BatchTarget<'_>,
-        turn: &str,
-        prepare: &mut crate::deliver::Preparation<'_>,
-    ) -> Result<(), DeliverError> {
-        let session = target.session.ok_or_else(|| {
-            DeliverError::NotSent("Codex registration has no verified session id".into())
-        })?;
-        let not_sent = |why: String| DeliverError::NotSent(why);
-        let client_id = self.client_message_id(target.lead, target.batch);
-        let marker = self.attempt_path(target.lead, target.batch);
-        let mut socket = self
-            .connect(&self.socket_path)
-            .map_err(|error| not_sent(error.to_string()))?;
-        initialize(&mut socket, None).map_err(|error| not_sent(error.to_string()))?;
-        let text = crate::deliver::prepared_text(prepare)?;
-        let attempt = CodexAttempt::new(target, session, &client_id, None, false);
-        write_attempt(&marker, &attempt).map_err(not_sent)?;
-        let params = TurnSteerParams {
-            thread_id: session.as_str(),
-            expected_turn_id: turn,
-            input: [QueueInput::Text {
-                text: &text,
-                text_elements: [],
-            }],
-            client_user_message_id: &client_id,
-        };
-        let sent = Note::steered(turn)
-            .write(&marker)
-            .map_err(|error| RpcError::Rejected(error.to_string()))
-            .and_then(|()| rpc::<_, TurnSteerResult>(&mut socket, "turn/steer", &params));
-        match sent {
-            Ok(result) if result.turn_id == turn => {
-                self.report(CodexCode::Queued, None, Some(session));
-                Ok(())
-            }
-            Ok(_) => Err(DeliverError::Ambiguous(
-                "Codex took the order into another turn".into(),
-            )),
-            Err(RpcError::Rejected(why)) => match remove_attempt(&marker) {
-                Ok(()) => Err(DeliverError::NotSent(why)),
-                Err(error) => Err(DeliverError::Ambiguous(error)),
-            },
-            Err(error @ RpcError::Uncertain { .. }) => {
-                self.report(
-                    CodexCode::AcceptanceUnknown,
-                    Some(error.reason()),
-                    Some(session),
-                );
-                Err(DeliverError::Ambiguous(error.to_string()))
-            }
+        key: &str,
+        job: impl FnOnce() -> Result<(), Refusal> + Send + 'static,
+    ) -> Ran<Result<(), Refusal>> {
+        if self.until_read {
+            self.sends.run(key, job)
+        } else {
+            Ran::Done(job())
         }
     }
 
@@ -674,16 +621,16 @@ impl CodexDeliverer {
         marker: &Path,
     ) -> Result<Search, CodexReason> {
         let client_id = attempt.client_message_id.as_str();
-        let (_server, mut socket) = self.attempt_socket(attempt.home.as_deref())?;
+        let mut opened = self.attempt_link(attempt)?;
+        let socket = &mut opened.socket;
         let deadline = Instant::now() + self.search_budget;
-        let scan =
-            find_queued(&mut socket, session, client_id, deadline).map_err(|why| why.reason())?;
+        let scan = find_queued(socket, session, client_id, deadline).map_err(|why| why.reason())?;
         if matches!(scan, Scan::Found(_)) {
             self.forget(client_id);
             return Ok(Search::Found(None));
         }
         self.history(
-            &mut socket,
+            socket,
             session,
             client_id,
             recorded_ms(marker),
@@ -712,6 +659,10 @@ impl CodexDeliverer {
     }
 
     fn forget(&self, client_id: &str) {
+        self.item_cursors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(client_id);
         self.cursors
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -733,22 +684,40 @@ impl CodexDeliverer {
         }
     }
 
-    pub(crate) fn holds(&self, lead: &str, _session: Option<&SessionId>) -> bool {
+    /// Whether an earlier batch must be settled before the lead gets another. An order put
+    /// into a running turn never holds the mail after it: that may be the order that
+    /// replaces it.
+    #[implements("FR-075-AC-3", "FR-075-AC-17")]
+    pub(crate) fn holds(&self, lead: &str) -> bool {
+        self.pending_attempts()
+            .iter()
+            .any(|(_, attempt)| attempt.lead == lead && attempt.order.is_none())
+    }
+
+    /// Whether anything sent to the lead is not settled yet.
+    pub(crate) fn unsettled(&self, lead: &str) -> bool {
         self.pending_attempts()
             .iter()
             .any(|(_, attempt)| attempt.lead == lead)
     }
 
-    /// Keeps every recorded attempt in flight until its fate is known. An
-    /// unfinished search renews the batch; it is never a refusal.
-    #[implements("FR-075-AC-3", "FR-075-AC-6")]
+    #[cfg(test)]
     pub(crate) fn settle(&self) -> Vec<Settlement> {
+        self.settle_with(&|_| None)
+    }
+
+    /// Keeps every recorded attempt in flight until its fate is known. An
+    /// unfinished search renews the batch; it is never a refusal. Called first in every
+    /// tick; `panes` makes the terminal calls for a lane's pane.
+    #[implements("FR-075-AC-3", "FR-075-AC-6")]
+    pub(crate) fn settle_with(&self, panes: Panes<'_>) -> Vec<Settlement> {
         self.tick_wait.begin_tick();
+        self.drop_unused();
         let attempts = self.pending_attempts();
         if attempts.is_empty() {
             self.health();
         }
-        self.settle_submitted(attempts)
+        self.settle_submitted(attempts, panes)
     }
 
     /// Reconcile only this currently verified session and its own native queue.
@@ -759,7 +728,7 @@ impl CodexDeliverer {
             .into_iter()
             .filter(|(_, attempt)| {
                 attempt.lead == lead
-                    && attempt.home.as_deref() == Some(home)
+                    && attempt.home.as_deref() == Some(self.lane_home(Some(home)).as_path())
                     && attempt.fleet.is_none()
             })
             .filter_map(|(path, attempt)| self.settle_accepted(&path, &attempt))
@@ -816,6 +785,7 @@ impl CodexDeliverer {
         };
         match settlement.action {
             SettleAction::AckQueued
+            | SettleAction::AckPrompt
             | SettleAction::Requeue
             | SettleAction::Redeliver
             | SettleAction::ReleaseFleet(_) => {}
@@ -841,8 +811,12 @@ impl CodexDeliverer {
         }
     }
 
-    fn connect(&self, endpoint: &Path) -> Result<WebSocket<UnixStream>, CodexError> {
-        open(endpoint).inspect_err(|error| {
+    fn connect(
+        &self,
+        endpoint: &Path,
+        max_frame: usize,
+    ) -> Result<WebSocket<UnixStream>, CodexError> {
+        open(endpoint, max_frame).inspect_err(|error| {
             if error.code != CodexCode::ProtocolIncompatible {
                 self.report(error.code, None, None);
             }
@@ -913,8 +887,8 @@ fn control_socket(home: &Path) -> PathBuf {
 }
 
 /// Opens the app-server WebSocket; every read and write is bounded by
-/// [`RPC_TIMEOUT`].
-fn open(endpoint: &Path) -> Result<WebSocket<UnixStream>, CodexError> {
+/// [`RPC_TIMEOUT`], and every answer by `max_frame` bytes.
+fn open(endpoint: &Path, max_frame: usize) -> Result<WebSocket<UnixStream>, CodexError> {
     let failed = |code| {
         move |error: io::Error| CodexError {
             code,
@@ -940,14 +914,90 @@ fn open(endpoint: &Path) -> Result<WebSocket<UnixStream>, CodexError> {
             source: Box::new(error),
         })?;
     let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_FRAME_BYTES))
-        .max_frame_size(Some(MAX_FRAME_BYTES));
+        .max_message_size(Some(max_frame))
+        .max_frame_size(Some(max_frame));
     client_with_config(request, stream, Some(config))
         .map(|(socket, _response)| socket)
         .map_err(|error| CodexError {
             code: CodexCode::ProtocolIncompatible,
             source: Box::new(error),
         })
+}
+
+/// One batch on its way into a Codex queue, with its attempt record already durable.
+struct Submission {
+    asked: CodexDeliverer,
+    opened: Opened,
+    session: SessionId,
+    client_id: String,
+    marker: PathBuf,
+    attempt: CodexAttempt,
+    text: String,
+}
+
+impl Submission {
+    /// Queues the batch and records what is known of it, so that a tick that stopped
+    /// waiting finds it in the settlement.
+    #[implements("FR-075-AC-3", "FR-075-AC-4", "FR-075-AC-15")]
+    fn send(mut self) -> Result<(), Refusal> {
+        let queued_id = match queue_add(
+            &mut self.opened.socket,
+            &self.session,
+            &self.client_id,
+            &self.text,
+            self.attempt.fleet.as_ref().map(|fleet| &fleet.input_sha256),
+        ) {
+            Ok(queued) => queued,
+            Err(refusal) if matches!(refusal.error, DeliverError::NotSent(_)) => {
+                if self.attempt.fleet.is_some() {
+                    disarm(&self.marker, Some(self.attempt))?;
+                    return Err(Refusal::pending_turn());
+                }
+                Note::unsent().write(&self.marker).map_err(|why| {
+                    Refusal::ambiguous(why.to_string(), CodexReason::AttemptRecord)
+                })?;
+                return Err(refusal);
+            }
+            Err(refusal) => return Err(refusal),
+        };
+        if let Some(fleet) = &mut self.attempt.fleet {
+            if queued_id.parse::<Uuid>().is_err() {
+                return Err(Refusal::ambiguous(
+                    "Codex Fleet queue item ID is not a native UUID",
+                    CodexReason::ResponseMalformed,
+                ));
+            }
+            let observed = crate::now_ms();
+            fleet.accepted = Some(FleetAcceptance::new(queued_id, observed, observed));
+            replace_attempt(&self.marker, &self.attempt)
+                .map_err(|why| Refusal::ambiguous(why, CodexReason::AttemptRecord))?;
+            self.asked
+                .report(CodexCode::Queued, None, Some(&self.session));
+            return Err(Refusal::pending_turn());
+        }
+        if !self.asked.until_read {
+            return Ok(());
+        }
+        if let Err(error) = Note::queued().write(&self.marker) {
+            // History decides instead.
+            eprintln!("relay-watcher: cannot note a queued Codex batch: {error}");
+        }
+        Err(Refusal {
+            error: DeliverError::Pending("Codex queued the batch and has not read it yet".into()),
+            observed: Some((CodexCode::Queued, None)),
+        })
+    }
+}
+
+/// Records that a Fleet attempt certainly was not queued.
+fn disarm(marker: &Path, attempt: Option<CodexAttempt>) -> Result<(), Refusal> {
+    let unusable = |why: String| Refusal::ambiguous(why, CodexReason::AttemptRecord);
+    let mut attempt =
+        attempt.ok_or_else(|| unusable("Codex attempt record is unavailable".into()))?;
+    if let Some(fleet) = &mut attempt.fleet {
+        fleet.armed = false;
+    }
+    replace_attempt(marker, &attempt).map_err(unusable)
 }
 
 /// Removes one item from a thread's queue. `false` means it had already left:
@@ -1036,10 +1086,14 @@ struct CodexAttempt {
     batch: u64,
     session: String,
     client_message_id: String,
+    /// The home whose queue holds the batch; a record without it is of the shared daemon's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     home: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fleet: Option<FleetAttempt>,
+    /// The batch is an order put into a running turn, not into the queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    order: Option<OrderAttempt>,
 }
 
 impl CodexAttempt {
@@ -1047,7 +1101,7 @@ impl CodexAttempt {
         target: &BatchTarget<'_>,
         session: &SessionId,
         client_id: &str,
-        home: Option<&Path>,
+        home: &Path,
         fleet: bool,
     ) -> Self {
         Self {
@@ -1055,8 +1109,9 @@ impl CodexAttempt {
             batch: target.batch.get(),
             session: session.as_str().to_owned(),
             client_message_id: client_id.to_owned(),
-            home: home.map(Path::to_path_buf),
+            home: Some(home.to_owned()),
             fleet: fleet.then(FleetAttempt::new),
+            order: None,
         }
     }
 
@@ -1726,7 +1781,7 @@ mod tests {
         let marker = delivery.attempt_path(target.lead, target.batch);
         write_attempt(
             &marker,
-            &CodexAttempt::new(&target, &session, &client_id, None, false),
+            &CodexAttempt::new(&target, &session, &client_id, delivery.home(), false),
         )
         .unwrap();
         let server_session = session.clone();
@@ -1877,7 +1932,7 @@ mod tests {
         let marker = original.attempt_path(target.lead, target.batch);
         write_attempt(
             &marker,
-            &CodexAttempt::new(&target, &session, &client_id, None, false),
+            &CodexAttempt::new(&target, &session, &client_id, original.home(), false),
         )
         .unwrap();
         drop(original);
@@ -2158,7 +2213,7 @@ mod tests {
     ) -> (PathBuf, CodexAttempt) {
         let target = replay_target(session);
         let client_id = delivery.client_message_id(target.lead, target.batch);
-        let mut attempt = CodexAttempt::new(&target, session, &client_id, None, true);
+        let mut attempt = CodexAttempt::new(&target, session, &client_id, delivery.home(), true);
         let fleet = attempt.fleet.as_mut().unwrap();
         fleet.armed = true;
         fleet.started_at_ms = crate::now_ms() - age_ms;
@@ -2415,7 +2470,7 @@ mod tests {
         let client_id = client_message_id(target.lead, target.batch);
         write_attempt(
             &marker,
-            &CodexAttempt::new(target, session, &client_id, None, false),
+            &CodexAttempt::new(target, session, &client_id, delivery.home(), false),
         )
         .unwrap();
         fs::File::options()
@@ -2706,7 +2761,7 @@ mod tests {
         // the inbox for marked redelivery: acknowledging the old id moves 0 rows.
         let (_directory, delivery, marker, daemon) = settle_found_attempt(2, &Ok(0));
         assert!(!marker.exists(), "an acknowledged attempt leaves no record");
-        assert!(!delivery.holds("lead-replay", None));
+        assert!(!delivery.holds("lead-replay"));
 
         let session: SessionId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
         let following = BatchTarget {
@@ -2736,7 +2791,7 @@ mod tests {
         let (_directory, delivery, marker, daemon) =
             settle_found_attempt(1, &Err("redis unavailable".to_owned()));
         assert!(marker.exists(), "a failed acknowledgment keeps the record");
-        assert!(delivery.holds("lead-replay", None));
+        assert!(delivery.holds("lead-replay"));
         drop(delivery);
         let log = daemon.join().unwrap();
         assert!(!methods(&log).contains(&"thread/queue/add"));

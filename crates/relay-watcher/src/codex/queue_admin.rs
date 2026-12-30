@@ -21,8 +21,8 @@ use ix_trace_rs::implements;
 use relay_core::text::sanitise_line;
 
 use super::{
-    QueuedSubmission, RowsResult, RpcError, ThreadParams, codex_home, control_socket, initialize,
-    open, queue_delete, queued_at_ms, relay_text, rpc,
+    MAX_FRAME_BYTES, QueuedSubmission, RowsResult, RpcError, ThreadParams, codex_home,
+    control_socket, initialize, open, queue_delete, queued_at_ms, relay_text, rpc,
 };
 
 /// Rows per page: a full page of the longest relay batches stays inside the
@@ -294,7 +294,7 @@ impl<W: Write> Admin<'_, W> {
     /// A connection of its own per thread: after a failed request the late
     /// answer could be taken for the next one's.
     fn read_thread(&self, thread: &str) -> Result<(Socket, Vec<Item>), AdminError> {
-        let mut socket = open(&self.socket)?;
+        let mut socket = open(&self.socket, MAX_FRAME_BYTES)?;
         initialize(&mut socket, None)?;
         let items = read_items(&mut socket, thread)?;
         Ok((socket, items))

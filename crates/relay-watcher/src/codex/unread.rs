@@ -21,8 +21,10 @@ use serde_json::Value;
 use tungstenite::WebSocket;
 
 use super::{
-    CodexAttempt, CodexDeliverer, CodexReason, PENDING_RENEW_LEASE, PoisonError, QueueServer,
-    RpcError, Scan, Search, find_queued, has_client_message_id, initialize, queue_delete,
+    CodexAttempt, CodexDeliverer, CodexReason, MAX_FRAME_BYTES, Opened, PENDING_RENEW_LEASE, Panes,
+    PoisonError, RpcError, Scan, Search, find_queued,
+    fleet::GONE_AFTER_MS,
+    has_client_message_id, queue_delete,
     readiness::{Turn, newest_turn},
     recorded_ms, search_history,
 };
@@ -34,12 +36,12 @@ use relay_core::codex_status::CodexCode;
 const UNREAD_IN_TURN: Duration = Duration::from_secs(10);
 /// How long an accepted item may stay unread in any case.
 const UNREAD_LIMIT: Duration = Duration::from_secs(60);
-/// The least time between two checks that start a role app server of their own.
-const ROLE_CHECK_EVERY: Duration = Duration::from_secs(10);
+/// The least time between two checks of one lane that start an app server of their own.
+pub(super) const ROLE_CHECK_EVERY: Duration = Duration::from_secs(10);
 
 /// What the watcher knows about an attempt beyond its record, in a file next to it. The
 /// record itself is written once, because its modification time is the attempt time.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Note {
     /// The queue accepted the item.
@@ -48,9 +50,21 @@ pub(super) struct Note {
     /// The item's removal was requested.
     #[serde(default)]
     withdrawing: bool,
-    /// The turn the batch was steered into, when it did not go through the queue.
+    /// The batch certainly was not sent.
+    #[serde(default)]
+    unsent: bool,
+    /// Codex confirmed an order as input of the running turn.
+    #[serde(default)]
+    taken: bool,
+    /// Herdr said that it submitted a typed order.
+    #[serde(default)]
+    pub(super) prompted: bool,
+    /// The turn an order was put into, when its id was learned later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    steered: Option<String>,
+    pub(super) turn: Option<String>,
+    /// Since when the batch is nowhere it could be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) absent_since_ms: Option<i64>,
 }
 
 impl Note {
@@ -61,10 +75,36 @@ impl Note {
         }
     }
 
-    pub(super) fn steered(turn: &str) -> Self {
+    pub(super) fn unsent() -> Self {
         Self {
-            steered: Some(turn.to_owned()),
+            unsent: true,
             ..Self::default()
+        }
+    }
+
+    pub(super) fn taken() -> Self {
+        Self {
+            taken: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn prompted() -> Self {
+        Self {
+            prompted: true,
+            ..Self::default()
+        }
+    }
+
+    /// The batch is nowhere it could be. It counts as lost only once that has lasted:
+    /// history can show an item later than the queue loses it.
+    #[implements("FR-075-AC-3")]
+    pub(super) fn gone(&mut self, now_ms: i64) -> Result<Fate, CodexReason> {
+        let since = *self.absent_since_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) >= GONE_AFTER_MS {
+            Ok(Fate::Lost)
+        } else {
+            Err(CodexReason::NotFound)
         }
     }
 
@@ -73,7 +113,7 @@ impl Note {
     }
 
     /// An absent or unreadable note says nothing: history is searched instead.
-    fn read(attempt: &Path) -> Self {
+    pub(super) fn read(attempt: &Path) -> Self {
         fs::read(Self::path(attempt))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -104,8 +144,7 @@ pub(super) enum Fate {
     Unread,
     /// It was taken back unread.
     Withdrawn,
-    /// It is in neither queue nor history after a removal or a steer whose answer was
-    /// lost.
+    /// It is nowhere it could be: it was not read, and cannot be read later.
     Lost,
     /// Not established yet.
     Unresolved(CodexReason),
@@ -118,14 +157,15 @@ impl CodexDeliverer {
     pub(super) fn settle_submitted(
         &self,
         attempts: Vec<(PathBuf, CodexAttempt)>,
+        panes: Panes<'_>,
     ) -> Vec<Settlement> {
         attempts
             .into_iter()
-            .map(|(path, attempt)| self.settle_one(path, attempt))
+            .map(|(path, attempt)| self.settle_one(path, attempt, panes))
             .collect()
     }
 
-    fn settle_one(&self, path: PathBuf, attempt: CodexAttempt) -> Settlement {
+    fn settle_one(&self, path: PathBuf, attempt: CodexAttempt, panes: Panes<'_>) -> Settlement {
         let mut settlement = attempt.settlement(
             SettleAction::Renew(PENDING_RENEW_LEASE),
             "Codex has not read the batch yet; retaining it",
@@ -133,24 +173,47 @@ impl CodexDeliverer {
         let Ok(session) = attempt.session.parse::<SessionId>() else {
             return settlement;
         };
-        let every = if attempt.home.is_some() {
-            ROLE_CHECK_EVERY
-        } else {
-            Duration::ZERO
-        };
+        // What its send learned is in the note once it ended.
+        if self.sends.running(&attempt.client_message_id) {
+            return settlement;
+        }
+        let noted = Note::read(&path);
+        if noted.unsent {
+            settlement.action = SettleAction::Requeue;
+            settlement.why = "Codex did not take the batch".into();
+            return settlement;
+        }
+        let every = self.look_every(attempt.home.as_deref());
         if attempt.fleet.is_some() {
             return self.settle_fleet(path, &attempt, &session, every);
         }
         let key = attempt.client_message_id.clone();
         let (asked, thread) = (self.clone(), session.clone());
-        let fate = self
-            .fates
-            .ask(&key, every, move || asked.fate(&path, &attempt, &thread));
+        let typed = attempt
+            .order
+            .as_ref()
+            .is_some_and(|order| order.header.is_some());
+        let pane = attempt.order.as_ref().and_then(|order| panes(&order.pane));
+        let fate = if noted.taken {
+            Some(Fate::Read)
+        } else {
+            self.fates.ask(&key, every, move || {
+                match &attempt.order {
+                    Some(order) => asked.check_order(&path, &attempt, order, &thread, pane),
+                    None => asked.check(&path, &attempt, &thread),
+                }
+                .unwrap_or_else(Fate::Unresolved)
+            })
+        };
         let (code, reason) = match fate {
             None => return settlement,
             Some(Fate::Unread) => (CodexCode::Queued, None),
             Some(Fate::Read) => {
-                settlement.action = SettleAction::AckQueued;
+                settlement.action = if typed {
+                    SettleAction::AckPrompt
+                } else {
+                    SettleAction::AckQueued
+                };
                 settlement.why = "Codex took the batch for a turn".into();
                 (CodexCode::Queued, None)
             }
@@ -163,7 +226,7 @@ impl CodexDeliverer {
             }
             Some(Fate::Lost) => {
                 settlement.action = SettleAction::Redeliver;
-                settlement.why = "the batch is in neither the Codex queue nor its history".into();
+                settlement.why = "Codex neither read the batch nor holds it".into();
                 (CodexCode::AcceptanceUnknown, Some(CodexReason::NotFound))
             }
             Some(Fate::Unresolved(reason)) => {
@@ -178,11 +241,6 @@ impl CodexDeliverer {
         settlement
     }
 
-    fn fate(&self, path: &Path, attempt: &CodexAttempt, session: &SessionId) -> Fate {
-        self.check(path, attempt, session)
-            .unwrap_or_else(Fate::Unresolved)
-    }
-
     #[implements("FR-075-AC-3", "FR-075-AC-14")]
     fn check(
         &self,
@@ -190,20 +248,21 @@ impl CodexDeliverer {
         attempt: &CodexAttempt,
         session: &SessionId,
     ) -> Result<Fate, CodexReason> {
-        let (_server, mut socket) = self.attempt_socket(attempt.home.as_deref())?;
+        let mut opened = self.attempt_link(attempt)?;
+        let socket = &mut opened.socket;
         let failed = |error: RpcError| error.reason();
         let mut note = Note::read(path);
         let deadline = Instant::now() + self.search_budget;
         let client_id = attempt.client_message_id.as_str();
-        let scan = find_queued(&mut socket, session, client_id, deadline).map_err(failed)?;
+        let scan = find_queued(socket, session, client_id, deadline).map_err(failed)?;
         match scan {
             Scan::Found(item) => {
-                if !overdue(&mut socket, session, recorded_ms(path)).map_err(failed)? {
+                if !overdue(socket, session, recorded_ms(path)).map_err(failed)? {
                     return Ok(Fate::Unread);
                 }
                 note.withdrawing = true;
                 note.write(path).map_err(|_| CodexReason::AttemptRecord)?;
-                if queue_delete(&mut socket, session.as_str(), &item.id).map_err(failed)? {
+                if queue_delete(socket, session.as_str(), &item.id).map_err(failed)? {
                     return Ok(Fate::Withdrawn);
                 }
                 // It left for a turn after the listing.
@@ -216,7 +275,7 @@ impl CodexDeliverer {
             Scan::Absent | Scan::Cut => {
                 let found = self
                     .history(
-                        &mut socket,
+                        socket,
                         session,
                         client_id,
                         recorded_ms(path),
@@ -225,17 +284,19 @@ impl CodexDeliverer {
                         &|item| has_client_message_id(item, client_id),
                     )
                     .map_err(failed)?;
-                Ok(match found {
-                    Search::Found(_) => Fate::Read,
-                    Search::Unfinished(_) => Fate::Unresolved(CodexReason::SearchUnfinished),
-                    Search::Absent if note.withdrawing => Fate::Lost,
-                    Search::Absent => match &note.steered {
-                        Some(turn) if !runs(&mut socket, session, turn).map_err(failed)? => {
-                            Fate::Lost
+                match found {
+                    Search::Found(_) => Ok(Fate::Read),
+                    Search::Unfinished(_) => Err(CodexReason::SearchUnfinished),
+                    Search::Absent if note.withdrawing => Ok(Fate::Lost),
+                    Search::Absent => {
+                        let known = note.clone();
+                        let fate = note.gone(crate::now_ms());
+                        if note != known {
+                            note.write(path).map_err(|_| CodexReason::AttemptRecord)?;
                         }
-                        _ => Fate::Unresolved(CodexReason::NotFound),
-                    },
-                })
+                        fate
+                    }
+                }
             }
         }
     }
@@ -272,25 +333,9 @@ impl CodexDeliverer {
     }
 
     /// Connects to the app server that holds an attempt's queue.
-    pub(super) fn attempt_socket(
-        &self,
-        home: Option<&Path>,
-    ) -> Result<(Option<QueueServer>, WebSocket<UnixStream>), CodexReason> {
-        let server = home
-            .map(QueueServer::start)
-            .transpose()
-            .map_err(|_| CodexReason::NoResponse)?;
-        let endpoint = server
-            .as_ref()
-            .map_or(self.socket_path.as_path(), QueueServer::socket);
-        let mut socket = self
-            .connect(endpoint)
-            .map_err(|_| CodexReason::NoResponse)?;
-        initialize(&mut socket, home).map_err(|why| why.reason())?;
-        if home.is_some_and(|home| !QueueServer::matches_home(socket.get_ref(), home)) {
-            return Err(CodexReason::ResponseMalformed);
-        }
-        Ok((server, socket))
+    pub(super) fn attempt_link(&self, attempt: &CodexAttempt) -> Result<Opened, CodexReason> {
+        self.open_home(attempt.home.as_deref(), MAX_FRAME_BYTES)
+            .map_err(|error| error.reason())
     }
 }
 
@@ -307,19 +352,6 @@ pub(super) fn overdue(
         || (waited >= UNREAD_IN_TURN
             && matches!(
                 newest_turn(socket, session.as_str())?,
-                Turn::Running(_) | Turn::Open
+                Turn::Running(_) | Turn::Open(_)
             )))
-}
-
-/// Whether the daemon still runs the turn `turn`.
-fn runs(
-    socket: &mut WebSocket<UnixStream>,
-    session: &SessionId,
-    turn: &str,
-) -> Result<bool, RpcError> {
-    Ok(match newest_turn(socket, session.as_str())? {
-        Turn::Running(None) => true,
-        Turn::Running(Some(running)) => running == turn,
-        Turn::Idle | Turn::Completed | Turn::Open => false,
-    })
 }

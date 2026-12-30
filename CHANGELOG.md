@@ -9,6 +9,10 @@
   one in 10 minutes. No turn is interrupted.
 - Codex mail goes to the home the lane registered. A Codex without `CODEX_HOME` registers
   the standard `~/.codex`, and a lane registered without a home needs no new enrollment.
+  Mail waits while the lane's Codex process cannot be verified.
+- One notification appears when the oldest message of a Codex lane is 5 minutes old and
+  unread, whatever holds it, including a daemon that does not answer.
+- A Codex daemon or Herdr that stalls while mail is sent no longer stops the watcher.
 - `relay-watcher codex-queue list` and `prune` show and remove relay messages that wait
   unread in Codex queues.
 - An assignment sent to Codex is never dead-lettered because a check ran out of time or

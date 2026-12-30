@@ -78,7 +78,8 @@ operator's decision; this requirement only makes the watcher notice.
   shall show one notification naming the lead and the newest reason, and shall type
   nothing. The stretch ends when mail gets through or none is left, queued or posted. It is
   paused while a socket holds the mail unconsumed, and keeps its start if the mail comes
-  back. A notification that cannot be shown is tried again after a minute.
+  back. A notification that cannot be shown is tried again after a minute. For a Codex lane
+  the wait is the age of its oldest message that Codex has not read, whatever holds it.
 - If sockets cannot be used on the host, then the watcher shall write a status file that
   says why, remove it when it exits, and `doctor` shall warn with that reason.
 - A record with `parkedJobId` belongs to a process that handed its terminal to a
@@ -321,7 +322,7 @@ operator's decision; this requirement only makes the watcher notice.
 | FR-044-AC-18 | Pending socket consumption persists across watcher restart, renews its lease without an approval hold and acknowledges a later transcript match once; past the maximum hold with a live receiver it is neither dead-lettered nor posted again, the status file notes it and one notification is shown. | Test |
 | FR-044-AC-19 | The route is the terminal only for a lead of another harness without selected native delivery whose session no record names, for `delivery = "herdr"`, or for a Claude session that has no parked record and whose live records name no socket, with no socket file for their processes, each older than the publish grace. It is a wait, with nothing popped or typed, for no session id, no or a stale record, several processes, an unsupported or unusable record, a parked record without a live socket record, a record younger than the grace, a socket file the record does not name, an unbound reply socket and unavailable socket locations. Typing asks the route again and types nothing when it changed. | Test |
 | FR-044-AC-20 | A session whose only live record is parked, listening on its socket and consuming nothing, in a pane herdr reports idle with that session, is neither posted to nor typed into, its forwarded and redelivered mail stays queued with the reason shown, and mail is posted once the record is no longer parked. | Test |
-| FR-044-AC-21 | Mail that has waited past the bound for a socket raises one notification with the newest reason and nothing typed; delivery ends the stretch and a later wait is announced again; a notification that failed is retried. | Test |
+| FR-044-AC-21 | Mail that has waited past the bound for a socket raises one notification with the newest reason and nothing typed; delivery ends the stretch and a later wait is announced again; a notification that failed is retried. For a Codex lane the wait is the age of its oldest undelivered message, whatever holds it (a turn, a silent daemon, an unknown home), and one notification is raised per such message; a new reason does not restart it. | Test |
 | FR-044-AC-22 | A pending batch whose receiving process exited or whose pid was reused is put back when the transcript does not show it and acknowledged when it does; a session resumed in a new process receives it on the new socket and nothing is dead-lettered. | Test |
 | FR-044-AC-23 | A watcher restarted two hours after a post adopts it, acknowledges one the transcript shows with more than a read window written after it, keeps one it does not show, and posts neither again. | Test |
 | FR-044-AC-24 | With 256 posts open, a further batch is put back unposted and no open post is dropped from the status file. | Test |

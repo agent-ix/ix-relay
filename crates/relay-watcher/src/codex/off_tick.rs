@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Agent-IX
-//! Daemon questions asked on threads of their own, so that a slow answer costs the
+//! Daemon and Herdr calls made on threads of their own, so that a slow answer costs the
 //! watcher's loop at most a short, bounded wait.
 
 use std::{
@@ -26,6 +26,8 @@ pub(super) struct TickWait {
     left: Arc<Mutex<Duration>>,
     /// The most one answer may take of it.
     grace: Duration,
+    /// What a new tick has.
+    whole: Duration,
 }
 
 impl Default for TickWait {
@@ -33,6 +35,7 @@ impl Default for TickWait {
         Self {
             left: Arc::new(Mutex::new(TICK_WAIT)),
             grace: GRACE,
+            whole: TICK_WAIT,
         }
     }
 }
@@ -42,19 +45,32 @@ impl TickWait {
         self.left.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// One answer may take the whole tick's time, so that a test on a loaded host gets it.
+    /// Every answer is waited for, so that a test on a loaded host gets it.
     #[cfg(test)]
     pub(super) fn patient() -> Self {
+        let long = Duration::from_secs(20);
         Self {
-            grace: TICK_WAIT,
-            ..Self::default()
+            left: Arc::new(Mutex::new(long)),
+            grace: long,
+            whole: long,
         }
     }
 
     /// Starts a tick: its whole waiting time is available again.
     pub(super) fn begin_tick(&self) {
-        *self.lock() = TICK_WAIT;
+        *self.lock() = self.whole;
     }
+}
+
+/// How a job given to [`OffTick::run`] stands when its tick stops waiting for it.
+#[derive(Debug)]
+pub(super) enum Ran<T> {
+    /// It ended with this result.
+    Done(T),
+    /// It still runs, or ended without a result.
+    Unknown,
+    /// It never started.
+    NotStarted,
 }
 
 /// One kind of question, asked at most once at a time per key.
@@ -150,49 +166,95 @@ impl<T: Send + 'static> OffTick<T> {
         if let Some(answer) = take(&mut state, key, self.fresh) {
             return Some(answer);
         }
-        let ready = state
+        let due = state
             .slots
             .get(key)
             .is_none_or(|slot| !slot.running && slot.started.elapsed() >= every);
-        let running = state.slots.values().filter(|slot| slot.running).count();
-        if ready && running < MAX_RUNNING {
-            // Keys nobody asked about for a while are forgotten.
-            state
-                .slots
-                .retain(|_, slot| slot.running || slot.started.elapsed() < FORGET_AFTER);
-            state.slots.insert(
-                key.to_owned(),
-                Slot {
-                    started: Instant::now(),
-                    running: true,
-                    answer: None,
-                },
-            );
-            let asking = Asking {
-                shared: Arc::clone(&self.shared),
-                key: key.to_owned(),
-                answer: None,
-            };
-            drop(state);
-            // A thread that cannot start drops `asking`, which frees the key.
-            let _ = std::thread::Builder::new()
-                .name("codex-ask".into())
-                .spawn(move || asking.finish(question()));
-            state = self.shared.lock();
+        if due {
+            (state, _) = self.start(state, key, question);
         }
+        take(&mut self.wait_for(state, key), key, self.fresh)
+    }
+
+    /// Runs `job` for `key` once and waits for it as long as the tick allows. A job that
+    /// takes longer goes on; [`OffTick::running`] tells when it ended.
+    #[implements("FR-075-AC-15")]
+    pub(super) fn run(&self, key: &str, job: impl FnOnce() -> T + Send + 'static) -> Ran<T> {
+        let state = self.shared.lock();
+        if state.slots.get(key).is_some_and(|slot| slot.running) {
+            return Ran::NotStarted;
+        }
+        let (state, started) = self.start(state, key, job);
+        if !started {
+            return Ran::NotStarted;
+        }
+        take(&mut self.wait_for(state, key), key, Duration::MAX).map_or(Ran::Unknown, Ran::Done)
+    }
+
+    /// Whether a job or question for `key` still runs.
+    pub(super) fn running(&self, key: &str) -> bool {
+        self.shared
+            .lock()
+            .slots
+            .get(key)
+            .is_some_and(|slot| slot.running)
+    }
+
+    /// Starts `job` on a thread of its own, unless too many run already.
+    fn start<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State<T>>,
+        key: &str,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> (MutexGuard<'a, State<T>>, bool) {
+        if state.slots.values().filter(|slot| slot.running).count() >= MAX_RUNNING {
+            return (state, false);
+        }
+        // Keys nobody asked about for a while are forgotten.
+        state
+            .slots
+            .retain(|_, slot| slot.running || slot.started.elapsed() < FORGET_AFTER);
+        state.slots.insert(
+            key.to_owned(),
+            Slot {
+                started: Instant::now(),
+                running: true,
+                answer: None,
+            },
+        );
+        let asking = Asking {
+            shared: Arc::clone(&self.shared),
+            key: key.to_owned(),
+            answer: None,
+        };
+        drop(state);
+        // A thread that cannot start drops `asking`, which frees the key.
+        let started = std::thread::Builder::new()
+            .name("codex-ask".into())
+            .spawn(move || asking.finish(job()))
+            .is_ok();
+        (self.shared.lock(), started)
+    }
+
+    /// Waits until nothing runs for `key`, or the tick's time for it is spent.
+    fn wait_for<'a>(
+        &'a self,
+        state: MutexGuard<'a, State<T>>,
+        key: &str,
+    ) -> MutexGuard<'a, State<T>> {
         let begun = Instant::now();
         let wait = self.wait.grace.min(*self.wait.lock());
-        let still_running = |state: &mut State<T>| state.slots.get(key).is_some_and(|s| s.running);
-        let (mut state, _) = self
+        let still_running =
+            |state: &mut State<T>| state.slots.get(key).is_some_and(|slot| slot.running);
+        let (state, _) = self
             .shared
             .changed
             .wait_timeout_while(state, wait, still_running)
             .unwrap_or_else(PoisonError::into_inner);
-        {
-            let mut left = self.wait.lock();
-            *left = left.saturating_sub(begun.elapsed());
-        }
-        take(&mut state, key, self.fresh)
+        let mut left = self.wait.lock();
+        *left = left.saturating_sub(begun.elapsed());
+        drop(left);
+        state
     }
 }
 
@@ -259,5 +321,26 @@ mod tests {
         let lost = asks.ask("other", Duration::ZERO, || panic!("injected"));
         assert_eq!(lost, None);
         assert_eq!(asks.ask("other", Duration::ZERO, || 4), Some(4));
+    }
+
+    #[test]
+    #[trace("FR-075-AC-15")]
+    fn a_job_that_outlasts_the_wait_goes_on_and_is_not_started_twice() {
+        let jobs = OffTick::new(&TickWait::default(), Duration::MAX);
+        assert!(matches!(jobs.run("quick", || 1), Ran::Done(1)));
+        let (release, held) = mpsc::channel::<()>();
+        let slow = jobs.run("slow", move || {
+            let _ = held.recv();
+            2
+        });
+        assert!(matches!(slow, Ran::Unknown));
+        assert!(jobs.running("slow"));
+        assert!(matches!(jobs.run("slow", || 3), Ran::NotStarted));
+        drop(release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while jobs.running("slow") && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!jobs.running("slow"));
     }
 }

@@ -197,6 +197,20 @@ Herdr shows the registered session working and its input line is empty. A lane g
 most one such order in 10 minutes, and only the newest. The watcher never interrupts a
 turn.
 
+An order counts as read when the thread's history shows it in a turn. A lost answer or a
+slow Herdr therefore never leads to a second copy while the turn may still take the
+first. An order that is not in any turn 45 seconds after its turn ended was lost, and
+returns to the inbox. Until then newer mail and a newer order pass it.
+
+Mail goes to the queue of the Codex home the lane registered. For a lane registered
+without a home, the watcher reads the home of the lane's live Codex process; a process
+without `CODEX_HOME` works in `~/.codex`. When that process cannot be verified, the mail
+stays in the inbox.
+
+The watcher shows one notification when the oldest message of a Codex lane is 5 minutes
+old and unread, with the newest reason: a long turn, a daemon that does not answer or a
+home that cannot be verified.
+
 Use shared host tooling for boot supervision. Codex 0.174 bootstrap on macOS
 returns PID-based management and can restart an existing daemon; it does not
 establish reboot recovery.
@@ -205,11 +219,12 @@ restart Codex threads. `CODEX_HOME` selects the socket location; otherwise the
 watcher uses `~/.codex`.
 
 Before submission, the watcher writes a private attempt record containing the
-relay batch, verified session and stable Codex client message ID. The ID is checked
+relay batch, verified session, Codex home and stable Codex client message ID. The ID is checked
 against the thread queue and recent history. The record is removed after Redis
 confirms acknowledgement. If the result is ambiguous, the watcher keeps the batch
 in flight, renews its lease, holds newer batches for that lead and reconciles against
-the queue and history. It never types an ambiguous batch through Herdr. An absent socket or explicit refusal before acceptance retains queued mail.
+the queue and history of that home. A batch found in neither for 45 seconds returns to
+the inbox marked as a redelivery. It never types an ambiguous batch through Herdr. An absent socket or explicit refusal before acceptance retains queued mail.
 Apart from that assignment order, socket mode never types into a Codex terminal. An explicit `[watcher] delivery = "herdr"` disables both native socket
 routes.
 

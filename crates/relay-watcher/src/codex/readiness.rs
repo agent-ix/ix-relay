@@ -7,21 +7,25 @@
 //! turn without a completion time, and so does a turn that ended with its process, which
 //! Herdr's view of the pane tells apart.
 
-use std::{os::unix::net::UnixStream, path::PathBuf, time::Duration};
+use std::{
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use ix_trace_rs::implements;
 use relay_core::SessionId;
 use tungstenite::WebSocket;
 
 use super::{
-    CodexDeliverer, RowsResult, RpcError, ThreadParams, TurnRow, initialize, open,
+    CodexDeliverer, MAX_FRAME_BYTES, Opened, RowsResult, RpcError, ThreadParams, TurnRow,
     queue_admin::{Unread, clear_leftovers},
     rpc,
     wire::{ThreadReadParams, ThreadReadResult, ThreadStatus},
 };
 use crate::{
     deliver::{Readiness, RunningTurn},
-    herdr::{AgentStatus, PaneJob},
+    herdr::{AgentGet, AgentStatus, PaneJob, ProcessError},
 };
 
 /// How old an answer may be when it is used: longer than the watcher's retry interval, so
@@ -39,8 +43,8 @@ pub(super) enum Turn {
     /// The daemon runs one, with this id when it named it.
     Running(Option<String>),
     /// The daemon does not hold the thread, and its newest turn, when it has one, has no
-    /// completion time.
-    Open,
+    /// completion time. Its id is given when there is one.
+    Open(Option<String>),
 }
 
 /// Reads the state of `thread`'s newest turn.
@@ -76,7 +80,7 @@ pub(super) fn newest_turn(
                 .and_then(|turn| turn.id),
         ),
         (_, Some(turn)) if turn.completed_at.is_some() => Turn::Completed,
-        _ => Turn::Open,
+        (_, turn) => Turn::Open(turn.and_then(|turn| turn.id)),
     })
 }
 
@@ -85,11 +89,13 @@ pub(super) fn newest_turn(
 pub(super) struct Probe {
     unread: Unread,
     turn: Readiness,
+    /// The connection, when the daemon can take new input on it now.
+    opened: Option<Opened>,
 }
 
 struct Question {
-    endpoint: PathBuf,
-    state_dir: PathBuf,
+    asked: CodexDeliverer,
+    home: Option<PathBuf>,
     session: SessionId,
     order_waiting: bool,
     pane: PaneJob,
@@ -97,55 +103,73 @@ struct Question {
 
 impl Question {
     fn answer(self) -> Result<Probe, String> {
-        let mut socket = open(&self.endpoint).map_err(|error| error.to_string())?;
-        initialize(&mut socket, None).map_err(|error| error.to_string())?;
+        let mut opened = self
+            .asked
+            .open_home(self.home.as_deref(), MAX_FRAME_BYTES)
+            .map_err(|error| error.to_string())?;
+        let socket = &mut opened.socket;
         let thread = self.session.as_str();
         let unread = clear_leftovers(
-            &mut socket,
+            socket,
             thread,
-            &self.state_dir,
+            &self.asked.state_dir,
             crate::now_ms(),
             self.order_waiting,
         )?;
-        let turn = newest_turn(&mut socket, thread).map_err(|error| error.to_string())?;
+        let turn = newest_turn(socket, thread).map_err(|error| error.to_string())?;
         let turn = match turn {
             Turn::Idle => Readiness::Ready,
             Turn::Running(id) => Readiness::Busy(id.map(RunningTurn::Loaded)),
-            Turn::Completed => embedded(self.pane, &self.session, Readiness::Ready),
-            Turn::Open => embedded(self.pane, &self.session, Readiness::Busy(None)),
+            Turn::Completed => embedded((self.pane)(), &self.session, Readiness::Ready, None),
+            Turn::Open(id) => embedded((self.pane)(), &self.session, Readiness::Busy(None), id),
         };
-        Ok(Probe { unread, turn })
+        let takes_input = matches!(
+            turn,
+            Readiness::Ready | Readiness::Busy(Some(RunningTurn::Loaded(_)))
+        );
+        Ok(Probe {
+            opened: (unread.items == 0 && takes_input).then_some(opened),
+            unread,
+            turn,
+        })
     }
 }
 
 /// The state of a session only its own process runs. Herdr's view of the pane decides an
 /// open turn and shows a session that is gone; `recorded` is what the turn record alone
-/// says.
+/// says, and `turn` the id of an open turn.
 #[implements("FR-075-AC-13")]
-fn embedded(pane: PaneJob, session: &SessionId, recorded: Readiness) -> Readiness {
-    let Ok(seen) = pane() else {
+pub(super) fn embedded(
+    seen: Result<Option<AgentGet>, ProcessError>,
+    session: &SessionId,
+    recorded: Readiness,
+    turn: Option<String>,
+) -> Readiness {
+    let gone = || Readiness::Held("the session is not in its pane".into());
+    let Ok(seen) = seen else {
         return recorded;
     };
     let Some(seen) = seen else {
-        return Readiness::Held;
+        return gone();
     };
     match (seen.session_id, seen.status) {
         (None, _) => recorded,
-        (Some(live), _) if live != *session => Readiness::Held,
+        (Some(live), _) if live != *session => gone(),
         _ if recorded == Readiness::Ready => Readiness::Ready,
         (_, AgentStatus::Idle | AgentStatus::Done) => Readiness::Ready,
-        (_, AgentStatus::Working) => Readiness::Busy(Some(RunningTurn::Embedded)),
+        (_, AgentStatus::Working) => Readiness::Busy(Some(RunningTurn::Embedded(turn))),
         (_, AgentStatus::Blocked | AgentStatus::Unknown) => Readiness::Busy(None),
     }
 }
 
 impl CodexDeliverer {
     /// Whether `session` would read new mail next. Relay items an earlier watcher left
-    /// unread on it are cleared on the way.
+    /// unread on it are cleared on the way. `home` is the home the lane works in.
     #[implements("FR-075-AC-13", "FR-075-AC-15")]
     pub(crate) fn readiness(
         &self,
         session: &SessionId,
+        home: Option<&Path>,
         pane: &dyn Fn() -> PaneJob,
         order_waiting: &mut dyn FnMut() -> bool,
     ) -> Readiness {
@@ -155,25 +179,30 @@ impl CodexDeliverer {
             waiting.remove(key) && order_waiting()
         };
         let question = Question {
-            endpoint: self.socket_path.clone(),
-            state_dir: self.state_dir.clone(),
+            asked: self.clone(),
+            home: home.map(Path::to_owned),
             session: session.clone(),
             order_waiting: clear_orders,
             pane: pane(),
         };
         let answer = self
             .probes
-            .ask(key, Duration::ZERO, move || question.answer());
+            .ask(key, self.look_every(home), move || question.answer());
         match answer {
-            None => Readiness::Held,
+            None => Readiness::Held("Codex has not said yet whether a turn runs".into()),
             Some(Err(why)) => Readiness::Unreachable(why),
             Some(Ok(probe)) if probe.unread.items > 0 => {
                 if probe.unread.orders {
                     self.lock_order_leftovers().insert(key.to_owned());
                 }
-                Readiness::Held
+                Readiness::Held("an earlier message waits unread in its Codex queue".into())
             }
-            Some(Ok(probe)) => probe.turn,
+            Some(Ok(probe)) => {
+                if let Some(opened) = probe.opened {
+                    self.keep_opened(session, opened);
+                }
+                probe.turn
+            }
         }
     }
 }

@@ -26,7 +26,7 @@ use crate::{
     Wake, WatcherState,
     codex::CodexDeliverer,
     deliver::{DeliverError, Deliverer},
-    herdr::{AgentGet, AgentStatus, Composer, Herdr, Layout, ProcessError},
+    herdr::{AgentGet, AgentStatus, Composer, Herdr, Layout, OrderPane, ProcessError},
     now_ms,
     socket::Routed,
     tick,
@@ -84,7 +84,9 @@ impl Thread {
         }
         let item = self.queue.remove(0);
         self.reads.push((Read::Turn, text_of(&item["input"])));
-        self.begin(vec![user_message(&item)]);
+        let mut message = user_message(&item);
+        message["start"] = json!(true);
+        self.begin(vec![message]);
     }
 
     fn end_turn(&mut self) {
@@ -115,6 +117,10 @@ struct Daemon {
     methods: BTreeSet<String>,
     without_steer: bool,
     silent: bool,
+    /// Requests of these methods are carried out, but nobody hears the answer.
+    unanswered: BTreeSet<&'static str>,
+    /// Requests of these methods get lost before they are carried out.
+    lost: BTreeSet<&'static str>,
 }
 
 impl Daemon {
@@ -139,16 +145,39 @@ impl Daemon {
                 };
                 Ok(json!({"thread": {"status": status}}))
             }
+            // The short form holds nothing but the input that started each turn.
             "thread/turns/list" => {
+                assert_eq!(params["itemsView"], "summary");
                 let rows: Vec<Value> = thread
                     .turns
                     .iter()
                     .rev()
                     .map(|(id, completed, messages)| {
-                        json!({"id": id, "items": messages, "completedAt": completed})
+                        let started_by = messages.first().filter(|item| item["start"] == true);
+                        let items: Vec<&Value> = started_by.into_iter().collect();
+                        json!({"id": id, "items": items, "completedAt": completed})
                     })
                     .collect();
                 Ok(json!({"data": rows, "nextCursor": null}))
+            }
+            "thread/items/list" => {
+                let turn = thread
+                    .turns
+                    .iter()
+                    .find(|(id, ..)| params["turnId"] == id.as_str())
+                    .ok_or("no such turn")?;
+                let from: usize = params["cursor"]
+                    .as_str()
+                    .map_or(0, |cursor| cursor.parse().unwrap());
+                let size = usize::try_from(params["limit"].as_u64().unwrap()).unwrap();
+                let rows: Vec<Value> = turn.2[from..]
+                    .iter()
+                    .take(size)
+                    .map(|item| json!({"turnId": turn.0, "item": item}))
+                    .collect();
+                let next = from + rows.len();
+                let more = (next < turn.2.len()).then(|| next.to_string());
+                Ok(json!({"data": rows, "nextCursor": more}))
             }
             "thread/queue/list" => Ok(json!({"data": thread.queue, "nextCursor": null})),
             "thread/queue/delete" => {
@@ -223,10 +252,15 @@ fn serve(home: &Path) -> Shared {
                     };
                     let answer = {
                         let mut daemon = daemon.lock().unwrap();
-                        if daemon.silent {
+                        let method = request["method"].as_str().unwrap();
+                        if daemon.silent || daemon.lost.contains(method) {
                             continue;
                         }
-                        daemon.answer(request["method"].as_str().unwrap(), &request["params"])
+                        let answer = daemon.answer(method, &request["params"]);
+                        if daemon.unanswered.contains(method) {
+                            continue;
+                        }
+                        answer
                     };
                     let reply = match answer {
                         Ok(result) => json!({"id": id, "result": result}),
@@ -247,10 +281,139 @@ struct Panes {
     daemon: Shared,
     sessions: BTreeMap<PaneId, SessionId>,
     places: BTreeMap<PaneId, Place>,
-    composer: Cell<Composer>,
+    typing: Arc<Mutex<Typing>>,
+    notified: RefCell<Vec<(String, String)>>,
+    /// Reading the home of a pane's process fails.
+    unverified: Cell<bool>,
+}
+
+/// The lanes' terminals.
+struct Typing {
+    composer: Composer,
     /// What Herdr says a pane does while its turn runs.
-    working: Cell<AgentStatus>,
-    typed: RefCell<Vec<(PaneId, String)>>,
+    working: AgentStatus,
+    /// What was typed and submitted, and what Herdr answers about it.
+    typed: Vec<(PaneId, String)>,
+    answer: Typed,
+    /// Every look at a pane and every order typed into one, in order.
+    calls: Vec<&'static str>,
+}
+
+/// How a prompt typed through Herdr ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Typed {
+    Submitted,
+    /// It reached Codex, and Herdr did not say so in time.
+    LateButSubmitted,
+    /// Herdr did not answer, and nothing reached Codex.
+    LateAndLost,
+    /// The call does not return for a long time.
+    Hangs,
+}
+
+impl Default for Typing {
+    fn default() -> Self {
+        Self {
+            composer: Composer::Empty,
+            working: AgentStatus::Working,
+            typed: Vec::new(),
+            answer: Typed::Submitted,
+            calls: Vec::new(),
+        }
+    }
+}
+
+/// One terminal, for calls outside the tick.
+struct Terminal {
+    daemon: Shared,
+    typing: Arc<Mutex<Typing>>,
+    pane: PaneId,
+    session: SessionId,
+}
+
+impl Terminal {
+    fn seen(&self) -> AgentGet {
+        let running = self.daemon.lock().unwrap().threads[self.session.as_str()]
+            .running()
+            .is_some();
+        AgentGet {
+            status: if running {
+                self.typing.lock().unwrap().working
+            } else {
+                AgentStatus::Idle
+            },
+            state_change_seq: 1,
+            session_id: Some(self.session.clone()),
+        }
+    }
+}
+
+impl OrderPane for Terminal {
+    fn state(&self) -> Result<Option<AgentGet>, ProcessError> {
+        self.typing.lock().unwrap().calls.push("state");
+        Ok(Some(self.seen()))
+    }
+
+    fn composer(&self) -> Composer {
+        let mut typing = self.typing.lock().unwrap();
+        typing.calls.push("composer");
+        typing.composer
+    }
+
+    fn type_order(&self, text: &str) -> Result<(), DeliverError> {
+        let answer = {
+            let mut typing = self.typing.lock().unwrap();
+            typing.calls.push("type");
+            typing.typed.push((self.pane.clone(), text.to_owned()));
+            typing.answer
+        };
+        if answer == Typed::Hangs {
+            thread::sleep(Duration::from_secs(20));
+        }
+        if matches!(answer, Typed::Submitted | Typed::LateButSubmitted) {
+            let mut daemon = self.daemon.lock().unwrap();
+            let thread = daemon.threads.get_mut(self.session.as_str()).unwrap();
+            thread.reads.push((Read::MidTurn, text.to_owned()));
+            // The terminal gives its input an id of its own.
+            let item = queued(now_ms(), &Uuid::new_v4().to_string(), text);
+            thread.turns.last_mut().unwrap().2.push(user_message(&item));
+        }
+        match answer {
+            Typed::Submitted => Ok(()),
+            _ => Err(DeliverError::Ambiguous("herdr did not answer".into())),
+        }
+    }
+}
+
+impl Panes {
+    fn new(fleet: &Shared, lanes: &[Registration]) -> Self {
+        let panes = || lanes.iter().map(|lane| lane.herdr_pane.clone().unwrap());
+        Self {
+            daemon: Arc::clone(fleet),
+            sessions: panes()
+                .zip(lanes.iter().map(|lane| lane.session_id.clone().unwrap()))
+                .collect(),
+            places: panes()
+                .zip(lanes.iter().map(|lane| lane.place.clone().unwrap()))
+                .collect(),
+            typing: Arc::default(),
+            notified: RefCell::default(),
+            unverified: Cell::new(false),
+        }
+    }
+
+    fn typing(&self) -> MutexGuard<'_, Typing> {
+        self.typing.lock().unwrap()
+    }
+
+    fn terminal(&self, pane: &PaneId) -> Option<Terminal> {
+        Some(Terminal {
+            daemon: Arc::clone(&self.daemon),
+            typing: Arc::clone(&self.typing),
+            pane: pane.clone(),
+            session: self.sessions.get(pane)?.clone(),
+        })
+    }
 }
 
 impl Herdr for Panes {
@@ -259,31 +422,22 @@ impl Herdr for Panes {
         _pane: &PaneId,
         _session: &SessionId,
     ) -> Result<Option<PathBuf>, DeliverError> {
+        if self.unverified.get() {
+            return Err(DeliverError::Deferred(
+                "ambiguous foreground processes".into(),
+            ));
+        }
         Ok(None)
     }
 
     fn get(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
-        Ok(self.sessions.get(pane).map(|session| {
-            let running = self
-                .daemon
-                .lock()
-                .unwrap()
-                .threads
-                .get(session.as_str())
-                .is_some_and(|thread| thread.running().is_some());
-            AgentGet {
-                status: if running {
-                    self.working.get()
-                } else {
-                    AgentStatus::Idle
-                },
-                state_change_seq: 1,
-                session_id: Some(session.clone()),
-            }
-        }))
+        Ok(self.terminal(pane).map(|terminal| terminal.seen()))
     }
 
-    fn notify(&self, _title: &str, _body: &str) -> Result<(), ProcessError> {
+    fn notify(&self, title: &str, body: &str) -> Result<(), ProcessError> {
+        self.notified
+            .borrow_mut()
+            .push((title.to_owned(), body.to_owned()));
         Ok(())
     }
 
@@ -298,31 +452,15 @@ impl Herdr for Panes {
             view: None,
         })
     }
-
-    fn composer(&self, _pane: &PaneId) -> Composer {
-        self.composer.get()
-    }
 }
 
 impl Deliverer for Panes {
-    fn deliver(&self, pane: &PaneId, text: &str) -> Result<(), DeliverError> {
-        self.typed
-            .borrow_mut()
-            .push((pane.clone(), text.to_owned()));
-        Ok(())
+    fn deliver(&self, _pane: &PaneId, _text: &str) -> Result<(), DeliverError> {
+        unreachable!("nothing but an order is typed to a Codex lane")
     }
 
-    fn type_order(&self, pane: &PaneId, text: &str) -> Result<(), DeliverError> {
-        let session = self.sessions.get(pane).unwrap();
-        self.daemon
-            .lock()
-            .unwrap()
-            .threads
-            .get_mut(session.as_str())
-            .unwrap()
-            .reads
-            .push((Read::MidTurn, text.to_owned()));
-        self.deliver(pane, text)
+    fn order_pane(&self, pane: &PaneId) -> Option<Box<dyn OrderPane>> {
+        Some(Box::new(self.terminal(pane)?))
     }
 }
 
@@ -330,6 +468,12 @@ impl Deliverer for Panes {
 fn routed(panes: Panes, home: &Path) -> Routed<Panes> {
     Routed::socket_unavailable(panes, "none in this test", Some(home.to_owned()), None)
         .with_codex(Some(CodexDeliverer::at_home(home.to_owned())))
+}
+
+/// The same with the waits of a real watcher; [`routed`] waits for every answer.
+fn impatient(panes: Panes, home: &Path) -> Routed<Panes> {
+    Routed::socket_unavailable(panes, "none in this test", Some(home.to_owned()), None)
+        .with_codex(Some(CodexDeliverer::hurried(home.to_owned())))
 }
 
 struct Fleet {
@@ -346,6 +490,11 @@ struct Fleet {
 impl Fleet {
     /// One Codex lane per entry of `runs`, `fixture:work:code-<n>`, all idle.
     fn new(test: &str, runs: &[Runs]) -> Option<Self> {
+        Self::registered(test, runs, true)
+    }
+
+    /// Lanes registered with their Codex home, or without one.
+    fn registered(test: &str, runs: &[Runs], homes: bool) -> Option<Self> {
         let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
             eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
             return None;
@@ -368,7 +517,7 @@ impl Fleet {
                 kind: "codex".into(),
                 session_id: Some(session.clone()),
                 cwd: None,
-                codex_home: Some(home.path().canonicalize().unwrap()),
+                codex_home: homes.then(|| home.path().canonicalize().unwrap()),
                 herdr_pane: Some(pane.clone()),
                 place: Some(Place {
                     workspace: "work".into(),
@@ -392,7 +541,6 @@ impl Fleet {
         }
         let revision = relay.begin_directory_observation(&machine).unwrap();
         assert!(relay.publish_directory(&machine, revision, &lanes).unwrap());
-        let mut sessions = BTreeMap::new();
         for (lane, runs) in lanes.iter().zip(runs) {
             let session = lane.session_id.clone().unwrap();
             daemon.lock().unwrap().threads.insert(
@@ -405,24 +553,8 @@ impl Fleet {
                     human_first: false,
                 },
             );
-            sessions.insert(lane.herdr_pane.clone().unwrap(), session);
         }
-        let panes = Panes {
-            daemon: Arc::clone(&daemon),
-            sessions,
-            places: lanes
-                .iter()
-                .map(|lane| {
-                    (
-                        lane.herdr_pane.clone().unwrap(),
-                        lane.place.clone().unwrap(),
-                    )
-                })
-                .collect(),
-            composer: Cell::new(Composer::Empty),
-            working: Cell::new(AgentStatus::Working),
-            typed: RefCell::default(),
-        };
+        let panes = Panes::new(&daemon, &lanes);
         let herdr = routed(panes, home.path());
         Some(Self {
             relay,
@@ -434,6 +566,27 @@ impl Fleet {
             log: Vec::new(),
             home,
         })
+    }
+
+    /// Replaces the watcher by a new one, which knows only what is on disk and in Redis.
+    fn restart(&mut self) {
+        self.herdr = routed(Panes::new(&self.daemon, &self.lanes), self.home.path());
+        self.state = WatcherState::default();
+    }
+
+    /// Ticks until `done`, as often as the watcher would retry within `limit`.
+    fn ticks_until(&mut self, limit: Duration, done: impl Fn(&mut Self) -> bool) {
+        let deadline = Instant::now() + limit;
+        while !done(self) {
+            assert!(Instant::now() < deadline, "it did not happen in time");
+            self.tick();
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Whether something handed to the lane is not settled yet.
+    fn open(&self, lane: usize) -> bool {
+        self.herdr.open(self.lanes[lane].name.as_str())
     }
 
     fn address(lane: usize) -> String {
@@ -639,7 +792,7 @@ fn an_order_outlives_a_turn_that_is_longer_than_every_wait() {
             return;
         };
         // The terminal takes no input during this turn, so the order must wait for its end.
-        fleet.herdr.herdr().working.set(AgentStatus::Blocked);
+        fleet.herdr.herdr().typing().working = AgentStatus::Blocked;
         fleet.daemon.lock().unwrap().without_steer = true;
         fleet.thread(0).human_first = true;
         fleet.order(0, now_ms());
@@ -755,7 +908,7 @@ fn a_busy_lane_reads_only_the_newest_order_in_its_turn_and_one_per_floor() {
         assert!(later.iter().all(|body| body.starts_with("notice ")));
         drop(thread);
         assert_eq!(
-            fleet.herdr.herdr().typed.borrow().len(),
+            fleet.herdr.herdr().typing().typed.len(),
             if runs == Runs::Embedded { 2 } else { 0 },
             "only orders to an embedded lane are typed"
         );
@@ -796,27 +949,16 @@ fn an_order_is_typed_only_into_an_empty_input_line_of_the_working_session() {
     fleet.orchestrated_by(COORDINATOR);
     fleet.thread(0).begin(Vec::new());
     fleet.order(0, now_ms());
-    let restart = |fleet: &mut Fleet| {
-        // A new watcher has no memory of the refused try.
-        let panes = Panes {
-            daemon: Arc::clone(&fleet.daemon),
-            sessions: fleet.herdr.herdr().sessions.clone(),
-            places: fleet.herdr.herdr().places.clone(),
-            composer: Cell::new(Composer::Empty),
-            working: Cell::new(AgentStatus::Working),
-            typed: RefCell::default(),
-        };
-        fleet.herdr = routed(panes, fleet.home.path());
-    };
+    let restart = Fleet::restart;
     for composer in [Composer::Draft, Composer::Unreadable] {
         restart(&mut fleet);
-        fleet.herdr.herdr().composer.set(composer);
+        fleet.herdr.herdr().typing().composer = composer;
         fleet.ticks(2);
         assert_eq!(fleet.waiting(0), 1, "{composer:?}");
     }
     for status in [AgentStatus::Blocked, AgentStatus::Unknown] {
         restart(&mut fleet);
-        fleet.herdr.herdr().working.set(status);
+        fleet.herdr.herdr().typing().working = status;
         fleet.ticks(2);
         assert_eq!(fleet.waiting(0), 1, "{status:?}");
     }
@@ -857,6 +999,7 @@ fn a_silent_daemon_holds_its_lanes_mail_without_holding_the_tick() {
     let Some(mut fleet) = Fleet::new("silent", &[Runs::Loaded; 12]) else {
         return;
     };
+    fleet.herdr = impatient(Panes::new(&fleet.daemon, &fleet.lanes), fleet.home.path());
     for lane in 0..12 {
         fleet.notice(lane, "a notice", now_ms());
     }
@@ -878,6 +1021,311 @@ fn a_silent_daemon_holds_its_lanes_mail_without_holding_the_tick() {
             [(Read::Turn, vec!["a notice"])]
         );
     }
+}
+
+/// What one home's queue and history say about a batch, another home's never decide.
+#[test]
+#[trace("FR-075-AC-3", "FR-075-AC-10")]
+fn a_batch_is_settled_in_the_home_it_was_sent_to_after_a_restart_under_another() {
+    let Some(mut fleet) = Fleet::new("moved-home", &[Runs::Loaded]) else {
+        return;
+    };
+    fleet.thread(0).human_first = true;
+    fleet.order(0, now_ms());
+    fleet.tick();
+    assert_eq!(fleet.thread(0).queue.len(), 1);
+
+    let other = tempfile::tempdir().unwrap();
+    let stranger = serve(other.path());
+    let session = fleet.lanes[0].session_id.clone().unwrap().to_string();
+    stranger.lock().unwrap().threads.insert(
+        session,
+        Thread {
+            runs: Runs::Loaded,
+            turns: Vec::new(),
+            queue: Vec::new(),
+            reads: Vec::new(),
+            human_first: false,
+        },
+    );
+    let panes = Panes::new(&fleet.daemon, &fleet.lanes);
+    fleet.herdr =
+        Routed::socket_unavailable(panes, "none", Some(other.path().to_owned()), None).with_codex(
+            Some(CodexDeliverer::moved_to(other.path(), fleet.home.path())),
+        );
+    fleet.files_back("codex", Duration::from_secs(60 * 60));
+    fleet.ticks(2);
+    fleet.files_back("codex", Duration::from_secs(60 * 60));
+    fleet.ticks(2);
+    assert!(fleet.open(0), "the other home says nothing about it");
+    assert_eq!(fleet.waiting(0), 0, "and does not bring it back");
+    let asked = stranger.lock().unwrap().methods.clone();
+    assert!(!asked.contains("thread/queue/list"), "{asked:?}");
+
+    fleet.restart();
+    fleet.ticks(2);
+    assert_eq!(fleet.thread(0).queue.len(), 0, "taken back from its queue");
+    fleet.thread(0).end_turn();
+    fleet.ticks(2);
+    assert_eq!(
+        bodies(&fleet.thread(0).reads),
+        [(Read::Turn, vec!["take T-0"])]
+    );
+}
+
+/// The bodies the first lane read inside a turn.
+fn read_midturn(fleet: &Fleet) -> Vec<String> {
+    bodies(&fleet.thread(0).reads)
+        .into_iter()
+        .filter(|(read, _)| *read == Read::MidTurn)
+        .flat_map(|(_, bodies)| bodies)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// An order that reached the running turn, and whose answer nobody heard.
+fn unanswered_order(test: &str, runs: Runs) -> Option<Fleet> {
+    let mut fleet = Fleet::new(&format!("{test}-{runs:?}"), &[runs])?;
+    fleet.orchestrated_by(COORDINATOR);
+    fleet.thread(0).begin(Vec::new());
+    fleet.daemon.lock().unwrap().unanswered.insert("turn/steer");
+    fleet.herdr.herdr().typing().answer = Typed::LateButSubmitted;
+    fleet.order(0, now_ms());
+    fleet.tick();
+    assert_eq!(read_midturn(&fleet), ["take T-0"], "{runs:?}");
+    assert!(fleet.open(0), "nobody confirmed it: {runs:?}");
+    Some(fleet)
+}
+
+#[test]
+#[trace("FR-075-AC-4", "FR-075-AC-17")]
+fn an_order_whose_answer_was_lost_is_confirmed_by_the_running_turn_that_shows_it() {
+    for runs in [Runs::Loaded, Runs::Embedded] {
+        let Some(mut fleet) = unanswered_order("lost-during", runs) else {
+            return;
+        };
+        fleet.ticks(2);
+        assert!(!fleet.open(0), "the running turn shows it: {runs:?}");
+        assert!(fleet.thread(0).running().is_some());
+        fleet.thread(0).end_turn();
+        fleet.files_back("codex-orders", Duration::from_secs(60 * 60));
+        fleet.ticks(3);
+        assert_eq!(fleet.thread(0).reads.len(), 1, "read once: {runs:?}");
+        assert_eq!(fleet.waiting(0), 0);
+        let expected = usize::from(runs == Runs::Embedded);
+        assert_eq!(fleet.herdr.herdr().typing().typed.len(), expected);
+        assert!(fleet.herdr.herdr().notified.borrow().is_empty());
+    }
+}
+
+#[test]
+#[trace("FR-075-AC-4", "FR-075-AC-17")]
+fn an_order_whose_answer_was_lost_is_confirmed_after_its_turn_and_a_restart() {
+    for runs in [Runs::Loaded, Runs::Embedded] {
+        let Some(mut fleet) = unanswered_order("lost-after", runs) else {
+            return;
+        };
+        // Many items later the turn ends, and only then somebody looks.
+        for _ in 0..70 {
+            let item = json!({"type": "commandExecution", "id": "x"});
+            fleet.thread(0).turns.last_mut().unwrap().2.push(item);
+        }
+        fleet.thread(0).end_turn();
+        fleet.restart();
+        fleet.files_back("codex", Duration::from_secs(60 * 60));
+        fleet.ticks(3);
+        assert!(!fleet.open(0), "{runs:?}");
+        assert_eq!(fleet.thread(0).reads.len(), 1, "read once: {runs:?}");
+        assert_eq!(fleet.waiting(0), 0);
+    }
+}
+
+/// While nobody can say what became of an order, the one that replaces it still arrives.
+#[test]
+#[trace("FR-075-AC-17")]
+fn an_unresolved_order_never_holds_the_mail_after_it() {
+    for runs in [Runs::Loaded, Runs::Embedded] {
+        let Some(mut fleet) = unanswered_order("newer-waits", runs) else {
+            return;
+        };
+        fleet
+            .daemon
+            .lock()
+            .unwrap()
+            .unanswered
+            .insert("thread/items/list");
+        fleet.order(1, now_ms());
+        fleet.tick();
+        assert_eq!(fleet.thread(0).reads.len(), 1, "inside the floor");
+        fleet.files_back("codex-orders", Duration::from_secs(11 * 60));
+        fleet.tick();
+        assert_eq!(read_midturn(&fleet), ["take T-0", "take T-1"], "{runs:?}");
+        fleet.order(2, now_ms());
+        fleet.tick();
+        fleet.thread(0).end_turn();
+        fleet.ticks(2);
+        let reads = fleet.thread(0).reads.clone();
+        assert_eq!(
+            bodies(&reads)[2],
+            (Read::Turn, vec!["take T-2"]),
+            "{runs:?}"
+        );
+        assert!(fleet.open(0), "the first two are still unresolved");
+        fleet.daemon.lock().unwrap().unanswered.clear();
+        fleet.thread(0).end_turn();
+        fleet.ticks(3);
+        assert!(!fleet.open(0));
+        assert_eq!(fleet.thread(0).reads.len(), 3, "nothing twice: {runs:?}");
+    }
+}
+
+/// An order that never reached Codex is handed over again, once that is certain.
+#[test]
+#[trace("FR-075-AC-4", "FR-075-AC-17")]
+fn an_order_that_never_arrived_is_delivered_again_only_after_its_turn() {
+    for runs in [Runs::Loaded, Runs::Embedded] {
+        let Some(mut fleet) = Fleet::new(&format!("never-arrived-{runs:?}"), &[runs]) else {
+            return;
+        };
+        fleet.orchestrated_by(COORDINATOR);
+        fleet.thread(0).begin(Vec::new());
+        fleet.daemon.lock().unwrap().lost.insert("turn/steer");
+        fleet.herdr.herdr().typing().answer = Typed::LateAndLost;
+        fleet.order(0, now_ms());
+        fleet.tick();
+        fleet.files_back("codex", Duration::from_secs(60 * 60));
+        fleet.files_back("codex-orders", Duration::from_secs(60 * 60));
+        fleet.ticks(3);
+        assert!(
+            fleet.open(0),
+            "the running turn may still take it: {runs:?}"
+        );
+        fleet.thread(0).end_turn();
+        fleet.ticks(2);
+        assert!(fleet.open(0), "not gone for long yet: {runs:?}");
+        fleet.files_back("codex", Duration::from_secs(46));
+        fleet.ticks(4);
+        assert_eq!(
+            bodies(&fleet.thread(0).reads),
+            [(Read::Turn, vec!["take T-0"])],
+            "{runs:?}"
+        );
+        fleet.ticks(2);
+        assert!(!fleet.open(0));
+        let expected = usize::from(runs == Runs::Embedded);
+        assert_eq!(fleet.herdr.herdr().typing().typed.len(), expected);
+        let lane = fleet.lanes[0].name.clone();
+        let dead = fleet.relay.dead_letters(&lane, NonZeroUsize::MIN).unwrap();
+        assert!(dead.messages.is_empty());
+    }
+}
+
+#[test]
+#[trace("FR-075-AC-17")]
+fn the_input_line_is_read_last_before_an_order_is_typed() {
+    let Some(mut fleet) = Fleet::new("read-last", &[Runs::Embedded]) else {
+        return;
+    };
+    fleet.orchestrated_by(COORDINATOR);
+    fleet.thread(0).begin(Vec::new());
+    fleet.order(0, now_ms());
+    fleet.tick();
+    let calls = fleet.herdr.herdr().typing().calls.clone();
+    let typed = calls.iter().position(|call| *call == "type").unwrap();
+    assert_eq!(calls[typed - 2..typed], ["state", "composer"], "{calls:?}");
+}
+
+/// The daemon answers every question, but never a submission.
+#[test]
+#[trace("FR-075-AC-15")]
+fn submissions_that_get_no_answer_do_not_hold_the_tick() {
+    let Some(mut fleet) = Fleet::new("stalled-sends", &[Runs::Loaded; 12]) else {
+        return;
+    };
+    fleet.herdr = impatient(Panes::new(&fleet.daemon, &fleet.lanes), fleet.home.path());
+    fleet.orchestrated_by(COORDINATOR);
+    fleet.thread(0).begin(Vec::new());
+    fleet.order(0, now_ms());
+    for lane in 1..12 {
+        fleet.notice(lane, "a notice", now_ms());
+    }
+    {
+        let mut daemon = fleet.daemon.lock().unwrap();
+        daemon.lost = BTreeSet::from(["thread/queue/add", "turn/steer"]);
+    }
+    fleet.ticks_until(Duration::from_secs(30), |fleet| {
+        let took = fleet.tick();
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        (0..12).all(|lane| fleet.open(lane))
+    });
+    assert!((0..12).all(|lane| fleet.thread(lane).reads.is_empty()));
+}
+
+#[test]
+#[trace("FR-075-AC-15")]
+fn a_herdr_that_does_not_return_does_not_hold_the_tick() {
+    let Some(mut fleet) = Fleet::new("hung-herdr", &[Runs::Embedded, Runs::Loaded]) else {
+        return;
+    };
+    fleet.herdr = impatient(Panes::new(&fleet.daemon, &fleet.lanes), fleet.home.path());
+    fleet.orchestrated_by(COORDINATOR);
+    fleet.thread(0).begin(Vec::new());
+    fleet.herdr.herdr().typing().answer = Typed::Hangs;
+    fleet.order(0, now_ms());
+    fleet.notice(1, "a notice", now_ms());
+    fleet.ticks_until(Duration::from_secs(15), |fleet| {
+        let took = fleet.tick();
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        fleet.open(0) && !fleet.thread(1).reads.is_empty()
+    });
+    assert_eq!(fleet.herdr.herdr().typing().typed.len(), 1);
+}
+
+#[test]
+#[trace("FR-044-AC-21", "FR-075-AC-13")]
+fn the_operator_hears_once_about_mail_that_a_silent_daemon_holds() {
+    let Some(mut fleet) = Fleet::new("silent-alert", &[Runs::Loaded, Runs::Embedded]) else {
+        return;
+    };
+    fleet.daemon.lock().unwrap().silent = true;
+    fleet.notice(0, "a notice", now_ms() - 6 * 60_000);
+    fleet.notice(1, "a notice", now_ms());
+    fleet.ticks(4);
+    let told = fleet.herdr.herdr().notified.borrow().clone();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].1.contains("has waited 6 minute(s)"), "{told:?}");
+    // The daemon is back, and the lane is in a turn: the same message, no second notice.
+    fleet.daemon.lock().unwrap().silent = false;
+    fleet.thread(0).begin(Vec::new());
+    fleet.ticks(4);
+    assert_eq!(fleet.herdr.herdr().notified.borrow().len(), 1);
+    fleet.thread(0).end_turn();
+    fleet.ticks(4);
+    assert_eq!(fleet.waiting(0), 0);
+}
+
+/// A lane registered without a home: its live process is asked, and when that process
+/// cannot be verified the mail waits, because it may be in a home of its own.
+#[test]
+#[trace("FR-075-AC-10")]
+fn mail_of_a_lane_whose_home_cannot_be_verified_waits() {
+    let Some(mut fleet) = Fleet::registered("unverified-home", &[Runs::Loaded], false) else {
+        return;
+    };
+    fleet.herdr.herdr().unverified.set(true);
+    fleet.notice(0, "a notice", now_ms() - 6 * 60_000);
+    fleet.ticks(3);
+    assert_eq!(fleet.waiting(0), 1);
+    assert!(fleet.thread(0).queue.is_empty() && fleet.thread(0).reads.is_empty());
+    let told = fleet.herdr.herdr().notified.borrow().clone();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].1.contains("Codex home is not known"), "{told:?}");
+    fleet.herdr.herdr().unverified.set(false);
+    fleet.ticks(2);
+    assert_eq!(
+        bodies(&fleet.thread(0).reads),
+        [(Read::Turn, vec!["a notice"])]
+    );
 }
 
 #[test]
