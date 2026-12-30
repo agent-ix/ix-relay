@@ -2027,7 +2027,7 @@ mod unregister_cli_tests {
     #[test]
     #[trace("FR-19430-AC-7")]
     fn unregister_refuses_a_handle_file_that_is_not_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let file = tempfile::NamedTempFile::new().unwrap();
         let recipient = relay_core::OpenShellRecipient {
