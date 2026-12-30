@@ -392,6 +392,20 @@ pub(crate) fn session_matches(registered: Option<&SessionId>, live: Option<&Sess
 /// acknowledgement when the [`Deliverer`] reports success, and, if it is certain
 /// nothing was delivered ([`DeliverError::NotSent`]), the requeue. An ambiguous
 /// failure does neither: the batch stays in flight (FR-020).
+#[derive(Debug, Clone, Copy)]
+pub struct DeliveryContext<'a> {
+    /// Registered recipient name.
+    pub lead: &'a str,
+    /// Registered harness kind.
+    pub kind: &'a str,
+    /// Registered pane, used only when terminal delivery is selected.
+    pub pane: &'a PaneId,
+    /// Session identity from the same registration.
+    pub registered_session_id: Option<&'a SessionId>,
+    /// Verified Codex home from the same registration.
+    pub registered_codex_home: Option<&'a std::path::Path>,
+}
+
 #[implements(
     "FR-014-AC-1",
     "FR-014-AC-5",
@@ -401,14 +415,18 @@ pub(crate) fn session_matches(registered: Option<&SessionId>, live: Option<&Sess
 )]
 pub fn try_deliver<H: Herdr + Deliverer>(
     herdr: &H,
-    lead: &str,
-    kind: &str,
-    pane: &PaneId,
-    registered_session_id: Option<&SessionId>,
+    context: DeliveryContext<'_>,
     notice: Notice,
     terminal_blocked: bool,
     inbox: &mut impl Inbox,
 ) -> Outcome {
+    let DeliveryContext {
+        lead,
+        kind,
+        pane,
+        registered_session_id,
+        registered_codex_home,
+    } = context;
     if herdr.holds(lead, registered_session_id) {
         return Outcome::SocketHeldQuiet;
     }
@@ -465,18 +483,9 @@ pub fn try_deliver<H: Herdr + Deliverer>(
     };
     let result = match via {
         Via::Socket => herdr.post_prepared(&target, &mut prepare),
-        Via::Codex
-            if batch
-                .messages
-                .iter()
-                .any(|msg| msg.from.as_str() == "ix-board-recovery") =>
-        {
-            registered_session_id
-                .ok_or_else(|| DeliverError::Deferred("unverified Codex recovery session".into()))
-                .and_then(|session| herdr.codex_home(pane, session))
-                .and_then(|home| herdr.post_codex_prepared(&target, home.as_deref(), &mut prepare))
-        }
-        Via::Codex => herdr.post_codex_prepared(&target, None, &mut prepare),
+        Via::Codex => registered_codex_home
+            .ok_or_else(|| DeliverError::NotSent("registration missing CODEX_HOME".into()))
+            .and_then(|home| herdr.post_codex_prepared(&target, Some(home), &mut prepare)),
         Via::Terminal => herdr.deliver_to_prepared(&target, pane, &mut prepare),
         Via::OpenShell => unreachable!("OpenShell delivery has its own entry point"),
     };
@@ -786,7 +795,6 @@ mod tests {
         openshell_targets: RefCell<Vec<(String, String)>>,
         openshell_result: Option<DeliverError>,
         midturn: bool,
-        codex_home: Option<std::path::PathBuf>,
         queue_homes: RefCell<Vec<std::path::PathBuf>>,
     }
 
@@ -809,7 +817,6 @@ mod tests {
                 openshell_targets: RefCell::default(),
                 openshell_result: None,
                 midturn: false,
-                codex_home: None,
                 queue_homes: RefCell::default(),
             }
         }
@@ -828,14 +835,6 @@ mod tests {
                 .borrow_mut()
                 .push((title.to_owned(), body.to_owned()));
             self.notify_result.clone()
-        }
-
-        fn codex_home(
-            &self,
-            _pane: &PaneId,
-            _session: &SessionId,
-        ) -> Result<Option<std::path::PathBuf>, DeliverError> {
-            Ok(self.codex_home.clone())
         }
     }
 
@@ -1131,13 +1130,24 @@ mod tests {
         let home = std::path::PathBuf::from("/fixture/dedicated-codex-home");
         let mut herdr = FakeHerdr::with_gets(Vec::new());
         herdr.route = Route::Codex;
-        herdr.codex_home = Some(home.clone());
         let mut wake = batch(raw);
         wake.messages[0].from = "ix-board-recovery".parse().unwrap();
         wake.rendered = raw.into();
         let mut inbox = FakeInbox::once(PopOutcome::Popped(wake));
         assert_eq!(
-            deliver(&herdr, Notice::Needed, &mut inbox),
+            try_deliver(
+                &herdr,
+                DeliveryContext {
+                    lead: "tl-lead",
+                    kind: "codex",
+                    pane: &"w1:p1".parse().unwrap(),
+                    registered_session_id: Some(&SID.parse().unwrap()),
+                    registered_codex_home: Some(&home),
+                },
+                Notice::Needed,
+                false,
+                &mut inbox,
+            ),
             Outcome::Delivered { messages: 1 }
         );
         assert_eq!(&*herdr.queue_homes.borrow(), &[home]);
@@ -1220,14 +1230,71 @@ mod tests {
     fn deliver<H: Herdr + Deliverer>(herdr: &H, notice: Notice, inbox: &mut FakeInbox) -> Outcome {
         try_deliver(
             herdr,
-            "tl-lead",
-            "claude",
-            &"w1:p1".parse().unwrap(),
-            Some(&SID.parse().unwrap()),
+            DeliveryContext {
+                lead: "tl-lead",
+                kind: "claude",
+                pane: &"w1:p1".parse().unwrap(),
+                registered_session_id: Some(&SID.parse().unwrap()),
+                registered_codex_home: Some(std::path::Path::new("/registration-home")),
+            },
             notice,
             false,
             inbox,
         )
+    }
+
+    #[test]
+    fn codex_delivery_uses_each_registration_home_and_refuses_missing_home() {
+        for (lead, home) in [
+            ("lead-a", std::path::Path::new("/private/home-a")),
+            ("lead-b", std::path::Path::new("/private/home-b")),
+        ] {
+            let mut herdr = FakeHerdr::with_gets(Vec::new());
+            herdr.route = Route::Codex;
+            let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("hello")));
+            let outcome = try_deliver(
+                &herdr,
+                DeliveryContext {
+                    lead,
+                    kind: "codex",
+                    pane: &"w1:p1".parse().unwrap(),
+                    registered_session_id: Some(&SID.parse().unwrap()),
+                    registered_codex_home: Some(home),
+                },
+                Notice::Needed,
+                false,
+                &mut inbox,
+            );
+            assert_eq!(outcome, Outcome::Delivered { messages: 1 });
+            assert_eq!(herdr.queue_homes.borrow().as_slice(), &[home.to_path_buf()]);
+        }
+
+        let mut herdr = FakeHerdr::with_gets(Vec::new());
+        herdr.route = Route::Codex;
+        let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("hello")));
+        let outcome = try_deliver(
+            &herdr,
+            DeliveryContext {
+                lead: "lead-without-home",
+                kind: "codex",
+                pane: &"w1:p1".parse().unwrap(),
+                registered_session_id: Some(&SID.parse().unwrap()),
+                registered_codex_home: None,
+            },
+            Notice::Needed,
+            false,
+            &mut inbox,
+        );
+        assert!(matches!(
+            outcome,
+            Outcome::SocketNotSent {
+                requeued: 1,
+                why,
+            } if why == "registration missing CODEX_HOME"
+        ));
+        assert!(herdr.queue_homes.borrow().is_empty());
+        assert!(herdr.posts.borrow().is_empty());
+        assert_eq!(inbox.requeued.len(), 1);
     }
 
     #[test]
@@ -1328,10 +1395,13 @@ mod tests {
 
         let outcome = try_deliver(
             &herdr,
-            "tl-lead",
-            "codex",
-            &"w1:p1".parse().unwrap(),
-            Some(&SID.parse().unwrap()),
+            DeliveryContext {
+                lead: "tl-lead",
+                kind: "codex",
+                pane: &"w1:p1".parse().unwrap(),
+                registered_session_id: Some(&SID.parse().unwrap()),
+                registered_codex_home: Some(std::path::Path::new("/registration-home")),
+            },
             Notice::Needed,
             false,
             &mut inbox,
@@ -1358,10 +1428,13 @@ mod tests {
 
         let outcome = try_deliver(
             &herdr,
-            "tl-lead",
-            "codex",
-            &"w1:p1".parse().unwrap(),
-            Some(&SID.parse().unwrap()),
+            DeliveryContext {
+                lead: "tl-lead",
+                kind: "codex",
+                pane: &"w1:p1".parse().unwrap(),
+                registered_session_id: Some(&SID.parse().unwrap()),
+                registered_codex_home: Some(std::path::Path::new("/registration-home")),
+            },
             Notice::Needed,
             false,
             &mut inbox,
@@ -1394,10 +1467,13 @@ mod tests {
                 let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("preserve the draft")));
                 let outcome = try_deliver(
                     &herdr,
-                    "lead",
-                    "codex",
-                    &"w1:p1".parse().unwrap(),
-                    Some(&SID.parse().unwrap()),
+                    DeliveryContext {
+                        lead: "lead",
+                        kind: "codex",
+                        pane: &"w1:p1".parse().unwrap(),
+                        registered_session_id: Some(&SID.parse().unwrap()),
+                        registered_codex_home: Some(std::path::Path::new("/registration-home")),
+                    },
                     Notice::Needed,
                     blocked,
                     &mut inbox,
@@ -1425,10 +1501,13 @@ mod tests {
 
         let outcome = try_deliver(
             &herdr,
-            "tl-lead",
-            "codex",
-            &"w1:p1".parse().unwrap(),
-            Some(&SID.parse().unwrap()),
+            DeliveryContext {
+                lead: "tl-lead",
+                kind: "codex",
+                pane: &"w1:p1".parse().unwrap(),
+                registered_session_id: Some(&SID.parse().unwrap()),
+                registered_codex_home: Some(std::path::Path::new("/registration-home")),
+            },
             Notice::Needed,
             false,
             &mut inbox,
@@ -1452,10 +1531,13 @@ mod tests {
 
         let outcome = try_deliver(
             &herdr,
-            "tl-lead",
-            "codex",
-            &"w1:p1".parse().unwrap(),
-            Some(&SID.parse().unwrap()),
+            DeliveryContext {
+                lead: "tl-lead",
+                kind: "codex",
+                pane: &"w1:p1".parse().unwrap(),
+                registered_session_id: Some(&SID.parse().unwrap()),
+                registered_codex_home: Some(std::path::Path::new("/registration-home")),
+            },
             Notice::Needed,
             false,
             &mut inbox,
@@ -1718,10 +1800,13 @@ mod tests {
         let mut inbox = FakeInbox::once(PopOutcome::Popped(batch(&text)));
         let outcome = try_deliver(
             &herdr,
-            "scratch",
-            &kind,
-            &pane,
-            Some(&session),
+            DeliveryContext {
+                lead: "scratch",
+                kind: &kind,
+                pane: &pane,
+                registered_session_id: Some(&session),
+                registered_codex_home: Some(std::path::Path::new("/registration-home")),
+            },
             Notice::Needed,
             false,
             &mut inbox,
@@ -1971,10 +2056,13 @@ mod tests {
         let herdr = FakeHerdr::with_gets(vec![ready(AgentStatus::Idle, 10)]);
         let outcome = try_deliver(
             &herdr,
-            "tl-lead",
-            "claude",
-            &"w1:p1".parse().unwrap(),
-            None,
+            DeliveryContext {
+                lead: "tl-lead",
+                kind: "claude",
+                pane: &"w1:p1".parse().unwrap(),
+                registered_session_id: None,
+                registered_codex_home: None,
+            },
             Notice::Needed,
             false,
             &mut FakeInbox::none(),

@@ -102,6 +102,7 @@ mod tests {
             kind: "claude".into(),
             session_id: Some("session-one".parse().unwrap()),
             cwd: None,
+            codex_home: None,
             herdr_pane: Some("w2:p1".parse().unwrap()),
             place: Some(relay_core::Place {
                 workspace: workspace.into(),

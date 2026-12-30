@@ -69,15 +69,6 @@ fn process_id(runner: &impl ProcessRunner, pane: &PaneId) -> Result<Option<u32>,
         .then_some(process.pid))
 }
 
-#[implements("FR-075-AC-10")]
-pub(super) fn resolve(
-    runner: &impl ProcessRunner,
-    pane: &PaneId,
-    session: &SessionId,
-) -> Result<Option<PathBuf>, DeliverError> {
-    resolve_with(runner, pane, session, None, process_home, || false)
-}
-
 /// Rechecks the exact idle embedded process named by a scoped queue's lease.
 #[implements("FR-078-AC-6")]
 pub(crate) fn resolve_scoped(

@@ -1,0 +1,74 @@
+//! Run exact relay-watcher test selectors and reject selectors with zero or
+//! multiple matches before executing them.
+
+use std::{
+    io::{self, Write},
+    process::{Command, ExitCode},
+};
+
+const SELECTORS: &[&str] = &[
+    "tests::unanswered_native_delivery_times_out_without_blocking_tick_heartbeat_or_herdr",
+    "tests::persisted_codex_homes_route_private_bus_delivery_and_missing_home_refuses",
+    "tests::native_worker_queue_is_bounded_and_dispatch_never_waits_for_capacity",
+    "watch::tests::codex_delivery_uses_each_registration_home_and_refuses_missing_home",
+];
+
+fn cargo_test(selector: &str, list_only: bool) -> Option<std::process::Output> {
+    let mut command = Command::new("cargo");
+    command
+        .args(["test", "-p", "relay-watcher", selector, "--", "--exact"])
+        .args(if list_only {
+            &["--list"][..]
+        } else {
+            &["--nocapture", "--test-threads=4"][..]
+        });
+    match command.output() {
+        Ok(output) => Some(output),
+        Err(error) => {
+            eprintln!("could not start cargo test for {selector}: {error}");
+            None
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let requested: Vec<String> = std::env::args().skip(1).collect();
+    let selectors: Vec<&str> = if requested.is_empty() {
+        SELECTORS.to_vec()
+    } else {
+        requested.iter().map(String::as_str).collect()
+    };
+    for selector in selectors {
+        let Some(listed) = cargo_test(selector, true) else {
+            return ExitCode::FAILURE;
+        };
+        if !listed.status.success() {
+            eprintln!(
+                "cargo could not enumerate selector {selector}: {}",
+                listed.status
+            );
+            return ExitCode::FAILURE;
+        }
+        let listing = String::from_utf8_lossy(&listed.stdout);
+        let selected = listing
+            .lines()
+            .filter(|line| line.trim() == format!("{selector}: test"))
+            .count();
+        if selected != 1 {
+            eprintln!("selector {selector} matched {selected} tests; expected exactly one");
+            return ExitCode::FAILURE;
+        }
+        println!("selector {selector}: exactly one test selected");
+
+        let Some(result) = cargo_test(selector, false) else {
+            return ExitCode::FAILURE;
+        };
+        let _ = io::stdout().write_all(&result.stdout);
+        let _ = io::stderr().write_all(&result.stderr);
+        if !result.status.success() {
+            eprintln!("selected test {selector} failed: {}", result.status);
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}

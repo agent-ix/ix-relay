@@ -13,7 +13,6 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -136,14 +135,6 @@ pub trait Herdr {
     /// Reads a pane's agent state. `Ok(None)` means herdr reports no agent in
     /// that pane (exited, replaced, or never one there).
     fn get(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError>;
-    /// Resolve a verified embedded Codex session's own queue home before a recovery submission.
-    fn codex_home(
-        &self,
-        _pane: &PaneId,
-        _session: &SessionId,
-    ) -> Result<Option<PathBuf>, DeliverError> {
-        Ok(None)
-    }
     /// Shows a desktop notification so the operator notices something needs them.
     fn notify(&self, title: &str, body: &str) -> Result<(), ProcessError>;
     /// Where every live agent on this machine sits and which session it hosts,
@@ -251,15 +242,6 @@ impl Herdr for RealHerdr {
             Err(ProcessError::Reported { code, .. }) if code == AGENT_NOT_FOUND => Ok(None),
             Err(e) => Err(e),
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn codex_home(
-        &self,
-        pane: &PaneId,
-        session: &SessionId,
-    ) -> Result<Option<PathBuf>, DeliverError> {
-        codex_home::resolve(&herdr_cli::RealProcessRunner, pane, session)
     }
 
     fn layout(&self, machine: &MachineName) -> Result<Layout, ProcessError> {
