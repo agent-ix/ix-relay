@@ -839,6 +839,7 @@ mod tests {
             kind: "claude".into(),
             session_id: Some(format!("sid-{n}").parse().unwrap()),
             cwd: Some("/work".into()),
+            codex_home: None,
             herdr_pane: Some(pane.parse().unwrap()),
             place: None,
             last_seen_ms: 1,

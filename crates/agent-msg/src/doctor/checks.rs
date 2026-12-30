@@ -2513,6 +2513,7 @@ mod tests {
             kind: "claude".into(),
             session_id: None,
             cwd: None,
+            codex_home: None,
             herdr_pane: pane.map(|p| p.parse().unwrap()),
             place: pane.map(|_| Place {
                 workspace: "EA".into(),

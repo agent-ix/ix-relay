@@ -128,6 +128,7 @@ fn lead(bus: &mut Bus, session: &str, pane: &str, tab: &str) -> Registration {
         kind: "claude".into(),
         session_id: Some(session.clone()),
         cwd: None,
+        codex_home: None,
         herdr_pane: Some(pane.parse().unwrap()),
         place: Some(place_of(&session, pane, tab)),
         last_seen_ms: 1,

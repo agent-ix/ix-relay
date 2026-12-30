@@ -141,6 +141,7 @@ fn lane_registration() -> relay_core::Registration {
         kind: "claude".into(),
         session_id: Some(session.clone()),
         cwd: None,
+        codex_home: None,
         herdr_pane: Some("w1:p1".parse().unwrap()),
         place: Some(Place {
             workspace: "EA".into(),

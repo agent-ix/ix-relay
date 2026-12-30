@@ -19,6 +19,7 @@ fn registration(last_seen_ms: i64, pane: &str) -> Registration {
         kind: "claude".into(),
         session_id: Some("sess-1".parse().unwrap()),
         cwd: None,
+        codex_home: None,
         herdr_pane: Some(pane.parse().unwrap()),
         place: Some(Place {
             workspace: "wsA".into(),

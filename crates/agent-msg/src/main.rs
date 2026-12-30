@@ -1207,6 +1207,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                     kind,
                     session_id: Some(session),
                     cwd: None,
+                    codex_home: None,
                     herdr_pane: None,
                     place: Some(relay_core::Place {
                         workspace: address.workspace().to_owned(),
@@ -1560,6 +1561,7 @@ fn registration(
         kind: kind.to_owned(),
         session_id,
         cwd,
+        codex_home: None,
         herdr_pane,
         place,
         last_seen_ms: now_ms(),

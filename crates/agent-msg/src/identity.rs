@@ -87,16 +87,7 @@ fn process_registration(
     } else {
         caller_claude_session().ok_or("caller has no genuine harness session identity")?
     };
-    let mut registration = enrollment::current(machine, &session, SESSION_START_HERDR_BUDGET)?;
-    // The hook runs in the registering harness process, so this is the
-    // session-declared home. Resolve it now and persist it with the identity;
-    // the watcher must not infer it from its own environment later.
-    registration.codex_home = (registration.kind == "codex")
-        .then(|| std::env::var_os("CODEX_HOME"))
-        .flatten()
-        .and_then(|home| std::path::PathBuf::from(home).canonicalize().ok())
-        .filter(|home| home.is_dir());
-    Ok(registration)
+    enrollment::current(machine, &session, SESSION_START_HERDR_BUDGET)
 }
 
 /// A Claude CLI inherits its harness as an ancestor. Match that process's own

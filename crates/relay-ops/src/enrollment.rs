@@ -80,12 +80,29 @@ pub fn enroll(relay: &mut Relay, registration: &Registration) -> relay_core::Res
             reason: "enrollment requires a verified canonical session queue".into(),
         });
     }
+    let previous = relay.agent(&registration.name)?;
+    let registration = preserve_registered_codex_home(registration, previous.as_ref());
     relay.commit_identity(&relay_core::IdentityCommit {
         registration: Some(registration.clone()),
         session_name: Some((session, registration.name.clone())),
         ..Default::default()
     })?;
     Ok(())
+}
+
+fn preserve_registered_codex_home(
+    registration: &Registration,
+    previous: Option<&Registration>,
+) -> Registration {
+    let mut registration = registration.clone();
+    if registration.kind == "codex" && registration.codex_home.is_none() {
+        if let Some(previous) = previous.filter(|previous| {
+            previous.kind == registration.kind && previous.session_id == registration.session_id
+        }) {
+            registration.codex_home = previous.codex_home.clone();
+        }
+    }
+    registration
 }
 
 /// Local session identity is proved by the live session ID, never a pane claim.
@@ -128,7 +145,20 @@ pub fn current(
     {
         return Err("multiple live leads share this tab; use separate tabs".into());
     }
-    Ok(found.clone())
+    let mut registration = found.clone();
+    registration.codex_home = verified_codex_home(
+        (&registration.kind == "codex")
+            .then(|| std::env::var_os("CODEX_HOME"))
+            .flatten(),
+    );
+    Ok(registration)
+}
+
+/// Resolve the home declared by the registering Codex process. Callers that
+/// only observe another process's topology must leave this unset.
+fn verified_codex_home(home: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    home.and_then(|home| std::path::PathBuf::from(home).canonicalize().ok())
+        .filter(|home| home.is_dir())
 }
 
 /// Claim an explicitly named live pane for a distinct, socket-backed Claude
@@ -275,6 +305,68 @@ fn now_ms() -> i64 {
 #[allow(clippy::unwrap_used, reason = "test fixtures")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_codex_home_requires_an_existing_directory_and_canonicalizes_it() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".");
+        assert_eq!(
+            verified_codex_home(Some(path.into_os_string())),
+            Some(home.path().canonicalize().unwrap())
+        );
+        assert_eq!(verified_codex_home(None), None);
+        assert_eq!(
+            verified_codex_home(Some(home.path().join("missing").into_os_string())),
+            None
+        );
+    }
+
+    #[test]
+    fn topology_enrollment_keeps_home_only_for_the_same_registered_session() {
+        let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
+            eprintln!("skipping enrollment-codex-home-refresh: IX_RELAY_TEST_URL unset");
+            return;
+        };
+        let mut relay = Relay::connect(&url, Duration::from_secs(2))
+            .unwrap()
+            .with_prefix(format!(
+                "test:{}:enrollment-codex-home-refresh:",
+                std::process::id()
+            ));
+        let session: SessionId = "codex-refresh-session".parse().unwrap();
+        let view = MachineView {
+            machine: "host-b".parse().unwrap(),
+            dropped: 0,
+            agents: vec![find::HerdrAgent {
+                kind: "codex".into(),
+                pane_id: "w1:p1".parse().unwrap(),
+                tab_id: "w1:t1".parse().unwrap(),
+                workspace_id: "w1".parse().unwrap(),
+                status: "idle".into(),
+                session_name: Some("codex-refresh-session".into()),
+                session_id: Some(session),
+            }],
+            workspaces: vec![find::HerdrWorkspace {
+                workspace_id: "w1".parse().unwrap(),
+                label: "Dev".into(),
+                tab_count: 1,
+            }],
+            tabs: vec![find::HerdrTab {
+                tab_id: "w1:t1".parse().unwrap(),
+                label: "lane".into(),
+            }],
+        };
+        let mut registration = registrations(&view).unwrap().remove(0);
+        registration.codex_home = Some("/registered/codex-home".into());
+        enroll(&mut relay, &registration).unwrap();
+        registration.codex_home = None;
+        enroll(&mut relay, &registration).unwrap();
+        let stored = relay.agent(&registration.name).unwrap().unwrap();
+        assert_eq!(
+            stored.codex_home.as_deref(),
+            Some(std::path::Path::new("/registered/codex-home"))
+        );
+    }
 
     #[test]
     fn directory_preserves_harness_kind_and_requires_genuine_session_for_every_adapter() {

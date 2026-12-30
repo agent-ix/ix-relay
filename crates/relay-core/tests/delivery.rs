@@ -162,6 +162,7 @@ fn setup(test: &str) -> Option<(Bus, Registration, Registration)> {
             kind: "codex".into(),
             session_id: Some(session.clone()),
             cwd: None,
+            codex_home: None,
             herdr_pane: Some(pane.clone()),
             place: Some(Place {
                 workspace: "work".into(),
@@ -256,6 +257,7 @@ fn openshell_preparation_supports_managed_assignments_and_retains_unvalidated_fe
         kind: relay_core::OPENSHELL_KIND.into(),
         session_id: Some(session),
         cwd: None,
+        codex_home: None,
         herdr_pane: None,
         place: Some(Place {
             workspace: "work".into(),

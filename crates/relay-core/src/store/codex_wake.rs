@@ -1218,8 +1218,8 @@ mod tests {
             relay
                 .codex_wake_record(&key)
                 .unwrap()
-                .map(StoredLease::into_lease),
-            Some(current)
+                .map(StoredLease::into_v1),
+            Some(Some(current))
         );
     }
 }

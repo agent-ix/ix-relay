@@ -431,6 +431,7 @@ mod tests {
             kind: "claude".into(),
             session_id: Some("test-session".parse().unwrap()),
             cwd: None,
+            codex_home: None,
             herdr_pane: Some("wB:p1".parse().unwrap()),
             place,
             last_seen_ms: 1,

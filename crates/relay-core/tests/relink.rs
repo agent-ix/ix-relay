@@ -44,6 +44,7 @@ fn reg(
         kind: "claude".into(),
         session_id: session.map(|s| s.parse().unwrap()),
         cwd: Some("/w".into()),
+        codex_home: None,
         herdr_pane: Some(pane.parse().unwrap()),
         place: Some(place("wsA", "1", 1)),
         last_seen_ms,
