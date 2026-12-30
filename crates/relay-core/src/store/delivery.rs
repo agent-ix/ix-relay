@@ -74,12 +74,12 @@ impl Relay {
                 let Some(body) = claimed_body(row, batch, popper) else {
                     continue;
                 };
-                let deadline = row
+                let lease_deadline = row
                     .split(|byte| *byte == b' ')
                     .nth(2)
                     .and_then(|part| std::str::from_utf8(part).ok())
                     .and_then(|part| part.parse::<i64>().ok());
-                if deadline.is_none_or(|deadline| deadline <= now) {
+                if lease_deadline.is_none_or(|deadline| deadline <= now) {
                     return Err(Error::DeliveryPreparation("claimed delivery lease expired"));
                 }
                 owned += 1;
@@ -164,7 +164,7 @@ impl Relay {
                 // Only a removal/requeue reads or mutates receipts. Ordinary preparations
                 // must not conflict with every other lane's receipt traffic.
                 relay.preparation_timeout(deadline, 12)?;
-                redis::cmd("WATCH").arg([relay.keys.receipt_stream_key(), relay.keys.receipt_meta_key()]).exec(&mut relay.conn)?;
+                redis::cmd("WATCH").arg(&[relay.keys.receipt_stream_key(), relay.keys.receipt_meta_key()]).exec(&mut relay.conn)?;
                 relay.append_handoff_receipts(&mut txn, &events)?;
             }
             txn.cmd("PING").ignore();

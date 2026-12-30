@@ -920,7 +920,7 @@ return added
                 }
             }
             if !events.is_empty() {
-                redis::cmd("WATCH").arg([relay.keys.receipt_stream_key(), relay.keys.receipt_meta_key()]).exec(&mut relay.conn)?;
+                redis::cmd("WATCH").arg(&[relay.keys.receipt_stream_key(), relay.keys.receipt_meta_key()]).exec(&mut relay.conn)?;
                 relay.append_handoff_receipts(&mut txn, &events)?;
             }
             let count = rows.len().saturating_sub(held.len() + suppressed.len());
