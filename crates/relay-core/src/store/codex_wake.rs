@@ -13,8 +13,8 @@ use super::{
     recovery::{ScopedWakeDelivery, WakeDelivery},
 };
 use crate::{
-    AgentName, Place, RecoveryMode, RecoveryOutcome, RecoveryRequest, Registration, ScopeRefKind,
-    TicketId, work::WorkBinding,
+    Address, AgentName, Place, RecoveryMode, RecoveryOutcome, RecoveryRequest, Registration,
+    ScopeRefKind, TicketId, work::WorkBinding,
 };
 use ix_trace_rs::implements;
 use redis::Commands;
@@ -539,6 +539,7 @@ impl Relay {
         seen: &Registration,
         place: &Place,
     ) -> Result<Option<Registration>> {
+        let address = crate::assignment::lane_address(&observed.address)?;
         let directory = self.keys.directory_key(&observed.machine);
         let sequence = self.keys.directory_sequence_key(&observed.machine);
         let committed = self.keys.directory_committed_key(&observed.machine);
@@ -565,9 +566,7 @@ impl Relay {
                         entry.name == current.name
                             || entry.session_id.as_ref() == Some(&observed.session)
                             || entry.herdr_pane.as_ref() == Some(&observed.pane)
-                            || entry.full_address().is_some_and(|address| {
-                                address.to_string().eq_ignore_ascii_case(&observed.address)
-                            })
+                            || entry.full_address().as_ref() == Some(&address)
                     })
                 {
                     return Ok(None);
@@ -628,6 +627,7 @@ impl Relay {
         ) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         observed.validate()?;
+        let address = crate::assignment::lane_address(&observed.address)?;
         let key = self.codex_wake_lane_key(&observed.address)?;
         let Some(candidate) = self.codex_wake_record(&key)? else {
             return Ok(None);
@@ -687,7 +687,7 @@ impl Relay {
                         .is_none_or(|address| address.to_string() != observed.address))
                 || openshell_lanes
                     .iter()
-                    .any(|lane| lane.eq_ignore_ascii_case(&observed.address))
+                    .any(|lane| lane.parse::<Address>().is_ok_and(|owner| owner == address))
             {
                 return Ok(None);
             }

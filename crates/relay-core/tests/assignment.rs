@@ -731,7 +731,12 @@ mod recovery {
     use sha2::{Digest, Sha256};
 
     pub(super) fn ready(bus: &mut Bus) -> (Registration, WorkBinding, RecoveryRequest) {
-        let mut reg = lead(bus, "s-1", "w1:p1", "code");
+        ready_at(bus, "code")
+    }
+
+    fn ready_at(bus: &mut Bus, tab: &str) -> (Registration, WorkBinding, RecoveryRequest) {
+        let mut reg = lead(bus, "s-1", "w1:p1", tab);
+        let lane = reg.full_address().unwrap().to_string();
         let now = bus.relay.relay_now_ms().unwrap();
         let heartbeat=serde_json::from_value(serde_json::json!({"machine":"host-c","pid":1,"version":"test","started_at_ms":1,"last_tick_ms":now,"sweep_secs":15,"herdr_ok":true,"redis_ok":true,"leads_watched":1})).unwrap();
         bus.relay
@@ -761,12 +766,15 @@ mod recovery {
             session: reg.session_id.clone().unwrap(),
             process_id: 4,
             kind: "claude".into(),
-            address: LANE.into(),
+            address: lane.clone(),
         };
-        let held = bus.relay.set_lane_scope(LANE, &scope(&["A-1"]), 0).unwrap();
+        let held = bus
+            .relay
+            .set_lane_scope(&lane, &scope(&["A-1"]), 0)
+            .unwrap();
         bus.relay
             .record_activity(
-                &LANE.parse().unwrap(),
+                &lane.parse().unwrap(),
                 &ActivityEvent::new(ActivityKind::Idle, Harness::Claude, "s-1", now),
             )
             .unwrap();
@@ -775,7 +783,7 @@ mod recovery {
             mode: RecoveryMode::Wake,
             program: "SWM".into(),
             program_revision: 1,
-            lane: LANE.into(),
+            lane,
             session: bound.session.clone(),
             pane: bound.pane.clone(),
             process_id: 4,
@@ -797,7 +805,21 @@ mod recovery {
         RecoveryRequest,
         CodexWakeRequest,
     ) {
-        let (mut recipient, mut binding, mut recovery) = ready(bus);
+        codex_build_fixture_at(bus, "code")
+    }
+
+    fn codex_build_fixture_at(
+        bus: &mut Bus,
+        tab: &str,
+    ) -> (
+        Registration,
+        WorkBinding,
+        WorkBinding,
+        RecoveryRequest,
+        CodexWakeRequest,
+    ) {
+        let (mut recipient, mut binding, mut recovery) = ready_at(bus, tab);
+        let lane = binding.address.clone();
         let mut coordinator = lead(bus, "coordinator-session", "w1:p2", "coord");
         let now = bus.relay.relay_now_ms().unwrap();
         bus.relay
@@ -848,12 +870,12 @@ mod recovery {
                     "coordinator":coordinator_lane,
                     "planner":"host-c:SWM:planner",
                     "orchestrator":"host-c:SWM:plan",
-                    "lanes":[{"address":LANE}],
+                    "lanes":[{"address":lane}],
                     "automation":{"queues":[{
                         "name":"lane",
                         "approval_id":"follow-up",
                         "approved_by":"host-c:SWM:planner",
-                        "lanes":[LANE],
+                        "lanes":[lane],
                         "tickets":["A-2"]
                     }]}
                 }),
@@ -866,7 +888,7 @@ mod recovery {
             version: 1,
             program: "SWM".into(),
             program_revision: program.revision,
-            lane: LANE.into(),
+            lane,
             scope_set_at_ms: recovery.scope_set_at_ms,
             ticket: "A-1".into(),
             ticket_epoch_ms: recovery.scope_set_at_ms,
@@ -890,6 +912,188 @@ mod recovery {
         ))
         .unwrap();
         format!("{:x}", Sha256::digest(encoded))
+    }
+
+    #[test]
+    #[trace("FR-078-AC-9")]
+    fn resumed_placement_refuses_unicode_case_alias_in_owner_or_directory() {
+        if std::env::var("IX_RELAY_CODEX_WAKE_ROUTE").as_deref() != Ok("scoped") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "recovery::resumed_placement_refuses_unicode_case_alias_in_owner_or_directory",
+                    "--nocapture",
+                ])
+                .env("IX_RELAY_CODEX_WAKE_ROUTE", "scoped")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let Some(mut bus) = Bus::connect("scoped-resume-unicode") else {
+            return;
+        };
+        let (registered, old, watcher, _, mut request) = codex_build_fixture_at(&mut bus, "Équipe");
+        let lane = &old.address;
+        let alias = "host-c:SWM:équipe";
+        assert_eq!(
+            lane.parse::<Address>().unwrap(),
+            alias.parse::<Address>().unwrap()
+        );
+        assert!(!lane.eq_ignore_ascii_case(alias));
+        let program = bus.relay.program_doc("SWM").unwrap().unwrap();
+        let listed = bus.relay.lane_scopes().unwrap();
+        let (_, revision) = bus.relay.lane_scope_versioned(lane).unwrap();
+        let assigned = bus
+            .relay
+            .assign_approved(
+                lane,
+                &scope(&["A-1", "A-2"]),
+                &registered.name,
+                old.process_id,
+                revision,
+                &program,
+                "lane",
+                &listed,
+            )
+            .unwrap();
+        request.scope_set_at_ms = assigned.scope.set_at_ms;
+        request.observed_at_ms = bus.relay.relay_now_ms().unwrap();
+        assert!(
+            bus.relay
+                .renew_scoped_codex_wake("SWM", lane, &watcher)
+                .unwrap()
+        );
+        assert!(
+            bus.relay
+                .register_codex_wake(&request, &watcher, &old)
+                .unwrap()
+                .is_some()
+        );
+        let replacement = WorkBinding {
+            process_id: old.process_id + 1,
+            ..old.clone()
+        };
+        let place = registered.verified_place().unwrap().clone();
+        let directory = bus.relay.directory_entries(&old.machine).unwrap().unwrap();
+        let without_lead: Vec<_> = directory
+            .into_iter()
+            .filter(|row| row.name != registered.name)
+            .collect();
+        assert!(bus.relay.invalidate_place(&registered).unwrap());
+        let unplaced = bus.relay.agent(&registered.name).unwrap().unwrap();
+        let vacant_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
+        assert!(
+            bus.relay
+                .publish_directory(&old.machine, vacant_revision, &without_lead)
+                .unwrap()
+        );
+        assert!(
+            bus.relay
+                .retains_codex_resume_registration(&replacement, "SWM")
+                .unwrap()
+        );
+
+        let native_session: relay_core::SessionId =
+            "cccccccc-cccc-4ccc-8ccc-cccccccccccc".parse().unwrap();
+        let native_recipient = relay_core::OpenShellRecipient {
+            gateway: "fixture".into(),
+            workspace: "fixture".into(),
+            sandbox_name: "fixture-owner".into(),
+            sandbox_id: "fixture-native-id".into(),
+            thread_id: native_session.to_string(),
+            lane: alias.into(),
+        };
+        let native = Registration {
+            name: AgentName::for_session(&old.machine, &native_session),
+            machine: old.machine.clone(),
+            kind: relay_core::OPENSHELL_KIND.into(),
+            session_id: Some(native_session),
+            cwd: None,
+            herdr_pane: None,
+            place: Some(Place {
+                workspace: place.workspace.clone(),
+                tab: "équipe".into(),
+                herdr_ids: None,
+            }),
+            last_seen_ms: bus.relay.relay_now_ms().unwrap(),
+        };
+        bus.relay
+            .register_openshell(&native, &native_recipient, &[])
+            .unwrap();
+        assert!(
+            !bus.relay
+                .retains_codex_resume_registration(&replacement, "SWM")
+                .unwrap()
+        );
+        assert!(
+            bus.relay
+                .publish_scoped_codex_resume(
+                    &replacement,
+                    "SWM",
+                    vacant_revision,
+                    &unplaced,
+                    &place
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            bus.relay.directory_entries(&old.machine).unwrap(),
+            Some(without_lead.clone())
+        );
+
+        // Test the directory fence independently of the native owner index.
+        let owners = bus.key("openshell:lanes");
+        let removed: usize = redis::Commands::hdel(&mut bus.raw, &owners, alias).unwrap();
+        assert_eq!(removed, 1);
+        let mut occupied = without_lead.clone();
+        occupied.push(native);
+        let occupied_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
+        assert!(
+            bus.relay
+                .publish_directory(&old.machine, occupied_revision, &occupied)
+                .unwrap()
+        );
+        assert!(
+            bus.relay
+                .publish_scoped_codex_resume(
+                    &replacement,
+                    "SWM",
+                    occupied_revision,
+                    &unplaced,
+                    &place
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            bus.relay.agent(&registered.name).unwrap(),
+            Some(unplaced.clone())
+        );
+        assert_eq!(
+            bus.relay.directory_entries(&old.machine).unwrap(),
+            Some(occupied)
+        );
+
+        let vacant_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
+        assert!(
+            bus.relay
+                .publish_directory(&old.machine, vacant_revision, &without_lead)
+                .unwrap()
+        );
+        assert_eq!(
+            bus.relay
+                .publish_scoped_codex_resume(
+                    &replacement,
+                    "SWM",
+                    vacant_revision,
+                    &unplaced,
+                    &place
+                )
+                .unwrap(),
+            Some(registered)
+        );
     }
 
     #[trace("FR-078-AC-8", "FR-078-AC-9", "FR-078-AC-10")]
