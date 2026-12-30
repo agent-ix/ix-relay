@@ -1,5 +1,5 @@
 ---
-id: machine_m19
+id: M19
 title: "M19 m19 typed operating model"
 type: state_machine
 object: state_machine
@@ -975,7 +975,7 @@ operating_contract:
       duration_rule: ix://agent-ix/ix-relay/FR-1582-AC-2
       cancel_on: ["ix://agent-ix/ix-relay/E101"]
 ---
-# [machine_m19] M19 typed operating model
+# [M19] M19 typed operating model
 
 This draft binds catalogue events through the merged SWM-1545 operating contract at `e8dc67c2fc852e5a40e6972e90e30474cb48d043`. The owning specification FR-1582 retains complete transition semantics, excluded branches, clocks, actor verification and outstanding effect permissions. Each guard field denotes verified evidence of the described source condition. This design still requires the owned evidence adapters and provider effect binding.
 
