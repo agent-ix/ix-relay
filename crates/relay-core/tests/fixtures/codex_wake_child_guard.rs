@@ -1,7 +1,5 @@
 //! Exercise both production wake transactions against a private Redis instance.
 
-use std::collections::BTreeMap;
-
 use redis::Commands;
 use relay_core::{
     CodexWakeChildGuard, CodexWakeCompletion, CodexWakeLease, CodexWakeLeaseV2,
@@ -116,13 +114,8 @@ fn exercise_guarded_wake(version_two: bool) {
     };
     let raw_scope = assignment_epoch(&mut bus).unwrap();
     let scope: AssignmentEpochs = serde_json::from_str(&raw_scope).unwrap();
-    let new_epochs = AssignmentEpochs {
-        tickets: BTreeMap::from([
-            ("A-1".into(), scope.tickets["A-1"]),
-            ("A-2".into(), scope.set_at_ms + 1),
-        ]),
-        ..scope.clone()
-    };
+    let mut new_epochs = scope.clone();
+    new_epochs.tickets.insert("A-2".into(), scope.set_at_ms + 1);
     let journal_key = bus.key(&format!(
         "board:declared-child:v2:swm:host-c:swm:code:{}",
         recipient.session
@@ -134,12 +127,12 @@ fn exercise_guarded_wake(version_two: bool) {
         .arg(&lease_key)
         .query(&mut bus.raw)
         .unwrap();
-    let mut journal = serde_json::json!({
+    let journal = serde_json::json!({
         "schema": 2,
         "revision": 1,
         "coverage": { "program": "SWM", "binding": &recipient },
-        "attempts": {},
-        "children": {},
+        "attempts": [],
+        "children": [],
     });
     let exact = journal.to_string();
     let guard = CodexWakeChildGuard {
@@ -147,39 +140,25 @@ fn exercise_guarded_wake(version_two: bool) {
         scope: &scope,
     };
     assert!(lease.rebind(&mut bus.relay, &replacement, guard).is_none());
-    journal["schema"] = serde_json::json!(3);
-    let wrong_version = journal.to_string();
+    let mut wrong_version = journal.clone();
+    wrong_version["schema"] = serde_json::json!(3);
+    let mut foreign = journal.clone();
+    foreign["coverage"]["binding"]["session"] = serde_json::json!("another-thread");
+    let mut malformed = journal.clone();
+    malformed["children"] = serde_json::Value::Null;
+    for invalid in [wrong_version, foreign, malformed] {
+        let stored = invalid.to_string();
+        bus.raw.set::<_, _, ()>(&journal_key, &stored).unwrap();
+        let guard = CodexWakeChildGuard {
+            journal_json: &stored,
+            scope: &scope,
+        };
+        assert!(lease.rebind(&mut bus.relay, &replacement, guard).is_none());
+    }
     bus.raw
-        .set::<_, _, ()>(&journal_key, &wrong_version)
+        .set::<_, _, ()>(&journal_key, format!("{exact} "))
         .unwrap();
-    assert!(
-        lease
-            .rebind(
-                &mut bus.relay,
-                &replacement,
-                CodexWakeChildGuard {
-                    journal_json: &wrong_version,
-                    scope: &scope
-                }
-            )
-            .is_none()
-    );
-    journal["schema"] = serde_json::json!(2);
-    journal["coverage"]["binding"]["session"] = serde_json::json!("another-thread");
-    let foreign = journal.to_string();
-    bus.raw.set::<_, _, ()>(&journal_key, &foreign).unwrap();
-    assert!(
-        lease
-            .rebind(
-                &mut bus.relay,
-                &replacement,
-                CodexWakeChildGuard {
-                    journal_json: &foreign,
-                    scope: &scope
-                }
-            )
-            .is_none()
-    );
+    assert!(lease.rebind(&mut bus.relay, &replacement, guard).is_none());
     bus.raw.set::<_, _, ()>(&journal_key, &exact).unwrap();
     assert!(
         lease
@@ -193,7 +172,7 @@ fn exercise_guarded_wake(version_two: bool) {
             )
             .is_none()
     );
-    let mut changed = serde_json::from_str::<serde_json::Value>(&exact).unwrap();
+    let mut changed = journal;
     changed["revision"] = serde_json::json!(2);
     let changed = changed.to_string();
 

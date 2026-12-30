@@ -27,9 +27,9 @@ struct Journal {
     revision: u64,
     coverage: Coverage,
     #[serde(rename = "attempts")]
-    _attempts: IgnoredAny,
+    _attempts: Vec<IgnoredAny>,
     #[serde(rename = "children")]
-    _children: IgnoredAny,
+    _children: Vec<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -70,8 +70,14 @@ impl Relay {
             .declared_child_journal_key(program, &lane, &recipient.session);
         keys.push(journal_key.clone());
         self.watched_handoff(&keys, |relay| {
-            let stored: Option<Vec<u8>> = relay.conn.get(&journal_key)?;
-            if stored.as_deref() != Some(guard.journal_json.as_bytes()) {
+            // GETRANGE has an inclusive end. One extra byte makes an oversized
+            // stored journal differ without reading its unbounded contents.
+            let stored: Vec<u8> = redis::cmd("GETRANGE")
+                .arg(&journal_key)
+                .arg(0)
+                .arg(guard.journal_json.len())
+                .query(&mut relay.conn)?;
+            if stored != guard.journal_json.as_bytes() {
                 return Ok(refused);
             }
             let lane = relay.scope_lane(&recipient.address)?;
