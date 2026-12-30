@@ -630,7 +630,7 @@ return added
         if msg.assignment.is_some() {
             return Err(Error::ExternalAssignmentStamp);
         }
-        Self::validate_message(msg)
+        Ok(())
     }
 
     /// Queues `msg` for its target and records it in the log, in one transaction.
@@ -658,6 +658,7 @@ return added
     #[implements("FR-081-AC-2")]
     pub fn send(&mut self, msg: &Message) -> Result<Vec<AgentName>> {
         Self::validate_external_message(msg)?;
+        Self::validate_message(msg)?;
         let agents_key = self.keys.agents_key();
         let recipients = match &msg.to {
             Target::Agent(name) => {
