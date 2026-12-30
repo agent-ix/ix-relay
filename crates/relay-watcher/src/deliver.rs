@@ -42,6 +42,29 @@ pub enum Route {
     Wait(String),
 }
 
+/// Whether a Codex thread would read new mail next (FR-075-AC-12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Readiness {
+    /// It is not in a turn and holds no unread relay item.
+    Ready,
+    /// It is in a turn. What can reach that turn, when anything can.
+    Busy(Option<RunningTurn>),
+    /// An unread relay item is ahead, the session left its pane, or the answer is not in
+    /// yet: asked again next tick.
+    Held,
+    /// The daemon did not answer.
+    Unreachable(String),
+}
+
+/// A running Codex turn an event may be put into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunningTurn {
+    /// The daemon runs the turn with this id.
+    Loaded(String),
+    /// A Codex process without a control socket runs it: only its terminal reaches it.
+    Embedded,
+}
+
 /// Verified output of one completed native Codex resume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenShellDelivery {
@@ -311,6 +334,65 @@ pub trait Deliverer {
         _text: &str,
     ) -> Result<OpenShellDelivery, DeliverError> {
         Err(DeliverError::NotSent("no OpenShell transport".to_owned()))
+    }
+
+    /// Whether the lead's Codex thread would read new mail next. Asked before a batch is
+    /// popped. `pane` makes a read of the lead's pane, for a thread the daemon cannot see running;
+    /// `order_waiting` tells whether the lane's current assignment order is in its inbox.
+    /// The default transport has no thread to ask.
+    fn codex_readiness(
+        &self,
+        _lead: &str,
+        _session: &SessionId,
+        _pane: &dyn Fn() -> crate::herdr::PaneJob,
+        _order_waiting: &mut dyn FnMut() -> bool,
+    ) -> Readiness {
+        Readiness::Ready
+    }
+
+    /// Whether an order may enter a running turn of this lead now (FR-075-AC-16).
+    fn order_due(&self, _lead: &str) -> bool {
+        false
+    }
+
+    /// Records, before the send, that an order enters a turn of this lead.
+    ///
+    /// # Errors
+    ///
+    /// [`DeliverError::NotSent`] when it cannot be recorded: nothing may be sent.
+    fn order_sending(&self, _lead: &str) -> Result<(), DeliverError> {
+        Err(DeliverError::NotSent(
+            "no record of orders into a running turn".into(),
+        ))
+    }
+
+    /// The order recorded by [`Deliverer::order_sending`] certainly did not go out.
+    fn order_unsent(&self, _lead: &str) {}
+
+    /// Adds an order to the turn `turn` that the Codex daemon runs.
+    ///
+    /// # Errors
+    ///
+    /// As [`Deliverer::post_prepared`]. The default has no daemon.
+    fn steer_prepared(
+        &self,
+        _target: &BatchTarget<'_>,
+        _turn: &str,
+        _prepare: &mut Preparation<'_>,
+    ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
+        Err(DeliverError::NotSent(
+            "no Codex app-server transport".to_owned(),
+        ))
+    }
+
+    /// Types an order into the pane of a Codex process that has no control socket
+    /// (FR-075-AC-16). Only [`crate::watch`]'s order path calls it, after its checks.
+    ///
+    /// # Errors
+    ///
+    /// As [`Deliverer::deliver`].
+    fn type_order(&self, _pane: &PaneId, _text: &str) -> Result<(), DeliverError> {
+        Err(DeliverError::NotSent("no terminal transport".to_owned()))
     }
 
     /// Called after the watcher confirms that Redis acknowledged a delivered batch.

@@ -34,6 +34,8 @@ use crate::deliver::{DeliverError, Deliverer};
 
 #[cfg(target_os = "linux")]
 pub(crate) mod codex_home;
+mod composer;
+pub use composer::Composer;
 
 /// How long to wait for one `herdr` invocation before killing it and
 /// reporting [`herdr_cli::ProcessError::Timeout`]. A hung herdr call would
@@ -136,6 +138,19 @@ pub trait Herdr {
     /// Reads a pane's agent state. `Ok(None)` means herdr reports no agent in
     /// that pane (exited, replaced, or never one there).
     fn get(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError>;
+    /// [`Herdr::get`] as a job for another thread. The default reads the pane now.
+    fn get_job(&self, pane: &PaneId) -> PaneJob {
+        let read = self.get(pane);
+        Box::new(move || read)
+    }
+    /// [`Herdr::get`] within the short time an order into a running turn allows.
+    fn get_now(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
+        self.get(pane)
+    }
+    /// What the input line of the Codex terminal in `pane` holds. The default cannot see it.
+    fn composer(&self, _pane: &PaneId) -> Composer {
+        Composer::Unreadable
+    }
     /// Resolve a verified embedded Codex session's own queue home before a recovery submission.
     fn codex_home(
         &self,
@@ -195,6 +210,13 @@ pub trait Herdr {
 /// A herdr check to run off the watcher's loop.
 pub type CheckJob = Box<dyn FnOnce() -> HerdrCheck + Send>;
 
+/// A read of one pane to run off the watcher's loop.
+pub type PaneJob = Box<dyn FnOnce() -> Result<Option<AgentGet>, ProcessError> + Send>;
+
+/// How long each herdr call around an order into a running turn may take. They run on
+/// the watcher's own thread, so they are far shorter than [`HERDR_CALL_TIMEOUT`].
+const ORDER_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// How long each herdr call of the version and shape check may take. Shorter
 /// than [`HERDR_CALL_TIMEOUT`]: the check makes up to three, and runs on the
 /// watcher's own thread.
@@ -223,6 +245,22 @@ impl RealHerdr {
         }
         result
     }
+
+    fn pane_state(
+        &self,
+        result: Result<GetResult, ProcessError>,
+    ) -> Result<Option<AgentGet>, ProcessError> {
+        match self.note_if_undecodable(result) {
+            Ok(GetResult { agent }) => Ok(Some(AgentGet {
+                status: AgentStatus::parse(&agent.agent_status),
+                state_change_seq: agent.state_change_seq,
+                // A value that is not a session id cannot be the registered one.
+                session_id: agent.agent_session.and_then(|s| s.session_id()),
+            })),
+            Err(ProcessError::Reported { code, .. }) if code == AGENT_NOT_FOUND => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// herdr's code for "no agent in that pane" (`herdr agent get`). Reported as
@@ -241,16 +279,26 @@ impl Herdr for RealHerdr {
             &["agent", "get", pane.as_str()],
             HERDR_CALL_TIMEOUT,
         );
-        match self.note_if_undecodable(result) {
-            Ok(GetResult { agent }) => Ok(Some(AgentGet {
-                status: AgentStatus::parse(&agent.agent_status),
-                state_change_seq: agent.state_change_seq,
-                // A value that is not a session id cannot be the registered one.
-                session_id: agent.agent_session.and_then(|s| s.session_id()),
-            })),
-            Err(ProcessError::Reported { code, .. }) if code == AGENT_NOT_FOUND => Ok(None),
-            Err(e) => Err(e),
-        }
+        self.pane_state(result)
+    }
+
+    fn get_job(&self, pane: &PaneId) -> PaneJob {
+        let (herdr, pane) = (self.clone(), pane.clone());
+        Box::new(move || herdr.get(&pane))
+    }
+
+    fn get_now(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
+        self.pane_state(herdr_cli::call::<GetResult>(
+            &herdr_cli::RealProcessRunner,
+            "herdr",
+            &["agent", "get", pane.as_str()],
+            ORDER_CALL_TIMEOUT,
+        ))
+    }
+
+    #[implements("FR-075-AC-16")]
+    fn composer(&self, pane: &PaneId) -> Composer {
+        composer::read(&herdr_cli::RealProcessRunner, pane, ORDER_CALL_TIMEOUT)
     }
 
     #[cfg(target_os = "linux")]
@@ -334,6 +382,18 @@ impl Deliverer for RealHerdr {
             "herdr",
             &["agent", "prompt", pane.as_str(), text],
             HERDR_CALL_TIMEOUT,
+        )
+        .map(|_| ())
+        .map_err(DeliverError::from)
+    }
+
+    #[implements("FR-075-AC-16")]
+    fn type_order(&self, pane: &PaneId, text: &str) -> Result<(), DeliverError> {
+        herdr_cli::call::<serde_json::Value>(
+            &herdr_cli::RealProcessRunner,
+            "herdr",
+            &["agent", "prompt", pane.as_str(), text],
+            ORDER_CALL_TIMEOUT,
         )
         .map(|_| ())
         .map_err(DeliverError::from)

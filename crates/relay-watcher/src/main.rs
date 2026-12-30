@@ -35,6 +35,8 @@ macro_rules! eprintln {
 }
 
 mod codex;
+#[cfg(test)]
+mod codex_lane_tests;
 mod deliver;
 mod episodes;
 mod fleet;
@@ -79,7 +81,7 @@ use crate::{
     state_file::StateFile,
     supervise::{Bus, Supervisor, SystemClock, Wake},
     waits::Waits,
-    watch::{Inbox, Outcome, PopOutcome, PoppedBatch, try_deliver},
+    watch::{Inbox, OrderPop, Outcome, PopOutcome, PoppedBatch, try_deliver},
 };
 
 /// Most messages popped from an inbox in one poll; a batch is also held to
@@ -2616,6 +2618,46 @@ impl Inbox for RelayInbox<'_> {
         })
     }
 
+    #[implements("FR-075-AC-13")]
+    fn order_waiting(&mut self) -> bool {
+        matches!(self.current_order(), Ok(Some(_)))
+    }
+
+    #[implements("FR-075-AC-16")]
+    fn pop_order(&mut self) -> OrderPop {
+        let order = match self.current_order() {
+            Ok(Some(order)) => order,
+            Ok(None) => return OrderPop::Absent,
+            Err(why) => return OrderPop::Failed(why),
+        };
+        match self.relay.order_from_orchestrator(&order.message) {
+            Ok(true) => {}
+            Ok(false) => {
+                return OrderPop::Refused(
+                    "it was not sent by the orchestrator of the lane's program".into(),
+                );
+            }
+            Err(e) => return OrderPop::Failed(self.record(e)),
+        }
+        let claimed = match self
+            .relay
+            .claim_order(self.lead, &order, Claim::new(Popper::Watcher))
+        {
+            Ok(Some(claimed)) => claimed,
+            Ok(None) => return OrderPop::Absent,
+            Err(e) => return OrderPop::Failed(self.record(e)),
+        };
+        let book = self
+            .book
+            .get_or_init(|| AddressBook::from_registrations(self.registry));
+        OrderPop::Popped(PoppedBatch {
+            batch: claimed.batch,
+            rendered: book.render_marked(&claimed.message, false),
+            senders: book.label(&claimed.message.from),
+            messages: vec![claimed.message],
+        })
+    }
+
     fn ack(
         &mut self,
         batch: &PoppedBatch,
@@ -2688,6 +2730,21 @@ impl Inbox for RelayInbox<'_> {
 }
 
 impl RelayInbox<'_> {
+    /// The lane's current assignment order, when it waits in the inbox.
+    fn current_order(&mut self) -> Result<Option<relay_core::WaitingOrder>, String> {
+        let Some(lane) = self
+            .registry
+            .iter()
+            .find(|registration| registration.name == *self.lead)
+            .and_then(relay_core::Registration::full_address)
+        else {
+            return Ok(None);
+        };
+        self.relay
+            .waiting_order(self.lead, &lane)
+            .map_err(|e| self.record(e))
+    }
+
     /// Acknowledges `batch`. A failure leaves it in flight, so it is delivered
     /// again, marked, when its lease expires: logged, because the lead may see
     /// it twice.

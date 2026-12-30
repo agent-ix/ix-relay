@@ -67,6 +67,14 @@ pub trait Inbox {
     /// Pops the batch to deliver. Called at most once, only after both
     /// readiness checks pass.
     fn pop(&mut self) -> PopOutcome;
+    /// Whether the lane's current assignment order waits in the inbox.
+    fn order_waiting(&mut self) -> bool {
+        false
+    }
+    /// Takes the lane's current assignment order alone, when its sender may give it.
+    fn pop_order(&mut self) -> OrderPop {
+        OrderPop::Absent
+    }
     /// Acknowledges `batch`: the transport reported success, so its in-flight
     /// record is dropped. Never called for a failed or ambiguous delivery, whose
     /// batch stays in flight and is redelivered when its lease expires.
@@ -87,6 +95,19 @@ pub trait Inbox {
     fn reply(&mut self, _batch: &PoppedBatch, _thread_id: &str, _text: &str) -> bool {
         false
     }
+}
+
+/// What [`Inbox::pop_order`] found.
+#[derive(Debug)]
+pub enum OrderPop {
+    /// No current order waits.
+    Absent,
+    /// One waits, and may not enter a running turn: why.
+    Refused(String),
+    /// The inbox could not be read, or the order could not be taken.
+    Failed(String),
+    /// The order, in flight as a batch of its own.
+    Popped(PoppedBatch),
 }
 
 /// What happened trying to deliver to one lead this tick.
@@ -300,7 +321,7 @@ impl Outcome {
                 "{lead} ({pane}): the receiver's user denied the message; dead-lettered {dead} message(s)"
             ),
             Self::SocketHeldQuiet => format!(
-                "{lead} ({pane}): a delivery transport is reconciling an in-flight batch; new mail waits in the inbox"
+                "{lead} ({pane}): the lead cannot read new mail next, or a transport is settling a batch; mail waits in the inbox"
             ),
             Self::SocketWaiting { why } => format!(
                 "{lead} ({pane}): mail waits for the inbox socket ({why}); nothing popped, \
@@ -379,8 +400,9 @@ pub(crate) fn session_matches(registered: Option<&SessionId>, live: Option<&Sess
 ///
 /// - [`Route::Socket`]: posted to the session's inbox socket whatever its pane is
 ///   doing, with no pane read, and never typed.
-/// - [`Route::Codex`]: submitted to the daemon queue without reading or typing in the pane;
-///   a failure retains mail and never types into the composer.
+/// - [`Route::Codex`]: submitted to the daemon queue once the thread can read it next
+///   ([`Readiness`](crate::deliver::Readiness)); until then nothing is popped but an
+///   assignment order for the running turn (the `order` module). A failure retains mail.
 /// - [`Route::Terminal`]: nothing while `terminal_blocked` (herdr's output cannot be
 ///   read, FR-036); otherwise typed, in this order: get, check the session id and
 ///   readiness (including native mid-turn input support), recheck state and
@@ -415,7 +437,14 @@ pub fn try_deliver<H: Herdr + Deliverer>(
     let via = match herdr.route(lead, kind, registered_session_id) {
         Route::Wait(why) => return Outcome::SocketWaiting { why },
         Route::Socket => Via::Socket,
-        Route::Codex => Via::Codex,
+        Route::Codex => {
+            if let Some(held) =
+                order::before_hand_over(herdr, lead, kind, pane, registered_session_id, inbox)
+            {
+                return held;
+            }
+            Via::Codex
+        }
         Route::Terminal => {
             if terminal_blocked {
                 return Outcome::TerminalBlocked;
@@ -743,6 +772,8 @@ fn conclude<H: Herdr + Deliverer>(
         }
     }
 }
+
+mod order;
 
 #[cfg(test)]
 mod evidence;

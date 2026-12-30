@@ -7,7 +7,7 @@
 //! supplied by Herdr.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, ErrorKind, Write},
     os::unix::{
@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicI64, AtomicUsize, Ordering},
+        atomic::{AtomicI64, Ordering},
     },
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -36,23 +36,31 @@ struct CodexError {
 use relay_core::{BatchId, SessionId};
 use serde::{Deserialize, Serialize};
 
+mod off_tick;
+mod order_floor;
 pub(crate) mod queue_admin;
 mod queue_server;
+mod readiness;
+mod unread;
 mod wire;
+use off_tick::{OffTick, TickWait};
+use order_floor::OrderFloor;
 use queue_server::QueueServer;
 #[cfg(target_os = "linux")]
 pub(crate) use queue_server::uses_queue_home;
+use readiness::Probe;
 use serde_json::Value;
 use tungstenite::{
     Message, WebSocket,
     client::{IntoClientRequest, client_with_config},
     protocol::WebSocketConfig,
 };
+use unread::{Fate, Note};
 use uuid::Uuid;
 use wire::{
     ClientCapabilities, ClientInfo, InitializeParams, InitializeResult, QueueAddParams,
     QueueAddResult, QueueDeleteParams, QueueDeleteResult, QueueInput, QueuedSubmission, RowsResult,
-    RpcRequest, RpcResponse, ThreadParams, TurnRow,
+    RpcRequest, RpcResponse, ThreadParams, TurnRow, TurnSteerParams, TurnSteerResult,
 };
 
 use crate::deliver::{BatchTarget, DeliverError, SettleAction, Settlement};
@@ -69,7 +77,6 @@ const SEARCH_BUDGET: Duration = Duration::from_secs(2);
 /// the two.
 const CLOCK_TOLERANCE_MS: i64 = 5 * 60 * 1000;
 const MAX_PENDING_ATTEMPTS: usize = 256;
-const MAX_RECONCILE_PER_TICK: usize = 1;
 const PENDING_RENEW_LEASE: Duration = Duration::from_secs(120);
 const CLIENT_NAMESPACE: Uuid = Uuid::from_u128(0x66d7_0f4d_a9d4_4d34_9dce_2d7f_11e3_a508);
 
@@ -81,11 +88,19 @@ pub(crate) struct CodexDeliverer {
     state_dir: PathBuf,
     client_namespace: Uuid,
     search_budget: Duration,
-    next_reconcile: Arc<AtomicUsize>,
     next_health_ms: Arc<AtomicI64>,
     observations: Arc<Mutex<BTreeMap<String, CodexSession>>>,
     /// History cursor an unfinished search resumes from, by client message id.
     cursors: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Whether an accepted batch stays in flight until Codex takes it for a turn.
+    until_read: bool,
+    tick_wait: TickWait,
+    probes: OffTick<Result<Probe, String>>,
+    fates: OffTick<Fate>,
+    healths: OffTick<()>,
+    /// Sessions whose queue holds assignments no delivery record accounts for.
+    order_leftovers: Arc<Mutex<BTreeSet<String>>>,
+    floor: Arc<OrderFloor>,
 }
 
 /// A delivery that did not reach confirmed acceptance, and the session
@@ -132,6 +147,17 @@ impl Refusal {
     }
 }
 
+/// What reading a thread's queue for one item established.
+#[derive(Debug, PartialEq, Eq)]
+enum Scan {
+    /// The item with this id is the attempt.
+    Found(String),
+    /// The whole queue was read without it.
+    Absent,
+    /// The budget ran out first.
+    Cut,
+}
+
 /// What a search for a recorded attempt established.
 #[derive(Debug, PartialEq, Eq)]
 enum Search {
@@ -151,19 +177,25 @@ impl CodexDeliverer {
         let home = codex_home()?;
         let state_dir = relay_core::config::state_dir()
             .ok_or_else(|| "ix-relay state directory is unavailable".to_owned())?;
-        Ok(Self::with_dirs(&home, state_dir))
+        Ok(Self::with_dirs(&home, state_dir, TickWait::default()))
     }
 
-    fn with_dirs(home: &Path, state_dir: PathBuf) -> Self {
+    fn with_dirs(home: &Path, state_dir: PathBuf, tick_wait: TickWait) -> Self {
         Self {
             socket_path: control_socket(home),
+            floor: Arc::new(OrderFloor::new(&state_dir)),
             state_dir,
             client_namespace: CLIENT_NAMESPACE,
             search_budget: SEARCH_BUDGET,
-            next_reconcile: Arc::new(AtomicUsize::new(0)),
             next_health_ms: Arc::new(AtomicI64::new(0)),
             observations: Arc::default(),
             cursors: Arc::default(),
+            until_read: true,
+            probes: OffTick::new(&tick_wait, readiness::FRESH),
+            fates: OffTick::new(&tick_wait, Duration::MAX),
+            healths: OffTick::new(&tick_wait, Duration::MAX),
+            tick_wait,
+            order_leftovers: Arc::default(),
         }
     }
 
@@ -171,8 +203,9 @@ impl CodexDeliverer {
     #[cfg(target_os = "linux")]
     #[implements("FR-078-AC-6")]
     pub(crate) fn scoped(state_dir: PathBuf, prefix: &str) -> Self {
-        let mut transport = Self::with_dirs(&state_dir, state_dir.clone());
+        let mut transport = Self::with_dirs(&state_dir, state_dir.clone(), TickWait::default());
         transport.client_namespace = Uuid::new_v5(&CLIENT_NAMESPACE, prefix.as_bytes());
+        transport.until_read = false;
         transport
     }
 
@@ -182,8 +215,8 @@ impl CodexDeliverer {
 
     /// Creates a transport for tests and callers with a known Codex home.
     #[cfg(test)]
-    fn at_home(home: PathBuf) -> Self {
-        Self::with_dirs(&home, home.join("ix-relay-state"))
+    pub(crate) fn at_home(home: PathBuf) -> Self {
+        Self::with_dirs(&home, home.join("ix-relay-state"), TickWait::patient())
     }
 
     #[implements("FR-075-AC-6")]
@@ -203,6 +236,14 @@ impl CodexDeliverer {
         {
             return;
         }
+        let asked = self.clone();
+        // The answer goes to the status file; an unanswered question ends by itself.
+        let _: Option<()> = self
+            .healths
+            .ask("daemon", Duration::ZERO, move || asked.look());
+    }
+
+    fn look(&self) {
         match self.connect(&self.socket_path) {
             Ok(mut socket) => match initialize(&mut socket, None) {
                 Ok(()) => self.report(CodexCode::Ready, None, None),
@@ -210,6 +251,29 @@ impl CodexDeliverer {
             },
             Err(error) => self.report(error.code, None, None),
         }
+    }
+
+    fn lock_order_leftovers(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.order_leftovers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[implements("FR-075-AC-16")]
+    pub(crate) fn order_due(&self, lead: &str) -> bool {
+        self.floor.due(lead, crate::now_ms())
+    }
+
+    #[implements("FR-075-AC-16")]
+    pub(crate) fn order_sending(&self, lead: &str) -> Result<(), DeliverError> {
+        self.floor
+            .sending(lead, crate::now_ms())
+            .map_err(DeliverError::NotSent)
+    }
+
+    #[implements("FR-075-AC-16")]
+    pub(crate) fn order_unsent(&self, lead: &str) {
+        self.floor.unsent(lead);
     }
 
     #[implements("FR-075-AC-6")]
@@ -387,7 +451,75 @@ impl CodexDeliverer {
                 Ok(false) => Refusal::refused(why, CodexReason::AttemptRecord),
             });
         }
-        queue_add(&mut socket, session, &client_id, text, &marker)
+        queue_add(&mut socket, session, &client_id, text, &marker)?;
+        if !self.until_read {
+            return Ok(());
+        }
+        if let Err(error) = Note::queued().write(&marker) {
+            // History decides instead.
+            eprintln!("relay-watcher: cannot note a queued Codex batch: {error}");
+        }
+        Err(Refusal {
+            error: DeliverError::Pending("Codex queued the batch and has not read it yet".into()),
+            observed: Some((CodexCode::Queued, None)),
+        })
+    }
+
+    /// Adds one order to the turn `turn` that the daemon runs. The daemon refuses it when
+    /// that turn has ended. A confirmed order is in the turn's input, so it counts as read.
+    #[implements("FR-075-AC-16", "FR-081-AC-5")]
+    pub(crate) fn steer(
+        &self,
+        target: &BatchTarget<'_>,
+        turn: &str,
+        prepare: &mut crate::deliver::Preparation<'_>,
+    ) -> Result<(), DeliverError> {
+        let session = target.session.ok_or_else(|| {
+            DeliverError::NotSent("Codex registration has no verified session id".into())
+        })?;
+        let not_sent = |why: String| DeliverError::NotSent(why);
+        let client_id = self.client_message_id(target.lead, target.batch);
+        let marker = self.attempt_path(target.lead, target.batch);
+        let mut socket = self
+            .connect(&self.socket_path)
+            .map_err(|error| not_sent(error.to_string()))?;
+        initialize(&mut socket, None).map_err(|error| not_sent(error.to_string()))?;
+        let text = crate::deliver::prepared_text(prepare)?;
+        write_attempt(&marker, target, session, &client_id, None).map_err(not_sent)?;
+        let params = TurnSteerParams {
+            thread_id: session.as_str(),
+            expected_turn_id: turn,
+            input: [QueueInput::Text {
+                text: &text,
+                text_elements: [],
+            }],
+            client_user_message_id: &client_id,
+        };
+        let sent = Note::steered(turn)
+            .write(&marker)
+            .map_err(|error| RpcError::Rejected(error.to_string()))
+            .and_then(|()| rpc::<_, TurnSteerResult>(&mut socket, "turn/steer", &params));
+        match sent {
+            Ok(result) if result.turn_id == turn => {
+                self.report(CodexCode::Queued, None, Some(session));
+                Ok(())
+            }
+            Ok(_) => Err(DeliverError::Ambiguous(
+                "Codex took the order into another turn".into(),
+            )),
+            Err(RpcError::Rejected(why)) => match remove_attempt(&marker) {
+                Ok(()) => Err(DeliverError::NotSent(why)),
+                Err(error) => Err(DeliverError::Ambiguous(error)),
+            },
+            Err(error @ RpcError::Uncertain { .. }) => {
+                self.report(
+                    CodexCode::AcceptanceUnknown,
+                    Some(error.reason()),
+                    Some(session),
+                );
+                Err(DeliverError::Ambiguous(error.to_string()))
+            }
+        }
     }
 
     /// Settles a batch that already has an attempt record without sending it
@@ -432,38 +564,28 @@ impl CodexDeliverer {
         let saved = self
             .read_pending_attempt(marker)
             .ok_or(CodexReason::AttemptRecord)?;
-        let home = saved.home.as_deref();
-        let server = home
-            .map(QueueServer::start)
-            .transpose()
-            .map_err(|_| CodexReason::NoResponse)?;
-        let endpoint = server
-            .as_ref()
-            .map_or(self.socket_path.as_path(), QueueServer::socket);
-        let mut socket = self
-            .connect(endpoint)
-            .map_err(|_| CodexReason::NoResponse)?;
-        initialize(&mut socket, home).map_err(|why| why.reason())?;
-        if home.is_some_and(|home| !QueueServer::matches_home(socket.get_ref(), home)) {
-            return Err(CodexReason::ResponseMalformed);
-        }
-        let resume = self
-            .cursors
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(client_id)
-            .cloned();
+        let (_server, mut socket) = self.attempt_socket(saved.home.as_deref())?;
         let deadline = Instant::now() + self.search_budget;
-        let result = search(
+        let scan =
+            find_queued(&mut socket, session, client_id, deadline).map_err(|why| why.reason())?;
+        if matches!(scan, Scan::Found(_)) {
+            self.forget(client_id);
+            return Ok(Search::Found);
+        }
+        self.history(
             &mut socket,
             session,
-            client_id,
-            recorded_ms(marker),
-            resume,
+            &saved,
+            marker,
+            scan == Scan::Absent,
             deadline,
-        );
+        )
+        .map_err(|why| why.reason())
+    }
+
+    fn remember(&self, client_id: &str, result: &Result<Search, RpcError>) {
         let mut cursors = self.cursors.lock().unwrap_or_else(PoisonError::into_inner);
-        match &result {
+        match result {
             Ok(Search::Unfinished(Some(cursor))) => {
                 if cursors.len() >= MAX_PENDING_ATTEMPTS && !cursors.contains_key(client_id) {
                     cursors.pop_first();
@@ -476,7 +598,6 @@ impl CodexDeliverer {
                 cursors.remove(client_id);
             }
         }
-        result.map_err(|why| why.reason())
     }
 
     fn forget(&self, client_id: &str) {
@@ -507,76 +628,64 @@ impl CodexDeliverer {
             .any(|(_, attempt)| attempt.lead == lead)
     }
 
-    /// Keeps every recorded attempt in flight and searches for one of them per
-    /// tick, in turn. An unfinished search renews the batch; it is never a
-    /// refusal.
+    /// Keeps every recorded attempt in flight until its fate is known. An
+    /// unfinished search renews the batch; it is never a refusal.
     #[implements("FR-075-AC-3", "FR-075-AC-6")]
     pub(crate) fn settle(&self) -> Vec<Settlement> {
+        self.tick_wait.begin_tick();
         let attempts = self.pending_attempts();
         if attempts.is_empty() {
             self.health();
         }
-        self.settle_attempts(&attempts)
+        self.settle_submitted(attempts)
     }
 
     /// Reconcile only this currently verified session and its own native queue.
     #[cfg(target_os = "linux")]
     #[implements("FR-078-AC-6")]
     pub(crate) fn settle_scoped(&self, lead: &str, home: &Path) -> Vec<Settlement> {
-        let attempts: Vec<_> = self
-            .pending_attempts()
+        self.pending_attempts()
             .into_iter()
             .filter(|(_, attempt)| attempt.lead == lead && attempt.home.as_deref() == Some(home))
-            .collect();
-        self.settle_attempts(&attempts)
+            .filter_map(|(path, attempt)| self.settle_accepted(&path, &attempt))
+            .collect()
     }
 
-    fn settle_attempts(&self, attempts: &[(PathBuf, CodexAttempt)]) -> Vec<Settlement> {
-        if attempts.is_empty() {
-            return Vec::new();
-        }
-        let start = self.next_reconcile.fetch_add(1, Ordering::Relaxed) % attempts.len();
-        let mut settlements: Vec<Settlement> = attempts
-            .iter()
-            .map(|(_, attempt)| Settlement {
-                lead: attempt.lead.clone(),
-                batch: BatchId::new(attempt.batch),
-                action: SettleAction::Renew(PENDING_RENEW_LEASE),
-                why: "Codex queue acceptance remains unresolved; retaining the batch".into(),
-                notice: None,
-                dead_letter_reason: None,
-            })
-            .collect();
-
-        for offset in 0..MAX_RECONCILE_PER_TICK.min(attempts.len()) {
-            let index = (start + offset) % attempts.len();
-            let Some((path, attempt)) = attempts.get(index) else {
-                continue;
-            };
-            let Ok(session) = attempt.session.parse::<SessionId>() else {
-                continue;
-            };
-            let Some(settlement) = settlements.get_mut(index) else {
-                continue;
-            };
-            let reason = match self.reconcile(&session, &attempt.client_message_id, path) {
-                Ok(Search::Found) => {
-                    self.report(CodexCode::Queued, None, Some(&session));
-                    settlement.action = SettleAction::AckQueued;
-                    settlement.why = "Codex queue/history confirms the batch was accepted".into();
-                    continue;
-                }
-                Ok(Search::Absent) => CodexReason::NotFound,
-                Ok(Search::Unfinished(_)) => CodexReason::SearchUnfinished,
-                Err(reason) => reason,
-            };
-            self.report(CodexCode::AcceptanceUnknown, Some(reason), Some(&session));
-            settlement.why = format!(
-                "Codex queue acceptance remains unresolved ({}); retaining the batch",
-                reason.describe()
-            );
-        }
-        settlements
+    /// Settles one attempt as soon as Codex accepted it.
+    #[cfg(target_os = "linux")]
+    #[implements("FR-078-AC-6")]
+    fn settle_accepted(&self, path: &Path, attempt: &CodexAttempt) -> Option<Settlement> {
+        let session = attempt.session.parse::<SessionId>().ok()?;
+        let reason = match self.reconcile(&session, &attempt.client_message_id, path) {
+            Ok(Search::Found) => None,
+            Ok(Search::Absent) => Some(CodexReason::NotFound),
+            Ok(Search::Unfinished(_)) => Some(CodexReason::SearchUnfinished),
+            Err(reason) => Some(reason),
+        };
+        let (code, action, why) = match reason {
+            None => (
+                CodexCode::Queued,
+                SettleAction::AckQueued,
+                "Codex queue/history confirms the batch was accepted".to_owned(),
+            ),
+            Some(reason) => (
+                CodexCode::AcceptanceUnknown,
+                SettleAction::Renew(PENDING_RENEW_LEASE),
+                format!(
+                    "Codex queue acceptance remains unresolved ({}); retaining the batch",
+                    reason.describe()
+                ),
+            ),
+        };
+        self.report(code, reason, Some(&session));
+        Some(Settlement {
+            lead: attempt.lead.clone(),
+            batch: BatchId::new(attempt.batch),
+            action,
+            why,
+            notice: None,
+            dead_letter_reason: None,
+        })
     }
 
     /// Clears the record of a confirmed attempt once Redis answered its
@@ -585,7 +694,11 @@ impl CodexDeliverer {
     /// the record would only hold the lead. A failed acknowledgment keeps it.
     #[implements("FR-075-AC-3")]
     pub(crate) fn applied(&self, settlement: &Settlement, result: &Result<usize, String>) {
-        if settlement.action == SettleAction::AckQueued && result.is_ok() {
+        let settled = matches!(
+            settlement.action,
+            SettleAction::AckQueued | SettleAction::Requeue | SettleAction::Redeliver
+        );
+        if settled && result.is_ok() {
             let _ = remove_attempt(&self.attempt_path(&settlement.lead, settlement.batch));
             self.forget(&self.client_message_id(&settlement.lead, settlement.batch));
         }
@@ -883,6 +996,8 @@ fn write_attempt(
 }
 
 fn remove_attempt(path: &std::path::Path) -> Result<(), String> {
+    // Without its record a note means nothing; a later note replaces it.
+    let _ = fs::remove_file(Note::path(path));
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -920,7 +1035,40 @@ fn initialize(socket: &mut WebSocket<UnixStream>, home: Option<&Path>) -> Result
         })
 }
 
-/// Searches the queue, then history newest first, for `client_id`.
+/// Reads the whole queue for the item with `client_id`, unless `deadline` passes first.
+#[implements("FR-075-AC-3")]
+fn find_queued(
+    socket: &mut WebSocket<UnixStream>,
+    session: &SessionId,
+    client_id: &str,
+    deadline: Instant,
+) -> Result<Scan, RpcError> {
+    let mut cursor: Option<String> = None;
+    loop {
+        let params = ThreadParams {
+            thread_id: session.as_str(),
+            limit: PAGE_LIMIT,
+            items_view: None,
+            cursor: cursor.as_deref(),
+        };
+        let page: RowsResult<QueuedSubmission> = rpc(socket, "thread/queue/list", &params)?;
+        if let Some(entry) = page
+            .data
+            .into_iter()
+            .find(|entry| entry.client_user_message_id == client_id)
+        {
+            return Ok(Scan::Found(entry.id));
+        }
+        match page.next_cursor {
+            None => return Ok(Scan::Absent),
+            Some(next) if Instant::now() < deadline => cursor = Some(next),
+            Some(_) => return Ok(Scan::Cut),
+        }
+    }
+}
+
+/// Searches history newest first for `client_id`; `queue_read` says whether the whole
+/// queue was read without it.
 ///
 /// History ends at its last page or at the first turn that completed before
 /// the attempt was recorded: Codex runs one turn at a time per thread and lists
@@ -931,41 +1079,15 @@ fn initialize(socket: &mut WebSocket<UnixStream>, home: Option<&Path>) -> Result
 /// Requests start only while `deadline` has not passed, except the first
 /// history page, which is always read so that a resumed search moves on.
 #[implements("FR-075-AC-3")]
-fn search(
+fn search_history(
     socket: &mut WebSocket<UnixStream>,
     session: &SessionId,
     client_id: &str,
     recorded_ms: Option<i64>,
     resume: Option<String>,
+    queue_read: bool,
     deadline: Instant,
 ) -> Result<Search, RpcError> {
-    let mut queue_read = false;
-    let mut cursor: Option<String> = None;
-    loop {
-        let params = ThreadParams {
-            thread_id: session.as_str(),
-            limit: PAGE_LIMIT,
-            items_view: None,
-            cursor: cursor.as_deref(),
-        };
-        let page: RowsResult<QueuedSubmission> = rpc(socket, "thread/queue/list", &params)?;
-        if page
-            .data
-            .iter()
-            .any(|entry| entry.client_user_message_id == client_id)
-        {
-            return Ok(Search::Found);
-        }
-        match page.next_cursor {
-            None => {
-                queue_read = true;
-                break;
-            }
-            Some(next) if Instant::now() < deadline => cursor = Some(next),
-            Some(_) => break,
-        }
-    }
-
     let exhausted = |queue_read: bool| {
         if queue_read {
             Search::Absent
@@ -1303,7 +1425,10 @@ mod tests {
         let routed = crate::socket::Routed::herdr_only(crate::herdr::RealHerdr::default())
             .with_codex(Some(delivery));
         let result = routed.post_codex(&target, body);
-        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            matches!(result, Err(DeliverError::Pending(_))),
+            "{result:?}"
+        );
         assert!(read_attempt(&marker, &target, &session, &expected_client_id).unwrap());
         routed.acknowledged(&target, false);
         assert!(
@@ -1779,7 +1904,10 @@ mod tests {
         let client_id = client_message_id(target.lead, target.batch);
         let daemon = replay_daemon(listener, 1, client_id.clone(), fixture_pages());
 
-        assert!(delivery.deliver(&target, "wake up").is_ok());
+        assert!(matches!(
+            delivery.deliver(&target, "wake up"),
+            Err(DeliverError::Pending(_))
+        ));
         let marker = delivery.attempt_path(target.lead, target.batch);
         assert!(read_attempt(&marker, &target, &session, &client_id).unwrap());
         drop(delivery);
@@ -1907,6 +2035,7 @@ mod tests {
     #[trace("FR-075-AC-3")]
     fn a_completed_turn_bounds_the_search_only_once_older_than_the_attempt() {
         let turn = |completed_at: Option<i64>| TurnRow {
+            id: None,
             items: Vec::new(),
             completed_at,
         };
@@ -1963,7 +2092,10 @@ mod tests {
             batch: BatchId::new(934),
             ..replay_target(&session)
         };
-        assert!(delivery.deliver(&following, "redelivered mail").is_ok());
+        assert!(matches!(
+            delivery.deliver(&following, "redelivered mail"),
+            Err(DeliverError::Pending(_))
+        ));
         drop(delivery);
         let log = daemon.join().unwrap();
         let adds: Vec<&Value> = log

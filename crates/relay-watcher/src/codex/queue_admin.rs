@@ -30,6 +30,10 @@ use super::{
 const PAGE_ROWS: u32 = 20;
 /// What a managed assignment's text starts with.
 const ASSIGNMENT_PREFIX: &str = "ASSIGNMENT for lane ";
+/// A relay item unread for this long, with no delivery record, is not read as live.
+const LEFTOVER_LIMIT: Duration = Duration::from_secs(60 * 60);
+/// Keeps every message deleted from a Codex queue, in the relay state directory.
+const RECORD_FILE: &str = "codex-queue-pruned.jsonl";
 /// The most characters of a message's first line that are printed.
 const SHOWN_CHARS: usize = 140;
 
@@ -292,24 +296,8 @@ impl<W: Write> Admin<'_, W> {
     fn read_thread(&self, thread: &str) -> Result<(Socket, Vec<Item>), AdminError> {
         let mut socket = open(&self.socket)?;
         initialize(&mut socket, None)?;
-        let mut items = Vec::new();
-        let mut cursor: Option<String> = None;
-        loop {
-            let params = ThreadParams {
-                thread_id: thread,
-                limit: PAGE_ROWS,
-                items_view: None,
-                cursor: cursor.as_deref(),
-            };
-            let page: RowsResult<QueuedSubmission> =
-                rpc(&mut socket, "thread/queue/list", &params)?;
-            let empty = page.data.is_empty();
-            items.extend(page.data.into_iter().map(Item::new));
-            cursor = page.next_cursor.filter(|_| !empty);
-            if cursor.is_none() {
-                return Ok((socket, items));
-            }
-        }
+        let items = read_items(&mut socket, thread)?;
+        Ok((socket, items))
     }
 
     /// Runs `visit` for every thread; a thread that fails is reported and
@@ -449,6 +437,77 @@ impl<W: Write> Admin<'_, W> {
     }
 }
 
+/// Every item queued on `thread`, in queue order.
+fn read_items(socket: &mut Socket, thread: &str) -> Result<Vec<Item>, RpcError> {
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let params = ThreadParams {
+            thread_id: thread,
+            limit: PAGE_ROWS,
+            items_view: None,
+            cursor: cursor.as_deref(),
+        };
+        let page: RowsResult<QueuedSubmission> = rpc(socket, "thread/queue/list", &params)?;
+        let empty = page.data.is_empty();
+        items.extend(page.data.into_iter().map(Item::new));
+        cursor = page.next_cursor.filter(|_| !empty);
+        if cursor.is_none() {
+            return Ok(items);
+        }
+    }
+}
+
+/// The relay items left unread on a thread after a clean-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Unread {
+    pub(super) items: usize,
+    /// Whether one of them holds nothing but assignments.
+    pub(super) orders: bool,
+}
+
+/// Removes relay items that no delivery record accounts for and that must not be read as
+/// live: old ones, assignments a later queued one replaced and, with `order_waiting`, every
+/// assignment, because the lane's current one is still in the relay inbox.
+#[implements("FR-075-AC-13")]
+pub(super) fn clear_leftovers(
+    socket: &mut Socket,
+    thread: &str,
+    state_dir: &Path,
+    now_ms: i64,
+    order_waiting: bool,
+) -> Result<Unread, String> {
+    let items = match read_items(socket, thread) {
+        Ok(items) => items,
+        // This daemon has no such thread, so nothing of it is queued here.
+        Err(RpcError::Rejected(_)) => Vec::new(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let selectors = Selectors {
+        older_than: Some(LEFTOVER_LIMIT),
+        superseded: true,
+    };
+    let mut left = Unread {
+        items: 0,
+        orders: false,
+    };
+    for (item, why) in items.iter().zip(select(&items, selectors, now_ms)) {
+        if !item.is_relay() {
+            continue;
+        }
+        let order = item.lines.iter().all(|line| assigned_lane(line).is_some());
+        if why.is_none() && !(order && order_waiting) {
+            left.items += 1;
+            left.orders |= order;
+            continue;
+        }
+        record(&state_dir.join(RECORD_FILE), thread, item)
+            .map_err(|error| format!("cannot record a message before deleting it: {error}"))?;
+        queue_delete(socket, thread, &item.submission.id).map_err(|error| error.to_string())?;
+    }
+    Ok(left)
+}
+
 /// Appends one message to the owner-only record of deleted messages.
 #[implements("FR-075-AC-11")]
 fn record(path: &Path, thread: &str, item: &Item) -> io::Result<()> {
@@ -489,7 +548,7 @@ fn execute(args: &Args, out: &mut impl Write) -> Result<bool, AdminError> {
     let threads = threads_with_input(&home)?;
     let mut admin = Admin {
         socket: control_socket(&home),
-        record: state.join("codex-queue-pruned.jsonl"),
+        record: state.join(RECORD_FILE),
         now_ms: crate::now_ms(),
         out,
         totals: Totals::default(),

@@ -46,8 +46,8 @@ use relay_ops::work::WorkObservation;
 
 use crate::{
     codex::CodexDeliverer,
-    deliver::{BatchTarget, DeliverError, Deliverer, RegisteredLead, Route, Settlement},
-    herdr::{AgentGet, CheckJob, Herdr, Layout, ProcessError},
+    deliver::{BatchTarget, DeliverError, Deliverer, Readiness, RegisteredLead, Route, Settlement},
+    herdr::{AgentGet, CheckJob, Composer, Herdr, Layout, PaneJob, ProcessError},
 };
 
 /// Which socket transport the watcher runs with.
@@ -134,6 +134,11 @@ impl<H> Routed<H> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn herdr(&self) -> &H {
+        &self.herdr
+    }
+
     /// `herdr` alone: the operator switched sockets off.
     pub fn herdr_only(herdr: H) -> Self {
         Self {
@@ -193,6 +198,15 @@ impl<H: Herdr> Herdr for Routed<H> {
     }
     fn get(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
         self.herdr.get(pane)
+    }
+    fn get_job(&self, pane: &PaneId) -> PaneJob {
+        self.herdr.get_job(pane)
+    }
+    fn get_now(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
+        self.herdr.get_now(pane)
+    }
+    fn composer(&self, pane: &PaneId) -> Composer {
+        self.herdr.composer(pane)
     }
     fn codex_home(
         &self,
@@ -385,6 +399,61 @@ impl<H: Deliverer> Deliverer for Routed<H> {
             )),
             Route::Wait(why) => Err(DeliverError::Deferred(why)),
         }
+    }
+
+    #[implements("FR-075-AC-12")]
+    fn codex_readiness(
+        &self,
+        lead: &str,
+        session: &SessionId,
+        pane: &dyn Fn() -> crate::herdr::PaneJob,
+        order_waiting: &mut dyn FnMut() -> bool,
+    ) -> Readiness {
+        match &self.codex {
+            Some(codex) => codex.readiness(session, pane, order_waiting),
+            None => self
+                .herdr
+                .codex_readiness(lead, session, pane, order_waiting),
+        }
+    }
+
+    fn order_due(&self, lead: &str) -> bool {
+        self.codex
+            .as_ref()
+            .is_some_and(|codex| codex.order_due(lead))
+    }
+
+    fn order_sending(&self, lead: &str) -> Result<(), DeliverError> {
+        match &self.codex {
+            Some(codex) => codex.order_sending(lead),
+            None => self.herdr.order_sending(lead),
+        }
+    }
+
+    fn order_unsent(&self, lead: &str) {
+        if let Some(codex) = &self.codex {
+            codex.order_unsent(lead);
+        }
+    }
+
+    #[implements("FR-075-AC-16")]
+    fn steer_prepared(
+        &self,
+        target: &BatchTarget<'_>,
+        turn: &str,
+        prepare: &mut crate::deliver::Preparation<'_>,
+    ) -> Result<DeliveryEvidence, DeliverError> {
+        let codex = self
+            .codex
+            .as_ref()
+            .ok_or_else(|| DeliverError::NotSent("no Codex app-server transport".into()))?;
+        codex.steer(target, turn, prepare)?;
+        Ok(DeliveryEvidence::CodexQueued)
+    }
+
+    #[implements("FR-075-AC-16")]
+    fn type_order(&self, pane: &PaneId, text: &str) -> Result<(), DeliverError> {
+        self.herdr.type_order(pane, text)
     }
 
     fn registry_read(&self, registered: &[RegisteredLead<'_>]) {
