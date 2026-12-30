@@ -175,6 +175,9 @@ fn exercise_guarded_wake(version_two: bool) {
     let mut changed = journal;
     changed["revision"] = serde_json::json!(2);
     let changed = changed.to_string();
+    let scoped = bus.relay.scoped_codex_wake_prefix("SWM").unwrap();
+    let inbox = format!("{scoped}inbox:{}", registration.name);
+    exercise_invalid_assignment(&mut bus, &lease, &replacement, &recovery, guard, &inbox);
 
     // These changes keep the old comparison valid until the production EXEC.
     let updated_epochs = serde_json::to_string(&new_epochs).unwrap();
@@ -204,8 +207,6 @@ fn exercise_guarded_wake(version_two: bool) {
 
     recovery.process_id = replacement.process_id;
     recovery.observed_at_ms = bus.relay.relay_now_ms().unwrap();
-    let scoped = bus.relay.scoped_codex_wake_prefix("SWM").unwrap();
-    let inbox = format!("{scoped}inbox:{}", registration.name);
     for change in [(&journal_key, &changed), (&epoch_key, &updated_epochs)] {
         let (mut connection, proxy) = intercept_change(&bus, change.0, change.1, &epoch_key);
         let refused = rebound.recover(&mut connection, &recovery, guard);
@@ -237,6 +238,107 @@ fn exercise_guarded_wake(version_two: bool) {
         RecoveryOutcome::Refused
     );
     assert_eq!(bus.raw.llen::<_, usize>(&inbox).unwrap(), 1);
+}
+
+fn exercise_invalid_assignment(
+    bus: &mut relay_test_support::Bus,
+    lease: &Lease,
+    replacement: &WorkBinding,
+    recovery: &RecoveryRequest,
+    guard: CodexWakeChildGuard<'_>,
+    inbox: &str,
+) {
+    const EPOCH_FIELD: &str = "epoch:host-c:swm:code";
+    let lease_key = bus.key("codex-wake:host-c:swm:code");
+    let scope_key = bus.key("lane:scope");
+    let epoch_key = bus.key("lane:scope-versions");
+    let valid_scope: String = bus.raw.hget(&scope_key, LANE).unwrap();
+    let valid_epochs: String = bus.raw.hget(&epoch_key, EPOCH_FIELD).unwrap();
+    let original_lease: String = bus.raw.get(&lease_key).unwrap();
+    let assert_refused = |bus: &mut relay_test_support::Bus, guard| {
+        assert!(lease.rebind(&mut bus.relay, replacement, guard).is_none());
+        assert_eq!(
+            lease.recover(&mut bus.relay, recovery, guard),
+            RecoveryOutcome::Refused
+        );
+        assert_eq!(
+            bus.raw.get::<_, String>(&lease_key).unwrap(),
+            original_lease
+        );
+        assert!(bus.relay.recovery_spent(LANE).unwrap().is_empty());
+        assert_eq!(bus.raw.llen::<_, usize>(inbox).unwrap(), 0);
+    };
+
+    let encoded = serde_json::to_string(guard.scope).unwrap();
+    for id in ["A-1", "a-1"] {
+        let duplicate = encoded.replacen("\"tickets\":{", &format!("\"tickets\":{{\"{id}\":1,"), 1);
+        assert_ne!(duplicate, encoded);
+        bus.raw
+            .hset::<_, _, _, ()>(&epoch_key, EPOCH_FIELD, duplicate)
+            .unwrap();
+        assert_refused(bus, guard);
+    }
+    bus.raw
+        .hset::<_, _, _, ()>(
+            &epoch_key,
+            EPOCH_FIELD,
+            format!("{}{}", " ".repeat(17 * 1024), valid_epochs),
+        )
+        .unwrap();
+    assert_refused(bus, guard);
+    bus.raw
+        .hset::<_, _, _, ()>(&epoch_key, EPOCH_FIELD, &valid_epochs)
+        .unwrap();
+
+    // Both lane fields agree. Selecting the first of multiple verified spellings
+    // still cannot establish one unambiguous source record for the commit.
+    let alias = LANE.to_ascii_lowercase();
+    bus.raw
+        .hset::<_, _, _, ()>(&scope_key, &alias, &valid_scope)
+        .unwrap();
+    assert_refused(bus, guard);
+    bus.raw.hdel::<_, _, ()>(&scope_key, &alias).unwrap();
+    bus.raw
+        .hset::<_, _, _, ()>(
+            &scope_key,
+            LANE,
+            format!("{}{}", " ".repeat(129 * 1024), valid_scope),
+        )
+        .unwrap();
+    assert_refused(bus, guard);
+
+    let mut oversized = guard.scope.clone();
+    let mut current: serde_json::Value = serde_json::from_str(&valid_scope).unwrap();
+    let refs = current["refs"].as_array_mut().unwrap();
+    for n in 3..=51 {
+        let id = format!("A-{n}");
+        oversized.tickets.insert(id.clone(), oversized.set_at_ms);
+        refs.push(serde_json::json!({"kind":"ticket","id":id,"label":null}));
+    }
+    bus.raw
+        .hset::<_, _, _, ()>(&scope_key, LANE, current.to_string())
+        .unwrap();
+    bus.raw
+        .hset::<_, _, _, ()>(
+            &epoch_key,
+            EPOCH_FIELD,
+            serde_json::to_string(&oversized).unwrap(),
+        )
+        .unwrap();
+    assert_refused(
+        bus,
+        CodexWakeChildGuard {
+            scope: &oversized,
+            ..guard
+        },
+    );
+
+    bus.raw
+        .hset::<_, _, _, ()>(&scope_key, LANE, valid_scope)
+        .unwrap();
+    bus.raw
+        .hset::<_, _, _, ()>(&epoch_key, EPOCH_FIELD, valid_epochs)
+        .unwrap();
 }
 
 fn intercept_change(
