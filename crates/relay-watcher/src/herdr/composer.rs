@@ -14,6 +14,9 @@ use relay_core::PaneId;
 
 /// What Codex draws before its input line.
 const INPUT_MARK: char = '›';
+/// What Codex closes the input area with on a terminal whose background it does not know;
+/// elsewhere it is a blank row.
+const RULE: char = '─';
 
 /// What a Codex input line holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,8 +47,8 @@ pub(super) fn read(runner: &impl ProcessRunner, pane: &PaneId, timeout: Duration
 }
 
 /// The input line is the last one that starts with the mark: submitted prompts in the
-/// transcript above it carry the same mark. A blank row closes the input area, so text
-/// on the row below the mark is a second line of a draft.
+/// transcript above it carry the same mark. A blank row or a rule closes the input area,
+/// so other text on the row below the mark is a second line of a draft.
 #[implements("FR-075-AC-16")]
 fn parse(screen: &str) -> Composer {
     let rows: Vec<Vec<(char, bool)>> = screen.lines().map(visible).collect();
@@ -58,7 +61,7 @@ fn parse(screen: &str) -> Composer {
         .is_some_and(|row| row.iter().skip(1).any(|(_, faint)| !faint));
     match rows.get(at + 1) {
         None => Composer::Unreadable,
-        Some(below) if typed || !below.is_empty() => Composer::Draft,
+        Some(below) if typed || below.iter().any(|(c, _)| *c != RULE) => Composer::Draft,
         Some(_) => Composer::Empty,
     }
 }
@@ -125,16 +128,17 @@ mod tests {
 
     const MARK: &str = "\u{1b}[0m\u{1b}[1m\u{1b}[48;2;49;52;57m›\u{1b}[0m\u{1b}[48;2;49;52;57m ";
     const BLANK: &str = "\u{1b}[0m\u{1b}[48;2;49;52;57m          \u{1b}[0m\r";
+    const RULED: &str = "\u{1b}[0m\u{1b}[38;2;128;128;128m──────────\u{1b}[0m\r";
     const STATUS: &str = "  \u{1b}[38;2;246;226;183mGPT-6-Luna high\u{1b}[0m · ~/dev\r";
 
-    fn screen(input: &str) -> String {
+    fn screen(input: &str, edge: &str) -> String {
         [
             "\u{1b}[0m\u{1b}[1m›\u{1b}[0m an earlier prompt in the transcript\r",
             "\r",
             "• Working (2m 04s • esc to interrupt)\r",
-            BLANK,
+            edge,
             &format!("{MARK}{input}\r"),
-            BLANK,
+            edge,
             STATUS,
         ]
         .join("\n")
@@ -158,7 +162,9 @@ mod tests {
                 Composer::Draft,
             ),
         ] {
-            assert_eq!(parse(&screen(&input)), held, "{input:?}");
+            for edge in [BLANK, RULED] {
+                assert_eq!(parse(&screen(&input, edge)), held, "{input:?} {edge:?}");
+            }
         }
         assert_eq!(parse("a shell prompt\n$ "), Composer::Unreadable);
         assert_eq!(parse(""), Composer::Unreadable);
