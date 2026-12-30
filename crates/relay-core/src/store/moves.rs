@@ -761,8 +761,10 @@ mod tests {
         let Some(mut r) = relay("openshell-unregister") else {
             return;
         };
+        let sender_registration = registration(2, "w1:p1");
         let (registration, mut recipient, _) = openshell_registration();
         recipient.lane = "HUB:dev:lane".into();
+        r.register(&sender_registration).unwrap();
         r.register_openshell(&registration, &recipient, &[])
             .unwrap();
         let revision = r
@@ -782,6 +784,9 @@ mod tests {
         else {
             panic!("fresh directory did not resolve the OpenShell session");
         };
+        let stale_revision = r
+            .begin_directory_observation(&registration.machine)
+            .unwrap();
         assert!(r.invalidate_place(&registration).unwrap());
         assert!(
             r.agent(&registration.name)
@@ -810,8 +815,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(popped.messages.len(), 1);
+        let batch = popped.batch.unwrap();
         assert_eq!(r.inbox_len(&registration.name).unwrap(), 1);
         assert_eq!(r.inflight_len(&registration.name).unwrap(), 1);
+        assert!(
+            r.batch_is_inflight(&registration.name, batch, crate::Popper::Watcher)
+                .unwrap()
+        );
+        let live_reply = Message {
+            from: registration.name.clone(),
+            to: Target::Agent(sender_registration.name.clone()),
+            text: "live worker reply".into(),
+            sent_at_ms: 1_800_000_000_000,
+            forwarded: false,
+            assignment: None,
+        };
+        assert_eq!(
+            r.send_openshell_reply_once(&recipient, &live_reply, "native-reply:before-stop")
+                .unwrap(),
+            Some(true)
+        );
+        let sender = sender_registration.name;
+        assert_eq!(r.inbox_len(&sender).unwrap(), 1);
 
         let mut wrong_run = recipient.clone();
         wrong_run.sandbox_id = "different-sandbox-instance".into();
@@ -853,9 +878,35 @@ mod tests {
         assert!(removed);
         assert_eq!(dead_lettered, 2);
         assert_eq!(reconciled_inflight, 1);
+        assert!(
+            !r.publish_directory(
+                &registration.machine,
+                stale_revision,
+                std::slice::from_ref(&registration)
+            )
+            .unwrap()
+        );
         assert!(r.agent(&registration.name).unwrap().is_none());
         assert_eq!(r.inbox_len(&registration.name).unwrap(), 0);
         assert_eq!(r.inflight_len(&registration.name).unwrap(), 0);
+        assert!(
+            !r.batch_is_inflight(&registration.name, batch, crate::Popper::Watcher)
+                .unwrap()
+        );
+        let late_reply = Message {
+            from: registration.name.clone(),
+            to: Target::Agent(sender.clone()),
+            text: "late worker reply".into(),
+            sent_at_ms: 1_800_000_000_000,
+            forwarded: false,
+            assignment: None,
+        };
+        assert_eq!(
+            r.send_openshell_reply_once(&recipient, &late_reply, "native-reply:late-race")
+                .unwrap(),
+            None
+        );
+        assert_eq!(r.inbox_len(&sender).unwrap(), 1);
         let dead_letters = r
             .dead_letters(&registration.name, NonZeroUsize::new(10).unwrap())
             .unwrap()
