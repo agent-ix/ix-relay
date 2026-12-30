@@ -1195,6 +1195,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 }
                 let target: relay_core::OpenShellRecipient = serde_json::from_slice(&bytes)?;
                 let address = target.validate()?;
+                let _run_token_lock = lock_openshell_run_token(&path)?;
                 let launch_path = openshell_launch_manifest
                     .ok_or("--openshell-handle requires --openshell-launch-manifest")?;
                 let exec_env = openshell_exec_env_from_manifest(&launch_path, &path, &target)?;
@@ -1217,7 +1218,54 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                     }),
                     last_seen_ms: now_ms(),
                 };
-                relay.register_openshell(&registration, &target, &exec_env)?;
+                let previous = read_openshell_run_token(&path)?;
+                let registered_profile = relay.openshell_client_profile(&target)?;
+                if registered_profile.as_ref().is_some_and(|registered| {
+                    previous
+                        .as_ref()
+                        .and_then(|artifact| artifact.client_profile.as_ref())
+                        != Some(registered)
+                }) {
+                    return Err(
+                        "owner-only OpenShell profile does not match its registration".into(),
+                    );
+                }
+                let client_profile = previous
+                    .as_ref()
+                    .and_then(|artifact| artifact.client_profile.clone())
+                    .map(Ok)
+                    .unwrap_or_else(resolve_openshell_client_profile)?;
+                let current_token = previous
+                    .as_ref()
+                    .and_then(|artifact| artifact.current_token.clone());
+                let pending_token = previous
+                    .as_ref()
+                    .and_then(|artifact| artifact.pending_token.clone())
+                    .unwrap_or_else(relay_core::Relay::mint_openshell_run_token);
+                write_openshell_run_token(
+                    &path,
+                    &OpenShellRunTokenArtifact {
+                        current_token: current_token.clone(),
+                        pending_token: Some(pending_token.clone()),
+                        client_profile: Some(client_profile.clone()),
+                    },
+                )?;
+                let run_token = relay.register_openshell_with_run_token(
+                    &registration,
+                    &target,
+                    &exec_env,
+                    Some(&client_profile),
+                    &pending_token,
+                    current_token.as_deref(),
+                )?;
+                write_openshell_run_token(
+                    &path,
+                    &OpenShellRunTokenArtifact {
+                        current_token: Some(run_token),
+                        pending_token: None,
+                        client_profile: Some(client_profile),
+                    },
+                )?;
                 writeln!(out, "registered {}", target.lane)?;
                 return Ok(());
             }
@@ -1246,14 +1294,54 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             writeln!(out, "registered {address}")?;
         }
         Cmd::Unregister { openshell_handle } => {
+            let _run_token_lock = lock_openshell_run_token(&openshell_handle)?;
             let recipient = read_openshell_handle(&openshell_handle)?;
-            let proof = openshell_lifecycle_proof(&recipient)?;
-            let (removed, dead_lettered, in_flight) =
-                relay.unregister_openshell(&recipient, &proof)?;
+            let artifact = read_openshell_run_token(&openshell_handle)?;
+            let registered_profile = relay.openshell_client_profile(&recipient)?;
+            let local_profile = artifact
+                .as_ref()
+                .and_then(|value| value.client_profile.as_ref());
+            let client_profile =
+                select_openshell_client_profile(registered_profile, local_profile)?
+                    .map(Ok)
+                    .unwrap_or_else(resolve_openshell_client_profile)?;
+            let proof = openshell_lifecycle_proof(&recipient, &client_profile)?;
+            let mut candidates = artifact
+                .as_ref()
+                .filter(|_| proof.state == relay_core::OpenShellLifecycleState::GatewayUnreachable)
+                .into_iter()
+                .flat_map(|artifact| {
+                    [
+                        artifact.pending_token.as_deref(),
+                        artifact.current_token.as_deref(),
+                    ]
+                })
+                .flatten()
+                .collect::<Vec<_>>();
+            candidates.dedup();
+            let mut result = None;
+            for token in candidates {
+                match relay.unregister_openshell_with_run_token(&recipient, &proof, Some(token)) {
+                    Ok(value) => {
+                        result = Some(value);
+                        break;
+                    }
+                    Err(relay_core::Error::UnverifiedEnrollment { ref reason })
+                        if reason.contains("requires this run's exact token") => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let (removed, dead_lettered, in_flight) = match result {
+                Some(value) => value,
+                None => relay.unregister_openshell_with_run_token(&recipient, &proof, None)?,
+            };
+            if removed {
+                remove_openshell_run_token(&openshell_handle)?;
+            }
             if removed {
                 writeln!(
                     out,
-                    "unregistered {}; marked {dead_lettered} queued message(s) undeliverable; reconciled {in_flight} in-flight message(s) after provider readback",
+                    "unregistered {}; marked {dead_lettered} queued message(s) undeliverable; settled {in_flight} in-flight message(s)",
                     recipient.lane,
                 )?;
             } else {
@@ -1766,10 +1854,212 @@ fn read_openshell_handle(
     Ok(recipient)
 }
 
+fn resolve_openshell_client_profile() -> Result<relay_core::OpenShellClientProfile, BoxError> {
+    let home =
+        std::env::var_os("HOME").ok_or("HOME is required for an OpenShell client profile")?;
+    let home = PathBuf::from(home);
+    if !home.is_absolute() {
+        return Err("HOME must be an absolute path for an OpenShell client profile".into());
+    }
+    let path =
+        std::env::var_os("PATH").ok_or("PATH is required to resolve OpenShell at registration")?;
+    let executable = std::env::split_paths(&path)
+        .map(|directory| directory.join("openshell"))
+        .find(|candidate| {
+            let Ok(metadata) = std::fs::metadata(candidate) else {
+                return false;
+            };
+            if !metadata.is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                metadata.mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        })
+        .ok_or("PATH has no executable openshell client")?;
+    let executable = std::fs::canonicalize(executable)?;
+    let xdg_home = |name: &str, default_suffix: &str| -> Result<String, BoxError> {
+        let path = std::env::var_os(name)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(default_suffix));
+        let value = path
+            .to_str()
+            .ok_or("OpenShell profile path is not valid UTF-8")?
+            .to_owned();
+        Ok(value)
+    };
+    let profile = relay_core::OpenShellClientProfile {
+        executable: executable
+            .to_str()
+            .ok_or("OpenShell executable path is not valid UTF-8")?
+            .to_owned(),
+        home: home
+            .to_str()
+            .ok_or("HOME path is not valid UTF-8")?
+            .to_owned(),
+        xdg_config_home: xdg_home("XDG_CONFIG_HOME", ".config")?,
+        xdg_data_home: xdg_home("XDG_DATA_HOME", ".local/share")?,
+        xdg_state_home: xdg_home("XDG_STATE_HOME", ".local/state")?,
+    };
+    profile.validate()?;
+    Ok(profile)
+}
+
+fn select_openshell_client_profile(
+    registered: Option<relay_core::OpenShellClientProfile>,
+    local: Option<&relay_core::OpenShellClientProfile>,
+) -> Result<Option<relay_core::OpenShellClientProfile>, BoxError> {
+    match (registered, local) {
+        (Some(registered), Some(local)) if &registered == local => Ok(Some(registered)),
+        (Some(_), Some(_)) => Err("local OpenShell profile does not match its registration".into()),
+        (Some(_), None) => {
+            Err("OpenShell registration profile is missing from the owner-only run artifact".into())
+        }
+        (None, Some(local)) => Ok(Some(local.clone())),
+        (None, None) => Ok(None),
+    }
+}
+
+fn openshell_command(profile: &relay_core::OpenShellClientProfile) -> Command {
+    let mut command = Command::new(&profile.executable);
+    command
+        .env("HOME", &profile.home)
+        .env("XDG_CONFIG_HOME", &profile.xdg_config_home)
+        .env("XDG_DATA_HOME", &profile.xdg_data_home)
+        .env("XDG_STATE_HOME", &profile.xdg_state_home);
+    scrub_openshell_overrides(&mut command, std::env::vars_os().map(|(name, _)| name));
+    command
+}
+
+fn scrub_openshell_overrides(
+    command: &mut Command,
+    names: impl IntoIterator<Item = std::ffi::OsString>,
+) {
+    for name in names {
+        if name.to_string_lossy().starts_with("OPENSHELL_") {
+            command.env_remove(name);
+        }
+    }
+}
+
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct OpenShellRunTokenArtifact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_profile: Option<relay_core::OpenShellClientProfile>,
+}
+
+fn openshell_run_token_path(handle: &std::path::Path) -> PathBuf {
+    let mut name = handle.file_name().unwrap_or_default().to_os_string();
+    name.push(".run-token");
+    handle.with_file_name(name)
+}
+
+fn openshell_run_token_lock_path(handle: &std::path::Path) -> PathBuf {
+    let name = handle
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("handle");
+    handle.with_file_name(format!(".{name}.run-token.lock"))
+}
+
+fn lock_openshell_run_token(handle: &std::path::Path) -> Result<std::fs::File, BoxError> {
+    let path = openshell_run_token_lock_path(handle);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata()?;
+        if metadata.mode() & 0o777 != 0o600 || metadata.uid() != rustix::process::geteuid().as_raw()
+        {
+            return Err("OpenShell run-token lock is not owner-only".into());
+        }
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)?;
+    }
+    Ok(file)
+}
+
+fn write_openshell_run_token(
+    handle: &std::path::Path,
+    artifact: &OpenShellRunTokenArtifact,
+) -> Result<(), BoxError> {
+    let path = openshell_run_token_path(handle);
+    let temp_path = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp_path)?;
+    serde_json::to_writer(&mut file, &artifact)?;
+    file.sync_all()?;
+    std::fs::rename(&temp_path, &path)?;
+    Ok(())
+}
+
+fn read_openshell_run_token(
+    handle: &std::path::Path,
+) -> Result<Option<OpenShellRunTokenArtifact>, BoxError> {
+    let path = openshell_run_token_path(handle);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    require_spawn_file_authority(&file, "run token")?;
+    if file.metadata()?.len() > 4096 {
+        return Err("OpenShell run token file is too large".into());
+    }
+    let artifact: OpenShellRunTokenArtifact = serde_json::from_reader(file)?;
+    for token in [&artifact.current_token, &artifact.pending_token]
+        .into_iter()
+        .flatten()
+    {
+        if uuid::Uuid::parse_str(token).is_err() {
+            return Err("OpenShell run token artifact has an invalid token".into());
+        }
+    }
+    Ok(Some(artifact))
+}
+
+fn remove_openshell_run_token(handle: &std::path::Path) -> Result<(), BoxError> {
+    let path = openshell_run_token_path(handle);
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn openshell_lifecycle_proof(
     recipient: &relay_core::OpenShellRecipient,
+    profile: &relay_core::OpenShellClientProfile,
 ) -> Result<relay_core::OpenShellLifecycleProof, BoxError> {
-    let mut get = Command::new("openshell");
+    profile.validate()?;
+    let mut get = openshell_command(profile);
     get.arg("sandbox")
         .arg("get")
         .arg(&recipient.sandbox_name)
@@ -1780,14 +2070,23 @@ fn openshell_lifecycle_proof(
         .arg("--output")
         .arg("json");
     let get_output = get.output()?;
-    let state = if get_output.status.success() {
-        let value: serde_json::Value = serde_json::from_slice(&get_output.stdout)?;
-        match exact_sandbox_state(&value, recipient)? {
-            Some(state) => state,
-            None => list_sandbox_state(recipient)?,
+    let state = (|| -> Result<relay_core::OpenShellLifecycleState, BoxError> {
+        if get_output.status.success() {
+            let value: serde_json::Value = serde_json::from_slice(&get_output.stdout)?;
+            match exact_sandbox_state(&value, recipient)? {
+                Some(state) => Ok(state),
+                None => list_sandbox_state(recipient, profile),
+            }
+        } else {
+            list_sandbox_state(recipient, profile)
         }
-    } else {
-        list_sandbox_state(recipient)?
+    })();
+    let state = match state {
+        Ok(state) => state,
+        Err(error) if error.is::<OpenShellGatewayUnreachable>() => {
+            relay_core::OpenShellLifecycleState::GatewayUnreachable
+        }
+        Err(error) => return Err(error),
     };
     Ok(relay_core::OpenShellLifecycleProof {
         gateway: recipient.gateway.clone(),
@@ -1798,12 +2097,24 @@ fn openshell_lifecycle_proof(
     })
 }
 
+#[derive(Debug)]
+struct OpenShellGatewayUnreachable;
+
+impl std::fmt::Display for OpenShellGatewayUnreachable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("recorded OpenShell gateway is unreachable")
+    }
+}
+
+impl std::error::Error for OpenShellGatewayUnreachable {}
+
 fn list_sandbox_state(
     recipient: &relay_core::OpenShellRecipient,
+    profile: &relay_core::OpenShellClientProfile,
 ) -> Result<relay_core::OpenShellLifecycleState, BoxError> {
     let mut page_token = String::new();
     for _ in 0..1024 {
-        let output = Command::new("openshell")
+        let output = openshell_command(profile)
             .arg("sandbox")
             .arg("list")
             .arg("--gateway")
@@ -1818,6 +2129,9 @@ fn list_sandbox_state(
             .arg("json")
             .output()?;
         if !output.status.success() {
+            if gateway_unreachable(&output.stderr) {
+                return Err(OpenShellGatewayUnreachable.into());
+            }
             return Err("OpenShell sandbox list readback failed".into());
         }
         let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
@@ -1836,6 +2150,13 @@ fn list_sandbox_state(
         page_token = next;
     }
     Err("OpenShell sandbox list exceeded the pagination bound".into())
+}
+
+fn gateway_unreachable(stderr: &[u8]) -> bool {
+    stderr
+        .split(|byte| *byte == b'\n' || *byte == b'\r')
+        .map(|line| String::from_utf8_lossy(line).trim().to_ascii_lowercase())
+        .any(|line| line == "connect error: transport error")
 }
 
 fn exact_sandbox_state(
@@ -2001,7 +2322,11 @@ mod unregister_cli_tests {
     use ix_trace_rs::trace;
 
     use super::{
-        Cli, Cmd, exact_sandbox_state, find_page_token, read_openshell_handle, sandbox_list_state,
+        Cli, Cmd, OpenShellRunTokenArtifact, exact_sandbox_state, find_page_token,
+        gateway_unreachable, lock_openshell_run_token, openshell_command, openshell_run_token_path,
+        read_openshell_handle, read_openshell_run_token, remove_openshell_run_token,
+        sandbox_list_state, scrub_openshell_overrides, select_openshell_client_profile,
+        write_openshell_run_token,
     };
 
     #[test]
@@ -2042,6 +2367,145 @@ mod unregister_cli_tests {
         std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(file.as_file().metadata().unwrap().mode() & 0o7777, 0o644);
         assert!(read_openshell_handle(file.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[trace("FR-19430-AC-8")]
+    fn unregister_run_token_artifact_is_owner_only_and_round_trips() {
+        use std::os::unix::fs::MetadataExt;
+
+        let handle = tempfile::NamedTempFile::new().unwrap();
+        let token = uuid::Uuid::new_v4().to_string();
+        let pending = uuid::Uuid::new_v4().to_string();
+        let artifact = OpenShellRunTokenArtifact {
+            current_token: Some(token.clone()),
+            pending_token: Some(pending.clone()),
+            client_profile: Some(relay_core::OpenShellClientProfile {
+                executable: "/run/client/bin/openshell".into(),
+                home: "/run/client/home".into(),
+                xdg_config_home: "/run/client/config".into(),
+                xdg_data_home: "/run/client/data".into(),
+                xdg_state_home: "/run/client/state".into(),
+            }),
+        };
+        write_openshell_run_token(handle.path(), &artifact).unwrap();
+        let loaded = read_openshell_run_token(handle.path()).unwrap().unwrap();
+        assert_eq!(loaded.current_token.as_deref(), Some(token.as_str()));
+        assert_eq!(loaded.pending_token.as_deref(), Some(pending.as_str()));
+        assert_eq!(loaded.client_profile, artifact.client_profile);
+        let path = openshell_run_token_path(handle.path());
+        assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o7777, 0o600);
+        remove_openshell_run_token(handle.path()).unwrap();
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-8")]
+    fn unregister_only_network_errors_classify_the_gateway_as_unreachable() {
+        assert!(gateway_unreachable(b"connect error: transport error"));
+        assert!(!gateway_unreachable(b"permission denied"));
+        assert!(!gateway_unreachable(b"transport error"));
+        assert!(!gateway_unreachable(b"context deadline exceeded"));
+        assert!(!gateway_unreachable(
+            b"connect error: transport error: context deadline exceeded"
+        ));
+        assert!(!gateway_unreachable(b"invalid sandbox JSON"));
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-8")]
+    fn unregister_uses_recorded_executable_and_xdg_profile() {
+        let profile = relay_core::OpenShellClientProfile {
+            executable: "/run/client/bin/openshell".into(),
+            home: "/run/client/home".into(),
+            xdg_config_home: "/run/client/config".into(),
+            xdg_data_home: "/run/client/data".into(),
+            xdg_state_home: "/run/client/state".into(),
+        };
+        let command = openshell_command(&profile);
+        assert_eq!(
+            command.get_program(),
+            std::ffi::OsStr::new(&profile.executable)
+        );
+        let env = command
+            .get_envs()
+            .filter_map(|(name, value)| {
+                value.map(|value| {
+                    (
+                        name.to_string_lossy().into_owned(),
+                        value.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(env.get("HOME"), Some(&profile.home));
+        assert_eq!(env.get("XDG_CONFIG_HOME"), Some(&profile.xdg_config_home));
+        assert_eq!(env.get("XDG_DATA_HOME"), Some(&profile.xdg_data_home));
+        assert_eq!(env.get("XDG_STATE_HOME"), Some(&profile.xdg_state_home));
+        let mut scrubbed = std::process::Command::new("openshell");
+        scrub_openshell_overrides(
+            &mut scrubbed,
+            ["OPENSHELL_GATEWAY", "PATH"]
+                .into_iter()
+                .map(std::ffi::OsString::from),
+        );
+        let scrubbed = scrubbed
+            .get_envs()
+            .map(|(name, value)| (name.to_string_lossy().into_owned(), value.is_some()))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(scrubbed.get("OPENSHELL_GATEWAY"), Some(&false));
+        assert!(!scrubbed.contains_key("PATH"));
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-8")]
+    fn unregister_refuses_a_redis_profile_that_differs_from_its_owner_only_handle() {
+        let registered = relay_core::OpenShellClientProfile {
+            executable: "/registration/bin/openshell".into(),
+            home: "/registration/home".into(),
+            xdg_config_home: "/registration/config".into(),
+            xdg_data_home: "/registration/data".into(),
+            xdg_state_home: "/registration/state".into(),
+        };
+        let local = relay_core::OpenShellClientProfile {
+            executable: "/local/bin/openshell".into(),
+            ..registered.clone()
+        };
+        assert!(
+            select_openshell_client_profile(Some(registered.clone()), Some(&registered)).is_ok()
+        );
+        assert!(select_openshell_client_profile(Some(registered), Some(&local)).is_err());
+        assert!(select_openshell_client_profile(Some(local.clone()), None).is_err());
+        assert_eq!(
+            select_openshell_client_profile(None, Some(&local)).unwrap(),
+            Some(local)
+        );
+        assert!(
+            select_openshell_client_profile(None, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[trace("FR-19430-AC-8")]
+    fn run_token_lock_serializes_sidecar_and_registration_updates() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let handle = tempfile::NamedTempFile::new().unwrap();
+        let first = lock_openshell_run_token(handle.path()).unwrap();
+        let path = handle.path().to_owned();
+        let (send, receive) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _second = lock_openshell_run_token(&path).unwrap();
+            send.send(()).unwrap();
+        });
+        assert!(receive.recv_timeout(Duration::from_millis(20)).is_err());
+        drop(first);
+        receive.recv_timeout(Duration::from_secs(1)).unwrap();
+        thread.join().unwrap();
     }
 
     #[test]

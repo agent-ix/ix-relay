@@ -28,12 +28,60 @@ pub struct OpenShellRecipient {
 pub struct OpenShellRegistration {
     /// The six-field handle emitted by SPAWN.
     pub recipient: OpenShellRecipient,
+    /// SHA-256 verifier for the token minted by the registering run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_token_verifier: Option<String>,
+    /// Exact client executable and XDG roots used by this registering run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_profile: Option<OpenShellClientProfile>,
     /// Explicitly approved process environment from the launch manifest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exec_env: Vec<OpenShellExecEnv>,
 }
 
-/// Lifecycle state returned by an authenticated read of the exact OpenShell sandbox.
+/// Client profile captured when this native registration was created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenShellClientProfile {
+    /// Absolute executable path resolved by the registering run.
+    pub executable: String,
+    /// Home directory used when this client profile was registered.
+    pub home: String,
+    /// XDG configuration root for the OpenShell client.
+    pub xdg_config_home: String,
+    /// XDG data root for the OpenShell client.
+    pub xdg_data_home: String,
+    /// XDG state root for the OpenShell client.
+    pub xdg_state_home: String,
+}
+
+impl OpenShellClientProfile {
+    /// Validates that all client paths are explicit absolute paths.
+    pub fn validate(&self) -> Result<()> {
+        if [
+            &self.executable,
+            &self.home,
+            &self.xdg_config_home,
+            &self.xdg_data_home,
+            &self.xdg_state_home,
+        ]
+        .iter()
+        .any(|path| {
+            path.is_empty()
+                || path.len() > 4096
+                || path.chars().any(char::is_control)
+                || !std::path::Path::new(path).is_absolute()
+        }) {
+            return Err(Error::InvalidName {
+                name: "invalid OpenShell client profile".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Lifecycle state from an authenticated exact-sandbox read, or a transport
+/// failure reaching its recorded gateway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenShellLifecycleState {
     /// Provider reports the sandbox is active; it cannot be retired with in-flight mail.
@@ -42,6 +90,8 @@ pub enum OpenShellLifecycleState {
     Stopped,
     /// A successful provider listing confirms the immutable sandbox ID is absent.
     Absent,
+    /// The exact gateway could not be reached for provider readback.
+    GatewayUnreachable,
 }
 
 /// Exact provider coordinates and state read back before native unregister.
@@ -55,7 +105,7 @@ pub struct OpenShellLifecycleProof {
     pub sandbox_name: String,
     /// Immutable sandbox ID from the owner-only spawn handle.
     pub sandbox_id: String,
-    /// State returned by the provider readback.
+    /// Provider lifecycle state or recorded-gateway connectivity result.
     pub state: OpenShellLifecycleState,
 }
 

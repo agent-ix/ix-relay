@@ -30,6 +30,7 @@ failed native transport never falls through to Herdr terminal input.
 | FR-19430-AC-5 | Only authoritative absence, stopped state, or exact identity replacement is terminal and reported as undeliverable. A temporary or uncertain OpenShell result remains queued or in flight for reconciliation. | Test |
 | FR-19430-AC-6 | Native commands run on one bounded in-process worker outside the shared watcher tick. The watcher retains the popped batch in the existing in-flight lease and commits settlement only after worker completion. At most one native task is active, and a recipient with an outstanding task is not popped again. | Test |
 | FR-19430-AC-7 | At most one native binding for a lane is current. Replacing or explicitly unregistering a native binding preserves its exact handle and run-unique lane as a non-routable tombstone; unregister accepts only the matching owner-only handle and exact provider readback. Queued messages are settled undeliverable. In-flight messages are settled only when exact provider readback proves the sandbox stopped, deleted or absent; an active sandbox with in-flight mail is refused atomically. The current directory lease is filtered so old directory proofs cannot enqueue after unregister. Ordinary Herdr delivery behavior is unchanged. | Test |
+| FR-19430-AC-8 | Registration mints a unique run token, returns it to the registering run, and persists only a verifier with the exact native registration. The run stages the token in an owner-only local artifact before the Redis verifier commit and promotes the staged token after commit, so retries can recover either side of an interrupted commit. Re-registering an exact handle preserves the current verifier unless its current token is presented to authorize rotation. Each registration records the exact OpenShell executable and HOME/XDG roots used by its client; unregister uses those recorded values instead of ambient PATH/XDG settings. When the registered gateway is unreachable, unregister is refused without that registration's exact token and succeeds with it only when no native delivery is in flight; uncertain in-flight receipts remain untouched. Reachable gateways still require the existing exact provider readback. | Private Redis and CLI tests |
 
 ## Operating Notes
 
@@ -39,3 +40,8 @@ ambiguous exec is not retried as though it were absent. `CODEX_THREAD_ID` is
 derived only from the validated spawn handle for the resumed process. The
 handle/manifest registration contract trusts the owner-only file emitted by
 SPAWN; it is not cryptographic same-user authentication.
+
+Registration stores only a digest of its run token in Redis. The registering
+run persists the returned token in the owner-only sidecar next to its handle;
+unregister uses it only when provider readback proves the recorded gateway
+unreachable.
