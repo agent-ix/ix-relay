@@ -88,6 +88,7 @@ fn ordinary_send_declares_receipt_keys_for_redis_acl() {
         text: text.into(),
         sent_at_ms: 42,
         forwarded: false,
+        assignment: None,
     });
 
     assert_eq!(sent.unwrap(), vec![recipient]);
