@@ -251,6 +251,14 @@ impl Keys {
         format!("{}codex-wake:{folded_lane}", self.prefix)
     }
 
+    pub(super) fn scoped_codex_wake_prefix(&self, program: &str) -> String {
+        format!("{}codex-build-wake:{program}:", self.prefix)
+    }
+
+    pub(super) fn codex_wake_ready_key(&self, lane: &Address) -> String {
+        format!("{}ready:{}", self.prefix, lane.to_string().to_lowercase())
+    }
+
     /// What every [`Keys::health_watcher_key`] starts with, for the key scan.
     pub(super) fn health_watcher_stem(&self) -> String {
         format!("{}health:watcher:", self.prefix)
@@ -370,6 +378,12 @@ mod tests {
             ("inflight_seq_key", relay.inflight_seq_key()),
             ("health_watcher_key", relay.health_watcher_key(&machine)),
             ("recovery_watcher_key", relay.recovery_watcher_key(&machine)),
+            ("codex_wake_key", relay.codex_wake_key("node-a:ea:code")),
+            (
+                "scoped_codex_wake_prefix",
+                relay.scoped_codex_wake_prefix("QSL"),
+            ),
+            ("codex_wake_ready_key", relay.codex_wake_ready_key(&lane)),
             ("health_watcher_stem", relay.health_watcher_stem()),
             ("health_seen_key", relay.health_seen_key()),
             ("health_moves_key", relay.health_moves_key()),
@@ -429,6 +443,9 @@ mod tests {
             ("inflight_seq_key", "p:inflight-seq"),
             ("health_watcher_key", "p:health:watcher:node-a"),
             ("recovery_watcher_key", "p:recovery-v1:node-a"),
+            ("codex_wake_key", "p:codex-wake:node-a:ea:code"),
+            ("scoped_codex_wake_prefix", "p:codex-build-wake:QSL:"),
+            ("codex_wake_ready_key", "p:ready:node-a:ea:code"),
             ("health_watcher_stem", "p:health:watcher:"),
             ("health_seen_key", "p:health:watcher-seen"),
             ("health_moves_key", "p:health:moves"),
@@ -512,6 +529,9 @@ mod tests {
             other.inflight_seq_key(),
             other.health_watcher_key(&machine),
             other.recovery_watcher_key(&machine),
+            other.codex_wake_key("node-a:ea:code"),
+            other.scoped_codex_wake_prefix("QSL"),
+            other.codex_wake_ready_key(&lane),
             other.health_watcher_stem(),
             other.health_seen_key(),
             other.health_moves_key(),

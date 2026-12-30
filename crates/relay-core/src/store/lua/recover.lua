@@ -1,9 +1,12 @@
--- KEYS: inbox, log, agents, operator pauses, scopes, revisions, program,
--- session pause, in-flight, last activity, watcher, work events. ARGV: request, target, proof,
--- scope lane, folded lane, spellings, message, log cap, program revision,
--- recovery folds, wake deadline, and the final two receipt keys.
+-- KEYS: delivery inbox, delivery log, agents, operator pauses, scopes, revisions, program,
+-- session pause, ordinary in-flight, last activity, watcher, work events, watcher capability,
+-- ordinary inbox, delivery in-flight, scoped readiness, scoped lease.
+-- ARGV: request, target, proof, scope lane, folded lane, spellings, message, log cap,
+-- program revision, recovery folds, wake deadline, scoped owner, scoped lease id,
+-- and the final two delivery receipt keys.
 local r, target, lane, key = cjson.decode(ARGV[1]), ARGV[2], ARGV[4], ARGV[5]
 local now, spellings = now_ms(''), cjson.decode(ARGV[6])
+local scoped = ARGV[12] ~= ''
 if now < r.observed_at_ms or now - r.observed_at_ms > 10000
     or redis.call('HGET', KEYS[3], target) ~= ARGV[3]
     or redis.call('HGET', KEYS[7], 'revision') ~= ARGV[9] then return 0 end
@@ -50,10 +53,14 @@ local budget = prior and cjson.decode(prior) or {}
 if budget.rev ~= revision then budget = {rev=revision, n=0} end
 if budget[r.claim] then return 4 end
 if (budget.last and now - budget.last < 10000) or budget.n >= 1024 or redis.call('LLEN', KEYS[1]) > 0 or redis.call('LLEN', KEYS[9]) > 0 then return 0 end
+if scoped and (redis.call('GET', KEYS[16]) ~= ARGV[12]
+    or redis.call('LLEN', KEYS[14]) > 0 or redis.call('LLEN', KEYS[15]) > 0) then return 0 end
 local activity = redis.call('HGET', KEYS[10], 'any')
 if r.mode ~= 'claim' then
-    local watcher = redis.call('GET', KEYS[11])
-    if not watcher or redis.call('GET', KEYS[13]) ~= watcher then return 0 end
+    if not scoped then
+        local watcher = redis.call('GET', KEYS[11])
+        if not watcher or redis.call('GET', KEYS[13]) ~= watcher then return 0 end
+    end
     if not activity then return 0 end
     local last = cjson.decode(activity)
     if last.session ~= r.session or (last.kind ~= 'stop' and last.kind ~= 'idle')
@@ -70,6 +77,10 @@ if r.mode == 'wake' then
         observed=r.observed_at_ms, events=KEYS[12], folds=cjson.decode(ARGV[10]),
         program_revision=ARGV[9], pane=r.pane, session=r.session,
         activity=redis.sha1hex(activity), keys={KEYS[3],KEYS[4],KEYS[6],KEYS[7],KEYS[8],KEYS[10]}}
+    if scoped then
+        fence.route = {ready=KEYS[16], owner=ARGV[12], lease=KEYS[17], lease_id=ARGV[13],
+            ordinary_inbox=KEYS[14], ordinary_inflight=KEYS[9]}
+    end
     local id = redis.call('XADD', KEYS[2], 'MAXLEN', '~', ARGV[8], '*', 'msg', ARGV[7])
     local marked = receipt_entry(ARGV[7], {original=id..'/1', recipient=target, recovery=fence})
     receipt_append(marked, 'queued', now)

@@ -69,6 +69,7 @@ mod activity;
 mod approval;
 mod assignment;
 mod codex_wake;
+mod codex_wake_route;
 pub use codex_wake::{CodexWakeCompletion, CodexWakeLease, CodexWakeRequest};
 mod commit;
 mod directory;

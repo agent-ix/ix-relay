@@ -55,6 +55,9 @@ pub enum Error {
     /// A ticket handoff could not be verified from current scoped evidence.
     #[error("ticket handoff refused: {0}")]
     HandoffRejected(&'static str),
+    /// The optional scoped build-wake route is malformed.
+    #[error("IX_RELAY_CODEX_WAKE_ROUTE must be unset or set to scoped")]
+    InvalidCodexWakeRoute,
     /// A protected handoff may have committed without independently verified readback.
     #[error(
         "ticket handoff {operation_id} outcome unknown; recover the original grant before retrying"
@@ -346,6 +349,7 @@ impl Error {
             | Self::UnverifiedEnrollment { .. }
             | Self::DirectoryChanged
             | Self::HandoffRejected(_)
+            | Self::InvalidCodexWakeRoute
             | Self::UnknownAgent(_)
             | Self::InvalidAddress { .. }
             | Self::RelativeAddressNeedsLocation { .. }

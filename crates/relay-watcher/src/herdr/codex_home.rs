@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use herdr_cli::{ProcessRunner, call};
 use ix_trace_rs::implements;
-use relay_core::{PaneId, SessionId};
+use relay_core::{PaneId, SessionId, work::WorkBinding};
 use serde::Deserialize;
 
 use super::{GetResult, HERDR_CALL_TIMEOUT};
@@ -75,18 +75,39 @@ pub(super) fn resolve(
     pane: &PaneId,
     session: &SessionId,
 ) -> Result<Option<PathBuf>, DeliverError> {
-    resolve_with(runner, pane, session, process_home)
+    resolve_with(runner, pane, session, None, process_home)
+}
+
+/// Rechecks the exact idle embedded process named by a scoped queue's lease.
+#[implements("FR-078-AC-6")]
+pub(crate) fn resolve_scoped(
+    runner: &impl ProcessRunner,
+    binding: &WorkBinding,
+    idle_only: bool,
+) -> Result<PathBuf, DeliverError> {
+    resolve_with(
+        runner,
+        &binding.pane,
+        &binding.session,
+        Some((binding.process_id, idle_only)),
+        process_home,
+    )?
+    .ok_or_else(|| deferred("scoped wake requires a verified embedded Codex queue home"))
 }
 
 fn resolve_with(
     runner: &impl ProcessRunner,
     pane: &PaneId,
     session: &SessionId,
+    expected: Option<(u32, bool)>,
     observe_home: impl FnOnce(u32) -> Result<Option<PathBuf>, DeliverError>,
 ) -> Result<Option<PathBuf>, DeliverError> {
     let Some(pid) = process_id(runner, pane)? else {
         return Ok(None);
     };
+    if expected.is_some_and(|(expected_pid, _)| expected_pid != pid) {
+        return Err(deferred("scoped wake recipient process changed"));
+    }
     let home = observe_home(pid)?;
     let result: GetResult = call(
         runner,
@@ -96,6 +117,8 @@ fn resolve_with(
     )
     .map_err(|_| deferred("Codex recovery could not verify the session"))?;
     if result.agent.pane_id.as_ref() != Some(pane)
+        || (expected.is_some_and(|(_, idle_only)| idle_only)
+            && !matches!(result.agent.agent_status.as_str(), "idle" | "done"))
         || result
             .agent
             .agent_session
@@ -198,11 +221,50 @@ mod tests {
                 proc(process),
             ])));
             assert_eq!(
-                resolve_with(&replies, &pane, &session, observe)
+                resolve_with(&replies, &pane, &session, None, observe)
                     .ok()
                     .flatten(),
                 accepted.then(|| home.clone())
             );
         }
+    }
+
+    #[test]
+    #[trace("FR-078-AC-6")]
+    fn scoped_home_refuses_pid_reuse_and_active_recipient_turn() {
+        struct Replies(RefCell<VecDeque<Value>>);
+        impl ProcessRunner for Replies {
+            fn run(&self, _: &str, _: &[&str], _: Duration) -> Result<Output, ProcessError> {
+                let result = self.0.borrow_mut().pop_front().unwrap();
+                Ok(Output {
+                    status_code: 0,
+                    success: true,
+                    stdout: serde_json::to_vec(&json!({"id":"fixture","result":result})).unwrap(),
+                    stderr: vec![],
+                })
+            }
+        }
+        let pane = "w11:p4P".parse().unwrap();
+        let session: SessionId = "01a2c3b2-2b55-7583-813a-72189606510d".parse().unwrap();
+        let process = json!({"process_info":{"pane_id":pane,"foreground_processes":[
+            {"pid":2610599,"argv":["/usr/bin/codex","--no-daemon"]}
+        ]}});
+        let working = json!({"agent":{"agent":"codex","pane_id":pane,
+            "agent_status":"working","state_change_seq":8943,
+            "agent_session":{"agent":"codex","kind":"id","value":session}}});
+        let replies = Replies(RefCell::new(VecDeque::from([process.clone()])));
+        assert!(
+            resolve_with(&replies, &pane, &session, Some((2610600, true)), |_| {
+                unreachable!("replaced process home must not be read")
+            })
+            .is_err()
+        );
+        let replies = Replies(RefCell::new(VecDeque::from([process, working])));
+        assert!(
+            resolve_with(&replies, &pane, &session, Some((2610599, true)), |_| {
+                Ok(Some(PathBuf::from("/fixture/coder-home")))
+            })
+            .is_err()
+        );
     }
 }

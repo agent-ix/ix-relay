@@ -22,6 +22,11 @@ attempt. Relay verifies the coordinator, recipient, program and assignment
 before issuing the lease. A wake requires terminal evidence for that same
 attempt and spends the existing recovery claim in the guarded enqueue.
 
+A verified Claude Code or Codex coordinator can opt into a separate build-wake
+queue for an explicit list of local Codex recipient lanes. The scoped consumer
+uses the same relay authority and Codex native delivery protocol. It owns its
+queue independently of the shared watcher's regular session inbox.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -30,3 +35,6 @@ attempt and spends the existing recovery claim in the guarded enqueue.
 | FR-078-AC-2 | Observe spends nothing. Claim permits one local Stop response. Wake commits one reminder and its receipt with the same budget, without changing scope. A duplicate returns spent fingerprints so the board can check a different duty. Queue backlog, in-flight messages or another claim in the preceding ten seconds suppress a new effect. | Test |
 | FR-078-AC-3 | At each budgeted or plain pop, suppress a reminder past thirty seconds, aimed at another queue, with a new session, worker change, changed activity, changed scope, updated program or active pause. Keep unrelated messages in order. Record removal without claiming delivery. | Test |
 | FR-078-AC-4 | Advertise version 1 support in the expiring watcher heartbeat. A missing or legacy watcher must never receive a queue entry with private recovery metadata. A local claim needs no post-turn transport. | Test |
+| FR-078-AC-5 | A scoped build wake requires an explicit producer opt-in and current consumer readiness for the exact program and lane. Bind readiness to the genuine, verified Claude Code or Codex program coordinator and restrict the consumer to its requested local Codex recipient lanes. Missing, expired or mismatched readiness prevents the scoped effect. Keep the route fixed for an accepted wait. | Test |
+| FR-078-AC-6 | Commit a scoped wake and its receipt to the separate queue using the existing recovery claim, identity and stale-message fences. The shared watcher continues to own every regular inbox. Defer a valid wake at the head of the scoped queue while ordinary mail is queued or in flight. Remove a stale or malformed wake with an observable removal receipt and no delivery claim. The scoped consumer uses the verified recipient's native Codex queue and its durable attempt and acknowledgement protocol. Readiness and delivery evidence omit message content. | Test |
+| FR-078-AC-7 | With the existing shared watcher and the scoped consumer both running, record an accepted waiting Stop for a short build and for a build that finishes beyond the Stop readback window. For each build, verify the receiving pane stays idle until the build finishes, the scoped queue records delivery and acknowledgement, and the original Codex thread starts a new turn and reads the result. | Demonstration |

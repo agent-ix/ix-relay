@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Agent-IX
 //! Fixed-ticket replenishment. Policy and readiness live in ix-board.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 use ix_trace_rs::implements;
 use redis::Commands;
@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     Relay, Result, decode_bytes, encode,
+    keys::Keys,
     lane::{revision_key, scope_reply},
 };
 use crate::{
@@ -20,19 +21,24 @@ use crate::{
     scope::{is_ticket_id, validate_lane_scope},
 };
 
-const APPROVE: &str = concat!(
-    include_str!("lua/slim_prelude.lua"),
-    "\n",
-    include_str!("lua/coord.lua"),
-    "\n",
-    include_str!("lua/lane_key.lua"),
-    "\n",
-    include_str!("lua/scope_write.lua"),
-    "\n",
-    include_str!("lua/assign.lua"),
-    "\n",
-    include_str!("lua/approve.lua")
-);
+static APPROVE: LazyLock<String> = LazyLock::new(|| {
+    super::inflight::script(
+        include_str!("lua/common.lua"),
+        concat!(
+            include_str!("lua/coord.lua"),
+            "\n",
+            include_str!("lua/lane_key.lua"),
+            "\n",
+            include_str!("lua/scope_write.lua"),
+            "\n",
+            include_str!("lua/assign.lua"),
+            "\n",
+            include_str!("lua/recovery_pop.lua"),
+            "\n",
+            include_str!("lua/approve.lua")
+        ),
+    )
+});
 
 #[derive(Deserialize)]
 struct Queue {
@@ -103,7 +109,7 @@ impl Relay {
     /// proposed scope and the revision from [`Relay::lane_scope_versioned`].
     /// The trusted program orchestrator checks readiness, inventory, caller
     /// authority and process identity. No mail is enqueued. The scope event
-    /// invalidates the watcher's evidence and ordinary recovery owns delivery.
+    /// invalidates the watcher's evidence and recovery owns delivery.
     /// Pass the original [`Relay::lane_scopes`] snapshot used for membership
     /// expansion with registry spellings intact.
     ///
@@ -189,6 +195,7 @@ impl Relay {
             )))
         );
         let scopes = self.keys.lane_scope_key();
+        let scoped_keys = Keys::new(self.keys.scoped_codex_wake_prefix(&program.name));
         let membership: BTreeMap<_, _> = observed
             .iter()
             .map(|(address, held)| {
@@ -201,7 +208,7 @@ impl Relay {
                 )
             })
             .collect();
-        let reply = redis::Script::new(APPROVE)
+        let reply = redis::Script::new(APPROVE.as_str())
             .key(self.keys.program_doc_key(&program.name))
             .key(
                 self.keys
@@ -211,6 +218,8 @@ impl Relay {
             .key(self.keys.lane_pause_key())
             .key(self.keys.inbox_key(target))
             .key(self.keys.inflight_key(target))
+            .key(scoped_keys.inbox_key(target))
+            .key(scoped_keys.inflight_key(target))
             .key(self.keys.coord_events_key())
             .key(&scopes)
             .key(self.keys.scope_move_defects_key())

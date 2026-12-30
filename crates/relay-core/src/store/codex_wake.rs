@@ -3,7 +3,13 @@
 
 //! Expiring build continuation authority from the program's verified recovery watcher.
 
-use super::{DirectoryRead, Relay, Result, decode_bytes, encode, lane::revision_key};
+use super::{
+    DirectoryRead, Relay, Result,
+    codex_wake_route::{ScopedWakeReady, WakeRoute},
+    decode_bytes, encode,
+    lane::revision_key,
+    recovery::{ScopedWakeDelivery, WakeDelivery},
+};
 use crate::{
     RecoveryMode, RecoveryOutcome, RecoveryRequest, ScopeRefKind, TicketId, work::WorkBinding,
 };
@@ -29,6 +35,7 @@ local time = redis.call('TIME')
 local now = time[1] * 1000 + math.floor(time[2] / 1000)
 local seen = tonumber(ARGV[2])
 if seen > now or now - seen > tonumber(ARGV[3]) then return 0 end
+if ARGV[5] ~= '' and redis.call('GET', KEYS[2]) ~= ARGV[5] then return 0 end
 redis.call('SET', KEYS[1], ARGV[1], 'PXAT', ARGV[4])
 return 1
 ";
@@ -81,6 +88,43 @@ pub struct CodexWakeLease {
     pub observed_at_ms: i64,
     /// Relay-clock liveness limit.
     pub expires_at_ms: i64,
+}
+
+// Keep the legacy record and public Board wire unchanged. The scoped envelope makes
+// an older producer reject this lease instead of sending it to the ordinary inbox.
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum StoredLease {
+    Scoped { scoped: CodexWakeLease },
+    Shared(CodexWakeLease),
+}
+
+impl StoredLease {
+    fn new(lease: CodexWakeLease, route: WakeRoute) -> Self {
+        match route {
+            WakeRoute::Shared => Self::Shared(lease),
+            WakeRoute::Scoped => Self::Scoped { scoped: lease },
+        }
+    }
+
+    fn lease(&self) -> &CodexWakeLease {
+        match self {
+            Self::Scoped { scoped } | Self::Shared(scoped) => scoped,
+        }
+    }
+
+    fn into_lease(self) -> CodexWakeLease {
+        match self {
+            Self::Scoped { scoped } | Self::Shared(scoped) => scoped,
+        }
+    }
+
+    fn route(&self) -> WakeRoute {
+        match self {
+            Self::Scoped { .. } => WakeRoute::Scoped,
+            Self::Shared(_) => WakeRoute::Shared,
+        }
+    }
 }
 
 /// Terminal producer evidence for the same registered attempt.
@@ -197,7 +241,7 @@ impl Relay {
     ///
     /// # Errors
     /// Invalid identities or unavailable relay state.
-    #[implements("FR-078-AC-1", "FR-078-AC-2", "FR-078-AC-4")]
+    #[implements("FR-078-AC-1", "FR-078-AC-2", "FR-078-AC-4", "FR-078-AC-5")]
     pub fn register_codex_wake(
         &mut self,
         request: &CodexWakeRequest,
@@ -208,22 +252,37 @@ impl Relay {
             return Ok(None);
         }
         let key = self.codex_wake_lane_key(&request.lane)?;
-        let keys = self.codex_wake_watch_keys(&key, &request.program, watcher, recipient);
+        let route = WakeRoute::configured()?;
+        let ready = self.ready_for_route(route, &request.program, &request.lane, watcher)?;
+        let mut keys = self.codex_wake_watch_keys(&key, &request.program, watcher, recipient);
+        keys.extend(ready.as_ref().map(|ready| ready.key.clone()));
         self.watched_handoff(&keys, |relay| {
+            if let Some(ready) = &ready
+                && !relay.scoped_codex_wake_ready_now(ready)?
+            {
+                return Ok(None);
+            }
             let Some(scope) = relay.codex_wake_authority(request, watcher, recipient)? else {
                 return Ok(None);
             };
             let now = relay.relay_now_ms()?;
             let prior = relay.codex_wake_record(&key)?;
+            if prior
+                .as_ref()
+                .is_some_and(|record| record.route() != route && record.lease().expires_at_ms > now)
+            {
+                return Ok(None);
+            }
             let id = prior
                 .as_ref()
+                .map(StoredLease::lease)
                 .filter(|lease| lease.expires_at_ms > now)
                 .filter(|lease| lease.matches_renewal(request, watcher, recipient, scope.revision))
                 .map_or_else(
                     || {
                         format!(
                             "{:x}",
-                            Sha256::digest(encode(&(request, watcher, recipient, now)))
+                            Sha256::digest(encode(&(request, watcher, recipient, now, route)))
                         )
                     },
                     |lease| lease.id.clone(),
@@ -238,21 +297,32 @@ impl Relay {
                 observed_at_ms: now,
                 expires_at_ms: now.saturating_add(LEASE_MS),
             };
-            Ok(relay.commit_codex_wake(&key, &lease)?.then_some(lease))
+            let record = StoredLease::new(lease, route);
+            Ok(relay
+                .commit_codex_wake(&key, &record, ready.as_ref())?
+                .then(|| record.into_lease()))
         })
     }
 
-    fn commit_codex_wake(&mut self, key: &str, lease: &CodexWakeLease) -> Result<bool> {
+    fn commit_codex_wake(
+        &mut self,
+        key: &str,
+        record: &StoredLease,
+        ready: Option<&ScopedWakeReady>,
+    ) -> Result<bool> {
+        let lease = record.lease();
         let committed: Option<(i64,)> = redis::pipe()
             .atomic()
             .cmd("EVAL")
             .arg(REGISTER_CURRENT)
-            .arg(1)
+            .arg(2)
             .arg(key)
-            .arg(encode(lease))
+            .arg(ready.map_or(key, |ready| &ready.key))
+            .arg(encode(record))
             .arg(lease.request.observed_at_ms)
             .arg(SOURCE_AGE_MS)
             .arg(lease.expires_at_ms)
+            .arg(ready.map_or("", |ready| &ready.owner))
             .query(&mut self.conn)?;
         Ok(committed == Some((1,)))
     }
@@ -261,25 +331,71 @@ impl Relay {
     ///
     /// # Errors
     /// Invalid lane or unavailable relay state.
-    #[implements("FR-078-AC-1", "FR-078-AC-4")]
+    #[implements("FR-078-AC-1", "FR-078-AC-4", "FR-078-AC-5")]
     pub fn read_codex_wake(&mut self, lane: &str, id: &str) -> Result<Option<CodexWakeLease>> {
+        let record = self.read_codex_wake_record(lane, Some(id))?;
+        Ok(record.map(StoredLease::into_lease))
+    }
+
+    /// Read the current scoped consumer's exact native recipient for an explicit lane.
+    /// A caller must compare this binding with the live process before attempting delivery.
+    ///
+    /// # Errors
+    /// An identity is invalid or relay state is unavailable.
+    #[implements("FR-078-AC-5", "FR-078-AC-6")]
+    pub fn scoped_codex_wake_recipient(
+        &mut self,
+        program: &str,
+        lane: &str,
+        coordinator: &WorkBinding,
+    ) -> Result<Option<WorkBinding>> {
+        let Some(record) = self.read_codex_wake_record(lane, None)? else {
+            return Ok(None);
+        };
+        let lease = record.lease();
+        Ok((record.route() == WakeRoute::Scoped
+            && lease.request.program == program
+            && &lease.watcher == coordinator)
+            .then(|| record.into_lease().recipient))
+    }
+
+    fn read_codex_wake_record(
+        &mut self,
+        lane: &str,
+        id: Option<&str>,
+    ) -> Result<Option<StoredLease>> {
         let key = self.codex_wake_lane_key(lane)?;
         let Some(candidate) = self.codex_wake_record(&key)? else {
             return Ok(None);
         };
-        if candidate.id != id {
+        let lease = candidate.lease();
+        if id.is_some_and(|id| lease.id != id) {
             return Ok(None);
         }
-        let keys = self.codex_wake_watch_keys(
+        let mut keys = self.codex_wake_watch_keys(
             &key,
-            &candidate.request.program,
-            &candidate.watcher,
-            &candidate.recipient,
+            &lease.request.program,
+            &lease.watcher,
+            &lease.recipient,
         );
+        let ready = self.ready_for_route(
+            candidate.route(),
+            &lease.request.program,
+            lane,
+            &lease.watcher,
+        )?;
+        keys.extend(ready.as_ref().map(|ready| ready.key.clone()));
         self.watched_handoff(&keys, |relay| {
-            let Some(current) = relay.current_codex_wake(&key, lane, id)? else {
+            let Some(current) =
+                relay.current_codex_wake(&key, lane, &lease.id, candidate.route())?
+            else {
                 return Ok(None);
             };
+            if let Some(ready) = &ready
+                && !relay.scoped_codex_wake_ready_now(ready)?
+            {
+                return Ok(None);
+            }
             let verified: Option<()> = redis::pipe()
                 .atomic()
                 .cmd("PING")
@@ -294,11 +410,14 @@ impl Relay {
         key: &str,
         lane: &str,
         id: &str,
-    ) -> Result<Option<CodexWakeLease>> {
-        let Some(lease) = self.codex_wake_record(key)? else {
+        route: WakeRoute,
+    ) -> Result<Option<StoredLease>> {
+        let Some(record) = self.codex_wake_record(key)? else {
             return Ok(None);
         };
-        if lease.id != id
+        let lease = record.lease();
+        if record.route() != route
+            || lease.id != id
             || lease.expires_at_ms <= self.relay_now_ms()?
             || !lease.request.lane.eq_ignore_ascii_case(lane)
             || !self
@@ -310,7 +429,7 @@ impl Relay {
         {
             return Ok(None);
         }
-        Ok(Some(lease))
+        Ok(Some(record))
     }
 
     /// Check the authenticated service's terminal attempt against the same lease and spend
@@ -318,7 +437,13 @@ impl Relay {
     ///
     /// # Errors
     /// Invalid identities, unavailable relay state, or an uncertain response.
-    #[implements("FR-078-AC-1", "FR-078-AC-2", "FR-078-AC-4")]
+    #[implements(
+        "FR-078-AC-1",
+        "FR-078-AC-2",
+        "FR-078-AC-4",
+        "FR-078-AC-5",
+        "FR-078-AC-6"
+    )]
     pub fn recover_codex_wake(
         &mut self,
         recovery: &RecoveryRequest,
@@ -328,9 +453,15 @@ impl Relay {
         completion: &CodexWakeCompletion,
     ) -> Result<RecoveryOutcome> {
         let key = self.codex_wake_lane_key(&recovery.lane)?;
-        let keys = self.codex_wake_watch_keys(&key, &recovery.program, watcher, recipient);
+        let route = WakeRoute::configured()?;
+        let ready = self.ready_for_route(route, &recovery.program, &recovery.lane, watcher)?;
+        let mut keys = self.codex_wake_watch_keys(&key, &recovery.program, watcher, recipient);
+        keys.extend(ready.as_ref().map(|ready| ready.key.clone()));
         self.watched_handoff(&keys, |relay| {
-            match relay.current_codex_wake(&key, &recovery.lane, &completion.lease_id)? {
+            match relay
+                .current_codex_wake(&key, &recovery.lane, &completion.lease_id, route)?
+                .map(StoredLease::into_lease)
+            {
                 Some(lease)
                     if lease.watcher == *watcher
                         && lease.recipient == *recipient
@@ -350,7 +481,15 @@ impl Relay {
                     let deadline = lease
                         .expires_at_ms
                         .min(completion.finished_at_ms.saturating_add(LEASE_MS));
-                    relay.recover_work_inner(&recovery, recipient, idle, true, Some(deadline))
+                    let delivery = WakeDelivery {
+                        deadline,
+                        scoped: ready.as_ref().map(|ready| ScopedWakeDelivery {
+                            ready,
+                            lease_key: &key,
+                            lease_id: &lease.id,
+                        }),
+                    };
+                    relay.recover_work_inner(&recovery, recipient, idle, true, Some(delivery))
                 }
                 _ => Ok(RecoveryOutcome::Refused),
             }
@@ -363,9 +502,10 @@ impl Relay {
         request: &RecoveryRequest,
         binding: &WorkBinding,
     ) -> Result<bool> {
-        let Some(lease) = self.codex_wake_record(key)? else {
+        let Some(record) = self.codex_wake_record(key)? else {
             return Ok(false);
         };
+        let lease = record.lease();
         Ok(lease.recipient == *binding
             && lease.request.program == request.program
             && lease.request.program_revision == request.program_revision
@@ -384,7 +524,7 @@ impl Relay {
         Ok(self.keys.codex_wake_key(&revision_key(&lane)))
     }
 
-    fn codex_wake_record(&mut self, key: &str) -> Result<Option<CodexWakeLease>> {
+    fn codex_wake_record(&mut self, key: &str) -> Result<Option<StoredLease>> {
         let bytes: Option<Vec<u8>> = redis::cmd("GET").arg(key).query(&mut self.conn)?;
         bytes
             .as_deref()
@@ -398,8 +538,8 @@ impl Relay {
         program: &str,
         watcher: &WorkBinding,
         recipient: &WorkBinding,
-    ) -> [String; 8] {
-        [
+    ) -> Vec<String> {
+        vec![
             key.to_owned(),
             self.keys.agents_key(),
             self.keys.lane_scope_key(),
@@ -409,6 +549,18 @@ impl Relay {
             self.keys.directory_key(&watcher.machine),
             self.keys.directory_key(&recipient.machine),
         ]
+    }
+
+    fn ready_for_route(
+        &self,
+        route: WakeRoute,
+        program: &str,
+        lane: &str,
+        watcher: &WorkBinding,
+    ) -> Result<Option<ScopedWakeReady>> {
+        (route == WakeRoute::Scoped)
+            .then(|| self.scoped_codex_wake_ready(program, lane, watcher))
+            .transpose()
     }
 
     fn codex_wake_authority(
@@ -422,20 +574,9 @@ impl Relay {
         if recipient.kind != "codex" || !recipient.address.eq_ignore_ascii_case(&request.lane) {
             return Ok(None);
         }
-        let Some(program) = self.program_doc(&request.program)? else {
-            return Ok(None);
-        };
-        if program.revision != request.program_revision
-            || !program.body["coordinator"]
-                .as_str()
-                .is_some_and(|lane| lane.eq_ignore_ascii_case(&watcher.address))
-            || !program.body["lanes"].as_array().is_some_and(|lanes| {
-                lanes.iter().any(|lane| {
-                    lane["address"]
-                        .as_str()
-                        .is_some_and(|address| address.eq_ignore_ascii_case(&request.lane))
-                })
-            })
+        let address = crate::assignment::lane_address(&request.lane)?;
+        if self.codex_wake_program_revision(&request.program, &address, watcher)?
+            != Some(request.program_revision)
             || !self.codex_wake_session_current(watcher)?
             || !self.codex_wake_session_current(recipient)?
         {
@@ -444,7 +585,7 @@ impl Relay {
         self.codex_wake_scope(request)
     }
 
-    fn codex_wake_session_current(&mut self, binding: &WorkBinding) -> Result<bool> {
+    pub(super) fn codex_wake_session_current(&mut self, binding: &WorkBinding) -> Result<bool> {
         let address = crate::assignment::lane_address(&binding.address)?;
         let DirectoryRead::Unique(proof) = self.directory_recipient(&address)? else {
             return Ok(false);
@@ -616,16 +757,23 @@ mod tests {
         expired.expires_at_ms += 1_000;
 
         let commit = |relay: &mut Relay, lease: &CodexWakeLease| {
+            let record = StoredLease::new(lease.clone(), WakeRoute::Shared);
             relay
                 .watched_handoff(std::slice::from_ref(&key), |relay| {
-                    relay.commit_codex_wake(&key, lease)
+                    relay.commit_codex_wake(&key, &record, None)
                 })
                 .unwrap()
         };
         assert!(!commit(&mut relay, &expired));
-        assert_eq!(relay.codex_wake_record(&key).unwrap(), None);
+        assert!(relay.codex_wake_record(&key).unwrap().is_none());
         assert!(commit(&mut relay, &current));
         assert!(!commit(&mut relay, &expired));
-        assert_eq!(relay.codex_wake_record(&key).unwrap(), Some(current));
+        assert_eq!(
+            relay
+                .codex_wake_record(&key)
+                .unwrap()
+                .map(StoredLease::into_lease),
+            Some(current)
+        );
     }
 }

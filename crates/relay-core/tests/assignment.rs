@@ -719,9 +719,12 @@ fn unicode_aliases_cannot_bypass_a_pause_an_occupant_or_a_scope() {
 mod recovery {
     use super::*;
     use relay_core::{
-        ActivityEvent, ActivityKind, Claim, Harness, LaneWriter, PauseEnd, Popper, RecoveryMode,
-        RecoveryOutcome, RecoveryRequest, work::WorkBinding,
+        ActivityEvent, ActivityKind, Claim, CodexWakeCompletion, CodexWakeRequest, Harness,
+        LaneWriter, PauseEnd, Popper, RecoveryMode, RecoveryOutcome, RecoveryRequest,
+        receipts::{DeliveryEvidence, ReceiptOutcome, ReceiptRequest},
+        work::WorkBinding,
     };
+    use sha2::{Digest, Sha256};
 
     pub(super) fn ready(bus: &mut Bus) -> (Registration, WorkBinding, RecoveryRequest) {
         let mut reg = lead(bus, "s-1", "w1:p1", "code");
@@ -781,18 +784,17 @@ mod recovery {
         (reg, bound, req)
     }
 
-    #[trace("FR-078-AC-1", "FR-078-AC-2", "FR-078-AC-4")]
-    #[test]
-    fn registered_codex_build_wake_shares_the_original_recovery_fence() {
-        use relay_core::receipts::{ReceiptOutcome, ReceiptRequest};
-        use relay_core::{CodexWakeCompletion, CodexWakeRequest};
-        use sha2::{Digest, Sha256};
-
-        let Some(mut bus) = Bus::connect("registered-codex-wake") else {
-            return;
-        };
-        let (mut recipient, mut binding, mut recovery) = ready(&mut bus);
-        let mut coordinator = lead(&mut bus, "coordinator-session", "w1:p2", "coord");
+    fn codex_build_fixture(
+        bus: &mut Bus,
+    ) -> (
+        Registration,
+        WorkBinding,
+        WorkBinding,
+        RecoveryRequest,
+        CodexWakeRequest,
+    ) {
+        let (mut recipient, mut binding, mut recovery) = ready(bus);
+        let mut coordinator = lead(bus, "coordinator-session", "w1:p2", "coord");
         let now = bus.relay.relay_now_ms().unwrap();
         bus.relay
             .send(&message(
@@ -840,7 +842,16 @@ mod recovery {
                 &serde_json::json!({
                     "program":"SWM",
                     "coordinator":coordinator_lane,
-                    "lanes":[{"address":LANE}]
+                    "planner":"host-c:SWM:planner",
+                    "orchestrator":"host-c:SWM:plan",
+                    "lanes":[{"address":LANE}],
+                    "automation":{"queues":[{
+                        "name":"lane",
+                        "approval_id":"follow-up",
+                        "approved_by":"host-c:SWM:planner",
+                        "lanes":[LANE],
+                        "tickets":["A-2"]
+                    }]}
                 }),
                 coordinator_lane,
             )
@@ -860,6 +871,31 @@ mod recovery {
             running_at_ms: now,
             observed_at_ms: recovery.observed_at_ms,
         };
+        (recipient, binding, watcher, recovery, request)
+    }
+
+    fn ordinary_wake_claim(recovery: &RecoveryRequest) -> String {
+        let encoded = serde_json::to_vec(&(
+            "SWM",
+            LANE.to_lowercase(),
+            ["A-1"],
+            recovery.scope_set_at_ms,
+            "A-1",
+            "CHECK_WORK",
+            Some("build-aaaaaaaaaaaaaaaa-succeeded"),
+        ))
+        .unwrap();
+        format!("{:x}", Sha256::digest(encoded))
+    }
+
+    #[trace("FR-078-AC-1", "FR-078-AC-2", "FR-078-AC-4")]
+    #[test]
+    fn registered_codex_build_wake_shares_the_original_recovery_fence() {
+        let Some(mut bus) = Bus::connect("registered-codex-wake") else {
+            return;
+        };
+        let (recipient, binding, watcher, mut recovery, request) = codex_build_fixture(&mut bus);
+        let now = request.running_at_ms;
         let lease = bus
             .relay
             .register_codex_wake(&request, &watcher, &binding)
@@ -889,17 +925,7 @@ mod recovery {
         );
         assert_eq!(queued(&mut bus, &recipient), 0);
         completion.attempt_sha256 = request.attempt_sha256;
-        let ordinary_claim = serde_json::to_vec(&(
-            "SWM",
-            LANE.to_lowercase(),
-            ["A-1"],
-            recovery.scope_set_at_ms,
-            "A-1",
-            "CHECK_WORK",
-            Some("build-aaaaaaaaaaaaaaaa-succeeded"),
-        ))
-        .unwrap();
-        recovery.claim = format!("{:x}", Sha256::digest(ordinary_claim));
+        recovery.claim = ordinary_wake_claim(&recovery);
         assert_eq!(
             bus.relay.recover_work(&recovery, &binding, true).unwrap(),
             RecoveryOutcome::Refused,
@@ -951,6 +977,314 @@ mod recovery {
             RecoveryOutcome::Refused,
         );
         assert_eq!(queued(&mut bus, &recipient), 1);
+    }
+
+    #[trace("FR-078-AC-5", "FR-078-AC-6", "FR-079-AC-5")]
+    #[test]
+    fn scoped_build_wake_uses_only_its_program_mailbox_and_preserves_the_fence() {
+        // Exercise the production configuration without mutating this parallel test process.
+        let name =
+            "recovery::scoped_build_wake_uses_only_its_program_mailbox_and_preserves_the_fence";
+        if std::env::var("IX_RELAY_CODEX_WAKE_ROUTE").as_deref() != Ok("scoped") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("IX_RELAY_CODEX_WAKE_ROUTE", "scoped")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        #[derive(Clone, Copy)]
+        enum End {
+            Delivered,
+            Replaced,
+            AbandonedQueued,
+            AbandonedInFlight,
+        }
+        for end in [
+            End::Delivered,
+            End::Replaced,
+            End::AbandonedQueued,
+            End::AbandonedInFlight,
+        ] {
+            let Some(mut bus) = Bus::connect("scoped-wake-isolation") else {
+                return;
+            };
+            let (recipient, binding, watcher, mut recovery, request) =
+                codex_build_fixture(&mut bus);
+            let prefix = bus.relay.scoped_codex_wake_prefix("SWM").unwrap();
+            let ready_key = format!("{prefix}ready:{}", LANE.to_lowercase());
+            let scoped_inbox = format!("{prefix}inbox:{}", recipient.name);
+            let lease_key = bus.key("codex-wake:host-c:swm:code");
+            let mut scoped = bus.another_connection().with_prefix(prefix);
+            let mut unrelated = bus
+                .another_connection()
+                .with_prefix(bus.relay.scoped_codex_wake_prefix("SECOND").unwrap());
+            let pop = |relay: &mut relay_core::Relay, claim| {
+                relay
+                    .pop_inbox_budget(&recipient.name, NonZeroUsize::new(1).unwrap(), 8192, claim)
+                    .unwrap()
+            };
+            let normal_claim = Claim::new(Popper::Watcher);
+            let scoped_claim = normal_claim.scoped_codex_wake();
+
+            for (program, lane, coordinator) in [
+                ("SWM", LANE, &binding),
+                ("SWM", "host-c:SWM:other", &watcher),
+                ("SECOND", LANE, &watcher),
+            ] {
+                assert!(
+                    !bus.relay
+                        .renew_scoped_codex_wake(program, lane, coordinator)
+                        .unwrap()
+                );
+            }
+            assert!(
+                bus.relay
+                    .register_codex_wake(&request, &watcher, &binding)
+                    .unwrap()
+                    .is_none()
+            );
+            let renew = |bus: &mut Bus| {
+                assert!(
+                    bus.relay
+                        .renew_scoped_codex_wake("SWM", LANE, &watcher)
+                        .unwrap()
+                );
+            };
+            renew(&mut bus);
+            let ttl: i64 = redis::Commands::pttl(&mut bus.raw, &ready_key).unwrap();
+            assert!((1..=10_000).contains(&ttl), "{ttl}");
+            let lease = bus
+                .relay
+                .register_codex_wake(&request, &watcher, &binding)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                bus.relay
+                    .scoped_codex_wake_recipient("SWM", LANE, &watcher)
+                    .unwrap(),
+                Some(binding.clone())
+            );
+            assert!(
+                bus.relay
+                    .scoped_codex_wake_recipient("SECOND", LANE, &watcher)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                bus.relay
+                    .scoped_codex_wake_recipient("SWM", LANE, &binding)
+                    .unwrap()
+                    .is_none()
+            );
+            let completion = CodexWakeCompletion {
+                lease_id: lease.id.clone(),
+                attempt_sha256: request.attempt_sha256,
+                finished_at_ms: request.running_at_ms,
+                terminal_state: "succeeded".into(),
+            };
+            recovery.claim = ordinary_wake_claim(&recovery);
+            let complete = |bus: &mut Bus| {
+                bus.relay
+                    .recover_codex_wake(&recovery, &watcher, &binding, true, &completion)
+                    .unwrap()
+            };
+
+            // A stopped consumer cannot authorize a new wait or turn a completed one into
+            // ordinary mail. Keep the old watcher-capability key absent for the whole run.
+            let capability = bus.key("recovery-v1:host-c");
+            let _: () = redis::Commands::del(&mut bus.raw, capability).unwrap();
+            let _: () = redis::Commands::pexpire_at(&mut bus.raw, &ready_key, 0).unwrap();
+            assert!(
+                bus.relay
+                    .read_codex_wake(LANE, &lease.id)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(complete(&mut bus), RecoveryOutcome::Refused);
+            assert_eq!(
+                bus.relay.recover_work(&recovery, &binding, true).unwrap(),
+                RecoveryOutcome::Refused
+            );
+            renew(&mut bus);
+
+            bus.relay
+                .send(&message(&recipient, "ordinary mail"))
+                .unwrap();
+            assert_eq!(complete(&mut bus), RecoveryOutcome::Refused);
+            assert!(pop(&mut scoped, scoped_claim).messages.is_empty());
+            let ordinary = pop(&mut bus.relay, normal_claim);
+            assert_eq!(ordinary.messages[0].text, "ordinary mail");
+            assert_eq!(complete(&mut bus), RecoveryOutcome::Refused);
+            assert!(
+                bus.relay
+                    .ack(&recipient.name, ordinary.batch.unwrap(), Popper::Watcher)
+                    .unwrap()
+            );
+
+            assert_eq!(complete(&mut bus), RecoveryOutcome::Queued);
+            assert_eq!(complete(&mut bus), RecoveryOutcome::Duplicate);
+            assert!(pop(&mut bus.relay, normal_claim).messages.is_empty());
+            assert!(pop(&mut unrelated, scoped_claim).messages.is_empty());
+
+            let program = bus.relay.program_doc("SWM").unwrap().unwrap();
+            let observed = bus.relay.lane_scopes().unwrap();
+            let append = |bus: &mut Bus| {
+                bus.relay.assign_approved(
+                    LANE,
+                    &scope(&["A-1", "A-2"]),
+                    &recipient.name,
+                    binding.process_id,
+                    1,
+                    &program,
+                    "lane",
+                    &observed,
+                )
+            };
+            assert!(matches!(
+                append(&mut bus),
+                Err(Error::Assign(AssignError::DeliveryPending))
+            ));
+
+            match end {
+                End::Replaced => {
+                    // The expired routed generation must be removed even if its replacement
+                    // uses the legacy wire format.
+                    let _: () = redis::Commands::set(
+                        &mut bus.raw,
+                        &lease_key,
+                        serde_json::to_string(&lease).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(complete(&mut bus), RecoveryOutcome::Refused);
+                    assert!(pop(&mut scoped, scoped_claim).messages.is_empty());
+                }
+                End::Delivered => {
+                    bus.relay
+                        .send(&message(&recipient, "ordinary mail after wake"))
+                        .unwrap();
+                    let assert_deferred = |scoped: &mut relay_core::Relay| {
+                        let deferred = pop(scoped, scoped_claim);
+                        assert!(deferred.messages.is_empty());
+                        assert!(deferred.batch.is_none());
+                        assert_eq!(deferred.pending, 1);
+                    };
+                    assert_deferred(&mut scoped);
+                    let ordinary = pop(&mut bus.relay, normal_claim);
+                    assert_eq!(ordinary.messages[0].text, "ordinary mail after wake");
+                    assert_deferred(&mut scoped);
+                    assert!(
+                        bus.relay
+                            .ack(&recipient.name, ordinary.batch.unwrap(), Popper::Watcher)
+                            .unwrap()
+                    );
+                    assert_eq!(complete(&mut bus), RecoveryOutcome::Duplicate);
+
+                    for (index, recovery) in [serde_json::json!(true), serde_json::Value::Null]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let mut entry =
+                            serde_json::to_value(message(&recipient, "malformed wake")).unwrap();
+                        entry["from"] = serde_json::json!("ix-board-recovery");
+                        entry["_relay"] = serde_json::json!({
+                            "original": format!("malformed/{index}"),
+                            "recipient": recipient.name.as_str(),
+                            "recovery": recovery,
+                        });
+                        let _: () =
+                            redis::Commands::lpush(&mut bus.raw, &scoped_inbox, entry.to_string())
+                                .unwrap();
+                        let removed = pop(&mut scoped, scoped_claim);
+                        assert!(removed.messages.is_empty());
+                        assert!(removed.batch.is_none());
+                        assert_eq!(removed.pending, 1);
+                    }
+
+                    let claimed = pop(&mut scoped, scoped_claim);
+                    assert_eq!(claimed.messages.len(), 1, "{claimed:?}");
+                    assert_eq!(claimed.messages[0].from.as_str(), "ix-board-recovery");
+                    assert!(claimed.messages[0].text.contains("Recheck A-1"));
+                    assert!(matches!(
+                        append(&mut bus),
+                        Err(Error::Assign(AssignError::DeliveryPending))
+                    ));
+                    assert!(
+                        scoped
+                            .ack_delivered(
+                                &recipient.name,
+                                claimed.batch.unwrap(),
+                                Popper::Watcher,
+                                DeliveryEvidence::CodexQueued,
+                            )
+                            .unwrap()
+                    );
+                }
+                End::AbandonedQueued | End::AbandonedInFlight => {
+                    if matches!(end, End::AbandonedInFlight) {
+                        let claim = scoped_claim.with_lease(std::time::Duration::ZERO);
+                        assert_eq!(pop(&mut scoped, claim).messages.len(), 1);
+                    } else {
+                        assert_eq!(scoped.inbox_len(&recipient.name).unwrap(), 1);
+                    }
+                    for key in [&ready_key, &lease_key] {
+                        let _: () = redis::Commands::pexpire_at(&mut bus.raw, key, 0).unwrap();
+                    }
+                    // The consumer never returned to drop or requeue this expired wake.
+                }
+            }
+            assert_eq!(append(&mut bus).unwrap().scope.refs.len(), 2);
+            assert!(pop(&mut scoped, scoped_claim).messages.is_empty());
+
+            let now = bus.relay.relay_now_ms().unwrap();
+            let receipts = ReceiptRequest {
+                since_ms: request.running_at_ms,
+                until_ms: now,
+                now_ms: now,
+                page_size: 20,
+                after: None,
+            };
+            let (malformed, wakes): (Vec<_>, Vec<_>) = scoped
+                .receipt_export(&receipts)
+                .unwrap()
+                .events
+                .into_iter()
+                .partition(|row| row.event.original_id.starts_with("malformed/"));
+            let outcomes: Vec<_> = wakes.into_iter().map(|row| row.event.outcome).collect();
+            if matches!(end, End::Delivered) {
+                assert_eq!(malformed.len(), 2);
+                for row in malformed {
+                    assert_eq!(row.event.outcome, ReceiptOutcome::Removed);
+                    assert_eq!(
+                        row.event.reason.as_deref(),
+                        Some("unexpected_scoped_message")
+                    );
+                    assert!(row.event.attempt_id.is_none());
+                }
+                assert_eq!(
+                    outcomes,
+                    [
+                        ReceiptOutcome::Queued,
+                        ReceiptOutcome::AttemptStarted,
+                        ReceiptOutcome::Delivered,
+                        ReceiptOutcome::Acknowledged
+                    ]
+                );
+            } else {
+                assert_eq!(outcomes.first(), Some(&ReceiptOutcome::Queued));
+                assert_eq!(outcomes.last(), Some(&ReceiptOutcome::Removed));
+            }
+            assert!(
+                !bus.relay
+                    .receipt_export(&receipts)
+                    .unwrap()
+                    .events
+                    .iter()
+                    .any(|row| row.event.sender == "ix-board-recovery")
+            );
+        }
     }
 
     #[trace("FR-078-AC-1", "FR-078-AC-2")]
