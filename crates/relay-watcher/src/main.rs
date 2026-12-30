@@ -86,7 +86,7 @@ use crate::{
 /// [`MAX_PROMPT_BYTES`] by the pop itself, see [`RelayInbox::pop`].
 const BATCH: NonZeroUsize = NonZeroUsize::new(50).expect("50 is non-zero");
 /// One original message per native Codex turn keeps the reply's sender exact.
-const NATIVE_BATCH: NonZeroUsize = NonZeroUsize::new(1).expect("1 is non-zero");
+const NATIVE_BATCH: NonZeroUsize = NonZeroUsize::MIN;
 
 /// How large one `herdr agent prompt` payload is allowed to get: the byte
 /// budget of [`Relay::pop_inbox_budget`], which counts each message as it
@@ -546,9 +546,9 @@ impl WatcherState {
     }
 
     #[implements("FR-19430-AC-6")]
-    fn native_worker(&mut self) -> &mut NativeWorker {
+    fn native_worker(&mut self) -> Option<&mut NativeWorker> {
         let connection = self.native_connection.clone();
-        self.native_worker.get_or_insert_with(|| {
+        if self.native_worker.is_none() {
             let (tx, tasks) = mpsc::sync_channel::<NativeTask>(1);
             let (results, rx) = mpsc::sync_channel::<NativeResult>(1);
             let thread = std::thread::Builder::new()
@@ -577,13 +577,14 @@ impl WatcherState {
                         }
                     }
                 })
-                .expect("native worker thread creation failed");
-            NativeWorker {
+                .ok()?;
+            self.native_worker = Some(NativeWorker {
                 tx,
                 rx,
                 _thread: thread,
-            }
-        })
+            });
+        }
+        self.native_worker.as_mut()
     }
 
     /// The wake owed at `now` without waiting for a message: the sweep when it
@@ -1890,7 +1891,10 @@ fn tick<H: Herdr + Deliverer>(
             batch: batch_id,
             book: AddressBook::from_registrations(&regs),
         };
-        let sent = queue_native_task(&state.native_worker().tx, task);
+        let sent = match state.native_worker() {
+            Some(worker) => queue_native_task(&worker.tx, task),
+            None => Err(task),
+        };
         match sent {
             Ok(()) => {
                 state.native_pending = Some(NativePending {

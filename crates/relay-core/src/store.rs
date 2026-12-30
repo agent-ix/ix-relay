@@ -331,6 +331,9 @@ impl Relay {
             recipient: target.clone(),
             exec_env: exec_env.to_vec(),
         };
+        let tab = address.tab().ok_or_else(|| Error::UnverifiedEnrollment {
+            reason: "OpenShell recipient lane has no tab".into(),
+        })?;
         let reply: i64 = redis::Script::new(REGISTER_OPEN_SHELL)
             .key(self.keys.agents_key())
             .key(self.keys.openshell_recipients_key())
@@ -341,7 +344,7 @@ impl Relay {
             .arg(encode(&registration))
             .arg(address.server())
             .arg(address.workspace())
-            .arg(address.tab().expect("validated OpenShell lane has a tab"))
+            .arg(tab)
             .invoke(&mut self.conn)?;
         match reply {
             0 | 1 => {}

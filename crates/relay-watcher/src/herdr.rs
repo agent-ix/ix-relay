@@ -479,7 +479,9 @@ pub(super) fn deliver_openshell_prepared_with_runner(
     let env_insert_at = exec
         .iter()
         .position(|arg| arg == "--gateway")
-        .expect("OpenShell exec command includes its gateway scope");
+        .ok_or_else(|| {
+            DeliverError::NotSent("OpenShell exec gateway scope is unavailable".into())
+        })?;
     for value in exec_env.iter().rev() {
         exec.splice(
             env_insert_at..env_insert_at,
