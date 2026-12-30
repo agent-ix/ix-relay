@@ -557,7 +557,14 @@ pub fn try_deliver<H: Herdr + Deliverer>(
                                 "unverified Codex session for native work delivery".into(),
                             )
                         })
-                        .and_then(|_| {
+                        .and_then(|session| herdr.codex_home(pane, session))
+                        .and_then(|current_home| {
+                            if current_home != home {
+                                return Err(DeliverError::Deferred(
+                                    "Codex recovery foreground home changed since registration"
+                                        .into(),
+                                ));
+                            }
                             herdr.post_codex_prepared(
                                 &target,
                                 Some(home),
@@ -883,6 +890,8 @@ mod tests {
         openshell_result: Option<DeliverError>,
         midturn: bool,
         queue_homes: RefCell<Vec<std::path::PathBuf>>,
+        foreground_codex_home: RefCell<Option<std::path::PathBuf>>,
+        codex_home_checks: RefCell<Vec<(String, String)>>,
     }
 
     impl FakeHerdr {
@@ -905,6 +914,8 @@ mod tests {
                 openshell_result: None,
                 midturn: false,
                 queue_homes: RefCell::default(),
+                foreground_codex_home: RefCell::default(),
+                codex_home_checks: RefCell::default(),
             }
         }
     }
@@ -922,6 +933,20 @@ mod tests {
                 .borrow_mut()
                 .push((title.to_owned(), body.to_owned()));
             self.notify_result.clone()
+        }
+
+        fn codex_home(
+            &self,
+            pane: &PaneId,
+            session: &SessionId,
+        ) -> Result<std::path::PathBuf, DeliverError> {
+            self.codex_home_checks
+                .borrow_mut()
+                .push((pane.to_string(), session.to_string()));
+            self.foreground_codex_home
+                .borrow()
+                .clone()
+                .ok_or_else(|| DeliverError::Deferred("test has no foreground Codex home".into()))
         }
     }
 
@@ -1217,6 +1242,7 @@ mod tests {
         let home = std::path::PathBuf::from("/fixture/dedicated-codex-home");
         let mut herdr = FakeHerdr::with_gets(Vec::new());
         herdr.route = Route::Codex;
+        herdr.foreground_codex_home.replace(Some(home.clone()));
         let mut wake = batch(raw);
         wake.messages[0].from = "ix-board-recovery".parse().unwrap();
         wake.rendered = raw.into();
@@ -1240,6 +1266,87 @@ mod tests {
         assert_eq!(&*herdr.queue_homes.borrow(), &[home]);
         assert_eq!(&*herdr.posts.borrow(), &[raw]);
         assert!(herdr.prompts.borrow().is_empty());
+        assert_eq!(
+            &*herdr.codex_home_checks.borrow(),
+            &[("w1:p1".into(), SID.into())]
+        );
+    }
+
+    #[test]
+    #[trace("FR-075-AC-10", "FR-075-AC-11")]
+    fn fleet_delivery_refuses_stale_foreground_home_before_reserving() {
+        let pane: PaneId = "w1:p1".parse().unwrap();
+        let session: SessionId = SID.parse().unwrap();
+        let machine: relay_core::MachineName = "hub".parse().unwrap();
+        let recipient = relay_core::AgentName::for_session(&machine, &session);
+        let lane: relay_core::Address = "hub:EA:code".parse().unwrap();
+        let mut fleet_batch = batch("perform the managed task");
+        fleet_batch.messages[0].assignment =
+            Some(Box::new(relay_core::delivery::ManagedAssignmentStamp {
+                schema: relay_core::delivery::AssignmentSchema::V1,
+                authority: Some(lane.clone()),
+                lane,
+                recipient: recipient.clone(),
+                session: session.clone(),
+                revision: 1,
+                digest: "a".repeat(64),
+            }));
+        let claim = relay_core::delivery::DeliveryClaim {
+            original_id: "original-1".into(),
+            attempt_id: "attempt-1".into(),
+        };
+        let mut inbox = FakeInbox::once(PopOutcome::Popped(fleet_batch.clone()));
+        inbox.prepared = Some(Ok(relay_core::delivery::DeliverySnapshot {
+            messages: fleet_batch.messages.clone(),
+            claims: vec![Some(claim)],
+            ..Default::default()
+        }));
+        let mut herdr = FakeHerdr::with_gets(Vec::new());
+        herdr.route = Route::Codex;
+        herdr
+            .foreground_codex_home
+            .replace(Some(std::path::PathBuf::from(
+                "/fixture/replacement-codex-home",
+            )));
+        let registered_home = std::path::PathBuf::from("/fixture/dedicated-codex-home");
+
+        let outcome = try_deliver(
+            &herdr,
+            DeliveryContext {
+                lead: recipient.as_str(),
+                kind: "codex",
+                pane: &pane,
+                registered_session_id: Some(&session),
+                registered_codex_home: Some(&registered_home),
+            },
+            Notice::Needed,
+            false,
+            &mut inbox,
+        );
+
+        assert_eq!(
+            outcome,
+            Outcome::SocketDeferred {
+                requeued: 1,
+                why: "Codex recovery foreground home changed since registration".into(),
+            }
+        );
+        assert_eq!(
+            &*herdr.codex_home_checks.borrow(),
+            &[(pane.to_string(), session.to_string())]
+        );
+        assert!(
+            herdr.posts.borrow().is_empty(),
+            "stale process is not submitted"
+        );
+        assert!(herdr.queue_homes.borrow().is_empty());
+        assert!(
+            inbox.reservations.is_empty(),
+            "stale process never reserves Fleet claims"
+        );
+        assert!(inbox.prepared.is_some(), "final preparation did not run");
+        assert_eq!(inbox.requeued.len(), 1);
+        assert!(inbox.acked.is_empty());
     }
 
     /// A scripted [`Inbox`]: `pop` returns each queued outcome in turn
@@ -1254,6 +1361,7 @@ mod tests {
         acked: Vec<relay_core::BatchId>,
         dead: Vec<relay_core::BatchId>,
         replies: Vec<(relay_core::BatchId, String, String)>,
+        reservations: Vec<(relay_core::BatchId, String, usize)>,
     }
 
     impl FakeInbox {
@@ -1265,6 +1373,7 @@ mod tests {
                 acked: Vec::new(),
                 dead: Vec::new(),
                 replies: Vec::new(),
+                reservations: Vec::new(),
             }
         }
 
@@ -1274,6 +1383,17 @@ mod tests {
     }
 
     impl Inbox for FakeInbox {
+        fn reserve_fleet(
+            &mut self,
+            batch: relay_core::BatchId,
+            session: &SessionId,
+            claims: &[relay_core::delivery::DeliveryClaim],
+        ) -> Result<(), DeliverError> {
+            self.reservations
+                .push((batch, session.to_string(), claims.len()));
+            Ok(())
+        }
+
         fn prepare(
             &mut self,
             _batch: &PoppedBatch,

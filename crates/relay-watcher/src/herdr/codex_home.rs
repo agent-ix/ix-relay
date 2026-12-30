@@ -69,6 +69,21 @@ fn process_id(runner: &impl ProcessRunner, pane: &PaneId) -> Result<Option<u32>,
         .then_some(process.pid))
 }
 
+/// Verifies the currently foreground embedded process, Herdr session, and its
+/// queue home for a registered Codex recipient. The returned home is evidence
+/// for the caller to compare with the persisted registration; it is not a
+/// fallback routing home.
+#[implements("FR-075-AC-10")]
+pub(crate) fn resolve_registered(
+    runner: &impl ProcessRunner,
+    pane: &PaneId,
+    session: &SessionId,
+) -> Result<PathBuf, DeliverError> {
+    resolve_with(runner, pane, session, None, process_home, || false)?.ok_or_else(|| {
+        deferred("Codex recovery found no dedicated embedded queue home for the foreground process")
+    })
+}
+
 /// Rechecks the exact idle embedded process named by a scoped queue's lease.
 #[implements("FR-078-AC-6")]
 pub(crate) fn resolve_scoped(
