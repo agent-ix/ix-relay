@@ -78,7 +78,7 @@ function preDeliveryAndResume using v(): Boolean pure {
 // P19 begins after native transport acceptance. Even after expiry the
 // transport record is the authority for the original claim and receipt.
 enum Readback { Unresolved, FinalNoEffect, ReplaySameKey, Conflicted }
-enum RetryVerdict { RetainCustody, ReturnDue, ReplayOriginal, FailRepairWake }
+enum RetryVerdict { RetainCustody, RecordFinalNoEffect, ReplayOriginal }
 enum BindingPart { Original, Different, Missing }
 enum NativeBinding { Prior, Successor }
 
@@ -92,8 +92,7 @@ record Custody {
 function p19 using v(proof: Readback, exactAcceptedCustody: Boolean, retryEligible: Boolean,
                      replayKey: BindingPart): RetryVerdict pure {
   if not exactAcceptedCustody then RetryVerdict::RetainCustody
-  else if proof = Readback::FinalNoEffect then
-    if retryEligible then RetryVerdict::ReturnDue else RetryVerdict::FailRepairWake
+  else if proof = Readback::FinalNoEffect then RetryVerdict::RecordFinalNoEffect
   else if proof = Readback::ReplaySameKey and replayKey = BindingPart::Original
     then RetryVerdict::ReplayOriginal
   else RetryVerdict::RetainCustody
@@ -116,8 +115,8 @@ function rebind using v(committed: Custody, observed: Custody, sameEpoch: Boolea
 
 function p19Safe using v(proof: Readback, exactCustody: Boolean, eligible: Boolean, keyChoice: BindingPart): Boolean pure {
   let disposition: RetryVerdict = p19(proof, exactCustody, eligible, keyChoice) in
-  (disposition != RetryVerdict::ReturnDue or (exactCustody and eligible and proof = Readback::FinalNoEffect))
-  and (disposition != RetryVerdict::FailRepairWake or (exactCustody and not eligible and proof = Readback::FinalNoEffect))
+  (disposition != RetryVerdict::RecordFinalNoEffect or (exactCustody and proof = Readback::FinalNoEffect))
+  and disposition = p19(proof, exactCustody, not eligible, keyChoice)
   and (disposition != RetryVerdict::ReplayOriginal
        or (exactCustody and proof = Readback::ReplaySameKey and keyChoice = BindingPart::Original))
   and (proof != Readback::Unresolved or disposition = RetryVerdict::RetainCustody)
@@ -150,8 +149,8 @@ function custodyCases using v(): Boolean pure {
         sameEpoch, successorProof
       )
   )))))))))
-  and p19(Readback::FinalNoEffect, true, true, BindingPart::Original) = RetryVerdict::ReturnDue
-  and p19(Readback::FinalNoEffect, true, false, BindingPart::Original) = RetryVerdict::FailRepairWake
+  and p19(Readback::FinalNoEffect, true, true, BindingPart::Original) = RetryVerdict::RecordFinalNoEffect
+  and p19(Readback::FinalNoEffect, true, false, BindingPart::Original) = RetryVerdict::RecordFinalNoEffect
   and p19(Readback::ReplaySameKey, true, true, BindingPart::Original) = RetryVerdict::ReplayOriginal
   and p19(Readback::ReplaySameKey, true, false, BindingPart::Original) = RetryVerdict::ReplayOriginal
   and p19(Readback::ReplaySameKey, true, true, BindingPart::Different) = RetryVerdict::RetainCustody
@@ -169,6 +168,34 @@ function claimJoinCases using v(): Boolean pure {
     and not sameAcceptedClaim(true, true, true, false)
 }
 
+enum PriorCustody { None, NeverSubmittedSettled, Accepted, Unknown }
+enum RuntimeCut { Missing, ExactFresh, Spent, PriorGeneration }
+
+function mayClaim using v(prior: PriorCustody, cut: RuntimeCut, liveCurrent: Boolean, budgetAvailable: Boolean): Boolean pure {
+  liveCurrent and (prior = PriorCustody::None
+    or (prior = PriorCustody::NeverSubmittedSettled and cut = RuntimeCut::ExactFresh and budgetAvailable))
+}
+
+function maySubmit using v(claimCommitted: Boolean, sameConsumedCut: Boolean, currentBinding: Boolean, liveWait: Boolean): Boolean pure {
+  claimCommitted and sameConsumedCut and currentBinding and liveWait
+}
+
+function subsequentClaimCases using v(): Boolean pure {
+  mayClaim(PriorCustody::None, RuntimeCut::Missing, true, true)
+    and mayClaim(PriorCustody::NeverSubmittedSettled, RuntimeCut::ExactFresh, true, true)
+    and not mayClaim(PriorCustody::NeverSubmittedSettled, RuntimeCut::Missing, true, true)
+    and not mayClaim(PriorCustody::NeverSubmittedSettled, RuntimeCut::Spent, true, true)
+    and not mayClaim(PriorCustody::NeverSubmittedSettled, RuntimeCut::PriorGeneration, true, true)
+    and not mayClaim(PriorCustody::NeverSubmittedSettled, RuntimeCut::ExactFresh, false, true)
+    and not mayClaim(PriorCustody::NeverSubmittedSettled, RuntimeCut::ExactFresh, true, false)
+    and not mayClaim(PriorCustody::Accepted, RuntimeCut::ExactFresh, true, true)
+    and not mayClaim(PriorCustody::Unknown, RuntimeCut::ExactFresh, true, true)
+    and maySubmit(true, true, true, true)
+    and not maySubmit(true, false, true, true)
+    and not maySubmit(true, true, false, true)
+    and not maySubmit(true, true, true, false)
+}
+
 function checkWake using v(): Boolean pure {
-  preDeliveryAndResume() and custodyCases() and claimJoinCases()
+  preDeliveryAndResume() and custodyCases() and claimJoinCases() and subsequentClaimCases()
 }

@@ -133,8 +133,8 @@ operating_contract:
       emitted_events: []
     - id: m24_step_009
       operation: m24_step_009
-      event: ix://agent-ix/ix-relay/E138
-      actor: actor_05
+      event: ix://agent-ix/ix-runtime/E127
+      actor: actor_runtime_wait
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
@@ -183,7 +183,7 @@ operating_contract:
     - id: m24_step_016
       operation: m24_step_016
       event: ix://agent-ix/dev-team/E124
-      actor: actor_08
+      actor: actor_runtime_wait
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
@@ -392,8 +392,8 @@ operating_contract:
       emitted_events: []
     - id: m24_step_046
       operation: m24_step_046
-      event: ix://agent-ix/ix-relay/E137
-      actor: actor_04
+      event: ix://agent-ix/ix-relay/E125
+      actor: actor_01
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
@@ -402,6 +402,9 @@ operating_contract:
       evidence:
         - fact: ix://agent-ix/ix-relay/E125
           authority: ix://agent-ix/ix-relay/FR-1587
+          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
+        - fact: ix://agent-ix/dev-team/E124
+          authority: ix://agent-ix/ix-runtime/M24
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_002
@@ -469,14 +472,11 @@ operating_contract:
       on_unknown: wait-for-evidence
     - clause: m24_guard_009
       evidence:
-        - fact: ix://agent-ix/ix-relay/E138
-          authority: ix://agent-ix/ix-relay/FR-1587
+        - fact: ix://agent-ix/ix-runtime/E127
+          authority: ix://agent-ix/ix-runtime/M24
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
         - fact: ix://agent-ix/ix-relay/E376
           authority: ix://agent-ix/ix-relay/FR-1587
-          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
-        - fact: ix://agent-ix/ix-relay/E137
-          authority: ix://agent-ix/ix-relay/E137
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_010
@@ -527,7 +527,7 @@ operating_contract:
     - clause: m24_guard_016
       evidence:
         - fact: ix://agent-ix/dev-team/E124
-          authority: ix://agent-ix/ix-relay/FR-1587
+          authority: ix://agent-ix/ix-runtime/M24
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
     - clause: m24_guard_017
@@ -686,6 +686,21 @@ operating_contract:
           authority: ix://agent-ix/ix-runtime/M24
           freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
       on_unknown: wait-for-evidence
+    - clause: m24_guard_046
+      evidence:
+        - fact: ix://agent-ix/ix-relay/E125
+          authority: ix://agent-ix/ix-relay/FR-1587
+          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
+        - fact: ix://agent-ix/ix-relay/E368
+          authority: ix://agent-ix/ix-relay/FR-1587
+          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
+        - fact: ix://agent-ix/ix-runtime/m24_authorized_effect
+          authority: ix://agent-ix/ix-runtime/M24
+          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
+        - fact: ix://agent-ix/dev-team/E124
+          authority: ix://agent-ix/ix-runtime/M24
+          freshness_rule: ix://agent-ix/ix-relay/FR-1587-AC-2
+      on_unknown: wait-for-evidence
   clocks:
     - id: claim_lease
       authority: ix://agent-ix/ix-relay/FR-1587
@@ -750,23 +765,27 @@ This draft binds catalogue events through the merged SWM-1545 operating contract
 | evidence_040 | Boolean | 0..1 | |
 | evidence_041 | Boolean | 0..1 | |
 | evidence_042 | Boolean | 0..1 | |
+| evidence_046 | Boolean | 0..1 | |
+| claim_class | String | 0..1 | minLength: 1 |
 | p19_outcome | String | 0..1 | minLength: 1 |
 | successor_custody | String | 0..1 | minLength: 1 |
 
-Each P19 clause compares the same single outcome for the exact accepted receipt. `hold` applies to unresolved or conflicting evidence. `replay_original` requires authorized same-key replay and original custody. `release_to_due` requires verified no-effect and an available new attempt. `exhausted_final_no_effect` requires the same no-effect proof and exhausted attempts. Absent or contradictory source evidence admits no releasing branch. Each successor clause compares one custody class at the exact current registration commit. The classes are `claimed` for a preserved submitted-or-reserved claim with no accepted receipt, `delivered` for a preserved accepted claim/receipt, and `due` for a verified unclaimed due trigger.
+Each claim compares one scoped `claim_class` derived from the original Runtime E124 and exact current registration and custody. `initial` requires verified absence of any original claim. `runtime_next` requires a safely settled never-submitted preceding claim and the distinct one-use Runtime T34 cut, consumed for this claim and rechecked at submit. `refused` has no effect. Missing or terminal Runtime authority admits no fresh claim.
+
+Each P19 clause compares one outcome for exact accepted E376. `hold` covers unresolved or conflicting evidence. `replay_original` requires verified no-new-effect replay under the original key and receipt. `final_no_effect_for_settlement` records proof for Runtime and preserves original accepted custody. None of these branches admits a new claim. Terminal E127 projects the exact Runtime disposition separately. The disjoint `claimed`, `delivered` and `due` successor classes distinguish retained unaccepted claim, accepted claim/receipt and verified unclaimed due intent.
 
 ## Invariants
 
 ### m24_guard_001
 
 ```filament
-self.evidence_001 = true
+self.evidence_001 = true and self.claim_class = "initial"
 ```
 
 ### m24_guard_002
 
 ```filament
-self.evidence_002 = true
+self.evidence_002 = true and self.claim_class = "refused"
 ```
 
 ### m24_guard_003
@@ -802,13 +821,13 @@ self.evidence_007 = true and self.p19_outcome = "replay_original"
 ### m24_guard_008
 
 ```filament
-self.evidence_008 = true and self.p19_outcome = "release_to_due"
+self.evidence_008 = true and self.p19_outcome = "final_no_effect_for_settlement"
 ```
 
 ### m24_guard_009
 
 ```filament
-self.evidence_009 = true and self.p19_outcome = "exhausted_final_no_effect"
+self.evidence_009 = true
 ```
 
 ### m24_guard_010
@@ -1009,11 +1028,17 @@ self.evidence_041 = true
 self.evidence_042 = true
 ```
 
+### m24_guard_046
+
+```filament
+self.evidence_046 = true and self.claim_class = "runtime_next"
+```
+
 ## Operations
 
 ### m24_step_001
 
-Source `M24-T11`. Actor Relay wake consumer. Trigger E125 `wake.claimed`. The applied evidence is **G7, G8**. Source effects: Atomically reserve the exclusive claim and provider delivery key for the exact wait and current registration revision. The owning requirements specify the permitted effect and its proof obligations.
+Source `M24-T11` initial path. Require the original Runtime E124, current nonterminal registration and proved absence of an existing attempt. Reserve one claim and stable original key under the same cut.
 
 Pre: m24_guard_001
 
@@ -1043,43 +1068,43 @@ Pre: m24_guard_005
 
 ### m24_step_006
 
-Source `M24-T16`. Actor Relay clock; exact provider readback or replay capability. Trigger E138 `route.deadline_elapsed`. The applied evidence is **P19 expired with unresolved or conflicting proof; retain original custody**. Source effects: Keep the current claim/key/receipt during readback or same-key replay. Only final no-effect permits guarded release to Due; charge a fresh attempt at its committed claim, never at this expiry. The owning requirements specify the permitted effect and its proof obligations.
+Source `M24-T16`. Actor Relay clock; exact provider readback or replay capability. Trigger E138 `route.deadline_elapsed`. The applied evidence is **P19 expired with unresolved or conflicting proof; retain original custody**. Source effects: Preserve accepted custody through readback and guaranteed original-key replay. Final no-effect is settlement evidence for Runtime and grants no fresh attempt. The owning requirements specify the permitted effect and its proof obligations.
 
 Pre: m24_guard_006
 
 ### m24_step_007
 
-Source `M24-T16`. Actor Relay clock; exact provider readback or replay capability. Trigger E138 `route.deadline_elapsed`. The applied evidence is **P19 expired and provider guarantees exact same-key replay; retain original custody**. Source effects: Keep the current claim/key/receipt during readback or same-key replay. Only final no-effect permits guarded release to Due; charge a fresh attempt at its committed claim, never at this expiry. The owning requirements specify the permitted effect and its proof obligations.
+Source `M24-T16`. Actor Relay clock; exact provider readback or replay capability. Trigger E138 `route.deadline_elapsed`. The applied evidence is **P19 expired and provider guarantees exact same-key replay; retain original custody**. Source effects: Preserve accepted custody through readback and guaranteed original-key replay. Final no-effect is settlement evidence for Runtime and grants no fresh attempt. The owning requirements specify the permitted effect and its proof obligations.
 
 Pre: m24_guard_007
 
 ### m24_step_008
 
-Source `M24-T16`. Actor Relay clock; exact provider readback or replay capability. Trigger E138 `route.deadline_elapsed`. The applied evidence is **P19 expired, final no-effect verified and new attempt permitted**. Source effects: Keep the current claim/key/receipt during readback or same-key replay. Only final no-effect permits guarded release to Due; charge a fresh attempt at its committed claim, never at this expiry. The owning requirements specify the permitted effect and its proof obligations.
+Source `M24-T16`. Verified provider final no-effect joins accepted E376 and the P19 instance. Record proof for Runtime settlement. Keep the original claim, key and receipt. No new claim authority is created.
 
 Pre: m24_guard_008
 
 ### m24_step_009
 
-Source `M24-T17`. Actor Relay clock; Relay custody owner and Runtime registration authority. Trigger E138 `route.deadline_elapsed`. The applied evidence is **P19 expired, retry exhausted and exact authoritative final no-effect**. Source effects: Record RepairWake, retain unresolved custody. Relay exposes final transport evidence for Runtime to close its registration. The owning requirements specify the permitted effect and its proof obligations.
+Source `M24-T17`. Project exact Runtime terminal E127 for the original wait and accepted custody. Record the declared recovery disposition and keep original claim/key/receipt for reconciliation. Terminal registration forbids new claim and submit.
 
 Pre: m24_guard_009
 
 ### m24_step_010
 
-Source `M24-T19`. Actor Runtime resume authority; Relay compares custody. Trigger E377 `wake.rebound`. The applied evidence is **Successor verified in the same epoch and exact previously committed claim retained**. Source effects: Compare and update the registration binding only. Preserve committed claim, key, attempt disposition and original receipt, including its observed generation. Continue readback on that exact claim. The owning requirements specify the permitted effect and its proof obligations.
+Source `M24-T19`. Actor Runtime resume authority; Relay compares custody. Trigger E377 `wake.rebound`. The applied evidence is **Successor verified in the same epoch and exact previously committed claim retained**. Source effects: Compare and update the registration binding only. Preserve committed claim, key, attempt disposition and original receipt, including its observed generation. Continue readback on that exact claim. Fence unused former-generation authorization and project the original Runtime E377 without issuing another. The owning requirements specify the permitted effect and its proof obligations.
 
 Pre: m24_guard_010
 
 ### m24_step_011
 
-Source `M24-T19`. Actor Runtime resume authority; Relay compares custody. Trigger E377 `wake.rebound`. The applied evidence is **Successor verified in the same epoch and exact accepted custody and receipt retained**. Source effects: Compare and update the registration binding only. Preserve committed claim, key, attempt disposition and original receipt, including its observed generation. Continue readback on that exact claim. The owning requirements specify the permitted effect and its proof obligations.
+Source `M24-T19`. Actor Runtime resume authority; Relay compares custody. Trigger E377 `wake.rebound`. The applied evidence is **Successor verified in the same epoch and exact accepted custody and receipt retained**. Source effects: Compare and update the registration binding only. Preserve committed claim, key, attempt disposition and original receipt, including its observed generation. Continue readback on that exact claim. Fence unused former-generation authorization and project the original Runtime E377 without issuing another. The owning requirements specify the permitted effect and its proof obligations.
 
 Pre: m24_guard_011
 
 ### m24_step_012
 
-Source `M24-T19`. Actor Runtime resume authority; Relay compares custody. Trigger E377 `wake.rebound`. The applied evidence is **Verified same-epoch successor and verified unclaimed due intent**. Source effects: Compare and update the registration binding only. Preserve committed claim, key, attempt disposition and original receipt, including its observed generation. Continue readback on that exact claim. The owning requirements specify the permitted effect and its proof obligations.
+Source `M24-T19`. Actor Runtime resume authority; Relay compares custody. Trigger E377 `wake.rebound`. The applied evidence is **Verified same-epoch successor and verified unclaimed due intent**. Source effects: Compare and update the registration binding only. Preserve committed claim, key, attempt disposition and original receipt, including its observed generation. Continue readback on that exact claim. Fence unused former-generation authorization and project the original Runtime E377 without issuing another. The owning requirements specify the permitted effect and its proof obligations.
 
 Pre: m24_guard_012
 
@@ -1103,7 +1128,7 @@ Pre: m24_guard_015
 
 ### m24_step_016
 
-Source `M24-T09`. Actor Provider or authorized timer. Trigger E124 `wait.due`. The applied evidence is **Authenticated exact provider terminal event enters transport at Due**. Source effects: Enqueue the scoped wake (M17, route R14). The owning requirements specify the permitted effect and its proof obligations.
+Source `M24-T09` and early `M24-T10`. Consume only Runtime's original E124 for the exact committed wait and trigger. The original E165 or named timer expiry is causal evidence. The early-terminal path has no synthetic Armed stage. Enqueue or reconcile the same scoped wake once.
 
 Pre: m24_guard_016
 
@@ -1277,15 +1302,15 @@ Pre: m24_guard_007
 
 ### m24_step_045
 
-Source `M24-T16`. Verified provider final no-effect joins the recorded E138 P19 expiry and exact accepted E376 custody. A fresh attempt may begin only where the approved policy still permits it.
+Source `M24-T16`. Independently arrived E137 no-effect joins the matching E138 P19 and accepted E376. Record it for Runtime settlement and keep original custody. No fresh attempt is authorized.
 
 Pre: m24_guard_008
 
 ### m24_step_046
 
-Source `M24-T17`. Verified provider final no-effect joins the recorded E138 P19 expiry and exact accepted E376 custody with exhausted retry budget. Record the RepairWake duty and verify Runtime's resulting lifecycle separately.
+Source `M24-T11` subsequent path. Require settled exact E368 non-submission and the live nonterminal Runtime T34 authorization for this wait, original E124, protected registration revision, epoch, generation, prior custody and next ordinal. Atomically consume it for the claim. At submit, check the same consumed authorization and exact current registration, recipient and attempt. Prior accepted delivery or absent/stale/terminal authorization prevents fresh effects.
 
-Pre: m24_guard_009
+Pre: m24_guard_046
 
 ## States
 
@@ -1313,7 +1338,7 @@ Pre: m24_guard_009
 | Delivered | Resumed | m24_step_005 | m24_guard_005 | |
 | Delivered | Delivered | m24_step_006 | m24_guard_006 | |
 | Delivered | Delivered | m24_step_007 | m24_guard_007 | |
-| Delivered | Due | m24_step_008 | m24_guard_008 | |
+| Delivered | Delivered | m24_step_008 | m24_guard_008 | |
 | Delivered | Failed | m24_step_009 | m24_guard_009 | |
 | Rebinding | Claimed | m24_step_010 | m24_guard_010 | |
 | Rebinding | Delivered | m24_step_011 | m24_guard_011 | |
@@ -1349,8 +1374,8 @@ Pre: m24_guard_009
 | Lost | Lost | m24_step_041 | m24_guard_041 | |
 | Lost | Lost | m24_step_042 | m24_guard_042 | |
 | Delivered | Delivered | m24_step_044 | m24_guard_007 | |
-| Delivered | Due | m24_step_045 | m24_guard_008 | |
-| Delivered | Failed | m24_step_046 | m24_guard_009 | |
+| Delivered | Delivered | m24_step_045 | m24_guard_008 | |
+| Due | Claimed | m24_step_046 | m24_guard_046 | |
 
 ## Unbound source rows
 
@@ -1364,6 +1389,5 @@ Pre: m24_guard_009
 | M24-T06 | Runtime registration half or cross-boundary progress, referenced in SWM-1588 |
 | M24-T07 | Runtime registration half or cross-boundary progress, referenced in SWM-1588 |
 | M24-T08 | Runtime registration half or cross-boundary progress, referenced in SWM-1588 |
-| M24-T10 | Source state set is conditional or outside the projected submachine |
 | M24-T22 | No unambiguous primary catalogue trigger |
 | M24-T25 | Source state set is conditional or outside the projected submachine |

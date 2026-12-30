@@ -11,7 +11,7 @@ review_set: subset
 
 ## Summary
 
-The typed candidates preserve exact event kinds and original causes. M19 verifies one exact completion policy. M24 uses separate P1 and P19 clock arms and one verified custody class per decision. Lost remains a recoverable state until authenticated Runtime closure. Unknown guard evidence holds the transition. M24 T16 retains accepted custody on P19 expiry, and T19 preserves the exact committed claim, key, receipt and original observation across a verified same-epoch successor.
+The typed candidates preserve exact event kinds and original causes. M19 verifies one exact completion policy. M24 uses separate P1 and P19 clock arms and one verified custody class per decision. Lost remains a recoverable state until authenticated Runtime closure. Unknown guard evidence holds the transition. Runtime alone publishes E124, which Relay consumes once, including the early build result. Any later claim consumes a distinct Runtime T34 authorization. T16 preserves accepted custody and T19 projects original E377 with the existing claim, key, receipt and deadline.
 
 ### Review selection
 
