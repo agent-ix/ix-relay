@@ -8,12 +8,14 @@ use std::{
 
 const SELECTORS: &[&str] = &[
     "tests::unanswered_native_delivery_times_out_without_blocking_tick_heartbeat_or_herdr",
+    "tests::unreadable_native_lease_renewal_does_not_block_ordinary_delivery_or_heartbeat",
     "tests::persisted_codex_homes_route_private_bus_delivery_and_missing_home_refuses",
     "tests::native_worker_queue_is_bounded_and_dispatch_never_waits_for_capacity",
     "watch::tests::codex_delivery_uses_each_registration_home_and_refuses_missing_home",
 ];
 const REDIS_SELECTORS: &[&str] = &[
     "tests::unanswered_native_delivery_times_out_without_blocking_tick_heartbeat_or_herdr",
+    "tests::unreadable_native_lease_renewal_does_not_block_ordinary_delivery_or_heartbeat",
     "tests::persisted_codex_homes_route_private_bus_delivery_and_missing_home_refuses",
 ];
 

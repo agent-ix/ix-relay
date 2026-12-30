@@ -1797,18 +1797,24 @@ fn tick<H: Herdr + Deliverer>(
         .as_ref()
         .filter(|pending| !pending.worker_finished)
     {
-        let renewed = relay.renew_batch(
+        let renewal = relay.renew_batch(
             &pending.lead,
             pending.batch.batch,
             relay_core::WATCHER_LEASE,
             Now::Server,
             Popper::Watcher,
-        )?;
-        if renewed == 0 {
-            log(format!(
+        );
+        match renewal {
+            Ok(0) => log(format!(
                 "{}: native batch {} no longer has its watcher lease while delivery is outstanding",
                 pending.lead, pending.batch.batch
-            ));
+            )),
+            Ok(_) => {}
+            Err(relay_core::Error::InflightUnreadable { .. }) => log(format!(
+                "{}: native batch {} watcher lease renewal failed: in-flight data is unreadable; tick continues",
+                pending.lead, pending.batch.batch
+            )),
+            Err(error) => return Err(error),
         }
     }
     settle_native_pending(relay, state, log);
@@ -4413,6 +4419,163 @@ mod tests {
         };
         assert!(queue_native_task(&worker.tx, task()));
         assert!(!queue_native_task(&worker.tx, task()));
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-6")]
+    fn unreadable_native_lease_renewal_does_not_block_ordinary_delivery_or_heartbeat() {
+        let Some(mut relay) = test_relay("native-unreadable-lease-does-not-block-tick") else {
+            eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
+            return;
+        };
+        let machine: MachineName = "here".parse().unwrap();
+        let (native_reg, native_recipient) = native_registration(
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "unreadable-native",
+            "sandbox-unreadable",
+        );
+        relay
+            .register_openshell(&native_reg, &native_recipient, &[])
+            .unwrap();
+        relay
+            .send(&Message {
+                from: "sender".parse().unwrap(),
+                to: Target::Agent(native_reg.name.clone()),
+                text: "native attempt remains outstanding".into(),
+                sent_at_ms: now_ms(),
+                forwarded: false,
+                assignment: None,
+            })
+            .unwrap();
+        let popped = relay
+            .pop_inbox_budget(
+                &native_reg.name,
+                NATIVE_BATCH,
+                MAX_PROMPT_BYTES,
+                Claim::new(Popper::Watcher),
+            )
+            .unwrap();
+        let batch = popped.batch.unwrap();
+
+        let ordinary_session: SessionId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".parse().unwrap();
+        let ordinary_pane: PaneId = "w1:p1".parse().unwrap();
+        let ordinary_reg = relay_core::Registration {
+            name: AgentName::for_session(&machine, &ordinary_session),
+            machine: machine.clone(),
+            kind: "codex".into(),
+            session_id: Some(ordinary_session.clone()),
+            cwd: None,
+            codex_home: None,
+            herdr_pane: Some(ordinary_pane),
+            place: Some(place("w1", "w1:t1", 1)),
+            last_seen_ms: now_ms(),
+        };
+        relay.register(&ordinary_reg).unwrap();
+        relay
+            .send(&Message {
+                from: "sender".parse().unwrap(),
+                to: Target::Agent(ordinary_reg.name.clone()),
+                text: "ordinary delivery still proceeds".into(),
+                sent_at_ms: now_ms(),
+                forwarded: false,
+                assignment: None,
+            })
+            .unwrap();
+
+        let url = std::env::var("IX_RELAY_TEST_URL").unwrap();
+        let inflight_key = format!(
+            "{}inflight:{}",
+            test_prefix("native-unreadable-lease-does-not-block-tick"),
+            native_reg.name
+        );
+        let prefix = test_prefix("native-unreadable-lease-does-not-block-tick");
+        assert_eq!(
+            raw_command(
+                &url,
+                &["HDEL", &format!("{prefix}agents"), native_reg.name.as_str()]
+            ),
+            ":1"
+        );
+        assert_eq!(
+            raw_command(
+                &url,
+                &[
+                    "HDEL",
+                    &format!("{prefix}openshell:recipients"),
+                    native_reg.name.as_str(),
+                ]
+            ),
+            ":1"
+        );
+        assert_eq!(
+            raw_command(&url, &["SET", &inflight_key, "wrong-type"]),
+            "+OK"
+        );
+
+        let herdr = StubHerdr {
+            session_id: Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+            prompts: std::cell::RefCell::new(Vec::new()),
+        };
+        let mut state = WatcherState {
+            native_pending: Some(NativePending {
+                lead: native_reg.name.clone(),
+                batch: PoppedBatch {
+                    batch,
+                    messages: popped.messages,
+                    rendered: "native attempt remains outstanding".into(),
+                    senders: String::new(),
+                },
+                thread_id: native_recipient.thread_id,
+                original_ids: popped.original_ids,
+                completion: None,
+                timed_out: true,
+                worker_finished: false,
+                attempt_id: 1,
+                started_at: Instant::now() - NATIVE_DELIVERY_TIMEOUT,
+                reply_sent: HashSet::new(),
+            }),
+            live: Liveness::publishing(HeartbeatConfig {
+                machine: machine.clone(),
+                pid: 4242,
+                version: "test".into(),
+                started_at_ms: now_ms(),
+                sweep: Duration::from_secs(15),
+                ttl: Duration::from_secs(60),
+                otlp: otlp::export::StatusHandle::disabled(),
+                fleet: fleet::StatusHandle::default(),
+            }),
+            ..Default::default()
+        };
+        let mut logs = Vec::new();
+        tick(&mut relay, &herdr, &machine, &mut state, &mut |line| {
+            logs.push(line)
+        })
+        .unwrap();
+        state
+            .live
+            .finish_tick(&mut relay, Wake::Sweep, Ok(()))
+            .unwrap();
+
+        assert!(
+            herdr
+                .prompts
+                .borrow()
+                .iter()
+                .any(|(_, prompt)| prompt.contains("ordinary delivery still proceeds")),
+            "ordinary Herdr delivery completes despite unreadable native lease data"
+        );
+        assert!(
+            logs.iter()
+                .any(|line| line.contains("hub_round_trip") && line.contains("answered")),
+            "heartbeat work completes despite unreadable native lease data: {logs:?}"
+        );
+        assert!(relay.heartbeat(&machine).unwrap().is_some());
+        assert!(
+            logs.iter()
+                .any(|line| line.contains("watcher lease renewal failed"))
+        );
+        assert!(state.native_pending.is_some());
+        raw_command(&url, &["DEL", &inflight_key]);
     }
 
     #[test]
