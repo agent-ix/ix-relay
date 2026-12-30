@@ -184,7 +184,11 @@ pub trait Deliverer {
         prepare: &mut Preparation<'_>,
     ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
         let text = prepared_text(prepare)?;
-        if home.is_some() { self.post_codex_home(target, &text, home) } else { self.post_codex(target, &text) }
+        if home.is_some() {
+            self.post_codex_home(target, &text, home)
+        } else {
+            self.post_codex(target, &text)
+        }
     }
 
     /// Terminal preparation immediately before submission.

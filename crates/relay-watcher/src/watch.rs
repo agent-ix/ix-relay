@@ -940,7 +940,10 @@ mod tests {
     }
 
     impl Inbox for FakeInbox {
-        fn prepare(&mut self, _batch: &PoppedBatch) -> Result<Option<relay_core::delivery::DeliverySnapshot>, DeliverError> {
+        fn prepare(
+            &mut self,
+            _batch: &PoppedBatch,
+        ) -> Result<Option<relay_core::delivery::DeliverySnapshot>, DeliverError> {
             self.prepared.take().transpose()
         }
         fn pop(&mut self) -> PopOutcome {
@@ -985,15 +988,40 @@ mod tests {
     fn final_preparation_withholding_and_failure_never_send_or_ack_on_any_route() {
         for route in [Route::Terminal, Route::Socket, Route::Codex] {
             for failure in [false, true] {
-                let gets = if route == Route::Terminal { vec![ready(AgentStatus::Idle, 1), ready(AgentStatus::Idle, 1)] } else { Vec::new() };
+                let gets = if route == Route::Terminal {
+                    vec![ready(AgentStatus::Idle, 1), ready(AgentStatus::Idle, 1)]
+                } else {
+                    Vec::new()
+                };
                 let mut herdr = FakeHerdr::with_gets(gets);
                 herdr.route = route.clone();
                 let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("must not send")));
-                inbox.prepared = Some(if failure { Err(DeliverError::NotSent("authority store unavailable".into())) } else { Ok(relay_core::delivery::DeliverySnapshot { suppressed: 1, ..Default::default() }) });
+                inbox.prepared = Some(if failure {
+                    Err(DeliverError::NotSent("authority store unavailable".into()))
+                } else {
+                    Ok(relay_core::delivery::DeliverySnapshot {
+                        suppressed: 1,
+                        ..Default::default()
+                    })
+                });
                 let outcome = deliver(&herdr, Notice::Needed, &mut inbox);
-                assert!(herdr.posts.borrow().is_empty() && herdr.prompts.borrow().is_empty(), "{route:?}: {outcome:?}");
+                assert!(
+                    herdr.posts.borrow().is_empty() && herdr.prompts.borrow().is_empty(),
+                    "{route:?}: {outcome:?}"
+                );
                 assert!(inbox.acked.is_empty());
-                if failure { assert_eq!(inbox.requeued.len(), 1); } else { assert_eq!(outcome, Outcome::Withheld { suppressed: 1, retained: 0 }); assert!(inbox.requeued.is_empty()); }
+                if failure {
+                    assert_eq!(inbox.requeued.len(), 1);
+                } else {
+                    assert_eq!(
+                        outcome,
+                        Outcome::Withheld {
+                            suppressed: 1,
+                            retained: 0
+                        }
+                    );
+                    assert!(inbox.requeued.is_empty());
+                }
             }
         }
     }

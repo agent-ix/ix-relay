@@ -214,15 +214,40 @@ fn connect(world: &Shared, timeout: Duration) -> relay_core::Result<FakeBus> {
 }
 
 impl Bus for FakeBus {
-    fn prepare_delivery(&mut self, _name: &AgentName, batch: BatchId) -> relay_core::Result<Option<relay_core::delivery::DeliverySnapshot>> {
+    fn prepare_delivery(
+        &mut self,
+        _name: &AgentName,
+        batch: BatchId,
+    ) -> relay_core::Result<Option<relay_core::delivery::DeliverySnapshot>> {
         let mut world = self.0.borrow_mut();
-        let Some(suppress) = world.preparation.take() else { return Ok(None); };
+        let Some(suppress) = world.preparation.take() else {
+            return Ok(None);
+        };
         world.spend(Op::Prepare)?;
-        if !suppress { return Err(io_fault()); }
-        assert!(world.calls.iter().position(|op| *op == Op::Book).unwrap() < world.calls.iter().position(|op| *op == Op::Prepare).unwrap(), "preparation must follow slow address preflight");
-        let count = world.inflight.iter().find(|(id, _)| *id == batch.get()).unwrap().1.len();
+        if !suppress {
+            return Err(io_fault());
+        }
+        assert!(
+            world.calls.iter().position(|op| *op == Op::Book).unwrap()
+                < world
+                    .calls
+                    .iter()
+                    .position(|op| *op == Op::Prepare)
+                    .unwrap(),
+            "preparation must follow slow address preflight"
+        );
+        let count = world
+            .inflight
+            .iter()
+            .find(|(id, _)| *id == batch.get())
+            .unwrap()
+            .1
+            .len();
         world.inflight.retain(|(id, _)| *id != batch.get());
-        Ok(Some(relay_core::delivery::DeliverySnapshot { suppressed: count, ..Default::default() }))
+        Ok(Some(relay_core::delivery::DeliverySnapshot {
+            suppressed: count,
+            ..Default::default()
+        }))
     }
     fn set_timeout(&mut self, timeout: Duration) -> relay_core::Result<()> {
         let mut w = self.0.borrow_mut();
@@ -1682,7 +1707,13 @@ fn final_hook_preparation_suppression_or_failure_writes_no_context_and_never_ack
         let world = h.world.borrow();
         assert!(world.acked.is_empty());
         assert!(world.inflight.is_empty());
-        if suppress { assert!(world.inbox.is_empty()); assert!(!world.calls.contains(&Op::Requeue)); } else { assert_eq!(world.inbox.len(),1); assert!(world.calls.contains(&Op::Requeue)); }
+        if suppress {
+            assert!(world.inbox.is_empty());
+            assert!(!world.calls.contains(&Op::Requeue));
+        } else {
+            assert_eq!(world.inbox.len(), 1);
+            assert!(world.calls.contains(&Op::Requeue));
+        }
     }
 }
 

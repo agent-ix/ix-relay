@@ -6,8 +6,8 @@
 
 use std::num::NonZeroUsize;
 
-use relay_core::{AddressBook, Message, SessionId};
 use ix_trace_rs::implements;
+use relay_core::{AddressBook, Message, SessionId};
 use serde::{Deserialize, Serialize};
 
 /// Most messages delivered in one hook call. The rest wait for the next one.

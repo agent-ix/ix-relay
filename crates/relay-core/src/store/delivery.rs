@@ -58,7 +58,9 @@ impl Relay {
                 let Some(body) = claimed_body(row, batch, popper) else {
                     continue;
                 };
-                let deadline = row.split(|byte| *byte == b' ').nth(2)
+                let deadline = row
+                    .split(|byte| *byte == b' ')
+                    .nth(2)
                     .and_then(|part| std::str::from_utf8(part).ok())
                     .and_then(|part| part.parse::<i64>().ok());
                 if deadline.is_none_or(|deadline| deadline <= now) {
