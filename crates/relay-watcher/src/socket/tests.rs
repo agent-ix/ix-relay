@@ -307,6 +307,28 @@ impl Rig {
     }
 }
 
+#[test]
+#[trace("FR-081-AC-5")]
+fn final_preparation_runs_without_socket_lock_and_empty_or_failed_checks_post_no_bytes() {
+    for failed in [false, true] {
+        let rig = Rig::new(Act::Consume);
+        let target = BatchTarget { kind: "claude", batch: BatchId::new(31), lead: "ea", session: Some(&rig.session), senders: "hub:EA:1" };
+        let mut called = false;
+        let mut prepare = || {
+            called = true;
+            assert!(rig.deliverer.state_is_free(), "Redis preparation must not hold socket state");
+            if failed { Err(crate::deliver::DeliverError::NotSent("injected preparation failure".into())) } else { Ok(None) }
+        };
+        assert!(matches!(rig.deliverer.deliver_prepared(&target, &mut prepare), Err(SocketError::NotSent(_))));
+        assert!(called);
+        assert!(rig.claude.received().is_empty());
+        rig.send_batch(32, "only surviving text").unwrap();
+        let seen = rig.claude.received();
+        assert_eq!(seen.len(), 1, "failed preparation must not create pending/dedupe acceptance");
+        assert!(seen[0]["message"]["content"].as_str().unwrap().contains("only surviving text"));
+    }
+}
+
 /// `session::resolve` over `home`'s directories.
 fn resolve(home: &Home, session: &str, procs: &dyn Procs) -> Result<session::Resolved, Unresolved> {
     session::resolve(

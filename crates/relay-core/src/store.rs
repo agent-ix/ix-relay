@@ -655,6 +655,7 @@ return added
         "FR-010-AC-5",
         "FR-015-AC-1"
     )]
+    #[implements("FR-081-AC-2")]
     pub fn send(&mut self, msg: &Message) -> Result<Vec<AgentName>> {
         Self::validate_external_message(msg)?;
         let agents_key = self.keys.agents_key();
@@ -801,6 +802,7 @@ return added
     /// Also appends a wake entry (field `requeued`, no `msg`) to the message log
     /// in the same transaction, so a watcher blocked on the log looks at the
     /// inbox now instead of at its next sweep; [`Relay::log`] skips it.
+    #[implements("FR-081-AC-2")]
     pub fn requeue_front(
         &mut self,
         agent: &AgentName,
@@ -853,7 +855,7 @@ return added
     /// One undecodable entry (someone wrote to the inbox key by hand) does not
     /// lose the rest of the batch: it is popped and reported in `rejected`, while
     /// every entry that decoded cleanly still comes back in `messages`.
-    #[implements("FR-078-AC-3", "FR-067-AC-12")]
+    #[implements("FR-078-AC-3", "FR-067-AC-12", "FR-081-AC-3", "FR-081-AC-4")]
     pub fn pop_inbox(&mut self, agent: &AgentName, max: NonZeroUsize) -> Result<PopResult> {
         let key = self.keys.inbox_key(agent);
         let initial: Vec<Vec<u8>> = self.conn.lrange(

@@ -58,6 +58,12 @@ impl Relay {
                 let Some(body) = claimed_body(row, batch, popper) else {
                     continue;
                 };
+                let deadline = row.split(|byte| *byte == b' ').nth(2)
+                    .and_then(|part| std::str::from_utf8(part).ok())
+                    .and_then(|part| part.parse::<i64>().ok());
+                if deadline.is_none_or(|deadline| deadline <= now) {
+                    return Err(Error::DeliveryPreparation("claimed delivery lease expired"));
+                }
                 owned += 1;
                 let (message, metadata) = match decode_delivery_entry(body) {
                     Ok(entry) => entry,

@@ -69,7 +69,7 @@ use relay_core::{
 };
 
 use crate::{
-    deliver::Deliverer,
+    deliver::{Deliverer, DeliverError},
     episodes::Episodes,
     herdr::{Herdr, RealHerdr},
     liveness::{HeartbeatConfig, Liveness},

@@ -1130,6 +1130,9 @@ fn deliver_mail<B: Bus>(
     } else {
         None
     };
+    if snapshot.is_some() && budget.remaining().is_none() {
+        return Err(recover(bus, budget, name, batch, popped.messages, HookError::BudgetExhausted { step: "writing prepared delivery" }));
+    }
     let output = if let Some(snapshot) = &snapshot {
         delivered = !snapshot.messages.is_empty();
         if snapshot.suppressed > 0 || snapshot.withheld > 0 {
@@ -1170,11 +1173,7 @@ fn deliver_mail<B: Bus>(
             ));
         }
     }
-    if let Some(batch) = batch.filter(|_| {
-        snapshot
-            .as_ref()
-            .is_none_or(|snapshot| !snapshot.messages.is_empty())
-    }) {
+    if let Some(batch) = batch.filter(|_| snapshot.as_ref().is_none_or(|snapshot| !snapshot.messages.is_empty() || (snapshot.suppressed == 0 && snapshot.withheld == 0))) {
         acknowledge(bus, budget, name, batch, rec);
     }
 

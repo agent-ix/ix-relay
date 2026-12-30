@@ -471,7 +471,7 @@ impl Relay {
         )
     }
 
-    #[implements("FR-067-AC-13")]
+    #[implements("FR-067-AC-13", "FR-081-AC-2")]
     fn send_handoff_inner(
         &mut self,
         message: &Message,

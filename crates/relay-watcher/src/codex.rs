@@ -1565,6 +1565,32 @@ mod tests {
         }
     }
 
+    #[test]
+    #[trace("FR-081-AC-5")]
+    fn final_preparation_follows_native_initialize_and_precedes_attempt_marker_and_queue_add() {
+        for failed in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let control = directory.path().join("app-server-control");
+            fs::create_dir(&control).unwrap();
+            let listener = UnixListener::bind(control.join("app-server-control.sock")).unwrap();
+            let delivery = CodexDeliverer::at_home(directory.path().to_owned());
+            let session: SessionId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+            let target = replay_target(&session);
+            let server = replay_daemon(listener, 1, delivery.client_message_id(target.lead, target.batch), Vec::new());
+            let marker = delivery.attempt_path(target.lead, target.batch);
+            let mut called = false;
+            let mut prepare = || {
+                called = true;
+                assert!(!marker.exists(), "no durable attempt before successful preparation");
+                if failed { Err(DeliverError::NotSent("injected authority failure".into())) } else { Ok(None) }
+            };
+            assert!(matches!(delivery.deliver_prepared(&target, None, &mut prepare), Err(DeliverError::NotSent(_))));
+            assert!(called);
+            assert!(!marker.exists());
+            assert_eq!(methods(&server.join().unwrap()), ["initialize", "initialized"]);
+        }
+    }
+
     fn record_attempt_at(
         delivery: &CodexDeliverer,
         target: &BatchTarget<'_>,
