@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Agent-IX
 //! Work history contract (events version 1, snapshot version 3) shared by the relay producer and metrics readers.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Verified source session incarnation; pane names never substitute for session identity.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -213,6 +214,20 @@ pub struct LaneScope {
     pub set_by: String,
     /// Relay time when the scope was set, in Unix milliseconds.
     pub set_at_ms: i64,
+}
+
+/// Persisted assignment generation shared by scope writers and verified readers.
+///
+/// Unknown fields remain accepted for compatibility with existing epoch readers.
+/// Every known field is required; readers separately verify it against the current scope.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AssignmentEpochs {
+    /// Exact scope revision at the assignment commit.
+    pub revision: String,
+    /// Stored scope commit time in Unix milliseconds.
+    pub set_at_ms: i64,
+    /// Assignment time for each explicit ticket, retained across approved appends.
+    pub tickets: BTreeMap<String, i64>,
 }
 
 /// One operator pause in force, named by its lane: the `pauses` entries of `agent-msg who

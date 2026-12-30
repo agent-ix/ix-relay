@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use ix_trace_rs::implements;
+use relay_work_wire::AssignmentEpochs;
 
 use super::{LOG_CAP, Relay, Result, decode, encode, lane::revision_key};
 use sha2::{Digest, Sha256};
@@ -25,7 +26,7 @@ static ASSIGN: LazyLock<String> = LazyLock::new(|| {
             include_str!("lua/scope_write.lua"),
             "\n",
             include_str!("lua/assign.lua"),
-            "\nreturn write_scope(lane, raw, expected, key, spellings, claim, enqueue)"
+            "\nreturn write_scope(lane, raw, expected, key, spellings, claim, enqueue, nil, ARGV[14], ARGV[15])"
         ),
     )
 });
@@ -33,7 +34,7 @@ use crate::{
     Address, LaneScope, Message,
     assignment::{AssignError, Assigned, FollowOutcome, MoveDefect, ProbeDefect, lane_address},
     fleet::fleet_registry,
-    scope::validate_lane_scope,
+    scope::{ScopeRefKind, validate_lane_scope},
 };
 
 /// Seconds the probe defect record keeps after the last refusal.
@@ -103,6 +104,7 @@ impl Relay {
         "FR-072-AC-10",
         "FR-072-AC-11",
         "FR-072-AC-12",
+        "FR-072-AC-13",
         "FR-057-AC-11",
         "FR-079-AC-2",
         "FR-081-AC-2"
@@ -160,6 +162,27 @@ impl Relay {
             set_at_ms: self.relay_time_ms()?,
             ..scope.clone()
         };
+        let next_revision = expected_revision
+            .checked_add(1)
+            .ok_or(AssignError::StaleScope)?;
+        let (epoch_mode, epoch_record) = if stored
+            .refs
+            .iter()
+            .all(|reference| reference.kind == ScopeRefKind::Ticket)
+        {
+            let epochs = AssignmentEpochs {
+                revision: next_revision.to_string(),
+                set_at_ms: stored.set_at_ms,
+                tickets: stored
+                    .refs
+                    .iter()
+                    .map(|reference| (reference.id.clone(), stored.set_at_ms))
+                    .collect(),
+            };
+            ("write", encode(&epochs))
+        } else {
+            ("clear", String::new())
+        };
         let mut stamp = crate::delivery::ManagedAssignmentStamp {
             schema: crate::delivery::AssignmentSchema::V1,
             authority: scope.set_by.parse().ok(),
@@ -169,9 +192,7 @@ impl Relay {
                 .session_id
                 .clone()
                 .ok_or_else(|| AssignError::SessionChanged(lane.clone()))?,
-            revision: expected_revision
-                .checked_add(1)
-                .ok_or(AssignError::StaleScope)?,
+            revision: next_revision,
             digest,
         };
         let version_key = self.keys.scope_versions_key();
@@ -234,6 +255,8 @@ impl Relay {
             .arg(proof)
             .arg(revision_key(&lane))
             .arg(self.lane_spellings(true)?)
+            .arg(epoch_mode)
+            .arg(epoch_record)
             .arg(self.keys.receipt_stream_key())
             .arg(self.keys.receipt_meta_key())
             .query(&mut self.conn)?;

@@ -18,6 +18,7 @@ use crate::{
 };
 use ix_trace_rs::implements;
 use redis::Commands;
+use relay_work_wire::AssignmentEpochs;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -228,13 +229,6 @@ pub struct CodexWakeCompletion {
     pub finished_at_ms: i64,
     /// Producer terminal outcome.
     pub terminal_state: String,
-}
-
-#[derive(Deserialize)]
-struct TicketEpochs {
-    revision: String,
-    set_at_ms: i64,
-    tickets: BTreeMap<String, i64>,
 }
 
 struct WakeScope {
@@ -1086,7 +1080,7 @@ impl Relay {
             .collect();
         let retained_tickets = match raw {
             Some(bytes) => {
-                let epochs: TicketEpochs = decode_bytes(&key, &bytes)?;
+                let epochs: AssignmentEpochs = decode_bytes(&key, &bytes)?;
                 if epochs.revision != revision.to_string()
                     || epochs.set_at_ms != scope.set_at_ms
                     || epochs.tickets.len() != tickets.len()

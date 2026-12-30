@@ -1,6 +1,6 @@
 -- The last four keys are coordination events, scope, move-defect and version hashes.
 -- A clear keeps a tombstone revision. A direct set always invalidates delivery claims.
-local function write_scope(lane, raw, expected, key, spellings, claim, enqueue, observed)
+local function write_scope(lane, raw, expected, key, spellings, claim, enqueue, observed, epoch_mode, epoch_record)
     local scopes, moves, versions = KEYS[#KEYS-2], KEYS[#KEYS-1], KEYS[#KEYS]
     local version = redis.call('HGET', versions, key) or '0'
     local held = redis.call('HGET', scopes, lane)
@@ -68,7 +68,8 @@ local function write_scope(lane, raw, expected, key, spellings, claim, enqueue, 
         if result ~= 1 then return result end
     end
     redis.call('HINCRBY', versions, key, 1)
-    if not observed then redis.call('HDEL', versions, 'epoch:' .. key) end
+    if epoch_mode == 'write' then redis.call('HSET', versions, 'epoch:' .. key, epoch_record)
+    elseif not observed then redis.call('HDEL', versions, 'epoch:' .. key) end
     if claim then redis.call('HSET', versions, claim_key, claim)
     else redis.call('HDEL', versions, claim_key) end
     redis.call('HSET', scopes, lane, raw)
