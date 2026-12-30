@@ -25,8 +25,8 @@ relay SHALL suppress the earlier assignment without claiming delivery.
   before neutralized sender text, preserving verified sender identity,
   broadcast, redelivery and prior-session notices.
 - At age at least one hour, the renderer SHALL mark the message stale and direct
-  the recipient to verify current scope before acting. Every managed assignment
-  SHALL carry that verification instruction even when fresh.
+  the recipient to verify current scope before acting. The renderer SHALL include
+  that verification instruction for every managed assignment, even when fresh.
 - When the sender clock is ahead by at most five minutes, the renderer SHALL
   show zero age and explicit skew. If the future clock exceeds that tolerance,
   its calendar timestamp is invalid or current time is unavailable, then the
