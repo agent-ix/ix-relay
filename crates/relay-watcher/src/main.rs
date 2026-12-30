@@ -3526,11 +3526,11 @@ mod tests {
         let PopOutcome::Popped(batch) = inbox.pop() else {
             panic!("expected a batch");
         };
-        assert_eq!(batch.messages.len(), 5, "5 x ~3.1KB fits 16KiB, 6 does not");
+        assert_eq!(batch.messages.len(), 4, "the byte reservation includes the longest age/authority notice");
         assert!(batch.messages[0].text.starts_with('0'));
         assert_eq!(
             relay.inbox_len(&lead).unwrap(),
-            3,
+            4,
             "the tail was never popped"
         );
     }

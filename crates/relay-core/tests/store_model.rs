@@ -61,6 +61,7 @@ const RENDER_FIXED_MAX: usize = "[ix-relay] from ".len()
     + relay_core::MAX_LABEL_BYTES
     + " (to all)".len()
     + " (redelivered)".len()
+    + relay_core::delivery::DELIVERY_NOTICE_MAX_BYTES
     + 2
     + 1;
 

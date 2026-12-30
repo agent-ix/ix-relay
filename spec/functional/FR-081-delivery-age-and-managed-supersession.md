@@ -27,11 +27,12 @@ relay SHALL suppress the earlier assignment without claiming delivery.
 - At age at least one hour, the renderer SHALL mark the message stale and direct
   the recipient to verify current scope before acting. Every managed assignment
   SHALL carry that verification instruction even when fresh.
-- Positive sender clock skew up to five minutes SHALL show zero age and explicit
-  skew. Larger future clocks, invalid calendar timestamps or unavailable current
-  time SHALL show unknown age and the verification instruction. Missing or
-  malformed required timestamps SHALL retain strict decode rejection and visible
-  diagnostics. No timestamp SHALL be manufactured or duplicated in storage.
+- When the sender clock is ahead by at most five minutes, the renderer SHALL
+  show zero age and explicit skew. If the future clock exceeds that tolerance,
+  its calendar timestamp is invalid or current time is unavailable, then the
+  renderer SHALL show unknown age and the verification instruction. If a required
+  timestamp is missing or malformed, then the stored reader SHALL reject it with
+  visible diagnostics. The relay SHALL NOT manufacture or duplicate timestamps.
 - Only `Relay::assign` SHALL mint a typed managed-assignment stamp internally,
   after its existing validations, using the existing atomic scope revision and
   idempotency claim. A supplied stamp SHALL NOT become trusted assignment input.

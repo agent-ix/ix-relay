@@ -11,8 +11,8 @@ use crate::{Address, AgentName, Message, SessionId};
 pub const STALE_AFTER_MS: i64 = 3_600_000;
 /// Maximum positive sender skew that can be represented as zero age.
 pub const CLOCK_SKEW_MS: i64 = 300_000;
-/// Bounded additional rendering space, including the longest warnings and clocks.
-pub(crate) const NOTICE_MAX_BYTES: usize = 384;
+/// Conservative byte allowance reserved for the shared age/authority notice.
+pub const DELIVERY_NOTICE_MAX_BYTES: usize = 384;
 
 /// Closed version of the managed assignment envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

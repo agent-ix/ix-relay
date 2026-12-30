@@ -42,7 +42,7 @@ pub(crate) const WEIGHT_SLACK: usize = SIGNATURE_PREFIX.len()
     + MAX_LABEL_BYTES
     + BROADCAST_MARK.len()
     + REDELIVERED_MARK.len()
-    + crate::delivery::NOTICE_MAX_BYTES
+    + crate::delivery::DELIVERY_NOTICE_MAX_BYTES
     + SIGNATURE_END.len()
     + MESSAGE_SEPARATOR
     - MIN_STORED_FIXED_BYTES;
@@ -106,7 +106,7 @@ impl Message {
             + MAX_LABEL_BYTES
             + broadcast
             + REDELIVERED_MARK.len()
-            + crate::delivery::NOTICE_MAX_BYTES
+            + crate::delivery::DELIVERY_NOTICE_MAX_BYTES
             + if self.forwarded {
                 FORWARDED_NOTICE_MAX
             } else {
