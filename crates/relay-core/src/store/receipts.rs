@@ -173,6 +173,9 @@ impl Relay {
             .arg(recipients.len());
         for (_, publication) in publications {
             match publication {
+                PublicationFence::StringEquals(value) => {
+                    command.arg("get").arg("").arg(value);
+                }
                 PublicationFence::HashFieldEquals { field, value } => {
                     command.arg("hget").arg(field).arg(value);
                 }

@@ -1821,7 +1821,7 @@ fn list_sandbox_state(
             return Err("OpenShell sandbox list readback failed".into());
         }
         let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-        if let Some(state) = exact_sandbox_state(&value, recipient)? {
+        if let Some(state) = sandbox_list_state(&value, recipient)? {
             return Ok(state);
         }
         let Some(next) = find_page_token(&value)? else {
@@ -1890,6 +1890,20 @@ fn exact_sandbox_state(
         });
     }
     Ok(exact)
+}
+
+fn sandbox_list_state(
+    value: &serde_json::Value,
+    recipient: &relay_core::OpenShellRecipient,
+) -> Result<Option<relay_core::OpenShellLifecycleState>, BoxError> {
+    let is_list = value.is_array()
+        || value
+            .as_object()
+            .is_some_and(|object| object.contains_key("sandboxes") || object.contains_key("items"));
+    if !is_list {
+        return Err("OpenShell sandbox list returned a single-sandbox response".into());
+    }
+    exact_sandbox_state(value, recipient)
 }
 
 fn find_string_field<'a>(value: &'a serde_json::Value, names: &[&str]) -> Option<&'a str> {
@@ -1986,7 +2000,9 @@ mod unregister_cli_tests {
     use clap::Parser;
     use ix_trace_rs::trace;
 
-    use super::{Cli, Cmd, exact_sandbox_state, find_page_token, read_openshell_handle};
+    use super::{
+        Cli, Cmd, exact_sandbox_state, find_page_token, read_openshell_handle, sandbox_list_state,
+    };
 
     #[test]
     fn unregister_requires_an_owner_only_handle_path_instead_of_a_lane_string() {
@@ -2070,6 +2086,7 @@ mod unregister_cli_tests {
         });
         assert_eq!(exact_sandbox_state(&replacement, &recipient).unwrap(), None);
         assert!(exact_sandbox_state(&serde_json::json!({"unexpected": []}), &recipient).is_err());
+        assert!(sandbox_list_state(&stopped, &recipient).is_err());
         assert_eq!(
             exact_sandbox_state(&serde_json::json!([]), &recipient).unwrap(),
             None

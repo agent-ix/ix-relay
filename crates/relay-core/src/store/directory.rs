@@ -5,7 +5,7 @@ use ix_trace_rs::implements;
 use redis::Commands;
 use serde::{Deserialize, Serialize};
 
-use super::{LOG_CAP, MAX_MESSAGE_BYTES, Relay, encode};
+use super::{LOG_CAP, MAX_MESSAGE_BYTES, PublicationFence, Relay, encode};
 use crate::{Address, AgentName, Error, MachineName, Message, Registration, Result, Target};
 
 /// A failed observer cannot extend this lease; successful sweeps renew it.
@@ -372,7 +372,12 @@ impl Relay {
         let recipients: Vec<_> = recipients.into_iter().collect();
         let publications: Vec<_> = proofs
             .into_iter()
-            .map(|(machine, raw)| (self.keys.directory_key(&machine), raw))
+            .map(|(machine, raw)| {
+                (
+                    self.keys.directory_key(&machine),
+                    PublicationFence::StringEquals(raw),
+                )
+            })
             .collect();
         let accepted = self.enqueue_receipted(msg, &recipients, &publications, None)?;
         if !accepted {
@@ -421,7 +426,7 @@ impl Relay {
             std::slice::from_ref(&recipient.registration.name),
             &[(
                 self.keys.directory_key(&recipient.machine),
-                recipient.publication.clone(),
+                PublicationFence::StringEquals(recipient.publication.clone()),
             )],
             None,
         )?;

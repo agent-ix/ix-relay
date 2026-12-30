@@ -45,6 +45,7 @@ use crate::{
 
 #[derive(Clone, Debug)]
 pub(super) enum PublicationFence {
+    StringEquals(String),
     HashFieldEquals { field: String, value: String },
 }
 
