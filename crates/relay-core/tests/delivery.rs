@@ -297,6 +297,19 @@ fn openshell_preparation_supports_managed_assignments_and_retains_unvalidated_fe
             .iter()
             .all(|message| message.assignment.is_some())
     );
+    let mut replaced = recipient.clone();
+    replaced.sandbox_id = "different-native-instance".into();
+    let before = namespace(&mut bus);
+    assert!(
+        bus.relay
+            .prepare_openshell_delivery(&receiver.name, popped.batch.unwrap(), &replaced)
+            .is_err()
+    );
+    assert_eq!(
+        namespace(&mut bus),
+        before,
+        "changed native target must retain lease without receipts"
+    );
     let snapshot = bus
         .relay
         .prepare_openshell_delivery(&receiver.name, popped.batch.unwrap(), &recipient)
@@ -362,6 +375,7 @@ fn openshell_preparation_supports_managed_assignments_and_retains_unvalidated_fe
 fn all_external_message_ingresses_refuse_copied_and_fabricated_stamps_before_any_write() {
     for route in [
         "send",
+        "send-once",
         "broadcast",
         "directory",
         "directory-broadcast",
@@ -394,6 +408,7 @@ fn all_external_message_ingresses_refuse_copied_and_fabricated_stamps_before_any
             let before = namespace(&mut bus);
             let result = match route {
                 "send" | "broadcast" => bus.relay.send(&msg).map(|_| ()),
+                "send-once" => bus.relay.send_once(&msg, "fixture-key").map(|_| ()),
                 "directory" => bus.relay.send_directory(&msg, &recipient).map(|_| ()),
                 "directory-broadcast" => bus.relay.send_directory_broadcast(&msg).map(|_| ()),
                 "handoff" => bus

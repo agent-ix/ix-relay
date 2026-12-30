@@ -919,8 +919,9 @@ return added
 
     /// Queues one direct message once for a stable operation key. The enqueue,
     /// receipt, and idempotency marker share the same Redis script.
-    #[implements("FR-19430-AC-4")]
+    #[implements("FR-19430-AC-4", "FR-081-AC-2")]
     pub fn send_once(&mut self, msg: &Message, idempotency_key: &str) -> Result<bool> {
+        Self::validate_external_message(msg)?;
         Self::validate_message(msg)?;
         if idempotency_key.is_empty()
             || idempotency_key.len() > 512

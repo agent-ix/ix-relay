@@ -297,10 +297,10 @@ impl Relay {
         agent: &AgentName,
         expected: &crate::OpenShellRecipient,
     ) -> Result<bool> {
-        expected.validate()?;
+        let address = expected.validate()?;
         let current: Option<String> = self
             .conn
-            .hget(self.keys.openshell_lanes_key(), &expected.lane)?;
+            .hget(self.keys.openshell_lanes_key(), address.to_string())?;
         Ok(current.as_deref() == Some(agent.as_str())
             && self.openshell_recipient(agent)?.as_ref() == Some(expected)
             && self.agent(agent)?.is_some_and(|registration| {
@@ -309,9 +309,7 @@ impl Relay {
                         .session_id
                         .as_ref()
                         .is_some_and(|session| session.as_str() == expected.thread_id)
-                    && registration
-                        .full_address()
-                        .is_some_and(|lane| lane.to_string() == expected.lane)
+                    && registration.full_address().as_ref() == Some(&address)
             }))
     }
 }

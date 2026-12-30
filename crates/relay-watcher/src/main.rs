@@ -3916,6 +3916,86 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-081-AC-4", "FR-081-AC-5")]
+    fn native_final_preparation_failure_retains_owned_lease_without_reply_or_ack() {
+        let Some(mut relay) = test_relay("native-final-preparation-failure") else {
+            return;
+        };
+        let (registration, recipient) = native_registration(
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "fixture-native",
+            "immutable-fixture-id",
+        );
+        relay
+            .register_openshell(&registration, &recipient, &[])
+            .unwrap();
+        relay
+            .send(&Message {
+                from: "sender".parse().unwrap(),
+                to: Target::Agent(registration.name.clone()),
+                text: "retain this original".into(),
+                sent_at_ms: 44,
+                forwarded: false,
+                assignment: None,
+            })
+            .unwrap();
+        let popped = relay
+            .pop_inbox_budget(
+                &registration.name,
+                NATIVE_BATCH,
+                MAX_PROMPT_BYTES,
+                Claim::new(Popper::Watcher),
+            )
+            .unwrap();
+        let mut changed = recipient.clone();
+        changed.sandbox_id = "different-instance".into();
+        let task = NativeTask {
+            recipient: changed,
+            exec_env: Vec::new(),
+            lead: registration.name.clone(),
+            batch: popped.batch.unwrap(),
+            book: AddressBook::default(),
+        };
+        let result = prepare_native_task(&mut relay, &task);
+        assert!(matches!(result, Err(DeliverError::Deferred(_))));
+        let mut state = WatcherState::default();
+        state.native_pending = Some(NativePending {
+            lead: registration.name.clone(),
+            batch: PoppedBatch {
+                batch: task.batch,
+                messages: popped.messages,
+                rendered: String::new(),
+                senders: String::new(),
+            },
+            thread_id: recipient.thread_id,
+            original_ids: popped.original_ids,
+            completion: Some(
+                result
+                    .map(|_| unreachable!("failed preparation never reports provider acceptance")),
+            ),
+            reply_sent: HashSet::new(),
+        });
+        settle_native_pending(&mut relay, &mut state, &mut |_| {});
+        assert_eq!(relay.inflight_len(&registration.name).unwrap(), 1);
+        assert_eq!(relay.inbox_len(&registration.name).unwrap(), 0);
+        let now = now_ms();
+        let events = relay
+            .receipt_export(&relay_core::receipts::ReceiptRequest {
+                since_ms: now.saturating_sub(60_000),
+                until_ms: now,
+                now_ms: now,
+                page_size: 100,
+                after: None,
+            })
+            .unwrap();
+        assert!(!events.events.iter().any(|receipt| matches!(
+            receipt.event.outcome,
+            relay_core::receipts::ReceiptOutcome::Delivered
+                | relay_core::receipts::ReceiptOutcome::Acknowledged
+        )));
+    }
+
+    #[test]
     #[trace("FR-19430-AC-4")]
     fn native_pop_keeps_mixed_senders_in_separate_turns() {
         let Some(mut relay) = test_relay("native-one-message-per-turn") else {
