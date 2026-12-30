@@ -183,8 +183,8 @@ the thread is not in a turn and holds no unread relay item. Age, checked-at time
 supersession are judged at that moment. An item that Codex accepts and does not read
 within 10 seconds of a turn, or 60 seconds in any state, is removed with
 `thread/queue/delete` and returns to the inbox. Relay items that an earlier watcher
-left in the queue are removed the same way. Each removal is recorded in
-`codex-queue-pruned.jsonl` in the relay state directory. `relay-watcher codex-queue
+left in the queue of the default Codex home are removed the same way, and each one is
+first recorded in `codex-queue-pruned.jsonl` in the relay state directory. `relay-watcher codex-queue
 list` shows what is queued, and `relay-watcher codex-queue prune` removes relay items
 by age or because a later assignment replaced them.
 
