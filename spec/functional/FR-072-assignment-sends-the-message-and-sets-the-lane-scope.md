@@ -55,6 +55,14 @@ caller against the program's orchestrator); the relay holds no orchestrator role
   earlier delivery claims. A transport timeout requires retrying with the original
   revision and payload, since the commit may already have succeeded.
 - A refused assignment SHALL send nothing and store nothing.
+- For a nonempty scope containing only explicit tickets, the same fenced assignment
+  transaction SHALL store an `AssignmentEpochs` record with its exact scope revision,
+  stored `set_at_ms`, and every ticket mapped to that assignment time. Replacing an
+  assignment starts a fresh epoch for every ticket. Retrying the current assignment
+  SHALL preserve its original epoch record, including the absence of a record from a
+  legacy writer. A valid scope containing a project or initiative SHALL invalidate any
+  earlier assignment epoch instead of inferring ticket authority. Empty scopes retain
+  the existing scope refusal. Approved appends retain their existing ticket epochs.
 - An assignment SHALL NOT be read as proof that the lane works on the work or that the work
   remains open; hook activity and tracker state are separate facts.
 
@@ -69,6 +77,7 @@ caller against the program's orchestrator); the relay holds no orchestrator role
 | FR-072-AC-10 | A failed message, receipt, inbox or scope preflight stores no scope or claim and queues no message. Successful assignments retain ordinary receipts. | Test |
 | FR-072-AC-11 | Racing reservations for the same ticket or changes from one stale revision cannot both commit. Retrying a committed assignment for the same session and payload yields the stored scope and only one enqueue. | Test |
 | FR-072-AC-12 | A broadcast, wrong session, ambiguous occupant, moved lead or active operator pause prevents assignment. | Test |
+| FR-072-AC-13 | A fresh all-ticket assignment atomically writes the exact revision, scope commit time and all ticket epochs. A current replay preserves the original record and enqueue; a stale or refused assignment changes neither. Replacement creates a fresh record. Project, initiative and mixed scopes invalidate epochs, empty scopes are refused, and replay never repairs a legacy missing record. Approved append preserves retained ticket epochs. The shared persisted three-field record accepts unknown fields for compatibility but requires every known field with its declared type. | Test |
 
 ## Dependencies
 

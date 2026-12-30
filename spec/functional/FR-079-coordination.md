@@ -24,4 +24,9 @@ The relay SHALL publish bounded, redacted hints for deterministic coordination a
 | FR-079-AC-4 | Atomically consume appended tickets once per live approval. Keep them spent across lane clears and unrelated program edits. Drop spent records on approval retirement. Refused writes consume nothing. | Test |
 | FR-079-AC-5 | Appends send no ordinary mail. Defer while the recipient has queued or in-flight ordinary mail, a valid scoped wake, or a scoped wake with a live delivery lease so a pending reminder can be acknowledged against its original revision. A stale scoped wake with no live delivery lease cannot prevent an append, even if the consumer has stopped. Carry prior ticket timestamps and recovery claims forward, and assign new tickets the append time. Every actual change still advances the scope revision. | Test |
 
-The versioned field `epoch:<folded address>` in `lane:scope-versions` stores the decimal string `revision`, numeric `set_at_ms` and `tickets` map of ticket ID to original assignment time. Use only for the matching lane revision and scope timestamp. Replace, clear and move invalidate this field.
+The versioned field `epoch:<folded address>` in `lane:scope-versions` stores the decimal string `revision`, numeric `set_at_ms` and `tickets` map of ticket ID to original assignment time. Use only for the matching lane revision and scope timestamp. Direct lane-scope replacement, clear and move invalidate this field. Ordinary `Relay::assign` replacements follow the assignment-epoch rule in [FR-072](./FR-072-assignment-sends-the-message-and-sets-the-lane-scope.md).
+
+## Dependencies
+
+- [FR-072](./FR-072-assignment-sends-the-message-and-sets-the-lane-scope.md) owns ordinary assignment commits.
+- [FR-078](./FR-078-work-recovery.md) owns the recovery claims carried across approved appends.
