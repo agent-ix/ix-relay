@@ -76,6 +76,7 @@ pub(super) struct StoredMetadata {
 }
 
 impl StoredMetadata {
+    #[implements("FR-081-AC-5")]
     pub(super) fn authority_fenced(&self) -> bool {
         self._recovery.is_some()
             || self._ticket_handoff

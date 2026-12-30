@@ -332,6 +332,7 @@ impl Deliverer for RealHerdr {
         deliver_openshell_with_runner(&herdr_cli::RealProcessRunner, recipient, exec_env, text)
     }
 
+    #[implements("FR-081-AC-5")]
     fn deliver_openshell_prepared(
         &self,
         recipient: &relay_core::OpenShellRecipient,

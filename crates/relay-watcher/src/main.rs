@@ -545,7 +545,7 @@ impl WatcherState {
         }
     }
 
-    #[implements("FR-19430-AC-6")]
+    #[implements("FR-19430-AC-6", "FR-081-AC-5")]
     fn native_worker(&mut self) -> Option<&mut NativeWorker> {
         let connection = self.native_connection.clone();
         if self.native_worker.is_none() {

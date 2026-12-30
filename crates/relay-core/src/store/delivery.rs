@@ -39,6 +39,7 @@ impl Relay {
         self.prepare_delivery_for(agent, batch, Popper::Watcher, Some(recipient))
     }
 
+    #[implements("FR-081-AC-5")]
     fn prepare_delivery_for(
         &mut self,
         agent: &AgentName,
@@ -292,6 +293,7 @@ impl Relay {
         ))
     }
 
+    #[implements("FR-081-AC-3", "FR-081-AC-5")]
     fn current_native_recipient(
         &mut self,
         agent: &AgentName,
