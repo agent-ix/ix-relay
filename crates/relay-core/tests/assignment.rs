@@ -50,8 +50,8 @@ impl PrivateRedis {
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            if let Ok(mut raw) = redis::Client::open(url.as_str())
-                .and_then(|client| client.get_connection())
+            if let Ok(mut raw) =
+                redis::Client::open(url.as_str()).and_then(|client| client.get_connection())
                 && redis::cmd("PING").query::<String>(&mut raw).as_deref() == Ok("PONG")
             {
                 let prefix = "assignment-epoch:".to_owned();
@@ -64,8 +64,14 @@ impl PrivateRedis {
                     prefix,
                 };
             }
-            assert!(self.child.try_wait().unwrap().is_none(), "private Redis exited");
-            assert!(std::time::Instant::now() < deadline, "private Redis was not ready");
+            assert!(
+                self.child.try_wait().unwrap().is_none(),
+                "private Redis exited"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "private Redis was not ready"
+            );
             std::thread::yield_now();
         }
     }
@@ -108,15 +114,24 @@ fn assignment_epoch_fresh_replay_replacement_and_invalidation_use_the_atomic_wri
         ])
     );
     for revision in [0, 1] {
-        assert_eq!(bus.relay.assign(LANE, &request, &mail, revision).unwrap(), assigned);
-        assert_eq!(assignment_epoch(&mut bus).as_deref(), Some(original.as_str()));
+        assert_eq!(
+            bus.relay.assign(LANE, &request, &mail, revision).unwrap(),
+            assigned
+        );
+        assert_eq!(
+            assignment_epoch(&mut bus).as_deref(),
+            Some(original.as_str())
+        );
         assert_eq!(queued(&mut bus, &reg), 1);
     }
     assert!(matches!(
         refused(bus.relay.assign(LANE, &scope(&["C-3"]), &mail, 0)),
         Error::Assign(AssignError::StaleScope)
     ));
-    assert_eq!(assignment_epoch(&mut bus).as_deref(), Some(original.as_str()));
+    assert_eq!(
+        assignment_epoch(&mut bus).as_deref(),
+        Some(original.as_str())
+    );
     let replacement = bus.relay.assign(LANE, &scope(&["C-3"]), &mail, 1).unwrap();
     let replacement_raw = assignment_epoch(&mut bus).unwrap();
     let replaced: relay_work_wire::AssignmentEpochs =
@@ -128,7 +143,10 @@ fn assignment_epoch_fresh_replay_replacement_and_invalidation_use_the_atomic_wri
         std::collections::BTreeMap::from([("C-3".into(), replacement.scope.set_at_ms)])
     );
     assert!(bus.relay.assign(LANE, &request, &mail, 0).is_err());
-    assert_eq!(assignment_epoch(&mut bus).as_deref(), Some(replacement_raw.as_str()));
+    assert_eq!(
+        assignment_epoch(&mut bus).as_deref(),
+        Some(replacement_raw.as_str())
+    );
     assert_eq!(queued(&mut bus, &reg), 2);
 
     let _: usize = redis::Commands::hdel(
@@ -141,7 +159,11 @@ fn assignment_epoch_fresh_replay_replacement_and_invalidation_use_the_atomic_wri
         bus.relay.assign(LANE, &scope(&["C-3"]), &mail, 1).unwrap(),
         replacement
     );
-    assert_eq!(assignment_epoch(&mut bus), None, "legacy replay must not heal an epoch");
+    assert_eq!(
+        assignment_epoch(&mut bus),
+        None,
+        "legacy replay must not heal an epoch"
+    );
     let next = bus.relay.assign(LANE, &request, &mail, 2).unwrap();
     assert!(assignment_epoch(&mut bus).is_some());
     bus.relay.set_lane_scope(LANE, &next.scope, 3).unwrap();
@@ -162,7 +184,9 @@ fn assignment_epoch_non_ticket_scopes_clear_authority_and_empty_scopes_refuse() 
     let mut revision = 0;
     for kind in [ScopeRefKind::Project, ScopeRefKind::Initiative] {
         for mixed in [false, true] {
-            bus.relay.assign(LANE, &scope(&["A-1"]), &mail, revision).unwrap();
+            bus.relay
+                .assign(LANE, &scope(&["A-1"]), &mail, revision)
+                .unwrap();
             revision += 1;
             assert!(assignment_epoch(&mut bus).is_some());
             let mut proposed = scope(&[]);
@@ -211,18 +235,37 @@ fn assignment_epoch_approved_append_retains_the_real_assign_generation() {
         )
         .unwrap();
     assert_eq!(claimed.messages.len(), 1);
-    assert!(bus.relay.ack(&reg.name, claimed.batch.unwrap(), relay_core::Popper::Watcher).unwrap());
+    assert!(
+        bus.relay
+            .ack(
+                &reg.name,
+                claimed.batch.unwrap(),
+                relay_core::Popper::Watcher
+            )
+            .unwrap()
+    );
     let now = bus.relay.relay_now_ms().unwrap();
     let mut place = reg.place.clone().unwrap();
     place.herdr_ids.as_mut().unwrap().verified_at_ms = now;
-    bus.relay.refresh_place(&reg.name, &place, now, true).unwrap();
-    bus.relay.put_program_doc("SWM", None, &serde_json::json!({"program":"SWM"}), "planner").unwrap();
+    bus.relay
+        .refresh_place(&reg.name, &place, now, true)
+        .unwrap();
+    bus.relay
+        .put_program_doc(
+            "SWM",
+            None,
+            &serde_json::json!({"program":"SWM"}),
+            "planner",
+        )
+        .unwrap();
     let program = approval(&mut bus);
     let observed = bus.relay.lane_scopes().unwrap();
     let proposed = scope(&["A-1", "A-3"]);
     let appended = bus
         .relay
-        .assign_approved(LANE, &proposed, &reg.name, 4, 1, &program, "lane", &observed)
+        .assign_approved(
+            LANE, &proposed, &reg.name, 4, 1, &program, "lane", &observed,
+        )
         .unwrap();
     let raw = assignment_epoch(&mut bus).unwrap();
     let epoch: relay_work_wire::AssignmentEpochs = serde_json::from_str(&raw).unwrap();
@@ -231,7 +274,11 @@ fn assignment_epoch_approved_append_retains_the_real_assign_generation() {
     assert_eq!(epoch.tickets["A-1"], initial.scope.set_at_ms);
     assert_eq!(epoch.tickets["A-3"], appended.scope.set_at_ms);
     assert_eq!(
-        bus.relay.assign_approved(LANE, &proposed, &reg.name, 4, 1, &program, "lane", &observed).unwrap(),
+        bus.relay
+            .assign_approved(
+                LANE, &proposed, &reg.name, 4, 1, &program, "lane", &observed
+            )
+            .unwrap(),
         appended
     );
     assert_eq!(assignment_epoch(&mut bus).as_deref(), Some(raw.as_str()));
@@ -242,18 +289,28 @@ fn assignment_epoch_approved_append_retains_the_real_assign_generation() {
 #[trace("FR-072-AC-13")]
 fn assignment_epoch_shared_record_preserves_existing_field_compatibility() {
     let canonical = serde_json::json!({"revision":"1","set_at_ms":42,"tickets":{"A-1":42}});
-    let record: relay_work_wire::AssignmentEpochs = serde_json::from_value(canonical.clone()).unwrap();
+    let record: relay_work_wire::AssignmentEpochs =
+        serde_json::from_value(canonical.clone()).unwrap();
     assert_eq!(serde_json::to_value(&record).unwrap(), canonical);
     let mut extended = canonical.clone();
     extended["future_field"] = serde_json::json!({"supported_by":"newer writer"});
-    assert_eq!(serde_json::from_value::<relay_work_wire::AssignmentEpochs>(extended).unwrap(), record);
+    assert_eq!(
+        serde_json::from_value::<relay_work_wire::AssignmentEpochs>(extended).unwrap(),
+        record
+    );
     for field in ["revision", "set_at_ms", "tickets"] {
         let mut missing = canonical.clone();
         missing.as_object_mut().unwrap().remove(field);
-        assert!(serde_json::from_value::<relay_work_wire::AssignmentEpochs>(missing).is_err(), "missing {field}");
+        assert!(
+            serde_json::from_value::<relay_work_wire::AssignmentEpochs>(missing).is_err(),
+            "missing {field}"
+        );
         let mut wrong = canonical.clone();
         wrong[field] = serde_json::Value::Null;
-        assert!(serde_json::from_value::<relay_work_wire::AssignmentEpochs>(wrong).is_err(), "wrong {field} type");
+        assert!(
+            serde_json::from_value::<relay_work_wire::AssignmentEpochs>(wrong).is_err(),
+            "wrong {field} type"
+        );
     }
 }
 
