@@ -63,18 +63,30 @@ struct StoredMetadata {
 
 #[implements("FR-078-AC-3")]
 pub(crate) fn decode_message(bytes: &[u8]) -> std::result::Result<Message, serde_json::Error> {
+    decode_message_with_original(bytes).map(|(message, _)| message)
+}
+
+/// Decodes the public message together with its immutable original receipt ID.
+/// The ID remains internal metadata and is never added to the message payload.
+#[implements("FR-19430-AC-4")]
+pub(crate) fn decode_message_with_original(
+    bytes: &[u8],
+) -> std::result::Result<(Message, Option<String>), serde_json::Error> {
     let stored: StoredMessage = serde_json::from_slice(bytes)?;
-    // Metadata belongs to persistence, never to the recipient's public payload.
-    if let Some(meta) = stored.metadata {
-        let _ = (meta.original, meta.recipient, meta.attempt, meta.delivered);
-    }
-    Ok(Message {
-        from: stored.from,
-        to: stored.to,
-        text: stored.text,
-        sent_at_ms: stored.sent_at_ms,
-        forwarded: stored.forwarded,
-    })
+    let original = stored.metadata.map(|meta| {
+        let _ = (meta.recipient, meta.attempt, meta.delivered);
+        meta.original
+    });
+    Ok((
+        Message {
+            from: stored.from,
+            to: stored.to,
+            text: stored.text,
+            sent_at_ms: stored.sent_at_ms,
+            forwarded: stored.forwarded,
+        },
+        original.filter(|id| !id.is_empty()),
+    ))
 }
 
 impl Relay {

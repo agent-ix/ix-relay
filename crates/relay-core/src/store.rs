@@ -95,7 +95,6 @@ end
 -- settlement. The old lane must no longer resolve to a deliverable recipient.
 if current and current ~= ARGV[1] then
   redis.call('HDEL', KEYS[1], current)
-  redis.call('HDEL', KEYS[2], current)
 end
 
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
@@ -371,6 +370,30 @@ impl Relay {
                 })
             })
             .collect()
+    }
+
+    /// Native identities whose lane has moved to another registration. Their
+    /// queue and handle remain as tombstones so old mail can be settled without
+    /// publishing or delivering through the retired identity.
+    pub fn retired_openshell_names(&mut self) -> Result<std::collections::HashSet<AgentName>> {
+        let registrations: HashMap<String, String> =
+            self.conn.hgetall(self.keys.openshell_recipients_key())?;
+        let mut retired = std::collections::HashSet::new();
+        for (name, raw) in registrations {
+            let name = name.parse().map_err(|_| Error::UnverifiedEnrollment {
+                reason: "retired OpenShell identity has an invalid name".into(),
+            })?;
+            let registration: crate::OpenShellRegistration =
+                decode(&self.keys.openshell_recipients_key(), &raw)?;
+            let current: Option<String> = self.conn.hget(
+                self.keys.openshell_lanes_key(),
+                &registration.recipient.lane,
+            )?;
+            if current.as_deref() != Some(name.as_str()) {
+                retired.insert(name);
+            }
+        }
+        Ok(retired)
     }
 
     /// Reads the native target associated with one OpenShell registration.
@@ -1693,6 +1716,10 @@ pub struct BudgetPopResult {
     /// For each of `messages`, whether it is a redelivery: it was popped before
     /// and its lease expired without an acknowledgement. Same length as `messages`.
     pub redelivered: Vec<bool>,
+    /// Stable receipt identity for each decoded message, when the stored entry
+    /// has a receipt envelope. Values align with `messages` and survive requeue
+    /// and lease-based redelivery.
+    pub original_ids: Vec<Option<String>>,
     /// Whether nothing was taken because the lead already has too much in
     /// flight for this pop (see [`Relay::pop_inbox_budget`]): mail is waiting and
     /// the leases will free the room.

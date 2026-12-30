@@ -1153,6 +1153,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                     return Err("--openshell-handle requires --kind openshell-codex and cannot be combined with --claim or --pane".into());
                 }
                 let file = std::fs::File::open(&path)?;
+                require_spawn_file_authority(&file, "handle")?;
                 if file.metadata()?.len() > 4096 {
                     return Err("OpenShell handle file is too large".into());
                 }
@@ -1584,11 +1585,18 @@ fn openshell_exec_env_from_manifest(
     handle_path: &std::path::Path,
     target: &relay_core::OpenShellRecipient,
 ) -> Result<Vec<relay_core::OpenShellExecEnv>, BoxError> {
-    let metadata = std::fs::metadata(manifest_path)?;
+    let file = std::fs::File::open(manifest_path)?;
+    require_spawn_file_authority(&file, "launch manifest")?;
+    let metadata = file.metadata()?;
     if metadata.len() > 64 * 1024 {
         return Err("OpenShell launch manifest is too large".into());
     }
-    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest_path)?)?;
+    let mut manifest_bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(64 * 1024 + 1).read_to_end(&mut manifest_bytes)?;
+    if manifest_bytes.len() > 64 * 1024 {
+        return Err("OpenShell launch manifest is too large".into());
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
     for (key, expected) in [
         ("gateway", target.gateway.as_str()),
         ("workspace", target.workspace.as_str()),
@@ -1648,10 +1656,18 @@ fn openshell_exec_env_from_manifest(
         .parent()
         .ok_or("OpenShell launch manifest has no parent directory")?
         .join("native-exec-fixture-env.json");
-    if std::fs::metadata(&env_path)?.len() > 16 * 1024 {
+    let env_file = std::fs::File::open(&env_path)?;
+    require_spawn_file_authority(&env_file, "fixture environment")?;
+    let env_metadata = env_file.metadata()?;
+    if env_metadata.len() > 16 * 1024 {
         return Err("OpenShell fixture exec environment is too large".into());
     }
-    let values: serde_json::Value = serde_json::from_slice(&std::fs::read(env_path)?)?;
+    let mut env_bytes = Vec::with_capacity(env_metadata.len() as usize);
+    env_file.take(16 * 1024 + 1).read_to_end(&mut env_bytes)?;
+    if env_bytes.len() > 16 * 1024 {
+        return Err("OpenShell fixture exec environment is too large".into());
+    }
+    let values: serde_json::Value = serde_json::from_slice(&env_bytes)?;
     let object = values
         .as_object()
         .ok_or("OpenShell fixture exec environment must be a JSON object")?;
@@ -1680,6 +1696,29 @@ fn openshell_exec_env_from_manifest(
         .collect::<Result<Vec<_>, BoxError>>()?;
     env.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(env)
+}
+
+fn require_spawn_file_authority(file: &std::fs::File, kind: &str) -> Result<(), BoxError> {
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !metadata.is_file()
+            || metadata.mode() & 0o7777 != 0o600
+            || metadata.uid() != rustix::process::geteuid().as_raw()
+        {
+            return Err(format!(
+                "OpenShell {kind} must be a regular mode-0600 file owned by the current user"
+            )
+            .into());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        Err(format!("OpenShell {kind} authority requires Unix owner-only file metadata").into())
+    }
 }
 
 #[cfg(test)]

@@ -26,14 +26,16 @@ failed native transport never falls through to Herdr terminal input.
 | FR-19430-AC-1 | Registration validates the complete spawn handle and publishes its lane and native target atomically. Repeating the exact handle is idempotent. A same-name handle conflict or an ordinary Herdr registration at the lane is refused before either record is changed. | Test |
 | FR-19430-AC-2 | The watcher performs a scoped sandbox get immediately before and after stock name-scoped exec and compares gateway scope, workspace, name, immutable sandbox ID, and Ready state against the saved handle. A changed or absent target is undeliverable; an uncertain read remains in flight. The installed CLI does not expose an exec-by-ID selector, so the pre/post checks are the accepted available binding. | Test |
 | FR-19430-AC-3 | Native exec receives only values explicitly approved by the launch manifest. It does not inherit host environment or credentials. Fixture inputs are passed explicitly and are not included in ordinary registrations. | Test |
-| FR-19430-AC-4 | A completed resume is accepted only when its thread and completed turn evidence match the handle. The final assistant message is returned to each original sender with the exact thread and stable original-message digest correlated. Reply enqueue and its idempotency marker are atomic in Redis; repeated settlement after restart does not duplicate the reply. | Test |
+| FR-19430-AC-4 | A completed resume is accepted only when its thread and completed turn evidence match the handle. One original relay message is sent per native turn, and its final assistant message returns only to that original sender. Reply enqueue and its idempotency marker are atomic in Redis, keyed by the pinned thread and immutable source receipt identity; repeated settlement after restart or lease reap does not duplicate the reply. | Test |
 | FR-19430-AC-5 | Only authoritative absence, stopped state, or exact identity replacement is terminal and reported as undeliverable. A temporary or uncertain OpenShell result remains queued or in flight for reconciliation. | Test |
 | FR-19430-AC-6 | Native commands run on one bounded in-process worker outside the shared watcher tick. The watcher retains the popped batch in the existing in-flight lease and commits settlement only after worker completion. At most one native task is active, and a recipient with an outstanding task is not popped again. | Test |
-| FR-19430-AC-7 | At most one native binding for a lane is current. Replacing a native binding preserves old queues and in-flight records for settlement but does not publish or deliver through the old binding. Ordinary Herdr delivery behavior is unchanged. | Test |
+| FR-19430-AC-7 | At most one native binding for a lane is current. Replacing a native binding preserves the old handle and queue identity as a non-routable tombstone; old queued and expired in-flight messages are settled as undeliverable, and the old name cannot be registered onto changed coordinates. Ordinary Herdr delivery behavior is unchanged. | Test |
 
 ## Operating Notes
 
 `agent-msg send` reports enqueue separately from watcher delivery. The watcher
 records a confirmed native delivery or a typed undeliverable result; an
 ambiguous exec is not retried as though it were absent. `CODEX_THREAD_ID` is
-derived only from the validated spawn handle for the resumed process.
+derived only from the validated spawn handle for the resumed process. The
+handle/manifest registration contract trusts the owner-only file emitted by
+SPAWN; it is not cryptographic same-user authentication.

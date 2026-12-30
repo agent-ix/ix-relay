@@ -446,13 +446,13 @@ to fail until the named ticket lands; the ticket is given on each such row.
 | FR-044 | FR-044-AC-22 | TC-044-22 | ✅ written (`tc_044_22_a_post_whose_receiver_is_gone_is_queued_again_unless_consumed`, `tc_044_22_a_restarted_session_receives_the_mail_its_old_process_never_read`) |
 | FR-044 | FR-044-AC-23 | TC-044-23 | ✅ written (`tc_044_23_an_old_post_is_adopted_and_judged_by_its_whole_transcript`) |
 | FR-044 | FR-044-AC-24 | TC-044-24 | ✅ written (`tc_044_24_pending_capacity_defers_without_evicting_socket_ownership`) |
-| FR-19430 | FR-19430-AC-1 | TC-19430-01 | ✅ written (`spawn_handle_registers_a_native_recipient_at_its_verified_lane`; Redis lane) |
+| FR-19430 | FR-19430-AC-1 | TC-19430-01 | ✅ written (`spawn_handle_registers_a_native_recipient_at_its_verified_lane`; owner-private SPAWN handle and launch manifest, Redis lane) |
 | FR-19430 | FR-19430-AC-2 | TC-19430-02 | ✅ written (`openshell_resume_pins_saved_sandbox_and_thread_identity`; stock name-scoped exec and pre/post identity readback) |
-| FR-19430 | FR-19430-AC-3 | TC-19430-03 | ✅ written (`spawn_handle_registers_a_native_recipient_at_its_verified_lane`; ordinary registration persists no exec environment) |
-| FR-19430 | FR-19430-AC-4 | TC-19430-04 | ✅ written (`openshell_resume_requires_completed_evidence_for_the_registered_thread`, `spawn_handle_registers_a_native_recipient_at_its_verified_lane`; Redis lane tests atomic send-once duplicate suppression) |
-| FR-19430 | FR-19430-AC-5 | TC-19430-05 | ✅ written (`openshell_exact_not_found_is_terminal_but_uncertain_get_is_not`, `openshell_replacement_is_dead_lettered_before_exec`) |
-| FR-19430 | FR-19430-AC-6 | TC-19430-06 | 🚧 partial (single in-process worker is bounded and settlement remains in Redis in-flight state; dedicated watcher lifecycle tests not yet run) |
-| FR-19430 | FR-19430-AC-7 | TC-19430-07 | ✅ written (`spawn_handle_registers_a_native_recipient_at_its_verified_lane`; Redis lane checks replacement and retained old queue) |
+| FR-19430 | FR-19430-AC-3 | TC-19430-03 | ✅ written (`spawn_handle_registers_a_native_recipient_at_its_verified_lane`, `openshell_resume_pins_saved_sandbox_and_thread_identity`; private manifest stores only the explicit synthetic fixture environment, and native exec receives those values) |
+| FR-19430 | FR-19430-AC-4 | TC-19430-04 | ✅ written (`openshell_resume_requires_completed_evidence_for_the_registered_thread`, `native_pop_keeps_mixed_senders_in_separate_turns`, `native_reply_identity_and_dedupe_survive_source_lease_reap`; stock JSONL fixture has thread_id only on thread.started) |
+| FR-19430 | FR-19430-AC-5 | TC-19430-05 | ✅ written (`openshell_exact_not_found_is_terminal_but_uncertain_get_is_not`, `openshell_get_without_identity_is_uncertain_and_not_terminal`, `openshell_replacement_is_dead_lettered_before_exec`, `exact_openshell_not_found_settles_undeliverable_receipt`; exact NotFound is queried back with its Undeliverable reason) |
+| FR-19430 | FR-19430-AC-6 | TC-19430-06 | ✅ written (`native_worker_queue_is_bounded_and_dispatch_never_waits_for_capacity`, `transient_native_reply_enqueue_failure_retains_pending_for_next_tick`, `missing_native_reply_sender_is_dead_lettered_without_aborting_settlement`) |
+| FR-19430 | FR-19430-AC-7 | TC-19430-07 | ✅ written (`spawn_handle_registers_a_native_recipient_at_its_verified_lane`, `retired_native_tombstone_dead_letters_queued_mail_without_reopening_its_name`, `retired_native_settlement_rotates_across_tombstones`; Redis lane checks receipt reason, replacement, tombstone and re-registration refusal) |
 
 ## Test Case Summary
 

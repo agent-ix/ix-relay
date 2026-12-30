@@ -15,13 +15,14 @@ use relay_core::{
 use support::{Scratch, base_cmd, run};
 
 #[test]
-#[trace("FR-19430-AC-1", "FR-19430-AC-4", "FR-19430-AC-7")]
+#[trace("FR-19430-AC-1", "FR-19430-AC-3", "FR-19430-AC-4", "FR-19430-AC-7")]
 fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
     let Some(url) = std::env::var("IX_RELAY_TEST_URL").ok() else {
         eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
         return;
     };
     let scratch = Scratch::new("ix-relay-openshell-handle-");
+    let prefix = format!("test:{}:openshell-register:", std::process::id());
     let handle_path = scratch.path().join("lead-handle.json");
     let manifest_path = scratch.path().join("launch.json");
     let handle = OpenShellRecipient {
@@ -41,12 +42,82 @@ fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
             "sandbox_name": handle.sandbox_name,
             "lane": handle.lane,
             "handle_file": handle_path,
+            "model_endpoint": "https://127.0.0.1:19465/v1",
+            "fixture": {
+                "ca_file": "/sandbox/.aidlc/fixture/cert.pem",
+                "token_env": "SWM1465_FIXTURE_TOKEN",
+                "synthetic_token": "synthetic-only-token"
+            }
         }))
         .unwrap(),
     )
     .unwrap();
+    let exec_env_path = scratch.path().join("native-exec-fixture-env.json");
+    std::fs::write(
+        &exec_env_path,
+        serde_json::to_vec(&serde_json::json!({
+            "SSL_CERT_FILE": "/sandbox/.aidlc/fixture/cert.pem",
+            "SWM1465_FIXTURE_TOKEN": "synthetic-only-token",
+            "NO_PROXY": "127.0.0.1,localhost",
+            "no_proxy": "127.0.0.1,localhost"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&handle_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let denied_handle = run(
+            {
+                let mut command = base_cmd(
+                    &[
+                        "register",
+                        "--kind",
+                        relay_core::OPENSHELL_KIND,
+                        "--openshell-handle",
+                        handle_path.to_str().unwrap(),
+                        "--openshell-launch-manifest",
+                        manifest_path.to_str().unwrap(),
+                    ],
+                    None,
+                );
+                command
+                    .env("IX_RELAY_URL", &url)
+                    .env("IX_RELAY_PREFIX", &prefix);
+                command
+            },
+            "",
+        );
+        assert_ne!(denied_handle.status, 0);
+        std::fs::set_permissions(&handle_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let denied_manifest = run(
+            {
+                let mut command = base_cmd(
+                    &[
+                        "register",
+                        "--kind",
+                        relay_core::OPENSHELL_KIND,
+                        "--openshell-handle",
+                        handle_path.to_str().unwrap(),
+                        "--openshell-launch-manifest",
+                        manifest_path.to_str().unwrap(),
+                    ],
+                    None,
+                );
+                command
+                    .env("IX_RELAY_URL", &url)
+                    .env("IX_RELAY_PREFIX", &prefix);
+                command
+            },
+            "",
+        );
+        assert_ne!(denied_manifest.status, 0);
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&exec_env_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
-    let prefix = format!("test:{}:openshell-register:", std::process::id());
     let mut command = base_cmd(
         &[
             "register",
@@ -100,7 +171,27 @@ fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
         relay.openshell_recipient(&name).unwrap(),
         Some(handle.clone())
     );
-    assert_eq!(relay.openshell_exec_env(&name).unwrap(), Some(Vec::new()));
+    assert_eq!(
+        relay.openshell_exec_env(&name).unwrap(),
+        Some(vec![
+            relay_core::OpenShellExecEnv {
+                name: "NO_PROXY".into(),
+                value: "127.0.0.1,localhost".into(),
+            },
+            relay_core::OpenShellExecEnv {
+                name: "SSL_CERT_FILE".into(),
+                value: "/sandbox/.aidlc/fixture/cert.pem".into(),
+            },
+            relay_core::OpenShellExecEnv {
+                name: "SWM1465_FIXTURE_TOKEN".into(),
+                value: "synthetic-only-token".into(),
+            },
+            relay_core::OpenShellExecEnv {
+                name: "no_proxy".into(),
+                value: "127.0.0.1,localhost".into(),
+            },
+        ])
+    );
     assert_eq!(
         relay
             .agent(&name)
@@ -170,9 +261,33 @@ fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
         .unwrap();
     assert!(relay.agent(&name).unwrap().is_none());
     assert_eq!(relay.inbox_len(&name).unwrap(), 1);
+    assert!(relay.retired_openshell_names().unwrap().contains(&name));
     assert_eq!(
         relay.openshell_recipient(&replacement_name).unwrap(),
         Some(replacement)
+    );
+    let changed_old_handle = OpenShellRecipient {
+        sandbox_id: "changed-old-sandbox".into(),
+        ..handle.clone()
+    };
+    let old_registration = Registration {
+        name: name.clone(),
+        machine: ordinary_machine.clone(),
+        kind: relay_core::OPENSHELL_KIND.into(),
+        session_id: Some(session),
+        cwd: None,
+        herdr_pane: None,
+        place: Some(Place {
+            workspace: "dev".into(),
+            tab: "aidlc-sandbox".into(),
+            herdr_ids: None,
+        }),
+        last_seen_ms: 3,
+    };
+    assert!(
+        relay
+            .register_openshell(&old_registration, &changed_old_handle, &[])
+            .is_err()
     );
     let reply = Message {
         from: replacement_name.clone(),
@@ -181,15 +296,15 @@ fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
         sent_at_ms: 2,
         forwarded: false,
     };
-    let reply_key = "native-thread:turn-1:batch-1:sender-1";
+    let reply_key = "native-thread:batch-1:message-0";
     assert!(relay.send_once(&reply, reply_key).unwrap());
     assert!(!relay.send_once(&reply, reply_key).unwrap());
     let second_reply = Message {
-        text: "second original message from same sender".into(),
-        sent_at_ms: 3,
+        text: "correlated reply".into(),
+        sent_at_ms: 2,
         ..reply
     };
-    let second_reply_key = "native-thread:turn-1:message-2:sender-1";
+    let second_reply_key = "native-thread:batch-2:message-0";
     assert!(relay.send_once(&second_reply, second_reply_key).unwrap());
     assert_eq!(relay.inbox_len(&replacement_name).unwrap(), 2);
     drop(relay);
