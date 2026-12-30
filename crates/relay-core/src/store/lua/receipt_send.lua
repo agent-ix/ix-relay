@@ -4,8 +4,8 @@
 --       optional clock override, recipient names, receipt stream, receipt metadata,
 --       optional native-reply idempotency field.
 local fences, recipients = tonumber(ARGV[1]), tonumber(ARGV[2])
-local native_once = ARGV[#ARGV] == 'ixrelay-native-reply-v1'
-local reply_id = native_once and ARGV[#ARGV - 1] or nil
+local native_once = ARGV[#ARGV - 2] == 'ixrelay-native-reply-v1'
+local reply_id = native_once and ARGV[#ARGV - 3] or nil
 local reply_key = KEYS[fences + recipients + 2]
 if native_once and reply_id ~= '' then
     if not readable(reply_key, 'hash') then

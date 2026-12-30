@@ -154,7 +154,10 @@ impl Relay {
         let mut command = redis::cmd("EVAL");
         command
             .arg(SEND_SCRIPT.as_str())
-            .arg(publications.len() + recipients.len() + 2);
+            // Receipt storage is read and written by the Lua script. Declare
+            // these keys in EVAL's KEYS list so Redis ACL key checks can verify
+            // access to every key touched by the script.
+            .arg(publications.len() + recipients.len() + 4);
         for (key, _) in publications {
             command.arg(key);
         }
@@ -164,6 +167,8 @@ impl Relay {
         command
             .arg(self.keys.log_key())
             .arg(self.keys.openshell_replies_key())
+            .arg(self.keys.receipt_stream_key())
+            .arg(self.keys.receipt_meta_key())
             .arg(publications.len())
             .arg(recipients.len());
         for (_, publication) in publications {
@@ -174,10 +179,12 @@ impl Relay {
             command.arg(recipient.as_str());
         }
         command
-            .arg(self.keys.receipt_stream_key())
-            .arg(self.keys.receipt_meta_key())
             .arg(idempotency_key.unwrap_or(""))
-            .arg("ixrelay-native-reply-v1");
+            .arg("ixrelay-native-reply-v1")
+            // The shared receipt prelude reads its two keys from the final
+            // arguments. Keep them last even when this script has extra inputs.
+            .arg(self.keys.receipt_stream_key())
+            .arg(self.keys.receipt_meta_key());
         let accepted: i64 = command.query(&mut self.conn)?;
         Ok(accepted == 1)
     }
