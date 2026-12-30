@@ -521,13 +521,6 @@ pub fn try_deliver_openshell<H: Herdr + Deliverer>(
         PopOutcome::Failed(e) => return Outcome::PopFailed(e),
         PopOutcome::Popped(batch) => batch,
     };
-    let target = BatchTarget {
-        lead,
-        kind: relay_core::OPENSHELL_KIND,
-        session: None,
-        batch: batch.batch,
-        senders: &batch.senders,
-    };
     let mut prepared = None;
     let mut preparation_failed = None;
     let result = herdr.deliver_openshell_prepared(recipient, exec_env, &mut || {
@@ -561,6 +554,13 @@ pub fn try_deliver_openshell<H: Herdr + Deliverer>(
         }
     } else {
         batch
+    };
+    let target = BatchTarget {
+        lead,
+        kind: relay_core::OPENSHELL_KIND,
+        session: None,
+        batch: batch.batch,
+        senders: &batch.senders,
     };
     let result = result.map(|delivery| {
         let _ = inbox.reply(&batch, &recipient.thread_id, &delivery.reply);
