@@ -168,7 +168,8 @@ impl Relay {
                 relay.append_handoff_receipts(&mut txn, &events)?;
             }
             txn.cmd("PING").ignore();
-            relay.preparation_timeout(deadline, 2)?;
+            relay.preparation_timeout(deadline, 3)?;
+            snapshot.checked_at_ms = Some(relay.relay_now_ms()?);
             relay.execute_handoff(&txn)?;
             Ok(snapshot)
         })
