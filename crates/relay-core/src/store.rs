@@ -145,6 +145,7 @@ mod codex_wake;
 mod codex_wake_route;
 pub use codex_wake::{CodexWakeCompletion, CodexWakeLease, CodexWakeRequest};
 mod commit;
+mod delivery;
 mod directory;
 mod fleet;
 mod handoff;
@@ -276,10 +277,12 @@ impl Relay {
     }
 
     /// Adds or refreshes a session-bound lead registration.
+    #[implements("FR-19430-AC-7")]
     pub fn register(&mut self, reg: &Registration) -> Result<()> {
-        let lane = reg
-            .full_address()
-            .map_or_else(String::new, |address| address.to_string());
+        // A claimed place selects only a collision-refusal key, never routing proof.
+        let lane = reg.place.as_ref().map_or_else(String::new, |place| {
+            place.tab_address(&reg.machine).to_string()
+        });
         let reply: i64 = redis::Script::new(REGISTER_ORDINARY)
             .key(self.keys.agents_key())
             .key(self.keys.openshell_recipients_key())
@@ -330,6 +333,9 @@ impl Relay {
             recipient: target.clone(),
             exec_env: exec_env.to_vec(),
         };
+        let tab = address.tab().ok_or_else(|| Error::UnverifiedEnrollment {
+            reason: "OpenShell recipient lane has no tab".into(),
+        })?;
         let reply: i64 = redis::Script::new(REGISTER_OPEN_SHELL)
             .key(self.keys.agents_key())
             .key(self.keys.openshell_recipients_key())
@@ -340,7 +346,7 @@ impl Relay {
             .arg(encode(&registration))
             .arg(address.server())
             .arg(address.workspace())
-            .arg(address.tab().expect("validated OpenShell lane has a tab"))
+            .arg(tab)
             .invoke(&mut self.conn)?;
         match reply {
             0 | 1 => {}
@@ -838,6 +844,14 @@ return added
         Ok(())
     }
 
+    #[implements("FR-081-AC-2")]
+    fn validate_external_message(msg: &Message) -> Result<()> {
+        if msg.assignment.is_some() {
+            return Err(Error::ExternalAssignmentStamp);
+        }
+        Ok(())
+    }
+
     /// Queues `msg` for its target and records it in the log, in one transaction.
     /// Returns the recipient queue identities. A broadcast skips the sender.
     ///
@@ -860,7 +874,9 @@ return added
         "FR-010-AC-5",
         "FR-015-AC-1"
     )]
+    #[implements("FR-081-AC-2")]
     pub fn send(&mut self, msg: &Message) -> Result<Vec<AgentName>> {
+        Self::validate_external_message(msg)?;
         Self::validate_message(msg)?;
         let agents_key = self.keys.agents_key();
         let recipients = match &msg.to {
@@ -908,8 +924,9 @@ return added
 
     /// Queues one direct message once for a stable operation key. The enqueue,
     /// receipt, and idempotency marker share the same Redis script.
-    #[implements("FR-19430-AC-4")]
+    #[implements("FR-19430-AC-4", "FR-081-AC-2")]
     pub fn send_once(&mut self, msg: &Message, idempotency_key: &str) -> Result<bool> {
+        Self::validate_external_message(msg)?;
         Self::validate_message(msg)?;
         if idempotency_key.is_empty()
             || idempotency_key.len() > 512
@@ -1046,11 +1063,22 @@ return added
     /// Also appends a wake entry (field `requeued`, no `msg`) to the message log
     /// in the same transaction, so a watcher blocked on the log looks at the
     /// inbox now instead of at its next sweep; [`Relay::log`] skips it.
+    #[implements("FR-081-AC-2")]
     pub fn requeue_front(
         &mut self,
         agent: &AgentName,
         messages: &[crate::receipts::InboxEntry],
     ) -> Result<()> {
+        for entry in messages {
+            // The public projection is mutable; only the original bytes will be written.
+            let original =
+                receipts::decode_message(&entry.stored).map_err(|source| Error::Decode {
+                    key: self.keys.inbox_key(agent),
+                    source,
+                })?;
+            Self::validate_external_message(&original)?;
+            Self::validate_external_message(&entry.message)?;
+        }
         if messages.is_empty() {
             return Ok(());
         }
@@ -1088,7 +1116,7 @@ return added
     /// One undecodable entry (someone wrote to the inbox key by hand) does not
     /// lose the rest of the batch: it is popped and reported in `rejected`, while
     /// every entry that decoded cleanly still comes back in `messages`.
-    #[implements("FR-078-AC-3", "FR-067-AC-12")]
+    #[implements("FR-078-AC-3", "FR-067-AC-12", "FR-081-AC-3", "FR-081-AC-4")]
     pub fn pop_inbox(&mut self, agent: &AgentName, max: NonZeroUsize) -> Result<PopResult> {
         let key = self.keys.inbox_key(agent);
         // Bytes, not `String`: the server has already removed the batch when
@@ -1105,13 +1133,43 @@ return added
         let raw = self.watched_handoff(std::slice::from_ref(&key), |relay| {
             let stop = isize::try_from(max.get().saturating_sub(1)).unwrap_or(isize::MAX);
             let rows: Vec<Vec<u8>> = relay.conn.lrange(&key, 0, stop)?;
-            let held: Vec<_> = rows
+            relay.watch_assignment_proofs(rows.iter().map(Vec::as_slice))?;
+            let mut held: Vec<_> = rows
                 .iter()
                 .filter(|entry| handoff::handoff_original(entry).is_some())
                 .collect();
-            let count = rows.len().saturating_sub(held.len());
             let mut txn = redis::pipe();
             txn.atomic();
+            let mut suppressed = Vec::new();
+            let mut events = Vec::new();
+            let now = relay.relay_now_ms()?;
+            for row in &rows {
+                let Ok((message, metadata)) = receipts::decode_delivery_entry(row) else { continue; };
+                let Some(stamp) = &message.assignment else { continue; };
+                match relay.check_assignment(agent, stamp)? {
+                    crate::delivery::AssignmentState::Superseded => {
+                        let metadata = metadata.ok_or(Error::DeliveryPreparation("managed entry has no receipt identity"))?;
+                        txn.lrem(&key, 1, row).ignore();
+                        events.push(crate::receipts::ReceiptEvent {
+                            event_id: format!("{}/plain/superseded_assignment", metadata.original), original_id: metadata.original,
+                            attempt_id: None, outcome: crate::receipts::ReceiptOutcome::Removed,
+                            sender: message.from.to_string(), target: agent.to_string(), event_time_ms: Some(now), observed_at_ms: now,
+                            evidence: None, reason: Some("superseded_assignment".into()), handoff: None,
+                        });
+                        suppressed.push(row);
+                    }
+                    crate::delivery::AssignmentState::RecipientUncertain => {
+                        if !held.contains(&row) { held.push(row); }
+                        eprintln!("ix-relay: retained a managed assignment for {agent}: native recipient proof unavailable");
+                    }
+                    _ => {}
+                }
+            }
+            if !events.is_empty() {
+                redis::cmd("WATCH").arg(&[relay.keys.receipt_stream_key(), relay.keys.receipt_meta_key()]).exec(&mut relay.conn)?;
+                relay.append_handoff_receipts(&mut txn, &events)?;
+            }
+            let count = rows.len().saturating_sub(held.len() + suppressed.len());
             for row in held {
                 txn.lrem(&key, 1, row.as_slice())
                     .ignore()
@@ -1336,6 +1394,7 @@ return added
             text: text.to_owned(),
             sent_at_ms,
             forwarded: false,
+            assignment: None,
         };
         let json = encode(&msg);
         let mut pipe = redis::pipe();

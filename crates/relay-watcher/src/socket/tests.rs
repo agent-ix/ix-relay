@@ -169,6 +169,7 @@ enum Act {
 
 /// A fake Claude Code process: a socket, and what it does with each line.
 struct FakeClaude {
+    accepted: std::sync::mpsc::Receiver<()>,
     seen: Arc<Mutex<Vec<Value>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -181,12 +182,16 @@ impl FakeClaude {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (seen2, stop2) = (Arc::clone(&seen), Arc::clone(&stop));
+        let (accepted_tx, accepted) = std::sync::mpsc::channel();
         let thread = thread::spawn(move || {
             while !stop2.load(Ordering::Relaxed) {
                 let Ok((conn, _)) = listener.accept() else {
                     thread::sleep(Duration::from_micros(100));
                     continue;
                 };
+                if accepted_tx.send(()).is_err() {
+                    break;
+                }
                 // macOS inherits the listener's nonblocking flag on accept.
                 conn.set_nonblocking(false).unwrap();
                 let mut line = String::new();
@@ -238,6 +243,7 @@ impl FakeClaude {
             }
         });
         Self {
+            accepted,
             seen,
             stop,
             thread: Some(thread),
@@ -304,6 +310,59 @@ impl Rig {
                 text,
             )
             .map(drop)
+    }
+}
+
+#[test]
+#[trace("FR-081-AC-5")]
+fn final_preparation_runs_without_socket_lock_and_empty_or_failed_checks_post_no_bytes() {
+    for failed in [false, true] {
+        let rig = Rig::new(Act::Consume);
+        let target = BatchTarget {
+            kind: "claude",
+            batch: BatchId::new(31),
+            lead: "ea",
+            session: Some(&rig.session),
+            senders: "hub:EA:1",
+        };
+        let mut called = false;
+        let mut prepare = || {
+            called = true;
+            rig.claude
+                .accepted
+                .recv_timeout(Duration::from_secs(2))
+                .expect("socket must connect before final preparation");
+            assert!(
+                rig.deliverer.state_is_free(),
+                "Redis preparation must not hold socket state"
+            );
+            if failed {
+                Err(crate::deliver::DeliverError::NotSent(
+                    "injected preparation failure".into(),
+                ))
+            } else {
+                Ok(None)
+            }
+        };
+        assert!(matches!(
+            rig.deliverer.deliver_prepared(&target, &mut prepare),
+            Err(SocketError::NotSent(_))
+        ));
+        assert!(called);
+        assert!(rig.claude.received().is_empty());
+        rig.send_batch(32, "only surviving text").unwrap();
+        let seen = rig.claude.received();
+        assert_eq!(
+            seen.len(),
+            1,
+            "failed preparation must not create pending/dedupe acceptance"
+        );
+        assert!(
+            seen[0]["message"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("only surviving text")
+        );
     }
 }
 
@@ -1280,6 +1339,7 @@ fn tc_044_07_the_redelivery_marker_makes_the_body_differ() {
         text: "hello".into(),
         sent_at_ms: 0,
         forwarded: false,
+        assignment: None,
     };
     let first = message.render_from_marked("hub:QSL:1", false);
     let again = message.render_from_marked("hub:QSL:1", true);
@@ -2219,6 +2279,7 @@ impl Watching {
                 text: text.into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
     }
@@ -2443,6 +2504,7 @@ fn tc_044_20_mail_for_a_parked_session_is_never_typed_into_the_conversation_its_
             text: "forwarded status request".into(),
             sent_at_ms: 0,
             forwarded: true,
+            assignment: None,
         })
         .unwrap();
     assert_eq!(w.hook_pop().len(), 3);
@@ -2577,6 +2639,7 @@ fn tc_036_09_a_blocked_herdr_stops_only_the_leads_it_types_into() {
             text: "by terminal".into(),
             sent_at_ms: 0,
             forwarded: false,
+            assignment: None,
         })
         .unwrap();
     for _ in 0..3 {
@@ -4532,6 +4595,7 @@ fn tc_044_14_a_healthy_lead_behind_twenty_wedged_ones_is_served_within_one_round
                 text: "hello".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
     }
@@ -5751,6 +5815,7 @@ fn tc_055_01_a_tick_after_the_lead_is_pruned_leaves_no_entry() {
             text: "hi".into(),
             sent_at_ms: 0,
             forwarded: false,
+            assignment: None,
         })
         .unwrap();
     let Rig {

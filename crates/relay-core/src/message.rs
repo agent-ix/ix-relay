@@ -42,6 +42,7 @@ pub(crate) const WEIGHT_SLACK: usize = SIGNATURE_PREFIX.len()
     + MAX_LABEL_BYTES
     + BROADCAST_MARK.len()
     + REDELIVERED_MARK.len()
+    + crate::delivery::DELIVERY_NOTICE_MAX_BYTES
     + SIGNATURE_END.len()
     + MESSAGE_SEPARATOR
     - MIN_STORED_FIXED_BYTES;
@@ -64,6 +65,9 @@ pub struct Message {
     /// sender; absent from the stored JSON unless true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forwarded: bool,
+    /// Internally minted FR-072 authority; absent from ordinary message wire data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<Box<crate::delivery::ManagedAssignmentStamp>>,
 }
 
 impl Message {
@@ -102,6 +106,7 @@ impl Message {
             + MAX_LABEL_BYTES
             + broadcast
             + REDELIVERED_MARK.len()
+            + crate::delivery::DELIVERY_NOTICE_MAX_BYTES
             + if self.forwarded {
                 FORWARDED_NOTICE_MAX
             } else {
@@ -143,6 +148,26 @@ impl Message {
             String::new()
         };
         format!("{SIGNATURE_PREFIX}{sender}{all}{again}{notice}{SIGNATURE_END}{text}")
+    }
+
+    /// Verified identity rendering with the shared age and authority observation.
+    #[must_use]
+    #[implements("FR-081-AC-1")]
+    pub fn render_delivery_from_at(
+        &self,
+        sender: &str,
+        redelivered: bool,
+        state: crate::delivery::AssignmentState,
+        now: Option<i64>,
+    ) -> String {
+        let historical = self.render_from_marked(sender, redelivered);
+        let text = crate::text::neutralise(&self.text);
+        let prefix_len = historical.len() - text.len() - SIGNATURE_END.len();
+        format!(
+            "{}{}{SIGNATURE_END}{text}",
+            &historical[..prefix_len],
+            crate::delivery::notice(self, state, now)
+        )
     }
 }
 
@@ -389,6 +414,7 @@ mod tests {
             text: "IR merged #412".into(),
             sent_at_ms: 0,
             forwarded: false,
+            assignment: None,
         }
     }
 
@@ -412,6 +438,7 @@ mod tests {
             text: String::new(),
             sent_at_ms: 0,
             forwarded: false,
+            assignment: None,
         };
         assert_eq!(
             serde_json::to_string(&smallest).unwrap().len(),
@@ -425,9 +452,16 @@ mod tests {
         for to in ["tl-lead", "all"] {
             let mut m = msg(to);
             m.text = "a\nb\n\nc é".into();
-            assert_eq!(
-                m.render_from_marked(&label, true).len() + MESSAGE_SEPARATOR,
-                m.rendered_len_max(),
+            assert!(
+                m.render_delivery_from_at(
+                    &label,
+                    true,
+                    crate::delivery::AssignmentState::AuthorityUncertain,
+                    Some(1_800_000_000_000)
+                )
+                .len()
+                    + MESSAGE_SEPARATOR
+                    <= m.rendered_len_max(),
                 "{to}"
             );
         }

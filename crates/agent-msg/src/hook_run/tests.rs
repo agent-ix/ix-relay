@@ -25,6 +25,7 @@ use crate::{budget::testing::FakeClock, spool::SpoolRecord};
 /// One thing the hook asks of the bus, for injecting faults and latency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Op {
+    Prepare,
     Connect,
     Probe,
     Derive,
@@ -39,6 +40,7 @@ enum Op {
 
 /// Shared state behind a [`FakeBus`], so a test can look inside afterwards.
 struct World {
+    preparation: Option<bool>,
     clock: Rc<FakeClock>,
     /// The replies each op waits for, in order, one entry per read. Missing is
     /// one instant reply.
@@ -100,6 +102,7 @@ type Shared = Rc<RefCell<World>>;
 
 fn new_world(clock: &Rc<FakeClock>) -> Shared {
     Rc::new(RefCell::new(World {
+        preparation: None,
         clock: Rc::clone(clock),
         latency: BTreeMap::new(),
         faults: BTreeSet::new(),
@@ -211,6 +214,41 @@ fn connect(world: &Shared, timeout: Duration) -> relay_core::Result<FakeBus> {
 }
 
 impl Bus for FakeBus {
+    fn prepare_delivery(
+        &mut self,
+        _name: &AgentName,
+        batch: BatchId,
+    ) -> relay_core::Result<Option<relay_core::delivery::DeliverySnapshot>> {
+        let mut world = self.0.borrow_mut();
+        let Some(suppress) = world.preparation.take() else {
+            return Ok(None);
+        };
+        world.spend(Op::Prepare)?;
+        if !suppress {
+            return Err(io_fault());
+        }
+        assert!(
+            world.calls.iter().position(|op| *op == Op::Book).unwrap()
+                < world
+                    .calls
+                    .iter()
+                    .position(|op| *op == Op::Prepare)
+                    .unwrap(),
+            "preparation must follow slow address preflight"
+        );
+        let count = world
+            .inflight
+            .iter()
+            .find(|(id, _)| *id == batch.get())
+            .unwrap()
+            .1
+            .len();
+        world.inflight.retain(|(id, _)| *id != batch.get());
+        Ok(Some(relay_core::delivery::DeliverySnapshot {
+            suppressed: count,
+            ..Default::default()
+        }))
+    }
     fn set_timeout(&mut self, timeout: Duration) -> relay_core::Result<()> {
         let mut w = self.0.borrow_mut();
         let now = w.clock.elapsed();
@@ -402,6 +440,7 @@ fn message(text: &str) -> Message {
         text: text.to_owned(),
         sent_at_ms: 1,
         forwarded: false,
+        assignment: None,
     }
 }
 
@@ -1658,6 +1697,42 @@ fn a_delivered_batch_is_acknowledged_once_after_the_pop() {
     assert!(!w.calls.contains(&Op::Requeue));
     drop(w);
     assert!(h.all_records().is_empty(), "{:?}", h.all_records());
+}
+
+#[test]
+#[trace("FR-081-AC-4", "FR-081-AC-5")]
+fn final_hook_preparation_suppression_or_failure_writes_no_context_and_never_acks() {
+    for suppress in [false, true] {
+        let h = Harness::new().with_inbox(&["obsolete instruction"]);
+        h.world.borrow_mut().preparation = Some(suppress);
+        let out = h.run(true, &mut input("Stop").as_bytes(), false);
+        assert!(out.stdout.is_empty(), "{out:?}", out = out.stdout);
+        let world = h.world.borrow();
+        assert!(world.acked.is_empty());
+        assert!(world.inflight.is_empty());
+        if suppress {
+            assert!(world.inbox.is_empty());
+            assert!(!world.calls.contains(&Op::Requeue));
+        } else {
+            assert_eq!(world.inbox.len(), 1);
+            assert!(world.calls.contains(&Op::Requeue));
+        }
+    }
+}
+
+#[test]
+#[trace("FR-081-AC-5")]
+fn final_hook_preparation_budget_exhaustion_retains_the_original_lease_without_ack() {
+    let h = Harness::new()
+        .with_inbox(&["retain through a long preparation"])
+        .with_reads(Op::Prepare, &[10_000]);
+    h.world.borrow_mut().preparation = Some(true);
+    let out = h.run(true, &mut input("Stop").as_bytes(), false);
+    assert!(out.stdout.is_empty());
+    let world = h.world.borrow();
+    assert_eq!(world.inflight.len(), 1, "the original batch remains leased");
+    assert!(world.acked.is_empty());
+    assert!(!world.calls.contains(&Op::Ack));
 }
 
 /// Tracing: TC-020-03

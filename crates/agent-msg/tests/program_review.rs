@@ -525,6 +525,7 @@ fn tc_057_who_scope_lists_each_lane_scope_or_unset_and_marks_stale() {
             text: "SWM-108 open ticket needs review".into(),
             sent_at_ms: 1,
             forwarded: false,
+            assignment: None,
         })
         .unwrap();
     std::thread::sleep(Duration::from_millis(1_100));

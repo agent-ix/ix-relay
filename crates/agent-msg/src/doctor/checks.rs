@@ -3874,6 +3874,7 @@ mod tests {
             text: "SECRET MESSAGE TEXT".into(),
             sent_at_ms: 1,
             forwarded: false,
+            assignment: None,
         }];
         records.push(lost);
         let mut f = healthy();
@@ -4246,6 +4247,7 @@ mod tests {
             text: "line one\n\u{1b}[31mred".into(),
             sent_at_ms: 1,
             forwarded: false,
+            assignment: None,
         }];
         let entries = [
             record(Stage::Pop, K::Timeout, "hub", NOW - 1_000),

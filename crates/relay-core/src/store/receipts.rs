@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::LazyLock};
 
 use ix_trace_rs::implements;
 use redis::streams::StreamRangeReply;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{LOG_CAP, Relay, decode, encode, inflight::script};
 use crate::{
@@ -29,7 +29,7 @@ pub(super) static OBSERVE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
     )
 });
 /// The stored envelope is distinct from the public message/history shape.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StoredMessage {
     from: AgentName,
@@ -38,32 +38,73 @@ struct StoredMessage {
     sent_at_ms: i64,
     #[serde(default)]
     forwarded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assignment: Option<Box<crate::delivery::ManagedAssignmentStamp>>,
     #[serde(default, rename = "_relay")]
     metadata: Option<StoredMetadata>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct StoredMetadata {
-    #[serde(default, rename = "recovery")]
-    _recovery: Option<serde::de::IgnoredAny>,
-    original: String,
-    recipient: String,
-    #[serde(default)]
-    attempt: Option<String>,
-    #[serde(default)]
+pub(super) struct StoredMetadata {
+    #[serde(default, rename = "recovery", skip_serializing_if = "Option::is_none")]
+    _recovery: Option<serde_json::Value>,
+    pub(super) original: String,
+    pub(super) recipient: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) attempt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     delivered: Option<DeliveryEvidence>,
-    #[serde(default, rename = "ticket_handoff")]
+    #[serde(
+        default,
+        rename = "ticket_handoff",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     _ticket_handoff: bool,
-    #[serde(default, rename = "handoff_scope_revision")]
+    #[serde(
+        default,
+        rename = "handoff_scope_revision",
+        skip_serializing_if = "Option::is_none"
+    )]
     _handoff_scope_revision: Option<u64>,
-    #[serde(default, rename = "handoff_scope_attempt")]
+    #[serde(
+        default,
+        rename = "handoff_scope_attempt",
+        skip_serializing_if = "Option::is_none"
+    )]
     _handoff_scope_attempt: Option<String>,
+}
+
+impl StoredMetadata {
+    #[implements("FR-081-AC-5")]
+    pub(super) fn authority_fenced(&self) -> bool {
+        self._recovery.is_some()
+            || self._ticket_handoff
+            || self._handoff_scope_revision.is_some()
+            || self._handoff_scope_attempt.is_some()
+    }
+}
+
+pub(super) fn pending_delivery_entry(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut stored: StoredMessage = serde_json::from_slice(bytes)
+        .map_err(|_| Error::DeliveryPreparation("managed entry is malformed"))?;
+    if let Some(meta) = stored.metadata.as_mut() {
+        meta.attempt = None;
+        meta.delivered = None;
+        meta._handoff_scope_attempt = None;
+        meta._handoff_scope_revision = None;
+    }
+    let mut encoded = encode(&stored).into_bytes();
+    encoded.extend(std::iter::repeat_n(
+        b' ',
+        bytes.iter().rev().take_while(|b| **b == b' ').count(),
+    ));
+    Ok(encoded)
 }
 
 #[implements("FR-078-AC-3")]
 pub(crate) fn decode_message(bytes: &[u8]) -> std::result::Result<Message, serde_json::Error> {
-    decode_message_with_original(bytes).map(|(message, _)| message)
+    decode_delivery_entry(bytes).map(|(message, _)| message)
 }
 
 /// Decodes the public message together with its immutable original receipt ID.
@@ -72,11 +113,21 @@ pub(crate) fn decode_message(bytes: &[u8]) -> std::result::Result<Message, serde
 pub(crate) fn decode_message_with_original(
     bytes: &[u8],
 ) -> std::result::Result<(Message, Option<String>), serde_json::Error> {
+    decode_delivery_entry(bytes).map(|(message, metadata)| {
+        (
+            message,
+            metadata
+                .map(|meta| meta.original)
+                .filter(|id| !id.is_empty()),
+        )
+    })
+}
+
+pub(super) fn decode_delivery_entry(
+    bytes: &[u8],
+) -> std::result::Result<(Message, Option<StoredMetadata>), serde_json::Error> {
     let stored: StoredMessage = serde_json::from_slice(bytes)?;
-    let original = stored.metadata.map(|meta| {
-        let _ = (meta.recipient, meta.attempt, meta.delivered);
-        meta.original
-    });
+    // Metadata belongs to persistence, never to the recipient's public payload.
     Ok((
         Message {
             from: stored.from,
@@ -84,12 +135,14 @@ pub(crate) fn decode_message_with_original(
             text: stored.text,
             sent_at_ms: stored.sent_at_ms,
             forwarded: stored.forwarded,
+            assignment: stored.assignment,
         },
-        original.filter(|id| !id.is_empty()),
+        stored.metadata,
     ))
 }
 
 impl Relay {
+    #[implements("FR-081-AC-2")]
     pub(super) fn enqueue_receipted(
         &mut self,
         message: &Message,
@@ -97,6 +150,7 @@ impl Relay {
         publications: &[(String, String)],
         idempotency_key: Option<&str>,
     ) -> Result<bool> {
+        Self::validate_external_message(message)?;
         let mut command = redis::cmd("EVAL");
         command
             .arg(SEND_SCRIPT.as_str())

@@ -11,6 +11,12 @@ use crate::{
 /// Everything that can go wrong talking to the bus.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// Only the atomic FR-072 writer may supply managed assignment metadata.
+    #[error("externally supplied managed assignment stamp refused; nothing queued")]
+    ExternalAssignmentStamp,
+    /// Final preparation did not retain ownership or current recipient proof.
+    #[error("delivery preparation refused: {0}")]
+    DeliveryPreparation(&'static str),
     /// Work reporting validation failed.
     #[error(transparent)]
     Work(#[from] crate::work::WorkError),
@@ -340,6 +346,8 @@ impl Error {
             Self::Redis(e) => e.is_io_error() || e.is_unrecoverable_error(),
             Self::HandoffOutcomeUnknown { cause, .. } => cause.is_connection(),
             Self::Work(_)
+            | Self::ExternalAssignmentStamp
+            | Self::DeliveryPreparation(_)
             | Self::Assign(_)
             | Self::Scope(_)
             | Self::ProgramDoc(_)

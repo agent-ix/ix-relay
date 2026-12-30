@@ -331,6 +331,21 @@ impl Deliverer for RealHerdr {
     ) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
         deliver_openshell_with_runner(&herdr_cli::RealProcessRunner, recipient, exec_env, text)
     }
+
+    #[implements("FR-081-AC-5")]
+    fn deliver_openshell_prepared(
+        &self,
+        recipient: &relay_core::OpenShellRecipient,
+        exec_env: &[relay_core::OpenShellExecEnv],
+        prepare: &mut crate::deliver::Preparation<'_>,
+    ) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
+        deliver_openshell_prepared_with_runner(
+            &herdr_cli::RealProcessRunner,
+            recipient,
+            exec_env,
+            prepare,
+        )
+    }
 }
 
 #[implements("FR-19430-AC-2", "FR-19430-AC-5")]
@@ -339,6 +354,18 @@ pub(super) fn deliver_openshell_with_runner(
     recipient: &relay_core::OpenShellRecipient,
     exec_env: &[relay_core::OpenShellExecEnv],
     text: &str,
+) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
+    deliver_openshell_prepared_with_runner(runner, recipient, exec_env, &mut || {
+        Ok(Some(text.to_owned()))
+    })
+}
+
+#[implements("FR-081-AC-5", "FR-19430-AC-2", "FR-19430-AC-5")]
+pub(super) fn deliver_openshell_prepared_with_runner(
+    runner: &impl herdr_cli::ProcessRunner,
+    recipient: &relay_core::OpenShellRecipient,
+    exec_env: &[relay_core::OpenShellExecEnv],
+    prepare: &mut crate::deliver::Preparation<'_>,
 ) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
     recipient
         .validate()
@@ -422,6 +449,7 @@ pub(super) fn deliver_openshell_with_runner(
         Ok(())
     };
     require_identity(true)?;
+    let text = crate::deliver::prepared_text(prepare)?;
 
     let mut exec = vec![
         "sandbox".to_owned(),
@@ -447,12 +475,14 @@ pub(super) fn deliver_openshell_with_runner(
         "resume".to_owned(),
         "--json".to_owned(),
         recipient.thread_id.clone(),
-        text.to_owned(),
+        text,
     ];
     let env_insert_at = exec
         .iter()
         .position(|arg| arg == "--gateway")
-        .expect("OpenShell exec command includes its gateway scope");
+        .ok_or_else(|| {
+            DeliverError::NotSent("OpenShell exec gateway scope is unavailable".into())
+        })?;
     for value in exec_env.iter().rev() {
         exec.splice(
             env_insert_at..env_insert_at,
@@ -725,6 +755,59 @@ mod tests {
         }
         assert!(calls[0].iter().any(|arg| arg == "get"));
         assert!(calls[2].iter().any(|arg| arg == "get"));
+    }
+
+    #[test]
+    #[trace("FR-081-AC-1", "FR-081-AC-5")]
+    fn openshell_final_preparation_follows_sandbox_preflight_and_withholding_never_executes() {
+        let recipient = openshell_recipient();
+        let state = r#"{"id":"sandbox-123","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#;
+        for failed in [false, true] {
+            let runner = runner(state);
+            let result =
+                deliver_openshell_prepared_with_runner(&runner, &recipient, &[], &mut || {
+                    assert_eq!(
+                        runner.calls.borrow().len(),
+                        1,
+                        "sandbox preflight precedes callback"
+                    );
+                    if failed {
+                        Err(DeliverError::Deferred("authority read failed".into()))
+                    } else {
+                        Ok(None)
+                    }
+                });
+            assert!(result.is_err());
+            assert_eq!(
+                runner.calls.borrow().len(),
+                1,
+                "no provider exec or postcheck after withholding/failure"
+            );
+        }
+        let runner = runner(state);
+        let message = relay_core::Message {
+            from: "fixture:work:plan".parse().unwrap(),
+            to: relay_core::Target::Agent("recipient".parse().unwrap()),
+            text: "left behind a long preflight".into(),
+            sent_at_ms: 1_800_000_000_000,
+            forwarded: false,
+            assignment: None,
+        };
+        let result = deliver_openshell_prepared_with_runner(&runner, &recipient, &[], &mut || {
+            assert_eq!(runner.calls.borrow().len(), 1);
+            Ok(Some(relay_core::AddressBook::default().render_delivery_at(
+                &message,
+                true,
+                relay_core::delivery::AssignmentState::Unmanaged,
+                Some(message.sent_at_ms + 86_400_000),
+            )))
+        });
+        assert!(result.is_ok());
+        let calls = runner.calls.borrow();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[1].iter().any(|arg| arg.contains("age 86400s")
+            && arg.contains("STALE")
+            && arg.contains("(redelivered)")));
     }
 
     #[test]

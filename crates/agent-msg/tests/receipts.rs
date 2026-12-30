@@ -31,6 +31,7 @@ fn receipts_cli_selection_is_read_only_and_keeps_ordinary_history_separate() {
             text: "SECRET receipt fixture payload".into(),
             sent_at_ms: 42,
             forwarded: false,
+            assignment: None,
         })
         .unwrap();
     let run = |extra: &[&str]| {

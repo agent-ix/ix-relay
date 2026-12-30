@@ -1,8 +1,4 @@
 //! Registers a managed OpenShell lead from the handle SPAWN writes.
-#![expect(
-    clippy::unwrap_used,
-    reason = "test code: a failed unwrap is the failure signal"
-)]
 
 mod support;
 
@@ -230,6 +226,7 @@ fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
             text: "old queue survives binding replacement".into(),
             sent_at_ms: 1,
             forwarded: false,
+            assignment: None,
         })
         .unwrap();
     let replacement = OpenShellRecipient {
@@ -298,6 +295,7 @@ fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
         text: "correlated reply".into(),
         sent_at_ms: 2,
         forwarded: false,
+        assignment: None,
     };
     let reply_key = "native-thread:batch-1:message-0";
     assert!(relay.send_once(&reply, reply_key).unwrap());

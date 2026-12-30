@@ -298,6 +298,7 @@ fn message(to: &Registration, text: &str) -> Message {
         text: text.into(),
         sent_at_ms: 1,
         forwarded: false,
+        assignment: None,
     }
 }
 

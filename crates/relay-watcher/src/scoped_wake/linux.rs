@@ -302,7 +302,7 @@ fn publish(
     Ok(true)
 }
 
-#[implements("FR-078-AC-6")]
+#[implements("FR-078-AC-6", "FR-081-AC-5")]
 fn poll_lane(
     base: &mut Relay,
     queue: &mut Relay,
@@ -352,7 +352,7 @@ fn poll_lane(
     let Some(batch) = popped.batch else {
         return Ok(());
     };
-    let ([message], [redelivered]) = (popped.messages.as_slice(), popped.redelivered.as_slice())
+    let ([message], [_redelivered]) = (popped.messages.as_slice(), popped.redelivered.as_slice())
     else {
         queue.dead_letter_batch(
             &lead,
@@ -404,8 +404,35 @@ fn poll_lane(
         batch,
         senders: RECOVERY_SENDER,
     };
-    let rendered = AddressBook::default().render_marked(message, *redelivered);
-    match delivery.deliver_to_home(&target, &rendered, Some(&home)) {
+    let mut prepared = None;
+    let mut prepare = || {
+        if base
+            .scoped_codex_wake_recipient(program, &label, coordinator)
+            .map_err(|error| crate::deliver::DeliverError::NotSent(error.to_string()))?
+            .as_ref()
+            != Some(&recipient)
+        {
+            return Err(crate::deliver::DeliverError::NotSent(
+                "scoped wake authority changed during native preflight".into(),
+            ));
+        }
+        let snapshot = queue
+            .prepare_delivery(&lead, batch, Popper::Watcher)
+            .map_err(|error| crate::deliver::DeliverError::NotSent(error.to_string()))?;
+        let text =
+            (!snapshot.messages.is_empty()).then(|| snapshot.render(&AddressBook::default()));
+        prepared = Some(snapshot);
+        Ok(text)
+    };
+    let result = delivery.deliver_prepared(&target, Some(&home), &mut prepare);
+    if prepared
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.messages.is_empty())
+    {
+        eprintln!("relay-watcher codex-wake: final preparation withheld all entries; nothing sent");
+        return Ok(());
+    }
+    match result {
         Ok(()) => {
             let ack = queue.ack_delivered(
                 &lead,

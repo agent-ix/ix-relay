@@ -187,6 +187,8 @@ impl ErrorKind {
     pub(crate) fn of(error: &relay_core::Error) -> Self {
         use relay_core::Error as E;
         match error {
+            E::DeliveryPreparation(_) => Self::Rejected,
+            E::ExternalAssignmentStamp | E::InvalidCodexWakeRoute => Self::Rejected,
             E::Redis(e) if e.is_timeout() => Self::Timeout,
             E::Redis(e)
                 if e.is_connection_refusal() || e.is_connection_dropped() || e.is_io_error() =>
@@ -224,7 +226,6 @@ impl ErrorKind {
             | E::EscalationAlreadyResolved(_)
             | E::EmptyDecision { .. }
             | E::InvalidSessionId { .. }
-            | E::InvalidCodexWakeRoute
             | E::InvalidId { .. }
             | E::UnsafeEscalationText { .. } => Self::Rejected,
         }
@@ -1179,6 +1180,7 @@ mod tests {
             text: "t".into(),
             sent_at_ms: 1,
             forwarded: false,
+            assignment: None,
         }];
         assert_eq!(
             serde_json::to_string(&full).unwrap(),

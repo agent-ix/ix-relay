@@ -137,6 +137,7 @@ fn message() -> impl Strategy<Value = Message> {
             text,
             sent_at_ms,
             forwarded,
+            assignment: None,
         })
 }
 
@@ -239,12 +240,12 @@ proptest! {
         // FR-040-AC-5: the redelivery marker is inside the weight too.
         let marked = book().render_marked(&m, true);
         prop_assert!(marked.len() < m.rendered_len_max(), "{marked:?}");
-        let widest = m.render_from_marked(&"x".repeat(MAX_LABEL_BYTES), true);
+        let widest = m.render_delivery_from_at(&"x".repeat(MAX_LABEL_BYTES), true, crate::delivery::AssignmentState::AuthorityUncertain, Some(1_800_000_000_000));
         if m.forwarded {
             // The notice is at its longest for the widest time only: still bounded.
             prop_assert!(widest.len() < m.rendered_len_max(), "{widest:?}");
         } else {
-            prop_assert_eq!(widest.len() + 1, m.rendered_len_max());
+            prop_assert!(widest.len() < m.rendered_len_max());
         }
     }
 }
@@ -281,6 +282,7 @@ fn tc_018_04_each_expanding_character_class_is_weighed_at_its_printed_size() {
             text: c.repeat(1000),
             sent_at_ms: 0,
             forwarded: false,
+            assignment: None,
         };
         assert_eq!(takes_exactly_one_of(&mut r, &m, &m), Ok(()), "{c:?}");
         // What was not taken is still queued: drain for the next class.
@@ -305,6 +307,7 @@ fn tc_018_04_newline_heavy_messages_are_counted_as_printed() {
         text: "\n".repeat(1000),
         sent_at_ms: 1,
         forwarded: false,
+        assignment: None,
     };
     let popped = pop_once(&mut r, &vec![heavy; 3], HOOK_BUDGET);
     assert_eq!(popped.messages.len(), 1, "5,000 printed bytes each");

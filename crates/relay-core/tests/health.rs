@@ -65,6 +65,7 @@ fn msg(to: &str, at: i64) -> Message {
         text: "hi".into(),
         sent_at_ms: at,
         forwarded: false,
+        assignment: None,
     }
 }
 

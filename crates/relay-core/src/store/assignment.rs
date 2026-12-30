@@ -104,7 +104,8 @@ impl Relay {
         "FR-072-AC-11",
         "FR-072-AC-12",
         "FR-057-AC-11",
-        "FR-079-AC-2"
+        "FR-079-AC-2",
+        "FR-081-AC-2"
     )]
     pub fn assign(
         &mut self,
@@ -142,7 +143,7 @@ impl Relay {
             return Err(AssignError::SessionChanged(lane.to_string()).into());
         }
         let lane = lane.to_string();
-        let claim = format!(
+        let digest = format!(
             "{:x}",
             Sha256::digest(encode(&(
                 &lane,
@@ -159,8 +160,53 @@ impl Relay {
             set_at_ms: self.relay_time_ms()?,
             ..scope.clone()
         };
+        let mut stamp = crate::delivery::ManagedAssignmentStamp {
+            schema: crate::delivery::AssignmentSchema::V1,
+            authority: scope.set_by.parse().ok(),
+            lane: lane.parse()?,
+            recipient: target.clone(),
+            session: registration
+                .session_id
+                .clone()
+                .ok_or_else(|| AssignError::SessionChanged(lane.clone()))?,
+            revision: expected_revision
+                .checked_add(1)
+                .ok_or(AssignError::StaleScope)?,
+            digest,
+        };
+        let version_key = self.keys.scope_versions_key();
+        let folded_lane = revision_key(&lane);
+        let (current_revision, previous_claim): (Option<u64>, Option<String>) = redis::pipe()
+            .atomic()
+            .hget(&version_key, &folded_lane)
+            .hget(&version_key, format!("claim:{folded_lane}"))
+            .query(&mut self.conn)?;
+        let current_revision = current_revision.unwrap_or(0);
+        let retry_window = expected_revision == current_revision
+            || expected_revision.checked_add(1) == Some(current_revision);
+        let mut claim = encode(&stamp);
+        if retry_window && let Some(previous_claim) = previous_claim {
+            if previous_claim == stamp.digest {
+                // An upgraded writer can retry a legacy claim without inventing a stamp
+                // for the already queued message. The atomic writer rechecks this claim.
+                claim = previous_claim;
+            } else if let Ok(previous) =
+                serde_json::from_str::<crate::delivery::ManagedAssignmentStamp>(&previous_claim)
+            {
+                let mut same_operation = previous.clone();
+                same_operation.revision = stamp.revision;
+                if previous.valid()
+                    && previous.revision == current_revision
+                    && same_operation == stamp
+                {
+                    stamp = previous;
+                    claim = previous_claim;
+                }
+            }
+        }
         let public = Message {
             to: crate::Target::Agent(lane.parse()?),
+            assignment: Some(Box::new(stamp)),
             ..message.clone()
         };
         let scope_key = self.keys.lane_scope_key();

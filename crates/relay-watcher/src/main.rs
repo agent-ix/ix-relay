@@ -59,7 +59,7 @@ use std::{
     collections::{HashMap, HashSet},
     num::NonZeroUsize,
     process::ExitCode,
-    sync::mpsc::{self, Receiver, SyncSender, TrySendError},
+    sync::mpsc::{self, Receiver, SyncSender},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -72,7 +72,7 @@ use relay_core::{
 };
 
 use crate::{
-    deliver::Deliverer,
+    deliver::{DeliverError, Deliverer},
     episodes::Episodes,
     herdr::{Herdr, RealHerdr},
     liveness::{HeartbeatConfig, Liveness},
@@ -86,7 +86,7 @@ use crate::{
 /// [`MAX_PROMPT_BYTES`] by the pop itself, see [`RelayInbox::pop`].
 const BATCH: NonZeroUsize = NonZeroUsize::new(50).expect("50 is non-zero");
 /// One original message per native Codex turn keeps the reply's sender exact.
-const NATIVE_BATCH: NonZeroUsize = NonZeroUsize::new(1).expect("1 is non-zero");
+const NATIVE_BATCH: NonZeroUsize = NonZeroUsize::MIN;
 
 /// How large one `herdr agent prompt` payload is allowed to get: the byte
 /// budget of [`Relay::pop_inbox_budget`], which counts each message as it
@@ -263,6 +263,8 @@ struct WatcherState {
     activity_spool: Option<relay_core::activity_spool::ActivitySpool>,
     /// A single native command runs away from the shared watcher tick.
     native_worker: Option<NativeWorker>,
+    /// The worker owns its own connection; it never borrows the tick's socket.
+    native_connection: Option<(String, String)>,
     /// The popped batch stays in its existing Redis in-flight record until the
     /// worker result is settled by a later tick.
     native_pending: Option<NativePending>,
@@ -279,11 +281,30 @@ struct NativeWorker {
 struct NativeTask {
     recipient: relay_core::OpenShellRecipient,
     exec_env: Vec<relay_core::OpenShellExecEnv>,
-    text: String,
+    lead: AgentName,
+    batch: relay_core::BatchId,
+    book: AddressBook,
 }
 
 struct NativeResult {
     result: Result<deliver::OpenShellDelivery, deliver::DeliverError>,
+}
+
+#[implements("FR-081-AC-5")]
+fn prepare_native_task(
+    relay: &mut Relay,
+    task: &NativeTask,
+) -> Result<Option<String>, DeliverError> {
+    let snapshot = relay
+        .prepare_openshell_delivery(&task.lead, task.batch, &task.recipient)
+        .map_err(|error| DeliverError::Deferred(error.to_string()))?;
+    // A no-survivor result is not provider acceptance and must never fabricate an ack.
+    if snapshot.messages.is_empty() {
+        return Err(DeliverError::Deferred(
+            "native final preparation withheld every entry".into(),
+        ));
+    }
+    Ok(Some(snapshot.render(&task.book)))
 }
 
 struct NativePending {
@@ -301,13 +322,8 @@ fn native_reply_idempotency_key(thread_id: &str, original_id: &str) -> String {
 }
 
 #[implements("FR-19430-AC-6")]
-fn queue_native_task(
-    tx: &SyncSender<NativeTask>,
-    task: NativeTask,
-) -> std::result::Result<(), NativeTask> {
-    tx.try_send(task).map_err(|error| match error {
-        TrySendError::Full(task) | TrySendError::Disconnected(task) => task,
-    })
+fn queue_native_task(tx: &SyncSender<NativeTask>, task: NativeTask) -> bool {
+    tx.try_send(task).is_ok()
 }
 
 #[implements("FR-19430-AC-7")]
@@ -382,6 +398,7 @@ fn settle_native_pending(
                         ),
                         sent_at_ms: now_ms(),
                         forwarded: false,
+                        assignment: None,
                     },
                     &idempotency_key,
                 );
@@ -517,14 +534,16 @@ impl WatcherState {
             fleet: None,
             activity_spool: None,
             native_worker: None,
+            native_connection: None,
             native_pending: None,
             retired_native_cursor: 0,
         }
     }
 
-    #[implements("FR-19430-AC-6")]
-    fn native_worker(&mut self) -> &mut NativeWorker {
-        self.native_worker.get_or_insert_with(|| {
+    #[implements("FR-19430-AC-6", "FR-081-AC-5")]
+    fn native_worker(&mut self) -> Option<&mut NativeWorker> {
+        let connection = self.native_connection.clone();
+        if self.native_worker.is_none() {
             let (tx, tasks) = mpsc::sync_channel::<NativeTask>(1);
             let (results, rx) = mpsc::sync_channel::<NativeResult>(1);
             let thread = std::thread::Builder::new()
@@ -532,20 +551,35 @@ impl WatcherState {
                 .spawn(move || {
                     let herdr = RealHerdr::default();
                     while let Ok(task) = tasks.recv() {
-                        let result =
-                            herdr.deliver_openshell(&task.recipient, &task.exec_env, &task.text);
+                        let mut prepare = || {
+                            let Some((url, prefix)) = &connection else {
+                                return Err(DeliverError::Deferred(
+                                    "native preparation connection unavailable".into(),
+                                ));
+                            };
+                            let mut relay = Relay::connect(url, REDIS_TIMEOUT)
+                                .map_err(|error| DeliverError::Deferred(error.to_string()))?
+                                .with_prefix(prefix.clone());
+                            prepare_native_task(&mut relay, &task)
+                        };
+                        let result = herdr.deliver_openshell_prepared(
+                            &task.recipient,
+                            &task.exec_env,
+                            &mut prepare,
+                        );
                         if results.send(NativeResult { result }).is_err() {
                             break;
                         }
                     }
                 })
-                .expect("native worker thread creation failed");
-            NativeWorker {
+                .ok()?;
+            self.native_worker = Some(NativeWorker {
                 tx,
                 rx,
                 _thread: thread,
-            }
-        })
+            });
+        }
+        self.native_worker.as_mut()
     }
 
     /// The wake owed at `now` without waiting for a message: the sweep when it
@@ -1294,6 +1328,7 @@ impl<H: Herdr + Deliverer> Bus for RedisBus<H> {
             }
         );
         let mut relay = connected?.with_prefix(self.prefix.clone());
+        self.state.native_connection = Some((self.url.clone(), self.prefix.clone()));
         match relay.log_tail_id() {
             Ok(id) => {
                 self.state.log_id = Some(id);
@@ -1461,6 +1496,7 @@ fn flush_activity_spool(
 
 #[implements(
     "FR-068-AC-17",
+    "FR-081-AC-5",
     "FR-19430-AC-4",
     "FR-19430-AC-5",
     "FR-19430-AC-6",
@@ -1762,12 +1798,12 @@ fn tick<H: Herdr + Deliverer>(
     for name in &retired_native {
         seen.insert(name.clone());
     }
-    if let Some(name) = next_retired_native(&retired_native, &mut state.retired_native_cursor) {
-        if settle_one_retired_native(relay, name)? {
-            log(format!(
-                "{name}: retired native identity; queued messages dead-lettered"
-            ));
-        }
+    if let Some(name) = next_retired_native(&retired_native, &mut state.retired_native_cursor)
+        && settle_one_retired_native(relay, name)?
+    {
+        log(format!(
+            "{name}: retired native identity; queued messages dead-lettered"
+        ));
     }
     for reg in native {
         if state.native_pending.is_some() {
@@ -1847,11 +1883,16 @@ fn tick<H: Herdr + Deliverer>(
         let task = NativeTask {
             recipient: recipient.clone(),
             exec_env,
-            text: batch.rendered.clone(),
+            lead: name.clone(),
+            batch: batch_id,
+            book: AddressBook::from_registrations(&regs),
         };
-        let sent = queue_native_task(&state.native_worker().tx, task);
+        let sent = match state.native_worker() {
+            Some(worker) => queue_native_task(&worker.tx, task),
+            None => false,
+        };
         match sent {
-            Ok(()) => {
+            true => {
                 state.native_pending = Some(NativePending {
                     lead: name.clone(),
                     batch,
@@ -1862,8 +1903,7 @@ fn tick<H: Herdr + Deliverer>(
                 });
                 log(format!("{name}: native delivery started off tick"));
             }
-            Err(task) => {
-                let _ = task;
+            false => {
                 relay.requeue_batch(name, batch_id, Popper::Watcher)?;
             }
         }
@@ -2304,6 +2344,22 @@ impl RelayInbox<'_> {
 }
 
 impl Inbox for RelayInbox<'_> {
+    fn render_prepared(&self, snapshot: &relay_core::delivery::DeliverySnapshot) -> String {
+        snapshot.render(
+            self.book
+                .get_or_init(|| AddressBook::from_registrations(self.registry)),
+        )
+    }
+    #[implements("FR-081-AC-5")]
+    fn prepare(
+        &mut self,
+        batch: &PoppedBatch,
+    ) -> Result<Option<relay_core::delivery::DeliverySnapshot>, DeliverError> {
+        self.relay
+            .prepare_delivery(self.lead, batch.batch, Popper::Watcher)
+            .map(Some)
+            .map_err(|error| DeliverError::NotSent(format!("delivery preparation failed: {error}")))
+    }
     /// Pops `lead`'s inbox, atomically and within [`MAX_PROMPT_BYTES`] of
     /// rendered text (see [`Relay::pop_inbox_budget`]), and renders what came
     /// back for `herdr agent prompt`. The batch is recorded in flight until
@@ -2410,6 +2466,7 @@ impl Inbox for RelayInbox<'_> {
         }
     }
 
+    #[cfg(test)]
     fn reply(&mut self, batch: &PoppedBatch, thread_id: &str, text: &str) -> bool {
         let mut senders = HashSet::new();
         for message in &batch.messages {
@@ -2422,6 +2479,7 @@ impl Inbox for RelayInbox<'_> {
                 text: format!("[reply batch={} thread={thread_id}] {text}", batch.batch),
                 sent_at_ms: now_ms(),
                 forwarded: false,
+                assignment: None,
             };
             if let Err(error) = self.relay.send(&reply) {
                 eprintln!(
@@ -3427,6 +3485,7 @@ mod tests {
             text: "take A-1".into(),
             sent_at_ms: 1,
             forwarded: false,
+            assignment: None,
         };
         assert!(
             relay
@@ -3595,6 +3654,7 @@ mod tests {
                 text: "hi".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
     }
@@ -3653,6 +3713,7 @@ mod tests {
                 text: "queued before replacement".into(),
                 sent_at_ms: 1,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
         let (new_registration, new_handle) = native_registration(
@@ -3760,6 +3821,7 @@ mod tests {
                 text: "must not forward after exact absence".into(),
                 sent_at_ms: 77,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
         let popped = relay
@@ -3830,7 +3892,7 @@ mod tests {
     #[trace("FR-19430-AC-6")]
     fn native_worker_queue_is_bounded_and_dispatch_never_waits_for_capacity() {
         let (tx, _rx) = mpsc::sync_channel::<NativeTask>(1);
-        let task = |text| NativeTask {
+        let task = || NativeTask {
             recipient: relay_core::OpenShellRecipient {
                 gateway: "gateway-a".into(),
                 workspace: "default".into(),
@@ -3840,15 +3902,99 @@ mod tests {
                 lane: "here:dev:native".into(),
             },
             exec_env: Vec::new(),
-            text,
+            lead: "here:dev:native".parse().unwrap(),
+            batch: relay_core::BatchId::new(1),
+            book: AddressBook::default(),
         };
         let worker = NativeWorker {
             tx,
             rx: mpsc::sync_channel::<NativeResult>(1).1,
             _thread: std::thread::spawn(|| {}),
         };
-        assert!(queue_native_task(&worker.tx, task("first".into())).is_ok());
-        assert!(queue_native_task(&worker.tx, task("second".into())).is_err());
+        assert!(queue_native_task(&worker.tx, task()));
+        assert!(!queue_native_task(&worker.tx, task()));
+    }
+
+    #[test]
+    #[trace("FR-081-AC-4", "FR-081-AC-5")]
+    fn native_final_preparation_failure_retains_owned_lease_without_reply_or_ack() {
+        let Some(mut relay) = test_relay("native-final-preparation-failure") else {
+            return;
+        };
+        let (registration, recipient) = native_registration(
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "fixture-native",
+            "immutable-fixture-id",
+        );
+        relay
+            .register_openshell(&registration, &recipient, &[])
+            .unwrap();
+        relay
+            .send(&Message {
+                from: "sender".parse().unwrap(),
+                to: Target::Agent(registration.name.clone()),
+                text: "retain this original".into(),
+                sent_at_ms: 44,
+                forwarded: false,
+                assignment: None,
+            })
+            .unwrap();
+        let popped = relay
+            .pop_inbox_budget(
+                &registration.name,
+                NATIVE_BATCH,
+                MAX_PROMPT_BYTES,
+                Claim::new(Popper::Watcher),
+            )
+            .unwrap();
+        let mut changed = recipient.clone();
+        changed.sandbox_id = "different-instance".into();
+        let task = NativeTask {
+            recipient: changed,
+            exec_env: Vec::new(),
+            lead: registration.name.clone(),
+            batch: popped.batch.unwrap(),
+            book: AddressBook::default(),
+        };
+        let result = prepare_native_task(&mut relay, &task);
+        assert!(matches!(result, Err(DeliverError::Deferred(_))));
+        let mut state =
+            WatcherState {
+                native_pending: Some(NativePending {
+                    lead: registration.name.clone(),
+                    batch: PoppedBatch {
+                        batch: task.batch,
+                        messages: popped.messages,
+                        rendered: String::new(),
+                        senders: String::new(),
+                    },
+                    thread_id: recipient.thread_id,
+                    original_ids: popped.original_ids,
+                    completion: Some(result.map(|_| {
+                        unreachable!("failed preparation never reports provider acceptance")
+                    })),
+                    reply_sent: HashSet::new(),
+                }),
+                ..Default::default()
+            };
+        settle_native_pending(&mut relay, &mut state, &mut |_| {});
+        assert_eq!(relay.inflight_len(&registration.name).unwrap(), 1);
+        assert_eq!(relay.inbox_len(&registration.name).unwrap(), 0);
+        let now = now_ms();
+        let events = relay
+            .receipt_export(&relay_core::receipts::ReceiptRequest {
+                since_ms: now.saturating_sub(60_000),
+                until_ms: now,
+                now_ms: now,
+                page_size: 100,
+                after: None,
+            })
+            .unwrap();
+        assert!(!events.events.iter().any(|receipt| matches!(
+            receipt.event.outcome,
+            relay_core::receipts::ReceiptOutcome::Delivered
+                | relay_core::receipts::ReceiptOutcome::Acknowledged
+        )));
     }
 
     #[test]
@@ -3874,6 +4020,7 @@ mod tests {
                     text: text.into(),
                     sent_at_ms: 7,
                     forwarded: false,
+                    assignment: None,
                 })
                 .unwrap();
         }
@@ -3923,6 +4070,7 @@ mod tests {
                 text: "same millisecond source".into(),
                 sent_at_ms: 44,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
         let first = relay
@@ -3944,6 +4092,7 @@ mod tests {
             text: "same reply".into(),
             sent_at_ms: 44,
             forwarded: false,
+            assignment: None,
         };
         assert!(relay.send_once(&reply, &key).unwrap());
 
@@ -3986,6 +4135,7 @@ mod tests {
                 text: "reply to missing sender".into(),
                 sent_at_ms: 55,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
         let popped = relay
@@ -4065,6 +4215,7 @@ mod tests {
                 text: "retry reply".into(),
                 sent_at_ms: 66,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
         let popped = relay
@@ -4169,6 +4320,7 @@ mod tests {
                 text: "for here".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
         relay
@@ -4178,6 +4330,7 @@ mod tests {
                 text: "for there".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
 
@@ -4236,6 +4389,7 @@ mod tests {
                 text: "for node-b".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
 
@@ -4277,6 +4431,7 @@ mod tests {
                 text: "hi".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
 
@@ -4316,6 +4471,7 @@ mod tests {
                 text: "hi".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
 
@@ -4392,6 +4548,7 @@ mod tests {
                 text: "hi".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
 
@@ -4435,6 +4592,7 @@ mod tests {
                     text: format!("{i}{}", "x".repeat(3000)),
                     sent_at_ms: i,
                     forwarded: false,
+                    assignment: None,
                 })
                 .unwrap();
         }
@@ -4450,11 +4608,15 @@ mod tests {
         let PopOutcome::Popped(batch) = inbox.pop() else {
             panic!("expected a batch");
         };
-        assert_eq!(batch.messages.len(), 5, "5 x ~3.1KB fits 16KiB, 6 does not");
+        assert_eq!(
+            batch.messages.len(),
+            4,
+            "the byte reservation includes the longest age/authority notice"
+        );
         assert!(batch.messages[0].text.starts_with('0'));
         assert_eq!(
             relay.inbox_len(&lead).unwrap(),
-            3,
+            4,
             "the tail was never popped"
         );
     }
@@ -4881,6 +5043,7 @@ mod tests {
                 text: "retained".into(),
                 sent_at_ms: now_ms(),
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
         let mut regs = relay.agents().unwrap().registrations;
@@ -5244,6 +5407,7 @@ mod tests {
                 text: "still waiting".into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
 
@@ -5591,6 +5755,7 @@ mod tests {
                     text: "hi".into(),
                     sent_at_ms: 0,
                     forwarded: false,
+                    assignment: None,
                 })
                 .unwrap();
         }

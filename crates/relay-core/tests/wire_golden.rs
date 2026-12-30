@@ -100,6 +100,7 @@ fn a_message_is_byte_identical_to_main() {
         text: "hi \"q\"\n \u{e9}".into(),
         sent_at_ms: 5,
         forwarded: false,
+        assignment: None,
     };
     let direct = Message {
         from: "qsl-lead".parse().unwrap(),
@@ -107,6 +108,7 @@ fn a_message_is_byte_identical_to_main() {
         text: "x".into(),
         sent_at_ms: -1,
         forwarded: false,
+        assignment: None,
     };
     assert_wire(&broadcast, MESSAGE_BROADCAST);
     assert_wire(&direct, MESSAGE_DIRECT);

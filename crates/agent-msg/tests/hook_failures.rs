@@ -16,6 +16,7 @@ mod support;
 
 use std::{io::Write, num::NonZeroUsize, path::PathBuf, process::Stdio, time::Duration};
 
+use ix_trace_rs::trace;
 use relay_core::{Claim, Message, Popper, Registration, Relay, Target};
 use serde_json::Value;
 use support::{Run, base_cmd, run, spool_path};
@@ -334,6 +335,7 @@ fn seed_two(url: &str, prefix: &str) -> Relay {
                 text: text.into(),
                 sent_at_ms: 1,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
     }
@@ -347,6 +349,31 @@ fn seed_two(url: &str, prefix: &str) -> Relay {
         })
         .unwrap();
     relay
+}
+
+#[expect(clippy::expect_used, reason = "test fixture assertions")]
+fn assert_delivered_pair(reason: &Value, redelivered: bool) {
+    let reason = reason.as_str().expect("hook reason");
+    let lines: Vec<_> = reason.lines().collect();
+    assert_eq!(lines.len(), 2, "{reason}");
+    let redelivery = if redelivered { " (redelivered)" } else { "" };
+    for (line, body) in lines.iter().zip(["first", "second"]) {
+        assert!(
+            line.starts_with(&format!(
+                "[ix-relay] from hub:EA:sender{redelivery} (sent 1970-01-01T00:00:00Z; age "
+            )),
+            "{line}"
+        );
+        let (_, observed) = line.split_once("; checked at ").expect("checked-at notice");
+        let checked_at = observed.split(';').next().unwrap();
+        assert!(checked_at.parse::<jiff::Timestamp>().is_ok(), "{line}");
+        assert!(
+            line.ends_with(&format!(
+                "; STALE; verify current scope before acting): {body}"
+            )),
+            "{line}"
+        );
+    }
 }
 
 /// Tracing: TC-020-01
@@ -423,6 +450,7 @@ fn tc_020_01_a_closed_stdout_leaves_the_messages_in_the_inbox_in_order() {
 /// pop takes the messages out of the inbox and that is all that happened). The
 /// next hook, the real binary, returns them in order, marked as redelivered,
 /// and acknowledges them: nothing is left in the inbox or in flight.
+#[trace("FR-020-AC-3", "FR-020-AC-4", "FR-081-AC-1")]
 #[test]
 fn tc_020_04_a_hook_killed_after_its_pop_has_its_messages_delivered_by_the_next_hook() {
     let Some(url) = test_url() else { return };
@@ -450,10 +478,7 @@ fn tc_020_04_a_hook_killed_after_its_pop_has_its_messages_delivered_by_the_next_
             return false;
         }
         let out: Value = serde_json::from_str(&r.stdout).expect("json stdout");
-        assert_eq!(
-            out["reason"],
-            "[ix-relay] from hub:EA:sender (redelivered): first\n[ix-relay] from hub:EA:sender (redelivered): second"
-        );
+        assert_delivered_pair(&out["reason"], true);
         assert!(env.records().is_empty(), "not a failure of the hook");
         assert_eq!(relay.inbox_len(&receiver).unwrap(), 0);
         assert_eq!(relay.inflight_len(&receiver).unwrap(), 0, "acknowledged");
@@ -495,6 +520,7 @@ fn tc_020_04_a_batch_still_leased_is_not_delivered_to_a_second_hook() {
 ///
 /// The registry key holds the wrong type, so reading addresses fails after
 /// the pop; the hook prints both messages signed with bus names.
+#[trace("FR-020-AC-2", "FR-081-AC-1")]
 #[test]
 fn tc_020_02_a_registry_read_failure_after_the_pop_still_delivers_both_messages() {
     let Some(url) = test_url() else { return };
@@ -520,10 +546,7 @@ fn tc_020_02_a_registry_read_failure_after_the_pop_still_delivers_both_messages(
         }
         let out: Value = serde_json::from_str(&r.stdout).expect("json stdout");
         assert_eq!(out["decision"], "block");
-        assert_eq!(
-            out["reason"],
-            "[ix-relay] from hub:EA:sender: first\n[ix-relay] from hub:EA:sender: second"
-        );
+        assert_delivered_pair(&out["reason"], false);
         assert!(env.records().is_empty(), "not a failure of the hook");
         true
     });

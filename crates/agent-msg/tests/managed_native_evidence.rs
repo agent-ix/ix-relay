@@ -362,6 +362,7 @@ fn managed_native_evidence_only_cli_sends_one_receipt_and_preserves_relay_state(
             text: "queued for the ordinary hook".into(),
             sent_at_ms: 1,
             forwarded: false,
+            assignment: None,
         })
         .unwrap();
     assert_eq!(bus.relay.inbox_len(&queue).unwrap(), 1);

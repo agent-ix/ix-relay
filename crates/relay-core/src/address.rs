@@ -8,6 +8,7 @@ use std::{
     str::FromStr,
 };
 
+use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -173,6 +174,20 @@ impl PartialEq for Address {
 }
 
 impl Eq for Address {}
+
+impl Serialize for Address {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Address {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
 
 impl Hash for Address {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -379,6 +394,19 @@ impl AddressBook {
     #[must_use]
     pub fn render_marked(&self, message: &Message, redelivered: bool) -> String {
         message.render_from_marked(&self.label(&message.from), redelivered)
+    }
+
+    /// Delivery rendering from one explicit clock and authority observation.
+    #[must_use]
+    #[implements("FR-081-AC-1")]
+    pub fn render_delivery_at(
+        &self,
+        message: &Message,
+        redelivered: bool,
+        state: crate::delivery::AssignmentState,
+        now: Option<i64>,
+    ) -> String {
+        message.render_delivery_from_at(&self.label(&message.from), redelivered, state, now)
     }
 
     /// A message's recipient as printed by `log`: an address for one lead,
@@ -791,6 +819,7 @@ mod tests {
             text: "hi".into(),
             sent_at_ms: 0,
             forwarded: false,
+            assignment: None,
         };
         assert_eq!(book.render(&msg("ea-lead")), "[ix-relay] from hub:EA:1: hi");
         assert_eq!(book.render(&msg("plain")), "[ix-relay] from unverified: hi");

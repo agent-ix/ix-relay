@@ -215,6 +215,7 @@ impl Relay {
             ),
             sent_at_ms: now,
             forwarded: false,
+            assignment: None,
         };
         Self::validate_message(&message)?;
         let spellings = self.lane_spellings(true)?;

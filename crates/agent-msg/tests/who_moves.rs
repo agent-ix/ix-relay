@@ -56,6 +56,7 @@ fn tc_032_02_who_shows_a_replaced_pane_until_the_lead_registers_again() {
             text: "hi".into(),
             sent_at_ms: 1,
             forwarded: false,
+            assignment: None,
         })
         .unwrap();
     assert!(
@@ -123,6 +124,7 @@ fn tc_053_18_who_stops_calling_a_registration_undeliverable_once_its_inbox_is_em
                 text: "hi".into(),
                 sent_at_ms: 1,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
     };

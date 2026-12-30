@@ -11,6 +11,7 @@ pub mod activity_spool;
 mod address;
 pub mod assignment;
 pub mod config;
+pub mod delivery;
 pub mod directory;
 mod env;
 mod error;

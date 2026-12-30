@@ -12,6 +12,7 @@ mod support;
 
 use std::time::Duration;
 
+use ix_trace_rs::trace;
 use relay_core::{Message, Registration, Relay, Target};
 use support::agent_msg;
 
@@ -78,6 +79,7 @@ fn world(url: &str, case: &str, texts: &[String]) -> String {
                 text: text.clone(),
                 sent_at_ms: SENT_AT,
                 forwarded: false,
+                assignment: None,
             })
             .unwrap();
     }
@@ -133,11 +135,31 @@ fn signed_lines(shown: &str) -> Vec<&str> {
         .collect()
 }
 
+fn assert_moved_delivery(shown: &str, body: &str) {
+    assert!(
+        shown.starts_with(&format!(
+            "[ix-relay] from hub:EA:sender {NOTICE} (sent 2023-11-14T22:13:20Z; age "
+        )),
+        "{shown}"
+    );
+    let (_, observed) = shown
+        .split_once("; checked at ")
+        .expect("checked-at notice");
+    let checked_at = observed.split(';').next().unwrap();
+    assert!(checked_at.parse::<jiff::Timestamp>().is_ok(), "{shown}");
+    assert!(
+        shown.contains("; STALE; verify current scope before acting): "),
+        "{shown}"
+    );
+    assert!(shown.ends_with(&format!("): {body}")), "{shown}");
+}
+
 /// Tracing: TC-053-02
 /// ACs: FR-053-AC-2
 ///
 /// The hook's output carries the notice on the first line of each moved message:
 /// the original sender and send time, the sender's text as written.
+#[trace("FR-053-AC-2", "FR-081-AC-1")]
 #[test]
 fn tc_053_02_the_hook_prints_the_notice_for_each_moved_message() {
     let Some(url) = test_url() else { return };
@@ -146,19 +168,17 @@ fn tc_053_02_the_hook_prints_the_notice_for_each_moved_message() {
     let ctx = out["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap();
-    assert_eq!(
-        ctx,
-        format!(
-            "[ix-relay] from hub:EA:sender {NOTICE}: one\n\
-             [ix-relay] from hub:EA:sender {NOTICE}: two\n    second line"
-        )
-    );
+    assert_eq!(ctx.lines().count(), 3, "{ctx}");
+    let (first, second) = ctx.split_once('\n').unwrap();
+    assert_moved_delivery(first, "one");
+    assert_moved_delivery(second, "two\n    second line");
 }
 
 /// Tracing: TC-053-02
 /// ACs: FR-053-AC-2
 ///
 /// `agent-msg inbox`, in both its forms, shows the same notice.
+#[trace("FR-053-AC-2", "FR-081-AC-1")]
 #[test]
 fn tc_053_02_the_inbox_listing_prints_the_notice_in_text_and_json() {
     let Some(url) = test_url() else { return };
@@ -166,13 +186,16 @@ fn tc_053_02_the_inbox_listing_prints_the_notice_in_text_and_json() {
     let shown = as_new(&["inbox"], &url, &prefix, "").stdout;
     // Each line is `<clock> [ix-relay] ...`: the clock is the CLI's own.
     assert_eq!(shown.lines().count(), 3, "{shown}");
-    assert!(
-        shown
-            .lines()
-            .filter(|l| l.contains("[ix-relay] from"))
-            .all(|l| l.contains(&format!("hub:EA:sender {NOTICE}: "))),
-        "{shown}"
-    );
+    let delivered: Vec<_> = shown
+        .lines()
+        .filter(|l| l.contains("[ix-relay] from"))
+        .collect();
+    assert_eq!(delivered.len(), 2, "{shown}");
+    for (line, body) in delivered.iter().zip(["one", "two"]) {
+        let signature = line.find("[ix-relay]").unwrap();
+        assert_moved_delivery(&line[signature..], body);
+    }
+    assert_eq!(shown.lines().last(), Some("    second line"));
 
     let prefix = world(&url, "inbox-json", &texts());
     let json = as_new(&["inbox", "--json"], &url, &prefix, "").stdout;
@@ -181,11 +204,15 @@ fn tc_053_02_the_inbox_listing_prints_the_notice_in_text_and_json() {
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0]["text"], "one", "the sender's text is unchanged");
     assert_eq!(messages[0]["from"], "hub:EA:sender");
-    assert_eq!(
-        messages[0]["rendered"],
-        format!("[ix-relay] from hub:EA:sender {NOTICE}: one")
-    );
+    assert_eq!(messages[0]["sent_at_ms"], SENT_AT);
+    assert_moved_delivery(messages[0]["rendered"].as_str().unwrap(), "one");
     assert_eq!(messages[1]["text"], "two\nsecond line");
+    assert_eq!(messages[1]["from"], "hub:EA:sender");
+    assert_eq!(messages[1]["sent_at_ms"], SENT_AT);
+    assert_moved_delivery(
+        messages[1]["rendered"].as_str().unwrap(),
+        "two\n    second line",
+    );
 }
 
 /// Tracing: TC-053-12
@@ -195,6 +222,7 @@ fn tc_053_02_the_inbox_listing_prints_the_notice_in_text_and_json() {
 /// message has exactly one `[ix-relay]` line, the notice is on it, and the hook's
 /// output stays within its 6 KiB budget plus the one message that is always taken
 /// and the pending-count line, which says how many are left.
+#[trace("FR-053-AC-12", "FR-081-AC-1")]
 #[test]
 fn tc_053_12_a_batch_of_moved_messages_stays_within_the_hook_output_bound() {
     let Some(url) = test_url() else { return };
@@ -220,10 +248,9 @@ fn tc_053_12_a_batch_of_moved_messages_stays_within_the_hook_output_bound() {
         delivered.len()
     );
     for line in &delivered {
-        assert!(
-            line.contains(&format!("hub:EA:sender {NOTICE}: ")),
-            "{line}"
-        );
+        let (_, body) = line.rsplit_once("): ").unwrap();
+        assert!(body.parse::<usize>().is_ok(), "{line}");
+        assert_moved_delivery(line, body);
     }
     let one = body.lines().next().unwrap().len() + 400;
     assert!(

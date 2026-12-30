@@ -4,7 +4,9 @@
 //! unit-tested against a fake [`Herdr`] with no live herdr session or Redis.
 
 use ix_trace_rs::implements;
-use relay_core::{BatchId, Message, OpenShellRecipient, PaneId, SessionId};
+#[cfg(test)]
+use relay_core::OpenShellRecipient;
+use relay_core::{BatchId, Message, PaneId, SessionId};
 
 use crate::{
     deliver::{BatchTarget, DeliverError, Deliverer, Route},
@@ -51,6 +53,17 @@ pub enum PopOutcome {
 /// `&mut Relay` can't coexist, since the borrow checker can't see that
 /// `try_deliver` only ever calls one of them.
 pub trait Inbox {
+    /// Render using the address evidence of the actual consumer.
+    fn render_prepared(&self, snapshot: &relay_core::delivery::DeliverySnapshot) -> String {
+        snapshot.render(&relay_core::AddressBook::default())
+    }
+    /// Final authority check; a pure test inbox may retain its existing snapshot.
+    fn prepare(
+        &mut self,
+        _batch: &PoppedBatch,
+    ) -> Result<Option<relay_core::delivery::DeliverySnapshot>, DeliverError> {
+        Ok(None)
+    }
     /// Pops the batch to deliver. Called at most once, only after both
     /// readiness checks pass.
     fn pop(&mut self) -> PopOutcome;
@@ -70,6 +83,7 @@ pub trait Inbox {
     fn dead_letter(&mut self, batch: &PoppedBatch, reason: relay_core::receipts::DeadLetterReason);
     /// Sends a completed native turn's final answer to the original senders.
     /// The correlation includes both the popped batch and the exact Codex thread.
+    #[cfg(test)]
     fn reply(&mut self, _batch: &PoppedBatch, _thread_id: &str, _text: &str) -> bool {
         false
     }
@@ -78,6 +92,18 @@ pub trait Inbox {
 /// What happened trying to deliver to one lead this tick.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
+    /// Preparation failed before any send; settlement is unknown or the lease retains mail.
+    PreparationFailed {
+        /// Concrete failure; never a fabricated requeue/delivery/ack result.
+        why: String,
+    },
+    /// Every entry was explicitly suppressed or retained without any transport send.
+    Withheld {
+        /// Proven replacements removed with removal-only evidence.
+        suppressed: usize,
+        /// Uncertain-recipient instructions retained.
+        retained: usize,
+    },
     /// Typed `messages` messages into the pane.
     Delivered {
         /// How many messages were in the batch.
@@ -209,6 +235,7 @@ impl Outcome {
     #[must_use]
     pub fn episode(&self) -> Option<EpisodeKind> {
         match self {
+            Self::Withheld { .. } | Self::PreparationFailed { .. } => None,
             Self::SkippedBlocked => Some(EpisodeKind::Blocked),
             Self::StaleRegistration => Some(EpisodeKind::Stale),
             Self::NoAgent => Some(EpisodeKind::NoAgent),
@@ -239,6 +266,15 @@ impl Outcome {
     /// One line describing the outcome, for the per-delivery stderr log.
     pub fn log_line(&self, lead: &str, pane: &PaneId) -> String {
         match self {
+            Self::PreparationFailed { why } => format!(
+                "{lead}: final preparation failed before transport: {why}; retained state/settlement must be reconciled, nothing sent"
+            ),
+            Self::Withheld {
+                suppressed,
+                retained,
+            } => format!(
+                "{lead}: suppressed {suppressed} superseded assignment(s); retained {retained} uncertain-recipient assignment(s); nothing sent"
+            ),
             Self::Delivered { messages } => {
                 format!("delivered {messages} message(s) to {lead} ({pane})")
             }
@@ -356,7 +392,13 @@ pub(crate) fn session_matches(registered: Option<&SessionId>, live: Option<&Sess
 /// acknowledgement when the [`Deliverer`] reports success, and, if it is certain
 /// nothing was delivered ([`DeliverError::NotSent`]), the requeue. An ambiguous
 /// failure does neither: the batch stays in flight (FR-020).
-#[implements("FR-014-AC-1", "FR-014-AC-5", "FR-075-AC-4")]
+#[implements(
+    "FR-014-AC-1",
+    "FR-014-AC-5",
+    "FR-075-AC-4",
+    "FR-081-AC-4",
+    "FR-081-AC-5"
+)]
 pub fn try_deliver<H: Herdr + Deliverer>(
     herdr: &H,
     lead: &str,
@@ -404,8 +446,25 @@ pub fn try_deliver<H: Herdr + Deliverer>(
         batch: batch.batch,
         senders: &batch.senders,
     };
+    let mut prepared = None;
+    let mut preparation_failed = None;
+    let mut prepare = || {
+        let snapshot = match inbox.prepare(&batch) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                preparation_failed = Some(error.to_string());
+                return Err(error);
+            }
+        };
+        let text = snapshot.as_ref().map_or_else(
+            || Some(batch.rendered.clone()),
+            |snapshot| (!snapshot.messages.is_empty()).then(|| inbox.render_prepared(snapshot)),
+        );
+        prepared = snapshot;
+        Ok(text)
+    };
     let result = match via {
-        Via::Socket => herdr.post(&target, &batch.rendered),
+        Via::Socket => herdr.post_prepared(&target, &mut prepare),
         Via::Codex
             if batch
                 .messages
@@ -415,17 +474,44 @@ pub fn try_deliver<H: Herdr + Deliverer>(
             registered_session_id
                 .ok_or_else(|| DeliverError::Deferred("unverified Codex recovery session".into()))
                 .and_then(|session| herdr.codex_home(pane, session))
-                .and_then(|home| herdr.post_codex_home(&target, &batch.rendered, home.as_deref()))
+                .and_then(|home| herdr.post_codex_prepared(&target, home.as_deref(), &mut prepare))
         }
-        Via::Codex => herdr.post_codex(&target, &batch.rendered),
-        Via::Terminal => herdr.deliver_to(&target, pane, &batch.rendered),
+        Via::Codex => herdr.post_codex_prepared(&target, None, &mut prepare),
+        Via::Terminal => herdr.deliver_to_prepared(&target, pane, &mut prepare),
         Via::OpenShell => unreachable!("OpenShell delivery has its own entry point"),
     };
-    conclude(herdr, lead, (via, notice), inbox, &target, &batch, result)
+    if let Some(why) = preparation_failed {
+        return Outcome::PreparationFailed { why };
+    }
+    if let Some(snapshot) = prepared {
+        if snapshot.messages.is_empty() {
+            return Outcome::Withheld {
+                suppressed: snapshot.suppressed,
+                retained: snapshot.withheld,
+            };
+        }
+        let surviving = PoppedBatch {
+            messages: snapshot.messages,
+            ..batch.clone()
+        };
+        conclude(
+            herdr,
+            lead,
+            (via, notice),
+            inbox,
+            &target,
+            &surviving,
+            result,
+        )
+    } else {
+        conclude(herdr, lead, (via, notice), inbox, &target, &batch, result)
+    }
 }
 
 /// Delivers to a registered OpenShell recipient without consulting Herdr pane state.
 /// Native identity is checked by the transport from the exact saved SPAWN handle.
+#[implements("FR-081-AC-5")]
+#[cfg(test)]
 pub fn try_deliver_openshell<H: Herdr + Deliverer>(
     herdr: &H,
     lead: &str,
@@ -439,6 +525,40 @@ pub fn try_deliver_openshell<H: Herdr + Deliverer>(
         PopOutcome::Failed(e) => return Outcome::PopFailed(e),
         PopOutcome::Popped(batch) => batch,
     };
+    let mut prepared = None;
+    let mut preparation_failed = None;
+    let result = herdr.deliver_openshell_prepared(recipient, exec_env, &mut || {
+        let snapshot = match inbox.prepare(&batch) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                preparation_failed = Some(error.to_string());
+                return Err(error);
+            }
+        };
+        let text = snapshot.as_ref().map_or_else(
+            || Some(batch.rendered.clone()),
+            |snapshot| (!snapshot.messages.is_empty()).then(|| inbox.render_prepared(snapshot)),
+        );
+        prepared = snapshot;
+        Ok(text)
+    });
+    if let Some(why) = preparation_failed {
+        return Outcome::PreparationFailed { why };
+    }
+    let batch = if let Some(snapshot) = prepared {
+        if snapshot.messages.is_empty() {
+            return Outcome::Withheld {
+                suppressed: snapshot.suppressed,
+                retained: snapshot.withheld,
+            };
+        }
+        PoppedBatch {
+            messages: snapshot.messages,
+            ..batch
+        }
+    } else {
+        batch
+    };
     let target = BatchTarget {
         lead,
         kind: relay_core::OPENSHELL_KIND,
@@ -446,7 +566,6 @@ pub fn try_deliver_openshell<H: Herdr + Deliverer>(
         batch: batch.batch,
         senders: &batch.senders,
     };
-    let result = herdr.deliver_openshell(recipient, exec_env, &batch.rendered);
     let result = result.map(|delivery| {
         let _ = inbox.reply(&batch, &recipient.thread_id, &delivery.reply);
         delivery.evidence
@@ -468,6 +587,13 @@ enum Via {
     Socket,
     Codex,
     Terminal,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the synchronous OpenShell settlement harness is test-only; production settles its off-tick worker"
+        )
+    )]
     OpenShell,
 }
 
@@ -887,6 +1013,47 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-081-AC-4", "FR-081-AC-5")]
+    fn openshell_final_preparation_withholding_and_failure_never_send_reply_or_ack() {
+        for failure in [false, true] {
+            let herdr = FakeHerdr::with_gets(Vec::new());
+            let recipient = OpenShellRecipient {
+                gateway: "fixture".into(),
+                workspace: "default".into(),
+                sandbox_name: "fixture-native".into(),
+                sandbox_id: "immutable-fixture".into(),
+                thread_id: SID.into(),
+                lane: "fixture:work:code".into(),
+            };
+            let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("must not send")));
+            inbox.prepared = Some(if failure {
+                Err(DeliverError::NotSent("authority store unavailable".into()))
+            } else {
+                Ok(relay_core::delivery::DeliverySnapshot {
+                    suppressed: 1,
+                    ..Default::default()
+                })
+            });
+            let outcome = try_deliver_openshell(&herdr, "native-lead", &recipient, &[], &mut inbox);
+            assert!(herdr.openshell_targets.borrow().is_empty());
+            assert!(
+                inbox.acked.is_empty() && inbox.replies.is_empty() && inbox.requeued.is_empty()
+            );
+            assert!(if failure {
+                matches!(outcome, Outcome::PreparationFailed { .. })
+            } else {
+                matches!(
+                    outcome,
+                    Outcome::Withheld {
+                        suppressed: 1,
+                        retained: 0
+                    }
+                )
+            });
+        }
+    }
+
+    #[test]
     fn stopped_openshell_target_is_dead_lettered_as_undeliverable() {
         let mut herdr = FakeHerdr::with_gets(Vec::new());
         herdr.openshell_result = Some(DeliverError::Undeliverable("stopped".into()));
@@ -950,6 +1117,7 @@ mod tests {
                 text: text.into(),
                 sent_at_ms: 0,
                 forwarded: false,
+                assignment: None,
             }],
             rendered: format!("[ix-relay] from qsl-lead: {text}"),
             senders: "qsl-lead".into(),
@@ -983,6 +1151,7 @@ mod tests {
     /// were given.
     #[derive(Default)]
     struct FakeInbox {
+        prepared: Option<Result<relay_core::delivery::DeliverySnapshot, DeliverError>>,
         pops: VecDeque<PopOutcome>,
         requeued: Vec<Vec<Message>>,
         acked: Vec<relay_core::BatchId>,
@@ -994,6 +1163,7 @@ mod tests {
         fn once(outcome: PopOutcome) -> Self {
             Self {
                 pops: VecDeque::from([outcome]),
+                prepared: None,
                 requeued: Vec::new(),
                 acked: Vec::new(),
                 dead: Vec::new(),
@@ -1007,6 +1177,12 @@ mod tests {
     }
 
     impl Inbox for FakeInbox {
+        fn prepare(
+            &mut self,
+            _batch: &PoppedBatch,
+        ) -> Result<Option<relay_core::delivery::DeliverySnapshot>, DeliverError> {
+            self.prepared.take().transpose()
+        }
         fn pop(&mut self) -> PopOutcome {
             self.pops
                 .pop_front()
@@ -1052,6 +1228,93 @@ mod tests {
             false,
             inbox,
         )
+    }
+
+    #[test]
+    #[trace("FR-081-AC-4", "FR-081-AC-5")]
+    fn final_preparation_withholding_and_failure_never_send_or_ack_on_any_route() {
+        for route in [Route::Terminal, Route::Socket, Route::Codex] {
+            for failure in [false, true] {
+                let gets = if route == Route::Terminal {
+                    vec![ready(AgentStatus::Idle, 1), ready(AgentStatus::Idle, 1)]
+                } else {
+                    Vec::new()
+                };
+                let mut herdr = FakeHerdr::with_gets(gets);
+                herdr.route = route.clone();
+                let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("must not send")));
+                inbox.prepared = Some(if failure {
+                    Err(DeliverError::NotSent("authority store unavailable".into()))
+                } else {
+                    Ok(relay_core::delivery::DeliverySnapshot {
+                        suppressed: 1,
+                        ..Default::default()
+                    })
+                });
+                let outcome = deliver(&herdr, Notice::Needed, &mut inbox);
+                assert!(
+                    herdr.posts.borrow().is_empty() && herdr.prompts.borrow().is_empty(),
+                    "{route:?}: {outcome:?}"
+                );
+                assert!(inbox.acked.is_empty());
+                if failure {
+                    assert!(
+                        inbox.requeued.is_empty(),
+                        "failed/unknown preparation must not fabricate a requeue"
+                    );
+                    assert!(matches!(outcome, Outcome::PreparationFailed { .. }));
+                } else {
+                    assert_eq!(
+                        outcome,
+                        Outcome::Withheld {
+                            suppressed: 1,
+                            retained: 0
+                        }
+                    );
+                    assert!(inbox.requeued.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[trace("FR-081-AC-1", "FR-081-AC-5")]
+    fn a_message_left_behind_a_long_turn_is_age_marked_when_the_recipient_becomes_ready() {
+        let mut pending = batch("queued yesterday");
+        pending.messages[0].from = "hub:work:plan".parse().unwrap();
+        pending.messages[0].sent_at_ms = 1_800_000_000_000;
+        let snapshot = relay_core::delivery::DeliverySnapshot {
+            messages: pending.messages.clone(),
+            redelivered: vec![true],
+            states: vec![relay_core::delivery::AssignmentState::Unmanaged],
+            checked_at_ms: Some(1_800_086_400_000),
+            ..Default::default()
+        };
+        let mut inbox = FakeInbox::once(PopOutcome::Popped(pending));
+        inbox.prepared = Some(Ok(snapshot));
+        let busy = FakeHerdr::with_gets(vec![ready(AgentStatus::Working, 1)]);
+        assert_eq!(
+            deliver(&busy, Notice::Needed, &mut inbox),
+            Outcome::SkippedWorking
+        );
+        assert!(
+            inbox.prepared.is_some(),
+            "busy check must leave the message and final preparation for later"
+        );
+        let ready = FakeHerdr::with_gets(vec![
+            ready(AgentStatus::Idle, 2),
+            ready(AgentStatus::Idle, 2),
+        ]);
+        assert_eq!(
+            deliver(&ready, Notice::Needed, &mut inbox),
+            Outcome::Delivered { messages: 1 }
+        );
+        let sent = &ready.prompts.borrow()[0].1;
+        assert!(
+            sent.contains("age 86400s")
+                && sent.contains("STALE; verify current scope before acting")
+        );
+        assert!(sent.contains("(redelivered)"));
     }
 
     /// Tracing: TC-075-02

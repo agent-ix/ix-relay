@@ -532,6 +532,7 @@ mod tests {
                 text: format!("m{n}"),
                 sent_at_ms: 1_000,
                 forwarded: false,
+                assignment: None,
             };
             relay.send(&msg).unwrap();
         }

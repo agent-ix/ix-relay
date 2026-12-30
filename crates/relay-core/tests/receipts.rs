@@ -61,6 +61,7 @@ fn send(bus: &mut Bus) {
             text: "secret body credential=private transcript".into(),
             sent_at_ms: 42,
             forwarded: false,
+            assignment: None,
         })
         .unwrap();
 }
@@ -136,6 +137,7 @@ fn receipts_braced_recipient_preserves_payload_and_render_budget_on_claim() {
         text: r#"literal braces { } and escaped "quotes"; _relay is recipient content"#.into(),
         sent_at_ms: 9_007_199_254_740_993,
         forwarded: false,
+        assignment: None,
     };
     bus.relay.send(&message).unwrap();
     bus.relay.send(&message).unwrap();
@@ -302,6 +304,7 @@ fn receipts_enqueue_and_ack_remain_atomic_when_committed_replies_are_lost() {
         text: "lost reply".into(),
         sent_at_ms: 42,
         forwarded: false,
+        assignment: None,
     };
     assert!(disconnected.send(&message).is_err());
     worker.join().unwrap();
@@ -745,6 +748,7 @@ fn receipts_broadcast_retains_each_native_recipient_without_changing_message_his
             text: "broadcast".into(),
             sent_at_ms: 42,
             forwarded: false,
+            assignment: None,
         })
         .unwrap();
     let report = export(&mut bus);

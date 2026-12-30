@@ -271,7 +271,27 @@ impl CodexDeliverer {
         text: &str,
         home: Option<&Path>,
     ) -> Result<(), DeliverError> {
-        match self.submit(target, text, home) {
+        self.deliver_inner(target, text, home, None)
+    }
+
+    #[implements("FR-081-AC-5")]
+    pub(crate) fn deliver_prepared(
+        &self,
+        target: &BatchTarget<'_>,
+        home: Option<&Path>,
+        prepare: &mut crate::deliver::Preparation<'_>,
+    ) -> Result<(), DeliverError> {
+        self.deliver_inner(target, "", home, Some(prepare))
+    }
+
+    fn deliver_inner(
+        &self,
+        target: &BatchTarget<'_>,
+        text: &str,
+        home: Option<&Path>,
+        prepare: Option<&mut crate::deliver::Preparation<'_>>,
+    ) -> Result<(), DeliverError> {
+        match self.submit(target, text, home, prepare) {
             Ok(()) => {
                 self.report(CodexCode::Queued, None, target.session);
                 Ok(())
@@ -294,12 +314,13 @@ impl CodexDeliverer {
     /// acknowledged the batch, whose id is then never popped again. A batch
     /// without a record was therefore never submitted and is sent without a
     /// queue or history read; a batch with one is only ever searched for.
-    #[implements("FR-075-AC-2", "FR-075-AC-3", "FR-075-AC-4")]
+    #[implements("FR-075-AC-2", "FR-075-AC-3", "FR-075-AC-4", "FR-081-AC-5")]
     fn submit(
         &self,
         target: &BatchTarget<'_>,
         text: &str,
         home: Option<&Path>,
+        prepare: Option<&mut crate::deliver::Preparation<'_>>,
     ) -> Result<(), Refusal> {
         let session = target.session.ok_or_else(|| Refusal {
             error: DeliverError::NotSent(
@@ -354,6 +375,16 @@ impl CodexDeliverer {
                 None,
             ));
         }
+        let prepared;
+        let text = if let Some(prepare) = prepare {
+            prepared = crate::deliver::prepared_text(prepare).map_err(|error| Refusal {
+                error,
+                observed: None,
+            })?;
+            &prepared
+        } else {
+            text
+        };
         if let Err(why) = write_attempt(&marker, target, session, &client_id, home) {
             return Err(match read_attempt(&marker, target, session, &client_id) {
                 Ok(true) | Err(_) => Refusal::ambiguous(why, CodexReason::AttemptRecord),
@@ -1531,6 +1562,50 @@ mod tests {
             batch: BatchId::new(933),
             session: Some(session),
             senders: "sender",
+        }
+    }
+
+    #[test]
+    #[trace("FR-081-AC-5")]
+    fn final_preparation_follows_native_initialize_and_precedes_attempt_marker_and_queue_add() {
+        for failed in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let control = directory.path().join("app-server-control");
+            fs::create_dir(&control).unwrap();
+            let listener = UnixListener::bind(control.join("app-server-control.sock")).unwrap();
+            let delivery = CodexDeliverer::at_home(directory.path().to_owned());
+            let session: SessionId = "11111111-2222-4333-8444-555555555555".parse().unwrap();
+            let target = replay_target(&session);
+            let server = replay_daemon(
+                listener,
+                1,
+                delivery.client_message_id(target.lead, target.batch),
+                Vec::new(),
+            );
+            let marker = delivery.attempt_path(target.lead, target.batch);
+            let mut called = false;
+            let mut prepare = || {
+                called = true;
+                assert!(
+                    !marker.exists(),
+                    "no durable attempt before successful preparation"
+                );
+                if failed {
+                    Err(DeliverError::NotSent("injected authority failure".into()))
+                } else {
+                    Ok(None)
+                }
+            };
+            assert!(matches!(
+                delivery.deliver_prepared(&target, None, &mut prepare),
+                Err(DeliverError::NotSent(_))
+            ));
+            assert!(called);
+            assert!(!marker.exists());
+            assert_eq!(
+                methods(&server.join().unwrap()),
+                ["initialize", "initialized"]
+            );
         }
     }
 

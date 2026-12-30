@@ -303,7 +303,9 @@ impl Relay {
 
     /// Broadcast only to unique owners in fresh directory snapshots, excluding
     /// the sender. All snapshot fences are checked before any queue is written.
+    #[implements("FR-081-AC-2")]
     pub fn send_directory_broadcast(&mut self, msg: &Message) -> Result<Vec<AgentName>> {
+        Self::validate_external_message(msg)?;
         if msg.to != Target::All {
             return Err(Error::UnverifiedEnrollment {
                 reason: "broadcast requires all target".into(),
@@ -378,11 +380,13 @@ impl Relay {
 
     /// Atomically recheck the snapshot lease/fence and enqueue to its immutable
     /// session queue. Address replacement/expiry races fail before writing mail.
+    #[implements("FR-081-AC-2")]
     pub fn send_directory(
         &mut self,
         msg: &Message,
         recipient: &DirectoryRecipient,
     ) -> Result<Vec<AgentName>> {
+        Self::validate_external_message(msg)?;
         if msg.to != Target::Agent(recipient.registration.name.clone()) {
             return Err(Error::UnverifiedEnrollment {
                 reason: "message target differs from resolved session".into(),

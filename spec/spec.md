@@ -69,6 +69,7 @@ This specification governs:
   through the relay; ix-board owns the schema.
 - [Coordination events and approved queue appends](functional/FR-079-coordination.md) (FR-079) preserve the existing recovery budget when work is added.
 - [Packaging `agent-msg` as the `ix relay` module](functional/FR-080-ix-module.md) (FR-080), one package per platform; `relay-watcher` stays a standalone service.
+- [Delivery age and managed replacement](functional/FR-081-delivery-age-and-managed-supersession.md) (FR-081) show delayed context and suppress only proven same-authority/native-recipient assignments.
 - Push-based lane ground truth (SWM-201): lane activity events from the hooks, the native host collector and its self-health, assignments that send a lane its message and set its scope (FR-072) and the `ix_fleet_*` series. The watcher publishes facts; it does not classify lanes.
 - Failure visibility and self-healing (AGE-2033): watcher liveness, `agent-msg
   doctor`, hook-failure spooling, dead letters, undeliverable-recipient state,

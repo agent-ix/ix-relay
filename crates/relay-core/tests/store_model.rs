@@ -61,6 +61,7 @@ const RENDER_FIXED_MAX: usize = "[ix-relay] from ".len()
     + relay_core::MAX_LABEL_BYTES
     + " (to all)".len()
     + " (redelivered)".len()
+    + relay_core::delivery::DELIVERY_NOTICE_MAX_BYTES
     + 2
     + 1;
 
@@ -202,6 +203,7 @@ impl Model {
             text: text.to_owned(),
             sent_at_ms: 1,
             forwarded: false,
+            assignment: None,
         };
         for r in &recipients {
             self.inbox
@@ -377,6 +379,7 @@ fn apply(bus: &mut Bus, model: &mut Model, op: &Op, n: u64) -> Result<(), String
                 text,
                 sent_at_ms: 1,
                 forwarded: false,
+                assignment: None,
             };
             let got = bus.relay.send(&message);
             match (expected, got) {
@@ -726,6 +729,7 @@ fn tc_012_05_a_non_utf8_entry_is_rejected_and_the_neighbouring_messages_survive(
             text: format!("m{n}"),
             sent_at_ms: 1,
             forwarded: false,
+            assignment: None,
         };
         bus.relay
             .register(&Registration {
@@ -806,6 +810,7 @@ fn tc_012_02_the_byte_budget_takes_the_longest_run_that_fits_and_at_least_one() 
             text: format!("line {n}\nsecond line"),
             sent_at_ms: 1,
             forwarded: false,
+            assignment: None,
         };
         for n in 0..3 {
             bus.relay.send(&message(n)).expect("send");

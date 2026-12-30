@@ -105,6 +105,7 @@ fn batch() -> PoppedBatch {
             text: "hi".into(),
             sent_at_ms: 0,
             forwarded: false,
+            assignment: None,
         }],
         rendered: "[ix-relay] from qsl-lead: hi".into(),
         senders: "qsl-lead".into(),
