@@ -734,7 +734,9 @@ fn invalid(message: &'static str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    #![allow(clippy::unwrap_used, reason = "fixed native receipt test fixtures")]
+
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use ix_trace_rs::trace;
     use serde_json::json;
@@ -834,6 +836,7 @@ mod tests {
     #[trace("FR-078-AC-9")]
     fn challenge_is_one_use_and_cannot_follow_a_symlink() {
         let sandbox = tempfile::tempdir().unwrap();
+        fs::set_permissions(sandbox.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let directory = private_directory(sandbox.path()).unwrap();
         let intent = intent();
         write_once(&directory, "intent.json", &intent.nonce, &intent).unwrap();
