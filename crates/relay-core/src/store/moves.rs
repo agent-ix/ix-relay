@@ -222,7 +222,7 @@ impl Relay {
             .arg(seen.name.as_str())
             .arg(&raw)
             .arg(&target_raw)
-            .arg(recipient.lane.as_str())
+            .arg(address.to_string())
             .arg(encode(&updated))
             .invoke(&mut self.conn)?;
         match reply {
@@ -585,6 +585,8 @@ fn to_value<T: serde::Serialize>(key: &str, value: &T) -> Result<serde_json::Val
 mod tests {
     use std::time::Duration;
 
+    use ix_trace_rs::trace;
+
     use super::*;
 
     fn relay(test: &str) -> Option<Relay> {
@@ -699,6 +701,7 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-19430-AC-1")]
     fn openshell_place_recovery_loses_to_a_concurrent_place_update() {
         let Some(mut r) = relay("native-place-recovery-cas") else {
             return;
@@ -725,6 +728,29 @@ mod tests {
         assert_eq!(
             r.agent(&registration.name).unwrap().unwrap().place,
             Some(concurrent_place)
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-1")]
+    fn openshell_place_recovery_uses_the_canonicalized_lane_for_aliases() {
+        let Some(mut r) = relay("native-place-recovery-alias") else {
+            return;
+        };
+        let (registration, mut recipient, place) = openshell_registration();
+        recipient.lane = "Hub.local:dev:lane".into();
+        r.register_openshell(&registration, &recipient, &[])
+            .unwrap();
+        assert!(r.invalidate_place(&registration).unwrap());
+        let seen = r.agent(&registration.name).unwrap().unwrap();
+
+        assert!(
+            r.restore_openshell_place(&seen, &recipient, &place)
+                .unwrap()
+        );
+        assert_eq!(
+            r.agent(&registration.name).unwrap().unwrap().place,
+            Some(place)
         );
     }
 }
