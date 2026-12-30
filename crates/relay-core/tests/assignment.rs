@@ -52,7 +52,9 @@ impl PrivateRedis {
         loop {
             if let Ok(mut raw) =
                 redis::Client::open(url.as_str()).and_then(|client| client.get_connection())
-                && redis::cmd("PING").query::<String>(&mut raw).as_deref() == Ok("PONG")
+                && redis::cmd("PING")
+                    .query::<String>(&mut raw)
+                    .is_ok_and(|response| response == "PONG")
             {
                 let prefix = "assignment-epoch:".to_owned();
                 return Bus {

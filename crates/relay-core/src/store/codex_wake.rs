@@ -21,7 +21,6 @@ use redis::Commands;
 use relay_work_wire::AssignmentEpochs;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 
 mod v2;
 pub use v2::{
