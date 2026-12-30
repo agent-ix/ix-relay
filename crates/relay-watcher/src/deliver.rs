@@ -14,14 +14,38 @@ use std::fmt;
 
 use herdr_cli::ProcessError;
 use ix_trace_rs::implements;
-use relay_core::{BatchId, OpenShellRecipient, PaneId, SessionId};
+use relay_core::{BatchId, OpenShellRecipient, PaneId, SessionId, delivery::DeliveryClaim};
 
 /// Last-boundary callback; None means suppression/withholding, never acceptance.
-pub type Preparation<'a> = dyn FnMut() -> Result<Option<String>, DeliverError> + 'a;
+pub type Preparation<'a> = dyn FnMut() -> Result<Option<PreparedDelivery>, DeliverError> + 'a;
+
+/// Text and the settlement requirement from the same prepared batch.
+pub struct PreparedDelivery {
+    pub text: String,
+    pub fleet_claims: Option<Vec<DeliveryClaim>>,
+}
+
+impl From<String> for PreparedDelivery {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            fleet_claims: None,
+        }
+    }
+}
+
+pub type FleetReserve<'a> = dyn FnMut(&[DeliveryClaim]) -> Result<(), DeliverError> + 'a;
+
+/// Identity needed by the Relay transaction for a native Fleet disposition.
+pub struct FleetSettlement {
+    pub session: SessionId,
+    pub claims: Vec<DeliveryClaim>,
+}
 
 /// Prepare text without turning an empty batch into transport success.
 pub fn prepared_text(prepare: &mut Preparation<'_>) -> Result<String, DeliverError> {
     prepare()?
+        .map(|prepared| prepared.text)
         .ok_or_else(|| DeliverError::NotSent("delivery preparation withheld every entry".into()))
 }
 
@@ -187,6 +211,12 @@ pub enum SettleAction {
     AckUnconfirmed,
     /// The Codex app-server confirmed queue acceptance.
     AckQueued,
+    /// The exact Fleet delivery started a native turn in its assigned session.
+    AckCodexTurn(relay_core::receipts::CodexTurn),
+    /// Record queue acceptance for the original Fleet attempt, independently of consumption.
+    RecordFleetAcceptance(relay_core::receipts::CodexQueueAcceptance),
+    /// The Fleet assignment will not be read where it was sent: return its originals.
+    ReleaseFleet(relay_core::receipts::FleetRelease),
     /// It was certainly not delivered: put it back, unmarked.
     Requeue,
     /// The receiver process disappeared; transcript evidence may have been unavailable,
@@ -218,6 +248,7 @@ pub trait Deliverer {
         target: &BatchTarget<'_>,
         home: Option<&std::path::Path>,
         prepare: &mut Preparation<'_>,
+        _reserve: &mut FleetReserve<'_>,
     ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
         let text = prepared_text(prepare)?;
         if home.is_some() {
@@ -415,6 +446,11 @@ pub trait Deliverer {
     /// decision only once the write is confirmed, and returns it again until then.
     /// The default ignores it.
     fn applied(&self, _settlement: &Settlement, _result: &Result<usize, String>) {}
+
+    /// Recover the exact native Fleet claim for its authoritative settlement.
+    fn fleet_settlement(&self, _settlement: &Settlement) -> Option<FleetSettlement> {
+        None
+    }
 
     /// Whether the transport still has a send to the lead that it has not settled. The
     /// default has none.

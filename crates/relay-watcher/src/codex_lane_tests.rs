@@ -6,6 +6,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
     os::unix::net::UnixListener,
     path::Path,
     sync::{Arc, Mutex, MutexGuard},
@@ -55,8 +56,8 @@ enum Runs {
 #[derive(Debug)]
 struct Thread {
     runs: Runs,
-    /// Newest last; `None` while a turn runs.
-    turns: Vec<(String, Option<i64>, Vec<String>)>,
+    /// Newest last: id, completion time (`None` while it runs) and user messages.
+    turns: Vec<(String, Option<i64>, Vec<Value>)>,
     queue: Vec<Value>,
     reads: Vec<(Read, String)>,
     /// The person at the terminal starts a turn just before the next item is queued.
@@ -71,9 +72,9 @@ impl Thread {
             .map(|turn| turn.0.as_str())
     }
 
-    fn begin(&mut self, client_ids: Vec<String>) {
-        let id = format!("turn-{}", self.turns.len());
-        self.turns.push((id, None, client_ids));
+    fn begin(&mut self, messages: Vec<Value>) {
+        self.turns
+            .push((Uuid::new_v4().to_string(), None, messages));
     }
 
     /// Codex starts a turn on the first queued item once none runs.
@@ -83,8 +84,7 @@ impl Thread {
         }
         let item = self.queue.remove(0);
         self.reads.push((Read::Turn, text_of(&item["input"])));
-        let id = item["clientUserMessageId"].as_str().unwrap().to_owned();
-        self.begin(vec![id]);
+        self.begin(vec![user_message(&item)]);
     }
 
     fn end_turn(&mut self) {
@@ -93,6 +93,16 @@ impl Thread {
         }
         self.feed();
     }
+}
+
+/// How history shows submitted input.
+fn user_message(submitted: &Value) -> Value {
+    json!({
+        "type": "userMessage",
+        "id": Uuid::new_v4().to_string(),
+        "clientId": submitted["clientUserMessageId"],
+        "content": submitted["input"],
+    })
 }
 
 fn text_of(input: &Value) -> String {
@@ -134,12 +144,8 @@ impl Daemon {
                     .turns
                     .iter()
                     .rev()
-                    .map(|(id, completed, client_ids)| {
-                        let items: Vec<Value> = client_ids
-                            .iter()
-                            .map(|id| json!({"type": "userMessage", "clientId": id}))
-                            .collect();
-                        json!({"id": id, "items": items, "completedAt": completed})
+                    .map(|(id, completed, messages)| {
+                        json!({"id": id, "items": messages, "completedAt": completed})
                     })
                     .collect();
                 Ok(json!({"data": rows, "nextCursor": null}))
@@ -173,8 +179,7 @@ impl Daemon {
                     .reads
                     .push((Read::MidTurn, text_of(&params["input"])));
                 let turn = thread.turns.last_mut().unwrap();
-                turn.2
-                    .push(params["clientUserMessageId"].as_str().unwrap().to_owned());
+                turn.2.push(user_message(params));
                 Ok(json!({"turnId": turn.0}))
             }
             _ => Err("unknown method"),
@@ -509,23 +514,23 @@ impl Fleet {
         let dir = self.home.path().join("ix-relay-state").join(dir);
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            if dir_is_orders(&path) {
-                let mut sent: Value =
-                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-                let at = sent["at_ms"].as_i64().unwrap();
-                sent["at_ms"] = json!(at - i64::try_from(by.as_millis()).unwrap());
-                std::fs::write(&path, sent.to_string()).unwrap();
-            } else {
-                let file = std::fs::File::options().write(true).open(&path).unwrap();
-                let at = file.metadata().unwrap().modified().unwrap();
-                file.set_modified(at - by).unwrap();
-            }
+            let at = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let mut kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            times_back(&mut kept, i64::try_from(by.as_millis()).unwrap());
+            std::fs::write(&path, kept.to_string()).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(at - by).unwrap();
         }
     }
 }
 
-fn dir_is_orders(path: &Path) -> bool {
-    path.parent().unwrap().ends_with("codex-orders")
+fn times_back(kept: &mut Value, by_ms: i64) {
+    for (name, value) in kept.as_object_mut().into_iter().flatten() {
+        if let Some(at) = value.as_i64().filter(|_| name.ends_with("_ms")) {
+            *value = json!(at - by_ms);
+        }
+        times_back(value, by_ms);
+    }
 }
 
 impl Drop for Fleet {
@@ -613,6 +618,42 @@ fn an_order_left_unread_in_the_queue_is_never_read_once_another_replaced_it() {
         assert!((7200..7230).contains(&age), "{age}");
         drop(thread);
         assert_eq!(fleet.waiting(0), 0);
+    }
+}
+
+/// The lane works on for hours after it got an order it could not read yet.
+#[test]
+#[trace("FR-075-AC-11", "FR-075-AC-14")]
+fn an_order_outlives_a_turn_that_is_longer_than_every_wait() {
+    for runs in [Runs::Loaded, Runs::Embedded] {
+        let Some(mut fleet) = Fleet::new(&format!("long-turn-{runs:?}"), &[runs]) else {
+            return;
+        };
+        // The terminal takes no input during this turn, so the order must wait for its end.
+        fleet.herdr.herdr().working.set(AgentStatus::Blocked);
+        fleet.daemon.lock().unwrap().without_steer = true;
+        fleet.thread(0).human_first = true;
+        fleet.order(0, now_ms());
+        fleet.tick();
+        assert_eq!(fleet.thread(0).queue.len(), 1, "it was handed over");
+        fleet.files_back("codex", Duration::from_secs(2 * 60 * 60));
+        fleet.ticks(4);
+        assert_eq!(fleet.thread(0).queue.len(), 0, "taken back");
+        assert_eq!(fleet.waiting(0), 1, "it waits in the inbox");
+        for _ in 0..2 {
+            fleet.thread(0).end_turn();
+            fleet.ticks(3);
+        }
+        assert_eq!(
+            bodies(&fleet.thread(0).reads),
+            [(Read::Turn, vec!["take T-0"])],
+            "{runs:?}"
+        );
+        let lane = fleet.lanes[0].name.clone();
+        let dead = fleet.relay.dead_letters(&lane, NonZeroUsize::MIN).unwrap();
+        assert!(dead.messages.is_empty());
+        assert_eq!(fleet.waiting(0), 0);
+        assert!(!fleet.herdr.open(lane.as_str()), "the turn settled it");
     }
 }
 

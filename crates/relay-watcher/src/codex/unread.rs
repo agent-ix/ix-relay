@@ -17,11 +17,12 @@ use std::{
 use ix_trace_rs::implements;
 use relay_core::SessionId;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tungstenite::WebSocket;
 
 use super::{
     CodexAttempt, CodexDeliverer, CodexReason, PENDING_RENEW_LEASE, PoisonError, QueueServer,
-    RpcError, Scan, Search, find_queued, initialize, queue_delete,
+    RpcError, Scan, Search, find_queued, has_client_message_id, initialize, queue_delete,
     readiness::{Turn, newest_turn},
     recorded_ms, search_history,
 };
@@ -125,14 +126,10 @@ impl CodexDeliverer {
     }
 
     fn settle_one(&self, path: PathBuf, attempt: CodexAttempt) -> Settlement {
-        let mut settlement = Settlement {
-            lead: attempt.lead.clone(),
-            batch: relay_core::BatchId::new(attempt.batch),
-            action: SettleAction::Renew(PENDING_RENEW_LEASE),
-            why: "Codex has not read the batch yet; retaining it".into(),
-            notice: None,
-            dead_letter_reason: None,
-        };
+        let mut settlement = attempt.settlement(
+            SettleAction::Renew(PENDING_RENEW_LEASE),
+            "Codex has not read the batch yet; retaining it",
+        );
         let Ok(session) = attempt.session.parse::<SessionId>() else {
             return settlement;
         };
@@ -141,6 +138,9 @@ impl CodexDeliverer {
         } else {
             Duration::ZERO
         };
+        if attempt.fleet.is_some() {
+            return self.settle_fleet(path, &attempt, &session, every);
+        }
         let key = attempt.client_message_id.clone();
         let (asked, thread) = (self.clone(), session.clone());
         let fate = self
@@ -194,16 +194,16 @@ impl CodexDeliverer {
         let failed = |error: RpcError| error.reason();
         let mut note = Note::read(path);
         let deadline = Instant::now() + self.search_budget;
-        let scan = find_queued(&mut socket, session, &attempt.client_message_id, deadline)
-            .map_err(failed)?;
+        let client_id = attempt.client_message_id.as_str();
+        let scan = find_queued(&mut socket, session, client_id, deadline).map_err(failed)?;
         match scan {
             Scan::Found(item) => {
-                if !overdue(&mut socket, session, path).map_err(failed)? {
+                if !overdue(&mut socket, session, recorded_ms(path)).map_err(failed)? {
                     return Ok(Fate::Unread);
                 }
                 note.withdrawing = true;
                 note.write(path).map_err(|_| CodexReason::AttemptRecord)?;
-                if queue_delete(&mut socket, session.as_str(), &item).map_err(failed)? {
+                if queue_delete(&mut socket, session.as_str(), &item.id).map_err(failed)? {
                     return Ok(Fate::Withdrawn);
                 }
                 // It left for a turn after the listing.
@@ -218,14 +218,15 @@ impl CodexDeliverer {
                     .history(
                         &mut socket,
                         session,
-                        attempt,
-                        path,
+                        client_id,
+                        recorded_ms(path),
                         scan == Scan::Absent,
                         deadline,
+                        &|item| has_client_message_id(item, client_id),
                     )
                     .map_err(failed)?;
                 Ok(match found {
-                    Search::Found => Fate::Read,
+                    Search::Found(_) => Fate::Read,
                     Search::Unfinished(_) => Fate::Unresolved(CodexReason::SearchUnfinished),
                     Search::Absent if note.withdrawing => Fate::Lost,
                     Search::Absent => match &note.steered {
@@ -245,12 +246,12 @@ impl CodexDeliverer {
         &self,
         socket: &mut WebSocket<UnixStream>,
         session: &SessionId,
-        attempt: &CodexAttempt,
-        path: &Path,
+        client_id: &str,
+        recorded_ms: Option<i64>,
         queue_read: bool,
         deadline: Instant,
+        is_it: &dyn Fn(&Value) -> bool,
     ) -> Result<Search, RpcError> {
-        let client_id = attempt.client_message_id.as_str();
         let resume = self
             .cursors
             .lock()
@@ -260,11 +261,11 @@ impl CodexDeliverer {
         let result = search_history(
             socket,
             session,
-            client_id,
-            recorded_ms(path),
+            recorded_ms,
             resume,
             queue_read,
             deadline,
+            is_it,
         );
         self.remember(client_id, &result);
         result
@@ -293,13 +294,13 @@ impl CodexDeliverer {
     }
 }
 
-/// Whether an item recorded at `path` has waited so long that it is taken back.
-fn overdue(
+/// Whether an item submitted at `since_ms` has waited so long that it is taken back.
+pub(super) fn overdue(
     socket: &mut WebSocket<UnixStream>,
     session: &SessionId,
-    path: &Path,
+    since_ms: Option<i64>,
 ) -> Result<bool, RpcError> {
-    let waited = recorded_ms(path)
+    let waited = since_ms
         .and_then(|at| u64::try_from(crate::now_ms().saturating_sub(at)).ok())
         .map_or(Duration::ZERO, Duration::from_millis);
     Ok(waited >= UNREAD_LIMIT

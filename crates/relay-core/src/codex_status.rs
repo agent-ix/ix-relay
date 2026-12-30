@@ -20,6 +20,8 @@ pub enum CodexCode {
     AcceptanceUnknown,
     /// Native queue acceptance was confirmed, not consumption.
     Queued,
+    /// The exact Fleet delivery appeared in native history.
+    Consumed,
 }
 
 impl CodexCode {
@@ -31,7 +33,7 @@ impl CodexCode {
             | Self::ConnectionFailed
             | Self::ProtocolIncompatible
             | Self::Rejected => true,
-            Self::Ready | Self::AcceptanceUnknown | Self::Queued => false,
+            Self::Ready | Self::AcceptanceUnknown | Self::Queued | Self::Consumed => false,
         }
     }
 }

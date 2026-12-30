@@ -48,6 +48,75 @@ pub const RECEIPT_PAGE_CAP: usize = 1_000;
 /// Export age bound, measured using receipt observation time.
 pub const RECEIPT_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 
+/// Exact native observation of the already submitted Fleet input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexTurn {
+    /// Native thread that owns the turn.
+    pub session: uuid::Uuid,
+    /// Native turn containing the original user input.
+    pub turn: uuid::Uuid,
+    /// Relay client ID joined to the native user item.
+    pub client_message: uuid::Uuid,
+    /// Watcher observation time. The time the turn started can differ.
+    pub first_observed_at_ms: i64,
+}
+
+/// Exact native queue evidence independent of turn consumption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexQueueAcceptance {
+    /// Native thread that owns the queue item.
+    pub session: uuid::Uuid,
+    /// Native queue submission ID.
+    pub queued_submission: uuid::Uuid,
+    /// Relay client ID sent with the queue addition.
+    pub client_message: uuid::Uuid,
+    /// Watcher observation time. The provider acceptance time is unknown.
+    pub first_observed_at_ms: i64,
+}
+
+/// Versioned Fleet readback carried separately from legacy Relay receipts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexFleetReceipt {
+    /// Exact supplemental receipt schema version.
+    pub schema: u8,
+    /// Immutable Relay recipient.
+    pub recipient: crate::AgentName,
+    /// Verified native thread assigned the work.
+    pub session: crate::SessionId,
+    /// Exact Relay claim batch.
+    pub batch: u64,
+    /// Original Relay enqueue and claim identities.
+    pub claim: crate::delivery::DeliveryClaim,
+    /// Exact queue acceptance, when verified.
+    pub acceptance: Option<CodexQueueAcceptance>,
+    /// Exact native turn that holds the assignment, when known.
+    pub consumed: Option<CodexTurn>,
+    /// Why this attempt ended without a native turn, when it did.
+    pub failure: Option<String>,
+}
+
+/// Why a Fleet submission returns to the inbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetRelease {
+    /// It never reached the Codex queue.
+    Unsent,
+    /// Its item left the Codex queue and no turn holds it.
+    Unread,
+}
+
+impl FleetRelease {
+    #[implements("FR-075-AC-11")]
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Unsent => "codex_submission_not_sent",
+            Self::Unread => "codex_item_left_unread",
+        }
+    }
+}
+
 /// A transport observation, never evidence that a recipient read the content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

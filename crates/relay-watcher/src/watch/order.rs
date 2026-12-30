@@ -117,7 +117,7 @@ fn into_turn<H: Herdr + Deliverer>(
             |snapshot| (!snapshot.messages.is_empty()).then(|| inbox.render_prepared(snapshot)),
         );
         prepared = snapshot;
-        Ok(text)
+        Ok(text.map(Into::into))
     };
     let (via, result) = match turn {
         RunningTurn::Loaded(id) => (Via::Codex, herdr.steer_prepared(&target, id, &mut prepare)),

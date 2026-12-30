@@ -298,7 +298,7 @@ struct NativeResult {
 fn prepare_native_task(
     relay: &mut Relay,
     task: &NativeTask,
-) -> Result<Option<String>, DeliverError> {
+) -> Result<Option<deliver::PreparedDelivery>, DeliverError> {
     let snapshot = relay
         .prepare_openshell_delivery(&task.lead, task.batch, &task.recipient)
         .map_err(|error| DeliverError::Deferred(error.to_string()))?;
@@ -308,7 +308,7 @@ fn prepare_native_task(
             "native final preparation withheld every entry".into(),
         ));
     }
-    Ok(Some(snapshot.render(&task.book)))
+    Ok(Some(snapshot.render(&task.book).into()))
 }
 
 struct NativePending {
@@ -2190,6 +2190,56 @@ fn apply_settlements<H: Herdr + Deliverer>(
                     .ack_delivered(&lead, s.batch, Popper::Watcher, evidence)
                     .map(usize::from)
             }
+            SettleAction::AckCodexTurn(turn) => {
+                let proof =
+                    herdr
+                        .fleet_settlement(&s)
+                        .ok_or(relay_core::Error::DeliveryPreparation(
+                            "native Fleet claim unavailable",
+                        ));
+                proof.and_then(|proof| {
+                    relay.settle_codex_fleet(&lead, s.batch, &proof.session, &proof.claims, turn)
+                })
+            }
+            SettleAction::RecordFleetAcceptance(evidence) => {
+                let proof =
+                    herdr
+                        .fleet_settlement(&s)
+                        .ok_or(relay_core::Error::DeliveryPreparation(
+                            "Fleet queue acceptance claim unavailable",
+                        ));
+                proof.and_then(|proof| {
+                    relay.record_codex_fleet_acceptance(
+                        &lead,
+                        s.batch,
+                        &proof.session,
+                        &proof.claims,
+                        evidence,
+                    )
+                })
+            }
+            SettleAction::ReleaseFleet(why) => {
+                let proof =
+                    herdr
+                        .fleet_settlement(&s)
+                        .ok_or(relay_core::Error::DeliveryPreparation(
+                            "returned Fleet claim unavailable",
+                        ));
+                proof.and_then(|proof| {
+                    let restored = relay.release_codex_fleet(
+                        &lead,
+                        s.batch,
+                        &proof.session,
+                        &proof.claims,
+                        why,
+                    )?;
+                    if restored == 0 {
+                        relay.requeue_batch(&lead, s.batch, Popper::Watcher)
+                    } else {
+                        Ok(restored)
+                    }
+                })
+            }
             SettleAction::Requeue => relay.requeue_batch(&lead, s.batch, Popper::Watcher),
             SettleAction::Redeliver => relay.redeliver_batch(&lead, s.batch, Popper::Watcher),
             SettleAction::DeadLetter => relay.dead_letter_batch(
@@ -2218,13 +2268,18 @@ fn apply_settlements<H: Herdr + Deliverer>(
             Ok(moved) => {
                 if moved > 0 {
                     match s.action {
-                        SettleAction::Requeue | SettleAction::Redeliver => {
+                        SettleAction::Requeue
+                        | SettleAction::Redeliver
+                        | SettleAction::ReleaseFleet(_) => {
                             waits.undelivered(&lead, &s.why, Instant::now())
                         }
                         SettleAction::Ack
                         | SettleAction::AckUnconfirmed
-                        | SettleAction::AckQueued => waits.delivered(&lead),
-                        SettleAction::DeadLetter | SettleAction::Renew(_) => {}
+                        | SettleAction::AckQueued
+                        | SettleAction::AckCodexTurn(_) => waits.delivered(&lead),
+                        SettleAction::DeadLetter
+                        | SettleAction::Renew(_)
+                        | SettleAction::RecordFleetAcceptance(_) => {}
                     }
                 }
                 if moved > 0
@@ -2540,6 +2595,18 @@ impl RelayInbox<'_> {
 }
 
 impl Inbox for RelayInbox<'_> {
+    fn reserve_fleet(
+        &mut self,
+        batch: relay_core::BatchId,
+        session: &relay_core::SessionId,
+        claims: &[relay_core::delivery::DeliveryClaim],
+    ) -> Result<(), DeliverError> {
+        self.relay
+            .reserve_codex_fleet(self.lead, batch, session, claims)
+            .map_err(|error| {
+                DeliverError::Ambiguous(format!("Fleet reservation could not be verified: {error}"))
+            })
+    }
     fn render_prepared(&self, snapshot: &relay_core::delivery::DeliverySnapshot) -> String {
         snapshot.render(
             self.book

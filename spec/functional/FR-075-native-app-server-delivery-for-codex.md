@@ -43,12 +43,53 @@ which can differ from the shared daemon's home.
 | FR-075-AC-8 | Real-session acceptance verifies idle and working delivery, unchanged composer drafts, exact recipient identity and per-terminal environment isolation for the selected launch mode. A claim about the selected launch mode requires consumption in the original receiving terminal. | Demonstration |
 | FR-075-AC-9 | When the supplied startup unit is enabled, the host requests idempotent daemon start at login and every 30 seconds after each start job finishes. The unit never invokes restart or bootstrap and leaves an already-running daemon in place. | Demonstration |
 | FR-075-AC-10 | For an authenticated Board recovery wake to an embedded Codex session with a dedicated home, verify the exact foreground process and Herdr session before using that home's queue. Start a short-lived stock app server with an owner-only socket directory under any supported host umask. Its published path is ready when it resolves to a Unix socket, including when Codex publishes an alias. Verify the peer and its queue home before submission, and retain the home with the attempt for reconciliation. Report a readiness timeout as `endpoint_missing` with `no_response` in the session observation and requeue the unsent wake. Treat queue acceptance and native consumption as separate evidence. | Test |
+| FR-075-AC-11 | A managed Fleet assignment sent through the Codex queue is acknowledged only when its exact native turn is verified, however late. It leaves Fleet custody unread only on evidence that no turn holds it: `thread/queue/delete` confirmed its removal, or repeated complete reads of the queue and the history find it in neither for 45 seconds. It then returns to the inbox. A check that failed, was cut short or got no answer never ends it and never dead-letters it, and the size of the thread's history does not make a check fail. | Test |
 | FR-075-AC-12 | `relay-watcher codex-queue list` shows every thread of this host with unread queued input: thread, addressed lane when a queued assignment names one, item counts, oldest and newest age, and each queued assignment. It enumerates threads from the queue store read-only and reads the items through the daemon. `codex-queue prune` deletes only through `thread/queue/delete`, and only input that carries both the relay's signed header and a relay client id; any other queued input is counted and left. `--older-than` selects by queue age and `--superseded-assignments` selects every queued assignment that a later one for the same lane follows on the same thread; an item that also carries other text is not selected as superseded. A run without a selector is refused. `--dry-run` deletes nothing. A real run writes each item to an owner-only record before deleting it, prints it and ends with totals. Each request has the adapter's time limit, and a thread that fails is reported without stopping the others. | Test |
 | FR-075-AC-13 | The watcher submits a batch only when the recipient's thread is not in a turn and no relay item waits unread in that thread's Codex queue. Until then the mail stays in the relay inbox, where the Codex hook also reads it at the end of the turn. The thread is in a turn when the daemon reports it active, or, for a thread the daemon has not loaded, when its newest turn has no completion time and Herdr does not show the registered session idle or done. Age, checked-at time and supersession are computed at that hand-over, so a message sent at T to a recipient busy until T+2h is read with an age of about two hours, and an assignment replaced in between is not read at all. The stored sent time never changes. | Test |
 | FR-075-AC-14 | A batch accepted by the queue stays in flight until its item leaves the queue. When it is still unread 10 seconds later while the thread is in a turn, or 60 seconds later in any state, the watcher removes it with `thread/queue/delete` and returns the batch to the inbox; a removal whose answer was lost returns the batch marked as a redelivery unless thread history holds it. Relay items without a delivery record, left by an earlier watcher, are removed the same way when they are over an hour old, when a later assignment for the lane is queued behind them, or when a current assignment order for the lane waits in the relay inbox; each is written to the FR-075-AC-12 record first. Input that did not come from the relay is never removed. | Test |
 | FR-075-AC-15 | Reading a thread's state, and settling a submitted batch, runs outside the watcher tick, at most once at a time per lead. A tick waits at most 250 ms for one lead's answer and one second for all leads together. A daemon that is slow or silent delays only the leads it serves, whose mail stays in the inbox. | Test |
 | FR-075-AC-16 | Every message has an event kind read from its typed envelope, never from its text, sender text or a priority. The kinds that may enter a running turn are one explicit list in the watcher that holds only the managed assignment order (`managed_assignment_v1`), which `Relay::assign` alone can write. Every other kind, including an assignment written as plain text, waits as in FR-075-AC-13. No code path calls `turn/interrupt` or sends an interrupt key. | Test |
 | FR-075-AC-17 | While the recipient is in a turn the watcher delivers the lane's current assignment order into that turn, alone. The order's sender and authority must both be the orchestrator of a program whose roster holds the lane. For a thread loaded in the daemon it uses `turn/steer` with the running turn's id. For a thread that is not loaded it types the order with `herdr agent prompt`, and only when Herdr shows the registered session working in that pane immediately before and the input line is visibly empty; any mismatch, draft or unreadable input line holds the order. Older orders are never delivered. A lane receives at most one such order per 10 minutes, across watcher restarts; an order that arrives sooner waits, and only the newest is delivered. Every call is bounded in time, and a call that failed or was refused leaves the order in the inbox. | Test |
+
+## Fleet Consumption
+
+The watcher selects this settlement path from an internally minted managed assignment
+that survives final delivery preparation and names the verified recipient and native
+session. Before submission the watcher durably records the original claims and a
+SHA-256 fingerprint of the exact native text input. Redis moves the original claim
+rows atomically into exclusive Fleet custody after verifying the current assignment.
+Ordinary pops and reaping can only reach inbox and in-flight rows. Deploy the new
+Hook and watcher together for managed Codex lanes. The Hook lets the watcher handle
+Fleet originals and continues delivering unrelated mail. Redis reserves the same
+native session against later Fleet input when it takes custody. The watcher can
+defer other deliveries to that lead while settling the active submission. The Hook
+and plain inbox can continue handling unrelated mail.
+
+Queue acceptance preserves Fleet custody. The watcher reads the assigned
+thread's native history for a user item with both the original client message ID
+and the exact input fingerprint. It asks for the short form of each turn, which keeps
+the input that started the turn; the full form of a few turns can be larger than the
+adapter's limit for one response. The success receipt records the native session, turn,
+and client message ID on the original Relay receipt and attempt. A scan that stops
+before the end of the history it needs cannot prove absence. `agent-msg fleet-receipt --recipient
+AGENT --original ID --attempt ID` returns the separate schema 1 record. It shows
+queue acceptance and native consumption independently. The recorded time is the
+watcher's first verified observation, which may be later than the provider event.
+The legacy receipt stream uses its existing `codex_queued` evidence for verified
+queue acceptance and retains its existing wire format.
+
+An unread item is taken back as in FR-075-AC-14, counted from the watcher's verified
+queue acceptance, or from the persisted submission attempt when the add response was
+lost. An exact matching queue item establishes acceptance for that lost-reply path.
+When the item is certainly gone from the queue and no turn holds it, Redis returns the
+originals to the inbox and records `codex_item_left_unread` on that attempt. Their
+authority and age are judged again at the next hand-over, so an assignment replaced
+meanwhile is dropped and a current one is submitted again as a new attempt. Until then
+Redis withholds later Fleet assignments for that same native session.
+
+Redis commits settlement, receipt changes, and release of Fleet custody in the same
+transaction. A repeated settlement reads back the exact committed decision after a
+lost response.
 
 ## Operating Notes
 

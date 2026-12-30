@@ -5,9 +5,10 @@
 //! Requests are ours and stay closed. Responses come from a daemon that adds
 //! fields between releases, so response types ignore fields they do not name
 //! while still rejecting a missing required field or a malformed one.
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
 
 #[derive(Debug, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -93,7 +94,7 @@ pub(super) struct QueueAddResult {
     pub(super) queued_submission: QueuedSubmission,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct QueuedSubmission {
     pub(super) id: String,
