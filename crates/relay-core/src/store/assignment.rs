@@ -93,6 +93,8 @@ impl Relay {
     /// Atomically assign work to the verified session, using the revision from
     /// [`Relay::lane_scope_versioned`]. Retry the same proposal with its original
     /// revision after an uncertain transport result.
+    /// A ticket-only scope commits its exact assignment epochs in that transaction;
+    /// a scope containing another reference kind invalidates earlier ticket epochs.
     ///
     /// # Errors
     /// Invalid scope, target or message, stale ownership, conflicting reservation,

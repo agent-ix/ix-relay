@@ -1048,6 +1048,7 @@ impl Relay {
         }
     }
 
+    #[implements("FR-072-AC-13", "FR-078-AC-1")]
     fn codex_wake_scope(&mut self, request: &WakeAssignment<'_>) -> Result<Option<WakeScope>> {
         let (scope, revision) = self.watched_scope_versioned(request.lane)?;
         let Some(scope) = scope else { return Ok(None) };
