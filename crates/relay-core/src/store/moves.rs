@@ -856,12 +856,16 @@ mod tests {
         assert!(r.agent(&registration.name).unwrap().is_none());
         assert_eq!(r.inbox_len(&registration.name).unwrap(), 0);
         assert_eq!(r.inflight_len(&registration.name).unwrap(), 0);
-        assert_eq!(
-            r.dead_letters(&registration.name, NonZeroUsize::new(10).unwrap())
-                .unwrap()
-                .messages
-                .len(),
-            2
+        let dead_letters = r
+            .dead_letters(&registration.name, NonZeroUsize::new(10).unwrap())
+            .unwrap()
+            .messages;
+        assert_eq!(dead_letters.len(), 2);
+        assert!(dead_letters.iter().any(|entry| entry.text == "in flight"));
+        assert!(
+            dead_letters
+                .iter()
+                .any(|entry| entry.text == "still queued")
         );
         assert!(
             !r.current_openshell_names()

@@ -189,6 +189,7 @@ for _, entry in ipairs(queued) do entries[#entries + 1] = entry end
 for _, row in ipairs(inflight) do
     local id, who, deadline, entry = parse(row)
     if not id then return { -3, 0, 0 } end
+    entries[#entries + 1] = entry
 end
 
 local now = now_ms('')
