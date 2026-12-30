@@ -1,6 +1,6 @@
 -- KEYS: publication fences, recipient inboxes, ordinary message log,
 --       native-reply idempotency hash.
--- ARGV: fence count, recipient count, expected publications, message, log cap,
+-- ARGV: fence count, recipient count, fence kind/field/expected triples, message, log cap,
 --       optional clock override, recipient names, receipt stream, receipt metadata,
 --       optional native-reply idempotency field.
 local fences, recipients = tonumber(ARGV[1]), tonumber(ARGV[2])
@@ -14,7 +14,16 @@ if native_once and reply_id ~= '' then
     if redis.call('HEXISTS', reply_key, reply_id) == 1 then return 2 end
 end
 for i = 1, fences do
-    if redis.call('GET', KEYS[i]) ~= ARGV[i + 2] then return 0 end
+    local base = (i - 1) * 3 + 3
+    local actual
+    if ARGV[base] == 'get' then
+        actual = redis.call('GET', KEYS[i])
+    elseif ARGV[base] == 'hget' then
+        actual = redis.call('HGET', KEYS[i], ARGV[base + 1])
+    else
+        return redis.error_reply('publication fence has unknown kind')
+    end
+    if actual ~= ARGV[base + 2] then return 0 end
 end
 for i = fences + 1, fences + recipients do
     if not readable(KEYS[i], 'list') then return redis.error_reply('inbox has wrong type') end
@@ -23,11 +32,12 @@ local log = KEYS[fences + recipients + 1]
 if not readable(log, 'stream') or not receipt_ready() then
     return redis.error_reply('message or receipt history has wrong type')
 end
-local now = now_ms(ARGV[fences + 5])
-local entry = ARGV[fences + 3]
-local id = redis.call('XADD', log, 'MAXLEN', '~', ARGV[fences + 4], '*', 'msg', entry)
+local offset = fences * 3
+local now = now_ms(ARGV[offset + 5])
+local entry = ARGV[offset + 3]
+local id = redis.call('XADD', log, 'MAXLEN', '~', ARGV[offset + 4], '*', 'msg', entry)
 for i = 1, recipients do
-    local marked = receipt_enqueue(entry, id .. '/' .. i, now, ARGV[fences + 5 + i])
+    local marked = receipt_enqueue(entry, id .. '/' .. i, now, ARGV[offset + 5 + i])
     redis.call('RPUSH', KEYS[fences + i], marked)
 end
 if native_once and reply_id ~= '' then

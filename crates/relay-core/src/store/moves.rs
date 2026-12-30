@@ -837,6 +837,12 @@ mod tests {
         );
         let sender = sender_registration.name;
         assert_eq!(r.inbox_len(&sender).unwrap(), 1);
+        assert_eq!(
+            r.send_openshell_reply_once(&recipient, &live_reply, "native-reply:before-stop")
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(r.inbox_len(&sender).unwrap(), 1);
 
         let mut wrong_run = recipient.clone();
         wrong_run.sandbox_id = "different-sandbox-instance".into();

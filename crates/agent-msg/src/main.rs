@@ -1824,7 +1824,7 @@ fn list_sandbox_state(
         if let Some(state) = exact_sandbox_state(&value, recipient)? {
             return Ok(state);
         }
-        let Some(next) = find_page_token(&value) else {
+        let Some(next) = find_page_token(&value)? else {
             return Ok(relay_core::OpenShellLifecycleState::Absent);
         };
         if next.is_empty() {
@@ -1909,18 +1909,32 @@ fn find_string_field<'a>(value: &'a serde_json::Value, names: &[&str]) -> Option
         .find_map(|child| find_string_field(child, names))
 }
 
-fn find_page_token(value: &serde_json::Value) -> Option<String> {
-    if let Some(object) = value.as_object() {
-        if let Some(token) = object
-            .get("next_page_token")
-            .or_else(|| object.get("nextPageToken"))
-            .and_then(serde_json::Value::as_str)
-        {
-            return Some(token.to_owned());
+fn find_page_token(value: &serde_json::Value) -> Result<Option<String>, BoxError> {
+    fn visit(value: &serde_json::Value, found: &mut Option<String>) -> Result<(), BoxError> {
+        if let Some(object) = value.as_object() {
+            for (key, child) in object {
+                if key == "next_page_token" || key == "nextPageToken" {
+                    let token = child
+                        .as_str()
+                        .ok_or("OpenShell sandbox list returned a malformed page token")?;
+                    if found.replace(token.to_owned()).is_some() {
+                        return Err("OpenShell sandbox list returned ambiguous page tokens".into());
+                    }
+                } else {
+                    visit(child, found)?;
+                }
+            }
+        } else if let Some(array) = value.as_array() {
+            for child in array {
+                visit(child, found)?;
+            }
         }
-        return object.values().find_map(find_page_token);
+        Ok(())
     }
-    value.as_array()?.iter().find_map(find_page_token)
+
+    let mut found = None;
+    visit(value, &mut found)?;
+    Ok(found)
 }
 
 fn require_spawn_file_authority(file: &std::fs::File, kind: &str) -> Result<(), BoxError> {
@@ -1972,7 +1986,7 @@ mod unregister_cli_tests {
     use clap::Parser;
     use ix_trace_rs::trace;
 
-    use super::{Cli, Cmd, exact_sandbox_state, read_openshell_handle};
+    use super::{Cli, Cmd, exact_sandbox_state, find_page_token, read_openshell_handle};
 
     #[test]
     fn unregister_requires_an_owner_only_handle_path_instead_of_a_lane_string() {
@@ -2000,7 +2014,17 @@ mod unregister_cli_tests {
         use std::os::unix::fs::PermissionsExt;
 
         let file = tempfile::NamedTempFile::new().unwrap();
+        let recipient = relay_core::OpenShellRecipient {
+            gateway: "gateway-a".into(),
+            workspace: "default".into(),
+            sandbox_name: "native-lane".into(),
+            sandbox_id: "sandbox-native-lane".into(),
+            thread_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+            lane: "hub:dev:lane".into(),
+        };
+        serde_json::to_writer(&file, &recipient).unwrap();
         std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(file.as_file().metadata().unwrap().mode() & 0o7777, 0o644);
         assert!(read_openshell_handle(file.path()).is_err());
     }
 
@@ -2049,6 +2073,11 @@ mod unregister_cli_tests {
         assert_eq!(
             exact_sandbox_state(&serde_json::json!([]), &recipient).unwrap(),
             None
+        );
+        assert!(find_page_token(&serde_json::json!({"next_page_token": 17})).is_err());
+        assert_eq!(
+            find_page_token(&serde_json::json!({"next_page_token": ""})).unwrap(),
+            Some(String::new())
         );
         let duplicate = serde_json::json!([stopped["sandbox"].clone(), stopped["sandbox"].clone()]);
         assert!(exact_sandbox_state(&duplicate, &recipient).is_err());

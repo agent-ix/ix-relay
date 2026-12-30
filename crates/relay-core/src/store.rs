@@ -43,6 +43,11 @@ use crate::{
     name::{AgentName, Target},
 };
 
+#[derive(Clone, Debug)]
+pub(super) enum PublicationFence {
+    HashFieldEquals { field: String, value: String },
+}
+
 const REGISTER_OPEN_SHELL: &str = r#"
 local old_reg = redis.call('HGET', KEYS[1], ARGV[1])
 local old_target = redis.call('HGET', KEYS[2], ARGV[1])
@@ -1248,9 +1253,27 @@ return added
             return Ok(None);
         }
         let publications = [
-            (agents_key, reg_raw),
-            (recipients_key, target_raw),
-            (lanes_key, name.to_string()),
+            (
+                agents_key,
+                PublicationFence::HashFieldEquals {
+                    field: name.to_string(),
+                    value: reg_raw,
+                },
+            ),
+            (
+                recipients_key,
+                PublicationFence::HashFieldEquals {
+                    field: name.to_string(),
+                    value: target_raw,
+                },
+            ),
+            (
+                lanes_key,
+                PublicationFence::HashFieldEquals {
+                    field: address.to_string(),
+                    value: name.to_string(),
+                },
+            ),
         ];
         if self.enqueue_receipted(
             msg,
