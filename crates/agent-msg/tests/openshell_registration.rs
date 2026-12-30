@@ -219,7 +219,10 @@ fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
         last_seen_ms: 1,
     };
     assert!(relay.register(&ordinary).is_err());
-    assert_eq!(relay.openshell_recipient(&name).unwrap(), Some(handle));
+    assert_eq!(
+        relay.openshell_recipient(&name).unwrap(),
+        Some(handle.clone())
+    );
     relay
         .send(&Message {
             from: name.clone(),
