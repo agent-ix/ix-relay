@@ -388,7 +388,41 @@ fn settle_native_pending(
                 if pending.reply_sent.contains(&idempotency_key) {
                     continue;
                 }
-                let result = relay.send_once(
+                let recipient = match relay.openshell_recipient(&pending.lead) {
+                    Ok(Some(recipient)) => recipient,
+                    Ok(None) => {
+                        log(format!(
+                            "{}: native registration is gone; late reply suppressed",
+                            pending.lead
+                        ));
+                        match relay.batch_is_inflight(
+                            &pending.lead,
+                            pending.batch.batch,
+                            Popper::Watcher,
+                        ) {
+                            Ok(false) => return,
+                            Ok(true) => retain = true,
+                            Err(error) => {
+                                log(format!(
+                                    "{}: in-flight reconciliation read failed; pending retained: {error}",
+                                    pending.lead
+                                ));
+                                retain = true;
+                            }
+                        }
+                        break;
+                    }
+                    Err(error) => {
+                        log(format!(
+                            "{}: native registration readback failed; reply deferred: {error}",
+                            pending.lead
+                        ));
+                        retain = true;
+                        break;
+                    }
+                };
+                let result = relay.send_openshell_reply_once(
+                    &recipient,
                     &Message {
                         from: pending.lead.clone(),
                         to: Target::Agent(message.from.clone()),
@@ -403,8 +437,30 @@ fn settle_native_pending(
                     &idempotency_key,
                 );
                 match result {
-                    Ok(_) => {
+                    Ok(Some(_)) => {
                         pending.reply_sent.insert(idempotency_key);
+                    }
+                    Ok(None) => {
+                        log(format!(
+                            "{}: native registration retired before reply enqueue; late reply suppressed",
+                            pending.lead
+                        ));
+                        match relay.batch_is_inflight(
+                            &pending.lead,
+                            pending.batch.batch,
+                            Popper::Watcher,
+                        ) {
+                            Ok(false) => return,
+                            Ok(true) => retain = true,
+                            Err(error) => {
+                                log(format!(
+                                    "{}: in-flight reconciliation read failed; pending retained: {error}",
+                                    pending.lead
+                                ));
+                                retain = true;
+                            }
+                        }
+                        break;
                     }
                     Err(relay_core::Error::UnknownAgent(_)) => {
                         sender_gone = true;
@@ -4198,6 +4254,87 @@ mod tests {
         };
         assert!(queue_native_task(&worker.tx, task()));
         assert!(!queue_native_task(&worker.tx, task()));
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-7")]
+    fn stopped_unregister_suppresses_a_late_successful_native_reply() {
+        let Some(mut relay) = test_relay("native-unregister-late-result") else {
+            return;
+        };
+        let (registration, recipient) = native_registration(
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "fixture-native",
+            "immutable-fixture-id",
+        );
+        let sender_registration = relay_core::Registration {
+            name: "sender".parse().unwrap(),
+            machine: "here".parse().unwrap(),
+            kind: "claude".into(),
+            session_id: Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".parse().unwrap()),
+            cwd: None,
+            herdr_pane: None,
+            place: Some(relay_core::Place {
+                workspace: "dev".into(),
+                tab: "sender".into(),
+                herdr_ids: None,
+            }),
+            last_seen_ms: 1,
+        };
+        relay.register(&sender_registration).unwrap();
+        relay
+            .register_openshell(&registration, &recipient, &[])
+            .unwrap();
+        relay
+            .send(&Message {
+                from: "sender".parse().unwrap(),
+                to: Target::Agent(registration.name.clone()),
+                text: "prompt".into(),
+                sent_at_ms: 1_800_000_000_000,
+                forwarded: false,
+                assignment: None,
+            })
+            .unwrap();
+        let popped = relay
+            .pop_inbox_budget(
+                &registration.name,
+                NATIVE_BATCH,
+                MAX_PROMPT_BYTES,
+                Claim::new(Popper::Watcher),
+            )
+            .unwrap();
+        let batch = popped.batch.unwrap();
+        let pending = NativePending {
+            lead: registration.name.clone(),
+            batch: PoppedBatch {
+                batch,
+                messages: popped.messages,
+                rendered: "prompt".into(),
+                senders: String::new(),
+            },
+            thread_id: recipient.thread_id.clone(),
+            original_ids: popped.original_ids,
+            completion: Some(Ok(deliver::OpenShellDelivery {
+                evidence: relay_core::receipts::DeliveryEvidence::CodexQueued,
+                reply: "late result".into(),
+            })),
+            reply_sent: HashSet::new(),
+        };
+        let proof = relay_core::OpenShellLifecycleProof {
+            gateway: recipient.gateway.clone(),
+            workspace: recipient.workspace.clone(),
+            sandbox_name: recipient.sandbox_name.clone(),
+            sandbox_id: recipient.sandbox_id.clone(),
+            state: relay_core::OpenShellLifecycleState::Stopped,
+        };
+        let (_, _, reconciled) = relay.unregister_openshell(&recipient, &proof).unwrap();
+        assert_eq!(reconciled, 1);
+
+        let mut state = WatcherState::new(Duration::from_secs(1), Duration::from_secs(10));
+        state.native_pending = Some(pending);
+        settle_native_pending(&mut relay, &mut state, &mut |_| {});
+        assert!(state.native_pending.is_none());
+        assert_eq!(relay.inbox_len(&sender_registration.name).unwrap(), 0);
     }
 
     #[test]

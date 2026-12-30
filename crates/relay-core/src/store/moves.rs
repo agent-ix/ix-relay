@@ -583,11 +583,12 @@ fn to_value<T: serde::Serialize>(key: &str, value: &T) -> Result<serde_json::Val
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{num::NonZeroUsize, time::Duration};
 
     use ix_trace_rs::trace;
 
     use super::*;
+    use crate::{Claim, Message, Popper, Target};
 
     fn relay(test: &str) -> Option<Relay> {
         let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
@@ -751,6 +752,252 @@ mod tests {
         assert_eq!(
             r.agent(&registration.name).unwrap().unwrap().place,
             Some(place)
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-1", "FR-19430-AC-7")]
+    fn exact_openshell_unregister_fences_directory_and_reconciles_only_stopped_mail() {
+        let Some(mut r) = relay("openshell-unregister") else {
+            return;
+        };
+        let sender_registration = registration(2, "w1:p1");
+        let (registration, mut recipient, _) = openshell_registration();
+        recipient.lane = "HUB:dev:lane".into();
+        r.register(&sender_registration).unwrap();
+        r.register_openshell(&registration, &recipient, &[])
+            .unwrap();
+        let revision = r
+            .begin_directory_observation(&registration.machine)
+            .unwrap();
+        assert!(
+            r.publish_directory(
+                &registration.machine,
+                revision,
+                std::slice::from_ref(&registration)
+            )
+            .unwrap()
+        );
+        let address = recipient.validate().unwrap();
+        let crate::DirectoryRead::Unique(directory_proof) =
+            r.directory_recipient(&address).unwrap()
+        else {
+            panic!("fresh directory did not resolve the OpenShell session");
+        };
+        let stale_revision = r
+            .begin_directory_observation(&registration.machine)
+            .unwrap();
+        assert!(r.invalidate_place(&registration).unwrap());
+        assert!(
+            r.agent(&registration.name)
+                .unwrap()
+                .unwrap()
+                .place
+                .is_none()
+        );
+        for text in ["in flight", "still queued"] {
+            r.send(&Message {
+                from: "sender".parse().unwrap(),
+                to: Target::Agent(registration.name.clone()),
+                text: text.into(),
+                sent_at_ms: 1_800_000_000_000,
+                forwarded: false,
+                assignment: None,
+            })
+            .unwrap();
+        }
+        let popped = r
+            .pop_inbox_budget(
+                &registration.name,
+                NonZeroUsize::new(1).unwrap(),
+                16 * 1024,
+                Claim::new(Popper::Watcher),
+            )
+            .unwrap();
+        assert_eq!(popped.messages.len(), 1);
+        let batch = popped.batch.unwrap();
+        assert_eq!(r.inbox_len(&registration.name).unwrap(), 1);
+        assert_eq!(r.inflight_len(&registration.name).unwrap(), 1);
+        assert!(
+            r.batch_is_inflight(&registration.name, batch, crate::Popper::Watcher)
+                .unwrap()
+        );
+        let live_reply = Message {
+            from: registration.name.clone(),
+            to: Target::Agent(sender_registration.name.clone()),
+            text: "live worker reply".into(),
+            sent_at_ms: 1_800_000_000_000,
+            forwarded: false,
+            assignment: None,
+        };
+        assert_eq!(
+            r.send_openshell_reply_once(&recipient, &live_reply, "native-reply:before-stop")
+                .unwrap(),
+            Some(true)
+        );
+        let sender = sender_registration.name;
+        assert_eq!(r.inbox_len(&sender).unwrap(), 1);
+        assert_eq!(
+            r.send_openshell_reply_once(&recipient, &live_reply, "native-reply:before-stop")
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(r.inbox_len(&sender).unwrap(), 1);
+
+        let mut wrong_run = recipient.clone();
+        wrong_run.sandbox_id = "different-sandbox-instance".into();
+        let wrong_proof = crate::OpenShellLifecycleProof {
+            gateway: wrong_run.gateway.clone(),
+            workspace: wrong_run.workspace.clone(),
+            sandbox_name: wrong_run.sandbox_name.clone(),
+            sandbox_id: wrong_run.sandbox_id.clone(),
+            state: crate::OpenShellLifecycleState::Stopped,
+        };
+        assert!(r.unregister_openshell(&wrong_run, &wrong_proof).is_err());
+        assert_eq!(r.inbox_len(&registration.name).unwrap(), 1);
+        assert_eq!(r.inflight_len(&registration.name).unwrap(), 1);
+
+        let active_proof = crate::OpenShellLifecycleProof {
+            gateway: recipient.gateway.clone(),
+            workspace: recipient.workspace.clone(),
+            sandbox_name: recipient.sandbox_name.clone(),
+            sandbox_id: recipient.sandbox_id.clone(),
+            state: crate::OpenShellLifecycleState::Active,
+        };
+        assert!(r.unregister_openshell(&recipient, &active_proof).is_err());
+        assert_eq!(r.inbox_len(&registration.name).unwrap(), 1);
+        assert_eq!(r.inflight_len(&registration.name).unwrap(), 1);
+        assert!(matches!(
+            r.directory_recipient(&address).unwrap(),
+            crate::DirectoryRead::Unique(_)
+        ));
+
+        let stopped_proof = crate::OpenShellLifecycleProof {
+            gateway: recipient.gateway.clone(),
+            workspace: recipient.workspace.clone(),
+            sandbox_name: recipient.sandbox_name.clone(),
+            sandbox_id: recipient.sandbox_id.clone(),
+            state: crate::OpenShellLifecycleState::Stopped,
+        };
+        let (removed, dead_lettered, reconciled_inflight) =
+            r.unregister_openshell(&recipient, &stopped_proof).unwrap();
+        assert!(removed);
+        assert_eq!(dead_lettered, 2);
+        assert_eq!(reconciled_inflight, 1);
+        assert!(
+            !r.publish_directory(
+                &registration.machine,
+                stale_revision,
+                std::slice::from_ref(&registration)
+            )
+            .unwrap()
+        );
+        assert!(r.agent(&registration.name).unwrap().is_none());
+        assert_eq!(r.inbox_len(&registration.name).unwrap(), 0);
+        assert_eq!(r.inflight_len(&registration.name).unwrap(), 0);
+        assert!(
+            !r.batch_is_inflight(&registration.name, batch, crate::Popper::Watcher)
+                .unwrap()
+        );
+        let late_reply = Message {
+            from: registration.name.clone(),
+            to: Target::Agent(sender.clone()),
+            text: "late worker reply".into(),
+            sent_at_ms: 1_800_000_000_000,
+            forwarded: false,
+            assignment: None,
+        };
+        assert_eq!(
+            r.send_openshell_reply_once(&recipient, &late_reply, "native-reply:late-race")
+                .unwrap(),
+            None
+        );
+        assert_eq!(r.inbox_len(&sender).unwrap(), 1);
+        let dead_letters = r
+            .dead_letters(&registration.name, NonZeroUsize::new(10).unwrap())
+            .unwrap()
+            .messages;
+        assert_eq!(dead_letters.len(), 2);
+        assert!(dead_letters.iter().any(|entry| entry.text == "in flight"));
+        assert!(
+            dead_letters
+                .iter()
+                .any(|entry| entry.text == "still queued")
+        );
+        assert!(
+            !r.current_openshell_names()
+                .unwrap()
+                .contains(&registration.name)
+        );
+        assert!(
+            r.retired_openshell_names()
+                .unwrap()
+                .contains(&registration.name)
+        );
+        assert!(matches!(
+            r.directory_recipient(&address).unwrap(),
+            crate::DirectoryRead::Absent
+        ));
+        let stale_message = Message {
+            from: "sender".parse().unwrap(),
+            to: Target::Agent(registration.name.clone()),
+            text: "stale directory proof".into(),
+            sent_at_ms: 1_800_000_000_000,
+            forwarded: false,
+            assignment: None,
+        };
+        assert!(r.send_directory(&stale_message, &directory_proof).is_err());
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let receipts = r
+            .receipt_export(&crate::receipts::ReceiptRequest {
+                since_ms: now.saturating_sub(60_000),
+                until_ms: now,
+                now_ms: now,
+                page_size: 100,
+                after: None,
+            })
+            .unwrap();
+        let dead: Vec<_> = receipts
+            .events
+            .iter()
+            .filter(|event| {
+                event.event.target == registration.name.as_str()
+                    && event.event.outcome == crate::receipts::ReceiptOutcome::DeadLettered
+            })
+            .collect();
+        assert_eq!(
+            dead.len(),
+            2,
+            "stopped sandbox reconciles in-flight and queued sends"
+        );
+        assert!(
+            dead.iter()
+                .all(|event| event.event.reason.as_deref() == Some("undeliverable"))
+        );
+
+        let (removed_again, dead_lettered_again, inflight_again) =
+            r.unregister_openshell(&recipient, &stopped_proof).unwrap();
+        assert!(!removed_again);
+        assert_eq!(dead_lettered_again, 0);
+        assert_eq!(inflight_again, 0);
+        let mut changed = recipient.clone();
+        changed.sandbox_id = "a-different-run".into();
+        let changed_proof = crate::OpenShellLifecycleProof {
+            gateway: changed.gateway.clone(),
+            workspace: changed.workspace.clone(),
+            sandbox_name: changed.sandbox_name.clone(),
+            sandbox_id: changed.sandbox_id.clone(),
+            state: crate::OpenShellLifecycleState::Stopped,
+        };
+        assert!(r.unregister_openshell(&changed, &changed_proof).is_err());
+        assert!(
+            r.retired_openshell_names()
+                .unwrap()
+                .contains(&registration.name)
         );
     }
 }

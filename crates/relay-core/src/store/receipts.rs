@@ -6,7 +6,7 @@ use ix_trace_rs::implements;
 use redis::streams::StreamRangeReply;
 use serde::{Deserialize, Serialize};
 
-use super::{LOG_CAP, Relay, decode, encode, inflight::script};
+use super::{LOG_CAP, PublicationFence, Relay, decode, encode, inflight::script};
 use crate::{
     AgentName, BatchId, Error, Message, Now, Popper, Result, Target,
     receipts::{
@@ -147,7 +147,7 @@ impl Relay {
         &mut self,
         message: &Message,
         recipients: &[AgentName],
-        publications: &[(String, String)],
+        publications: &[(String, PublicationFence)],
         idempotency_key: Option<&str>,
     ) -> Result<bool> {
         Self::validate_external_message(message)?;
@@ -172,7 +172,14 @@ impl Relay {
             .arg(publications.len())
             .arg(recipients.len());
         for (_, publication) in publications {
-            command.arg(publication);
+            match publication {
+                PublicationFence::StringEquals(value) => {
+                    command.arg("get").arg("").arg(value);
+                }
+                PublicationFence::HashFieldEquals { field, value } => {
+                    command.arg("hget").arg(field).arg(value);
+                }
+            }
         }
         command.arg(encode(message)).arg(LOG_CAP).arg("");
         for recipient in recipients {

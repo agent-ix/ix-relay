@@ -43,6 +43,12 @@ use crate::{
     name::{AgentName, Target},
 };
 
+#[derive(Clone, Debug)]
+pub(super) enum PublicationFence {
+    StringEquals(String),
+    HashFieldEquals { field: String, value: String },
+}
+
 const REGISTER_OPEN_SHELL: &str = r#"
 local old_reg = redis.call('HGET', KEYS[1], ARGV[1])
 local old_target = redis.call('HGET', KEYS[2], ARGV[1])
@@ -102,6 +108,146 @@ redis.call('HSET', KEYS[2], ARGV[1], ARGV[4])
 redis.call('HSET', KEYS[3], ARGV[2], ARGV[1])
 return 1
 "#;
+
+const UNREGISTER_OPEN_SHELL: &str = r#"
+-- KEYS: agents, recipients, lanes, inbox, in-flight, dead letters, receipt stream, receipt meta,
+-- directory, directory sequence, directory committed fence
+-- ARGV: name, canonical lane, exact recipient JSON, server, workspace, tab, dead-letter cap, session, provider state
+if not (readable(KEYS[1], 'hash') and readable(KEYS[2], 'hash')
+    and readable(KEYS[3], 'hash') and readable(KEYS[4], 'list')
+    and readable(KEYS[5], 'list') and readable(KEYS[6], 'list')
+    and readable(KEYS[9], 'string') and readable(KEYS[10], 'string')
+    and readable(KEYS[11], 'string'))
+    or not receipt_ready() then return { -1, 0, 0 } end
+
+local target_raw = redis.call('HGET', KEYS[2], ARGV[1])
+local reg_raw = redis.call('HGET', KEYS[1], ARGV[1])
+local current = redis.call('HGET', KEYS[3], ARGV[2])
+if not target_raw then
+    if not reg_raw and not current then return { 0, 0, 0 } end
+    return { -2, 0, 0 }
+end
+local target_ok, target_record = pcall(cjson.decode, target_raw)
+local expected_ok, expected = pcall(cjson.decode, ARGV[3])
+if not target_ok or not expected_ok or type(target_record) ~= 'table'
+    or type(target_record.recipient) ~= 'table' or type(expected) ~= 'table' then
+    return { -2, 0, 0 }
+end
+local recipient = target_record.recipient
+if recipient.gateway ~= expected.gateway or recipient.workspace ~= expected.workspace
+    or recipient.sandbox_name ~= expected.sandbox_name
+    or recipient.sandbox_id ~= expected.sandbox_id
+    or recipient.thread_id ~= expected.thread_id or recipient.lane ~= expected.lane
+    then return { -2, 0, 0 } end
+-- Retire only a still-current native registration bound to this exact handle.
+-- A stopped runner leaves the OpenShell row with place=null; that remains safe
+-- only when all owner/session coordinates still match.
+if not reg_raw then
+    -- Exact tombstones make repeated unregister safe without opening a name for
+    -- another run. A live/mismatched lane pointer is never treated as retired.
+    if current == ARGV[1] then return { 0, 0, redis.call('LLEN', KEYS[5]) } end
+    return { -2, 0, 0 }
+end
+if current ~= ARGV[1] then return { -2, 0, 0 } end
+local reg_ok, reg = pcall(cjson.decode, reg_raw)
+if not reg_ok or type(reg) ~= 'table' or reg.kind ~= 'openshell-codex'
+    or reg.name ~= ARGV[1] or reg.machine ~= ARGV[4]
+    or reg.session_id ~= recipient.thread_id then return { -2, 0, 0 } end
+if reg.place ~= cjson.null and (type(reg.place) ~= 'table'
+    or reg.place.workspace ~= ARGV[5] or reg.place.tab ~= ARGV[6]) then
+    return { -2, 0, 0 }
+end
+local inflight_count = redis.call('LLEN', KEYS[5])
+if ARGV[9] == 'active' and inflight_count > 0 then return { -5, 0, inflight_count } end
+if ARGV[9] ~= 'active' and ARGV[9] ~= 'stopped' and ARGV[9] ~= 'absent' then
+    return { -5, 0, inflight_count }
+end
+
+-- Remove this exact native session from the current leased directory snapshot.
+-- Replacing the payload makes any previously resolved directory proof fail its
+-- exact-publication check before enqueue. A malformed snapshot fails closed.
+local directory = redis.call('GET', KEYS[9])
+local directory_ttl = redis.call('PTTL', KEYS[9])
+local sequence = redis.call('GET', KEYS[10])
+local committed = redis.call('GET', KEYS[11])
+if (sequence and not string.match(sequence, '^%d+$'))
+    or (committed and not string.match(committed, '^%d+$')) then
+    return { -4, 0, 0 }
+end
+local filtered_directory = nil
+if directory then
+    if directory_ttl <= 0 then
+        filtered_directory = false
+    else
+        local directory_ok, publication = pcall(cjson.decode, directory)
+        if not directory_ok or type(publication) ~= 'table'
+            or type(publication.registrations) ~= 'table' then return { -4, 0, 0 } end
+        local retained = {}
+        for _, registration in ipairs(publication.registrations) do
+            if not (registration.name == ARGV[1] and registration.machine == ARGV[4]
+                and registration.session_id == ARGV[8]) then
+                retained[#retained + 1] = registration
+            end
+        end
+        publication.registrations = retained
+        if #retained == 0 then
+            filtered_directory = '{"revision":' .. string.format('%.0f', publication.revision)
+                .. ',"registrations":[]}'
+        else
+            filtered_directory = cjson.encode(publication)
+        end
+    end
+end
+
+-- Validate every in-flight header before the first write. A malformed row is
+-- retained for manual reconciliation instead of being dropped during cleanup.
+local queued = redis.call('LRANGE', KEYS[4], 0, -1)
+local inflight = redis.call('LRANGE', KEYS[5], 0, -1)
+local entries = {}
+for _, entry in ipairs(queued) do entries[#entries + 1] = entry end
+for _, row in ipairs(inflight) do
+    local id, who, deadline, entry = parse(row)
+    if not id then return { -3, 0, 0 } end
+    entries[#entries + 1] = entry
+end
+
+local now = now_ms('')
+for _, entry in ipairs(entries) do
+    receipt_append(entry, 'dead_lettered', now, nil, 'undeliverable')
+    receipt_finish(entry, now, false)
+    local core = split_count(entry)
+    redis.call('RPUSH', KEYS[6], core)
+end
+if #entries > 0 then
+    retain_dead_letters(KEYS[6])
+    local over = redis.call('LLEN', KEYS[6]) - tonumber(ARGV[7])
+    if over > 0 then redis.call('LTRIM', KEYS[6], -tonumber(ARGV[7]), -1) end
+end
+redis.call('DEL', KEYS[4], KEYS[5])
+-- In-flight rows are settled only after the exact provider readback above proves
+-- this sandbox is stopped/deleted/absent; active sandboxes returned before writes.
+redis.call('HDEL', KEYS[1], ARGV[1])
+if filtered_directory == false then
+    redis.call('DEL', KEYS[9])
+elseif filtered_directory then
+    redis.call('SET', KEYS[9], filtered_directory, 'PX', directory_ttl)
+end
+-- Fence observations that started before this retirement. They cannot publish
+-- their still-stale Herdr view after the directory snapshot was filtered.
+local fence = redis.call('INCR', KEYS[10])
+redis.call('SET', KEYS[11], fence)
+-- Keep the immutable handle and lane mapping as tombstones so the run's unique
+-- address cannot be rebound to another sandbox or thread.
+return { 1, #entries, #inflight }
+"#;
+
+static UNREGISTER_OPEN_SHELL_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| {
+        redis::Script::new(&inflight::script(
+            include_str!("store/lua/common.lua"),
+            UNREGISTER_OPEN_SHELL,
+        ))
+    });
 
 const REGISTER_ORDINARY: &str = r#"
 if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then return -1 end
@@ -364,12 +510,93 @@ impl Relay {
         Ok(())
     }
 
+    /// Retires only the exact native registration named by its immutable handle
+    /// and matching provider readback. Queued mail is dead-lettered; in-flight
+    /// mail is settled only after the provider proves the sandbox stopped or absent.
+    /// The recipient record stays as a tombstone so the run-unique lane cannot be
+    /// rebound to different sandbox coordinates.
+    #[implements("FR-19430-AC-1", "FR-19430-AC-7")]
+    pub fn unregister_openshell(
+        &mut self,
+        recipient: &crate::OpenShellRecipient,
+        proof: &crate::OpenShellLifecycleProof,
+    ) -> Result<(bool, usize, usize)> {
+        let address = recipient.validate()?;
+        if proof.gateway != recipient.gateway
+            || proof.workspace != recipient.workspace
+            || proof.sandbox_name != recipient.sandbox_name
+            || proof.sandbox_id != recipient.sandbox_id
+        {
+            return Err(Error::UnverifiedEnrollment {
+                reason: "OpenShell provider readback does not match the exact spawn handle".into(),
+            });
+        }
+        let machine: MachineName = address.server().parse()?;
+        let session: SessionId = recipient.thread_id.parse()?;
+        let name = AgentName::for_session(&machine, &session);
+        let tab = address.tab().ok_or_else(|| Error::UnverifiedEnrollment {
+            reason: "OpenShell recipient lane has no tab".into(),
+        })?;
+        let result: (i64, usize, usize) = UNREGISTER_OPEN_SHELL_SCRIPT
+            .key(self.keys.agents_key())
+            .key(self.keys.openshell_recipients_key())
+            .key(self.keys.openshell_lanes_key())
+            .key(self.keys.inbox_key(&name))
+            .key(self.keys.inflight_key(&name))
+            .key(self.keys.dead_letter_key(&name))
+            .key(self.keys.receipt_stream_key())
+            .key(self.keys.receipt_meta_key())
+            .key(self.keys.directory_key(&machine))
+            .key(self.keys.directory_sequence_key(&machine))
+            .key(self.keys.directory_committed_key(&machine))
+            .arg(name.as_str())
+            .arg(address.to_string())
+            .arg(encode(recipient))
+            .arg(address.server())
+            .arg(address.workspace())
+            .arg(tab)
+            .arg(inflight::DEAD_LETTER_CAP)
+            .arg(recipient.thread_id.as_str())
+            .arg(match proof.state {
+                crate::OpenShellLifecycleState::Active => "active",
+                crate::OpenShellLifecycleState::Stopped => "stopped",
+                crate::OpenShellLifecycleState::Absent => "absent",
+            })
+            .arg(self.keys.receipt_stream_key())
+            .arg(self.keys.receipt_meta_key())
+            .invoke(&mut self.conn)?;
+        match result {
+            (0, dead_lettered, pending) => Ok((false, dead_lettered, pending)),
+            (1, dead_lettered, pending) => Ok((true, dead_lettered, pending)),
+            (-1, _, _) => Err(Error::InflightUnreadable { lead: name }),
+            (-3, _, _) => Err(Error::InflightUnreadable { lead: name }),
+            (-5, _, _) => Err(Error::UnverifiedEnrollment {
+                reason: "active OpenShell delivery is still in flight; unregister refused".into(),
+            }),
+            (-4, _, _) => Err(Error::UnverifiedEnrollment {
+                reason: "leased directory snapshot is unreadable; unregister refused".into(),
+            }),
+            _ => Err(Error::UnverifiedEnrollment {
+                reason: "OpenShell handle does not match the current run registration".into(),
+            }),
+        }
+    }
+
     /// The names of the current native registrations, leaving retired queues available
     /// for already in-flight settlement without publishing their old lane bindings.
     pub fn current_openshell_names(&mut self) -> Result<std::collections::HashSet<AgentName>> {
-        let names: Vec<String> = self.conn.hvals(self.keys.openshell_lanes_key())?;
+        let (names, registered): (Vec<String>, Vec<String>) = redis::pipe()
+            .cmd("HVALS")
+            .arg(self.keys.openshell_lanes_key())
+            .cmd("HKEYS")
+            .arg(self.keys.agents_key())
+            .query(&mut self.conn)?;
+        let registered = registered
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
         names
             .into_iter()
+            .filter(|name| registered.contains(name))
             .map(|name| {
                 name.parse().map_err(|_| Error::UnverifiedEnrollment {
                     reason: "current OpenShell lane index contains an invalid agent name".into(),
@@ -384,6 +611,8 @@ impl Relay {
     pub fn retired_openshell_names(&mut self) -> Result<std::collections::HashSet<AgentName>> {
         let registrations: HashMap<String, String> =
             self.conn.hgetall(self.keys.openshell_recipients_key())?;
+        let registered: std::collections::HashSet<String> =
+            self.conn.hkeys(self.keys.agents_key())?;
         let mut retired = std::collections::HashSet::new();
         for (name, raw) in registrations {
             let name: AgentName = name.parse().map_err(|_| Error::UnverifiedEnrollment {
@@ -395,7 +624,7 @@ impl Relay {
                 self.keys.openshell_lanes_key(),
                 &registration.recipient.lane,
             )?;
-            if current.as_deref() != Some(name.as_str()) {
+            if current.as_deref() != Some(name.as_str()) || !registered.contains(name.as_str()) {
                 retired.insert(name);
             }
         }
@@ -961,6 +1190,120 @@ return added
             &[],
             Some(idempotency_key),
         )
+    }
+
+    /// Enqueues one native reply only while its exact source registration is current.
+    /// `None` means retirement/replacement won the race; `Some(false)` is an
+    /// idempotent replay whose reply was already enqueued.
+    #[implements("FR-19430-AC-4", "FR-19430-AC-7")]
+    pub fn send_openshell_reply_once(
+        &mut self,
+        recipient: &crate::OpenShellRecipient,
+        msg: &Message,
+        idempotency_key: &str,
+    ) -> Result<Option<bool>> {
+        let address = recipient.validate()?;
+        Self::validate_external_message(msg)?;
+        Self::validate_message(msg)?;
+        let Target::Agent(sender) = &msg.to else {
+            return Err(Error::UnverifiedEnrollment {
+                reason: "native reply must target one agent".into(),
+            });
+        };
+        if !self
+            .conn
+            .hexists::<_, _, bool>(self.keys.agents_key(), sender.as_str())?
+        {
+            return Err(Error::UnknownAgent(sender.clone()));
+        }
+        if idempotency_key.is_empty()
+            || idempotency_key.len() > 512
+            || idempotency_key.chars().any(char::is_control)
+        {
+            return Err(Error::UnverifiedEnrollment {
+                reason: "invalid native reply idempotency key".into(),
+            });
+        }
+        let replies = self.keys.openshell_replies_key();
+        let already_sent: bool = self.conn.hexists(&replies, idempotency_key)?;
+        if already_sent {
+            return Ok(Some(false));
+        }
+
+        let machine: MachineName = address.server().parse()?;
+        let session: SessionId = recipient.thread_id.parse()?;
+        let name = AgentName::for_session(&machine, &session);
+        let agents_key = self.keys.agents_key();
+        let recipients_key = self.keys.openshell_recipients_key();
+        let lanes_key = self.keys.openshell_lanes_key();
+        let reg_raw: Option<String> = self.conn.hget(&agents_key, name.as_str())?;
+        let target_raw: Option<String> = self.conn.hget(&recipients_key, name.as_str())?;
+        let lane_owner: Option<String> = self.conn.hget(&lanes_key, address.to_string())?;
+        let (Some(reg_raw), Some(target_raw)) = (reg_raw, target_raw) else {
+            return Ok(None);
+        };
+        let registration: Registration = decode(&agents_key, &reg_raw)?;
+        let target: crate::OpenShellRegistration = decode(&recipients_key, &target_raw)?;
+        if lane_owner.as_deref() != Some(name.as_str())
+            || registration.name != name
+            || registration.machine != machine
+            || registration.kind != crate::OPENSHELL_KIND
+            || registration.session_id.as_ref() != Some(&session)
+            || target.recipient != *recipient
+        {
+            return Ok(None);
+        }
+        let publications = [
+            (
+                agents_key,
+                PublicationFence::HashFieldEquals {
+                    field: name.to_string(),
+                    value: reg_raw,
+                },
+            ),
+            (
+                recipients_key,
+                PublicationFence::HashFieldEquals {
+                    field: name.to_string(),
+                    value: target_raw,
+                },
+            ),
+            (
+                lanes_key,
+                PublicationFence::HashFieldEquals {
+                    field: address.to_string(),
+                    value: name.to_string(),
+                },
+            ),
+        ];
+        if self.enqueue_receipted(
+            msg,
+            std::slice::from_ref(sender),
+            &publications,
+            Some(idempotency_key),
+        )? {
+            Ok(Some(true))
+        } else {
+            let already_sent: bool = self.conn.hexists(&replies, idempotency_key)?;
+            Ok(already_sent.then_some(false))
+        }
+    }
+
+    /// Whether this exact popped batch is still present for its original consumer.
+    pub fn batch_is_inflight(
+        &mut self,
+        agent: &AgentName,
+        batch: crate::BatchId,
+        popper: crate::Popper,
+    ) -> Result<bool> {
+        let rows: Vec<Vec<u8>> = self.conn.lrange(self.keys.inflight_key(agent), 0, -1)?;
+        let expected_batch = batch.to_string();
+        let expected_popper = [popper.letter() as u8];
+        Ok(rows.iter().any(|row| {
+            let mut fields = row.splitn(4, |byte| *byte == b' ');
+            fields.next() == Some(expected_batch.as_bytes())
+                && fields.next() == Some(expected_popper.as_slice())
+        }))
     }
 
     /// How many messages are waiting in `agent`'s inbox.

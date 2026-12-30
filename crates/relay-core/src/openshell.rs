@@ -33,6 +33,32 @@ pub struct OpenShellRegistration {
     pub exec_env: Vec<OpenShellExecEnv>,
 }
 
+/// Lifecycle state returned by an authenticated read of the exact OpenShell sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenShellLifecycleState {
+    /// Provider reports the sandbox is active; it cannot be retired with in-flight mail.
+    Active,
+    /// Provider reports the sandbox is stopped.
+    Stopped,
+    /// A successful provider listing confirms the immutable sandbox ID is absent.
+    Absent,
+}
+
+/// Exact provider coordinates and state read back before native unregister.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenShellLifecycleProof {
+    /// Gateway read from the provider command scope.
+    pub gateway: String,
+    /// Workspace read from the provider command scope.
+    pub workspace: String,
+    /// Sandbox name returned by the provider or requested for an absence check.
+    pub sandbox_name: String,
+    /// Immutable sandbox ID from the owner-only spawn handle.
+    pub sandbox_id: String,
+    /// State returned by the provider readback.
+    pub state: OpenShellLifecycleState,
+}
+
 /// One launch-manifest-approved environment value for a native exec.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
