@@ -194,11 +194,7 @@ impl<H: Herdr> Herdr for Routed<H> {
     fn get(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
         self.herdr.get(pane)
     }
-    fn codex_home(
-        &self,
-        pane: &PaneId,
-        session: &SessionId,
-    ) -> Result<Option<PathBuf>, DeliverError> {
+    fn codex_home(&self, pane: &PaneId, session: &SessionId) -> Result<PathBuf, DeliverError> {
         self.herdr.codex_home(pane, session)
     }
     fn notify(&self, title: &str, body: &str) -> Result<(), ProcessError> {

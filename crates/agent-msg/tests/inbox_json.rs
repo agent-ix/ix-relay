@@ -373,6 +373,7 @@ fn tc_012_07_peek_as_resolves_only_a_unique_verified_address() {
             kind: "codex".into(),
             session_id: Some(session.clone()),
             cwd: None,
+            codex_home: None,
             herdr_pane: Some(pane.parse().unwrap()),
             place: Some(Place {
                 workspace: "EA".into(),
@@ -491,6 +492,7 @@ fn who_neutralises_escape_and_bidi_characters_in_registration_fields() {
             kind: "cl\u{202e}aude".into(),
             session_id: None,
             cwd: Some("/w\u{1b}[2J\n[ix-relay] forged".into()),
+            codex_home: None,
             herdr_pane: Some("w1:p1".parse().unwrap()),
             place: None,
             last_seen_ms: 1,

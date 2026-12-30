@@ -136,13 +136,12 @@ pub trait Herdr {
     /// Reads a pane's agent state. `Ok(None)` means herdr reports no agent in
     /// that pane (exited, replaced, or never one there).
     fn get(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError>;
-    /// Resolve a verified embedded Codex session's own queue home before a recovery submission.
-    fn codex_home(
-        &self,
-        _pane: &PaneId,
-        _session: &SessionId,
-    ) -> Result<Option<PathBuf>, DeliverError> {
-        Ok(None)
+    /// Verifies the current embedded Codex process, session, and queue home.
+    /// This is a freshness check only: delivery must still use the stored home.
+    fn codex_home(&self, _pane: &PaneId, _session: &SessionId) -> Result<PathBuf, DeliverError> {
+        Err(DeliverError::Deferred(
+            "Codex recovery cannot verify the current foreground process".into(),
+        ))
     }
     /// Shows a desktop notification so the operator notices something needs them.
     fn notify(&self, title: &str, body: &str) -> Result<(), ProcessError>;
@@ -253,13 +252,19 @@ impl Herdr for RealHerdr {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn codex_home(
-        &self,
-        pane: &PaneId,
-        session: &SessionId,
-    ) -> Result<Option<PathBuf>, DeliverError> {
-        codex_home::resolve(&herdr_cli::RealProcessRunner, pane, session)
+    #[implements("FR-075-AC-10")]
+    fn codex_home(&self, pane: &PaneId, session: &SessionId) -> Result<PathBuf, DeliverError> {
+        #[cfg(target_os = "linux")]
+        {
+            codex_home::resolve_registered(&herdr_cli::RealProcessRunner, pane, session)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pane, session);
+            Err(DeliverError::Deferred(
+                "Codex recovery cannot verify the current foreground process on this host".into(),
+            ))
+        }
     }
 
     fn layout(&self, machine: &MachineName) -> Result<Layout, ProcessError> {

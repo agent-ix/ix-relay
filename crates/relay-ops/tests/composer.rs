@@ -50,6 +50,7 @@ fn registration() -> Registration {
         kind: "codex".into(),
         session_id: Some(session.clone()),
         cwd: None,
+        codex_home: None,
         herdr_pane: Some("pane-a".parse().unwrap()),
         last_seen_ms: 1,
         place: Some(Place {

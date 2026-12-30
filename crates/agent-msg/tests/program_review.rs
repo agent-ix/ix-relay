@@ -60,6 +60,7 @@ fn who_json_preserves_unplaced_registration_evidence_without_mutation() {
         kind: "codex".into(),
         session_id: Some("closed-session".parse().unwrap()),
         cwd: None,
+        codex_home: None,
         herdr_pane: Some("w1:p1".parse().unwrap()),
         place: None,
         last_seen_ms: 1,
@@ -114,6 +115,7 @@ fn tc_056_status_commands_parse_arguments_and_report_the_collection_contract() {
             kind: "codex".into(),
             session_id: Some("review-lane-session".parse().unwrap()),
             cwd: None,
+            codex_home: None,
             herdr_pane: None,
             place: Some(Place {
                 workspace: "EA".into(),
@@ -485,6 +487,7 @@ fn tc_057_who_scope_lists_each_lane_scope_or_unset_and_marks_stale() {
             kind: "codex".into(),
             session_id: Some("other-lane-session".parse().unwrap()),
             cwd: None,
+            codex_home: None,
             herdr_pane: None,
             place: Some(Place {
                 workspace: "EA".into(),
@@ -689,6 +692,7 @@ fn tc_058_capacity_commands_record_clear_and_group_server_lanes() {
             kind: "codex".into(),
             session_id: Some("reviewer-session".parse().unwrap()),
             cwd: None,
+            codex_home: None,
             herdr_pane: None,
             place: Some(Place {
                 workspace: "EA".into(),

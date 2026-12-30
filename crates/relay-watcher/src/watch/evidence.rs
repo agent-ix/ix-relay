@@ -260,10 +260,13 @@ fn run(case: Case<'_>, midturn: bool) {
     };
     let outcome = try_deliver(
         &herdr,
-        "tl-lead",
-        "claude",
-        &"w1:p1".parse().unwrap(),
-        registered.map(|s| s.parse().unwrap()).as_ref(),
+        DeliveryContext {
+            lead: "tl-lead",
+            kind: "claude",
+            pane: &"w1:p1".parse().unwrap(),
+            registered_session_id: registered.map(|s| s.parse().unwrap()).as_ref(),
+            registered_codex_home: None,
+        },
         notice,
         false,
         &mut inbox,

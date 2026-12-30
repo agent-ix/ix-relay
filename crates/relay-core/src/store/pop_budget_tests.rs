@@ -66,6 +66,7 @@ fn book() -> AddressBook {
                 kind: "claude".into(),
                 session_id: Some(session_id.clone()),
                 cwd: None,
+                codex_home: None,
                 herdr_pane: Some(pane.clone()),
                 place: Some(Place {
                     workspace: "w".repeat(*label),

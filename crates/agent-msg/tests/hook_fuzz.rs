@@ -282,6 +282,7 @@ fn seeded_bus(url: &str) -> String {
             kind: "claude".into(),
             session_id: Some("s1".parse().expect("valid id")),
             cwd: None,
+            codex_home: None,
             herdr_pane: None,
             place: None,
             last_seen_ms: 1,

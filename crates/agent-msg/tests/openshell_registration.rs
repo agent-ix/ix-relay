@@ -256,6 +256,7 @@ fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
         kind: "codex".into(),
         session_id: Some(ordinary_session),
         cwd: None,
+        codex_home: None,
         herdr_pane: None,
         place: Some(Place {
             workspace: "dev".into(),
@@ -297,6 +298,7 @@ fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
                 kind: relay_core::OPENSHELL_KIND.into(),
                 session_id: Some(replacement_session),
                 cwd: None,
+                codex_home: None,
                 herdr_pane: None,
                 place: Some(Place {
                     workspace: "dev".into(),
@@ -326,6 +328,7 @@ fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
         kind: relay_core::OPENSHELL_KIND.into(),
         session_id: Some(session),
         cwd: None,
+        codex_home: None,
         herdr_pane: None,
         place: Some(Place {
             workspace: "dev".into(),

@@ -409,6 +409,7 @@ mod tests {
             kind: "claude".into(),
             session_id: Some(sid(session)),
             cwd: None,
+            codex_home: None,
             herdr_pane: Some(pane(pane_id)),
             place: Some(place_of(pane_id, session, tab)),
             last_seen_ms: now_ms() - age_ms,

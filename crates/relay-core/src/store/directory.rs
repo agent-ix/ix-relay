@@ -145,9 +145,14 @@ impl Relay {
         only_if_absent: bool,
     ) -> Result<bool> {
         validate_entries(machine, registrations)?;
+        // Herdr topology refreshes identify a live session but cannot inspect
+        // the registering process's CODEX_HOME. Keep the last home recorded on
+        // that exact Codex session when a topology-only publication omits it.
+        let registered = self.agents()?.registrations;
+        let registrations = preserve_codex_homes(registrations, &registered);
         let publication = Publication {
             revision,
-            registrations: registrations.to_vec(),
+            registrations,
         };
         // Persistent sequence also fences a delayed observation after the previous
         // leased snapshot expires. Reject any observation overtaken by a newer one.
@@ -434,5 +439,92 @@ impl Relay {
             return Err(Error::DirectoryChanged);
         }
         Ok(vec![recipient.registration.name.clone()])
+    }
+}
+
+fn preserve_codex_homes(
+    registrations: &[Registration],
+    previous: &[Registration],
+) -> Vec<Registration> {
+    registrations
+        .iter()
+        .cloned()
+        .map(|mut registration| {
+            if registration.kind == "codex" && registration.codex_home.is_none() {
+                if let Some(previous) = previous.iter().find(|previous| {
+                    previous.name == registration.name
+                        && previous.kind == registration.kind
+                        && previous.session_id == registration.session_id
+                }) {
+                    registration.codex_home = previous.codex_home.clone();
+                }
+            }
+            registration
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topology_refresh_keeps_codex_home_for_the_same_registered_session() {
+        let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
+            eprintln!("skipping directory-codex-home-refresh: IX_RELAY_TEST_URL unset");
+            return;
+        };
+        let mut relay = Relay::connect(&url, std::time::Duration::from_secs(2))
+            .unwrap()
+            .with_prefix(format!(
+                "test:{}:directory-codex-home-refresh:",
+                std::process::id()
+            ));
+        let machine: MachineName = "host-a".parse().unwrap();
+        let session: crate::SessionId = "session-codex-home".parse().unwrap();
+        let previous = Registration {
+            name: AgentName::for_session(&machine, &session),
+            machine: machine.clone(),
+            kind: "codex".into(),
+            session_id: Some(session),
+            cwd: None,
+            codex_home: Some("/registered/codex-home".into()),
+            herdr_pane: Some("w1:p1".parse().unwrap()),
+            place: Some(crate::Place {
+                workspace: "dev".into(),
+                tab: "lane".into(),
+                herdr_ids: Some(crate::HerdrPlaceIds {
+                    workspace: "w1".parse().unwrap(),
+                    tab: "w1:t1".parse().unwrap(),
+                    pane: "w1:p1".parse().unwrap(),
+                    session_id: "session-codex-home".parse().unwrap(),
+                    verified_at_ms: 1,
+                }),
+            }),
+            last_seen_ms: 1,
+        };
+        relay.register(&previous).unwrap();
+        let first = relay.begin_directory_observation(&machine).unwrap();
+        assert!(
+            relay
+                .publish_directory(&machine, first, std::slice::from_ref(&previous))
+                .unwrap()
+        );
+        let mut refreshed = previous.clone();
+        refreshed.codex_home = None;
+        let second = relay.begin_directory_observation(&machine).unwrap();
+        assert!(
+            relay
+                .publish_directory(&machine, second, std::slice::from_ref(&refreshed))
+                .unwrap()
+        );
+        let address = refreshed.full_address().unwrap();
+        let DirectoryRead::Unique(recipient) = relay.directory_recipient(&address).unwrap() else {
+            panic!("refreshed Codex session should remain uniquely routable");
+        };
+        assert_eq!(
+            recipient.registration.codex_home.as_deref(),
+            Some(std::path::Path::new("/registered/codex-home"))
+        );
     }
 }

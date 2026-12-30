@@ -66,6 +66,7 @@ fn world(url: &str, case: &str, texts: &[String]) -> String {
         kind: "claude".into(),
         session_id: Some("s0".parse().unwrap()),
         cwd: None,
+        codex_home: None,
         herdr_pane: Some("w1:p9".parse().unwrap()),
         place: None,
         last_seen_ms: 1,

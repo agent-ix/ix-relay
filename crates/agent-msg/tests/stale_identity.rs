@@ -15,6 +15,7 @@ fn verified_caller_ignores_a_newer_stale_record_for_the_inherited_pane() {
         kind: "codex".into(),
         session_id: Some("old-session".parse().unwrap()),
         cwd: None,
+        codex_home: None,
         herdr_pane: Some("wD:p1".parse().unwrap()),
         place: None,
         last_seen_ms: i64::MAX,

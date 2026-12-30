@@ -227,6 +227,7 @@ fn registration(session: &str, number: u32) -> Registration {
         kind: "codex".into(),
         session_id: Some(native_session.clone()),
         cwd: None,
+        codex_home: None,
         herdr_pane: Some(pane.clone()),
         place: Some(Place {
             workspace: "handoff".into(),

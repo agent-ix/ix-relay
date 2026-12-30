@@ -44,6 +44,7 @@ fn register(relay: &mut Relay, n: &str) {
             kind: "claude".into(),
             session_id: Some(format!("sid-{n}").parse().unwrap()),
             cwd: Some("/work".into()),
+            codex_home: None,
             herdr_pane: Some(format!("w1:p-{n}").parse().unwrap()),
             place: None,
             last_seen_ms: 1,
@@ -512,6 +513,7 @@ fn operator_socket_claim_replaces_address_owner_and_keeps_the_old_queue_record()
         kind: "claude".into(),
         session_id: Some("launcher-session".parse::<SessionId>().unwrap()),
         cwd: None,
+        codex_home: None,
         herdr_pane: Some("w1:p1".parse::<PaneId>().unwrap()),
         place: Some(Place {
             workspace: "dev".into(),
@@ -532,6 +534,7 @@ fn operator_socket_claim_replaces_address_owner_and_keeps_the_old_queue_record()
         kind: CLAUDE_OPERATOR_CLAIM_KIND.into(),
         session_id: Some("job-session".parse().unwrap()),
         cwd: None,
+        codex_home: None,
         herdr_pane: old.herdr_pane.clone(),
         place: old.place.clone(),
         last_seen_ms: 20,
@@ -1085,6 +1088,108 @@ fn commit_identity_writes_registration_cache_and_suppression_together() {
             .unwrap()
             .suppressed
     );
+}
+
+#[test]
+fn commit_identity_retry_preserves_codex_home_for_the_same_session() {
+    let Some(mut r) = relay("commit-codex-home-retry") else {
+        return;
+    };
+    let session: SessionId = "codex-session".parse().unwrap();
+    let machine: relay_core::MachineName = "node-a".parse().unwrap();
+    let name = AgentName::for_session(&machine, &session);
+    let mut first = Registration {
+        name: name.clone(),
+        machine: machine.clone(),
+        kind: "codex".into(),
+        session_id: Some(session.clone()),
+        cwd: None,
+        codex_home: Some(std::path::PathBuf::from("/verified/codex-home")),
+        herdr_pane: None,
+        place: None,
+        last_seen_ms: 1,
+    };
+    r.commit_identity(&IdentityCommit {
+        registration: Some(first.clone()),
+        session_name: Some((session.clone(), name.clone())),
+        ..IdentityCommit::default()
+    })
+    .unwrap();
+
+    first.codex_home = None;
+    first.last_seen_ms = 2;
+    r.commit_identity(&IdentityCommit {
+        registration: Some(first),
+        session_name: Some((session, name.clone())),
+        ..IdentityCommit::default()
+    })
+    .unwrap();
+
+    assert_eq!(
+        r.agent(&name).unwrap().unwrap().codex_home,
+        Some(std::path::PathBuf::from("/verified/codex-home"))
+    );
+}
+
+#[test]
+fn commit_identity_does_not_copy_malformed_stored_codex_homes() {
+    let Some(mut r) = relay("commit-codex-home-malformed") else {
+        return;
+    };
+    let session: SessionId = "codex-session".parse().unwrap();
+    let machine: relay_core::MachineName = "node-a".parse().unwrap();
+    let name = AgentName::for_session(&machine, &session);
+    let retry = Registration {
+        name: name.clone(),
+        machine,
+        kind: "codex".into(),
+        session_id: Some(session.clone()),
+        cwd: None,
+        codex_home: None,
+        herdr_pane: None,
+        place: None,
+        last_seen_ms: 2,
+    };
+    let url = std::env::var("IX_RELAY_TEST_URL").unwrap();
+    let mut raw = redis::Client::open(url).unwrap().get_connection().unwrap();
+    let key = format!(
+        "test:{}:commit-codex-home-malformed:agents",
+        std::process::id()
+    );
+    let malformed_previous = [
+        "17".to_owned(),
+        serde_json::json!({
+            "name": name.as_str(),
+            "machine": "node-a",
+            "kind": "codex",
+            "session_id": "codex-session",
+            "codex_home": 42,
+        })
+        .to_string(),
+        serde_json::json!({
+            "name": name.as_str(),
+            "machine": "node-a",
+            "kind": "codex",
+            "session_id": "codex-session",
+            "codex_home": "relative/home",
+        })
+        .to_string(),
+    ];
+    for previous in &malformed_previous {
+        let _: () = redis::cmd("HSET")
+            .arg(&key)
+            .arg(name.as_str())
+            .arg(previous)
+            .query(&mut raw)
+            .unwrap();
+        r.commit_identity(&IdentityCommit {
+            registration: Some(retry.clone()),
+            session_name: Some((session.clone(), name.clone())),
+            ..IdentityCommit::default()
+        })
+        .unwrap();
+        assert_eq!(r.agent(&name).unwrap().unwrap().codex_home, None);
+    }
 }
 
 /// Tracing: TC-018-06
@@ -1835,6 +1940,7 @@ fn reg_at(name_str: &str, session_id: &str, pane: &str) -> Registration {
         kind: "claude".into(),
         session_id: Some(session_id.parse().unwrap()),
         cwd: None,
+        codex_home: None,
         herdr_pane: Some(pane.parse().unwrap()),
         place: None,
         last_seen_ms: 1,

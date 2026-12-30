@@ -208,6 +208,7 @@ fn seeded(url: &str, prefix: &str, queued: usize) -> Relay {
         kind: "claude".into(),
         session_id: Some(session_id.clone()),
         cwd: Some("/work".into()),
+        codex_home: None,
         herdr_pane: Some(PANE.parse().unwrap()),
         place: Some(Place {
             workspace: "EA".into(),
