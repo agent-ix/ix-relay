@@ -507,6 +507,7 @@ pub fn try_deliver<H: Herdr + Deliverer>(
 
 /// Delivers to a registered OpenShell recipient without consulting Herdr pane state.
 /// Native identity is checked by the transport from the exact saved SPAWN handle.
+#[implements("FR-081-AC-5")]
 pub fn try_deliver_openshell<H: Herdr + Deliverer>(
     herdr: &H,
     lead: &str,

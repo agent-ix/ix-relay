@@ -1501,6 +1501,7 @@ fn flush_activity_spool(
 
 #[implements(
     "FR-068-AC-17",
+    "FR-081-AC-5",
     "FR-19430-AC-4",
     "FR-19430-AC-5",
     "FR-19430-AC-6",
