@@ -28,12 +28,16 @@ pub struct OpenShellRecipient {
 pub struct OpenShellRegistration {
     /// The six-field handle emitted by SPAWN.
     pub recipient: OpenShellRecipient,
+    /// SHA-256 verifier for the token minted by the registering run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_token_verifier: Option<String>,
     /// Explicitly approved process environment from the launch manifest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exec_env: Vec<OpenShellExecEnv>,
 }
 
-/// Lifecycle state returned by an authenticated read of the exact OpenShell sandbox.
+/// Lifecycle state from an authenticated exact-sandbox read, or a transport
+/// failure reaching its recorded gateway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenShellLifecycleState {
     /// Provider reports the sandbox is active; it cannot be retired with in-flight mail.
@@ -42,6 +46,8 @@ pub enum OpenShellLifecycleState {
     Stopped,
     /// A successful provider listing confirms the immutable sandbox ID is absent.
     Absent,
+    /// The exact gateway could not be reached for provider readback.
+    GatewayUnreachable,
 }
 
 /// Exact provider coordinates and state read back before native unregister.
@@ -55,7 +61,7 @@ pub struct OpenShellLifecycleProof {
     pub sandbox_name: String,
     /// Immutable sandbox ID from the owner-only spawn handle.
     pub sandbox_id: String,
-    /// State returned by the provider readback.
+    /// Provider lifecycle state or recorded-gateway connectivity result.
     pub state: OpenShellLifecycleState,
 }
 

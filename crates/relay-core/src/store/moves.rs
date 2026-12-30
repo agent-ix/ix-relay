@@ -1000,4 +1000,50 @@ mod tests {
                 .contains(&registration.name)
         );
     }
+
+    #[test]
+    #[trace("FR-19430-AC-8")]
+    fn unreachable_gateway_unregister_requires_the_registration_run_token() {
+        let Some(mut r) = relay("openshell-unreachable-run-token") else {
+            return;
+        };
+        let (registration, recipient, _) = openshell_registration();
+        let run_token = r
+            .register_openshell_with_run_token(&registration, &recipient, &[])
+            .unwrap();
+        let stored: String = r
+            .conn
+            .hget(
+                r.keys.openshell_recipients_key(),
+                registration.name.as_str(),
+            )
+            .unwrap();
+        assert!(!stored.contains(&run_token));
+        let stored: crate::OpenShellRegistration = serde_json::from_str(&stored).unwrap();
+        assert!(stored.run_token_verifier.is_some());
+        let proof = crate::OpenShellLifecycleProof {
+            gateway: recipient.gateway.clone(),
+            workspace: recipient.workspace.clone(),
+            sandbox_name: recipient.sandbox_name.clone(),
+            sandbox_id: recipient.sandbox_id.clone(),
+            state: crate::OpenShellLifecycleState::GatewayUnreachable,
+        };
+
+        assert!(
+            r.unregister_openshell_with_run_token(&recipient, &proof, None)
+                .is_err()
+        );
+        assert!(
+            r.unregister_openshell_with_run_token(&recipient, &proof, Some("wrong-run-token"))
+                .is_err()
+        );
+        assert!(r.agent(&registration.name).unwrap().is_some());
+
+        assert_eq!(
+            r.unregister_openshell_with_run_token(&recipient, &proof, Some(&run_token))
+                .unwrap(),
+            (true, 0, 0)
+        );
+        assert!(r.agent(&registration.name).unwrap().is_none());
+    }
 }

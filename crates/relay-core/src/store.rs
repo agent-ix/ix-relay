@@ -49,6 +49,19 @@ pub(super) enum PublicationFence {
     HashFieldEquals { field: String, value: String },
 }
 
+fn openshell_run_token_verifier(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(format!("ix-relay:openshell-run-token:v1:{token}"));
+    let mut verifier = String::with_capacity(67);
+    verifier.push_str("sha256:");
+    for byte in digest {
+        use std::fmt::Write as _;
+        write!(&mut verifier, "{byte:02x}").expect("writing into String cannot fail");
+    }
+    verifier
+}
+
 const REGISTER_OPEN_SHELL: &str = r#"
 local old_reg = redis.call('HGET', KEYS[1], ARGV[1])
 local old_target = redis.call('HGET', KEYS[2], ARGV[1])
@@ -58,6 +71,8 @@ if old_reg then
   if not old_target or current ~= ARGV[1] then return -1 end
   local ok_old, old = pcall(cjson.decode, old_reg)
   local ok_new, new = pcall(cjson.decode, ARGV[3])
+  local ok_old_target, old_target_record = pcall(cjson.decode, old_target)
+  local ok_new_target, new_target_record = pcall(cjson.decode, ARGV[4])
   if not ok_old or not ok_new then return -2 end
   local function same_place(a, b)
     if a == cjson.null or b == cjson.null then return a == b end
@@ -67,7 +82,20 @@ if old_reg then
     and old.kind == new.kind and old.session_id == new.session_id
     and old.cwd == new.cwd and old.herdr_pane == new.herdr_pane
     and same_place(old.place, new.place)
-  if same and old_target == ARGV[4] then return 0 end
+  if same and ok_old_target and ok_new_target
+      and type(old_target_record) == 'table' and type(new_target_record) == 'table'
+      and type(old_target_record.recipient) == 'table'
+      and type(new_target_record.recipient) == 'table'
+      and old_target_record.recipient.gateway == new_target_record.recipient.gateway
+      and old_target_record.recipient.workspace == new_target_record.recipient.workspace
+      and old_target_record.recipient.sandbox_name == new_target_record.recipient.sandbox_name
+      and old_target_record.recipient.sandbox_id == new_target_record.recipient.sandbox_id
+      and old_target_record.recipient.thread_id == new_target_record.recipient.thread_id
+      and old_target_record.recipient.lane == new_target_record.recipient.lane
+      and cjson.encode(old_target_record.exec_env or {}) == cjson.encode(new_target_record.exec_env or {}) then
+    redis.call('HSET', KEYS[2], ARGV[1], ARGV[4])
+    return 0
+  end
   return -1
 end
 if old_target then return -1 end
@@ -112,7 +140,7 @@ return 1
 const UNREGISTER_OPEN_SHELL: &str = r#"
 -- KEYS: agents, recipients, lanes, inbox, in-flight, dead letters, receipt stream, receipt meta,
 -- directory, directory sequence, directory committed fence
--- ARGV: name, canonical lane, exact recipient JSON, server, workspace, tab, dead-letter cap, session, provider state
+-- ARGV: name, canonical lane, exact recipient JSON, server, workspace, tab, dead-letter cap, session, provider state, run-token verifier
 if not (readable(KEYS[1], 'hash') and readable(KEYS[2], 'hash')
     and readable(KEYS[3], 'hash') and readable(KEYS[4], 'list')
     and readable(KEYS[5], 'list') and readable(KEYS[6], 'list')
@@ -159,7 +187,11 @@ if reg.place ~= cjson.null and (type(reg.place) ~= 'table'
 end
 local inflight_count = redis.call('LLEN', KEYS[5])
 if ARGV[9] == 'active' and inflight_count > 0 then return { -5, 0, inflight_count } end
-if ARGV[9] ~= 'active' and ARGV[9] ~= 'stopped' and ARGV[9] ~= 'absent' then
+if ARGV[9] == 'unreachable' then
+    if type(target_record.run_token_verifier) ~= 'string'
+        or target_record.run_token_verifier == ''
+        or ARGV[10] ~= target_record.run_token_verifier then return { -6, 0, inflight_count } end
+elseif ARGV[9] ~= 'active' and ARGV[9] ~= 'stopped' and ARGV[9] ~= 'absent' then
     return { -5, 0, inflight_count }
 end
 
@@ -455,6 +487,20 @@ impl Relay {
         target: &crate::OpenShellRecipient,
         exec_env: &[crate::OpenShellExecEnv],
     ) -> Result<()> {
+        self.register_openshell_with_run_token(reg, target, exec_env)
+            .map(|_| ())
+    }
+
+    /// Registers the exact native recipient and mints a token scoped to this run.
+    /// Only its verifier is persisted; the returned secret belongs in the run's
+    /// owner-only local handle.
+    #[implements("FR-19430-AC-1", "FR-19430-AC-7", "FR-19430-AC-8")]
+    pub fn register_openshell_with_run_token(
+        &mut self,
+        reg: &Registration,
+        target: &crate::OpenShellRecipient,
+        exec_env: &[crate::OpenShellExecEnv],
+    ) -> Result<String> {
         let address = target.validate()?;
         if reg.kind != crate::OPENSHELL_KIND
             || reg.machine.as_str() != address.server()
@@ -475,8 +521,10 @@ impl Relay {
                 });
             }
         }
+        let run_token = uuid::Uuid::new_v4().to_string();
         let registration = crate::OpenShellRegistration {
             recipient: target.clone(),
+            run_token_verifier: Some(openshell_run_token_verifier(&run_token)),
             exec_env: exec_env.to_vec(),
         };
         let tab = address.tab().ok_or_else(|| Error::UnverifiedEnrollment {
@@ -507,7 +555,7 @@ impl Relay {
                 });
             }
         }
-        Ok(())
+        Ok(run_token)
     }
 
     /// Retires only the exact native registration named by its immutable handle
@@ -515,11 +563,24 @@ impl Relay {
     /// mail is settled only after the provider proves the sandbox stopped or absent.
     /// The recipient record stays as a tombstone so the run-unique lane cannot be
     /// rebound to different sandbox coordinates.
-    #[implements("FR-19430-AC-1", "FR-19430-AC-7")]
+    #[implements("FR-19430-AC-1", "FR-19430-AC-7", "FR-19430-AC-8")]
     pub fn unregister_openshell(
         &mut self,
         recipient: &crate::OpenShellRecipient,
         proof: &crate::OpenShellLifecycleProof,
+    ) -> Result<(bool, usize, usize)> {
+        self.unregister_openshell_with_run_token(recipient, proof, None)
+    }
+
+    /// Retires a native run after gateway loss only when the run presents the
+    /// exact token minted during registration. Reachable provider readbacks keep
+    /// their existing lifecycle-proof path.
+    #[implements("FR-19430-AC-7", "FR-19430-AC-8")]
+    pub fn unregister_openshell_with_run_token(
+        &mut self,
+        recipient: &crate::OpenShellRecipient,
+        proof: &crate::OpenShellLifecycleProof,
+        run_token: Option<&str>,
     ) -> Result<(bool, usize, usize)> {
         let address = recipient.validate()?;
         if proof.gateway != recipient.gateway
@@ -561,7 +622,13 @@ impl Relay {
                 crate::OpenShellLifecycleState::Active => "active",
                 crate::OpenShellLifecycleState::Stopped => "stopped",
                 crate::OpenShellLifecycleState::Absent => "absent",
+                crate::OpenShellLifecycleState::GatewayUnreachable => "unreachable",
             })
+            .arg(
+                run_token
+                    .map(openshell_run_token_verifier)
+                    .unwrap_or_default(),
+            )
             .arg(self.keys.receipt_stream_key())
             .arg(self.keys.receipt_meta_key())
             .invoke(&mut self.conn)?;
@@ -572,6 +639,9 @@ impl Relay {
             (-3, _, _) => Err(Error::InflightUnreadable { lead: name }),
             (-5, _, _) => Err(Error::UnverifiedEnrollment {
                 reason: "active OpenShell delivery is still in flight; unregister refused".into(),
+            }),
+            (-6, _, _) => Err(Error::UnverifiedEnrollment {
+                reason: "unreachable OpenShell gateway requires this run's exact token".into(),
             }),
             (-4, _, _) => Err(Error::UnverifiedEnrollment {
                 reason: "leased directory snapshot is unreadable; unregister refused".into(),

@@ -1217,7 +1217,9 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                     }),
                     last_seen_ms: now_ms(),
                 };
-                relay.register_openshell(&registration, &target, &exec_env)?;
+                let run_token =
+                    relay.register_openshell_with_run_token(&registration, &target, &exec_env)?;
+                write_openshell_run_token(&path, &run_token)?;
                 writeln!(out, "registered {}", target.lane)?;
                 return Ok(());
             }
@@ -1248,8 +1250,20 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
         Cmd::Unregister { openshell_handle } => {
             let recipient = read_openshell_handle(&openshell_handle)?;
             let proof = openshell_lifecycle_proof(&recipient)?;
-            let (removed, dead_lettered, in_flight) =
-                relay.unregister_openshell(&recipient, &proof)?;
+            let run_token =
+                if proof.state == relay_core::OpenShellLifecycleState::GatewayUnreachable {
+                    read_openshell_run_token(&openshell_handle)?
+                } else {
+                    None
+                };
+            let (removed, dead_lettered, in_flight) = relay.unregister_openshell_with_run_token(
+                &recipient,
+                &proof,
+                run_token.as_deref(),
+            )?;
+            if removed || run_token.is_some() {
+                remove_openshell_run_token(&openshell_handle)?;
+            }
             if removed {
                 writeln!(
                     out,
@@ -1766,6 +1780,69 @@ fn read_openshell_handle(
     Ok(recipient)
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct OpenShellRunTokenArtifact {
+    run_token: String,
+}
+
+fn openshell_run_token_path(handle: &std::path::Path) -> PathBuf {
+    let mut name = handle.file_name().unwrap_or_default().to_os_string();
+    name.push(".run-token");
+    handle.with_file_name(name)
+}
+
+fn write_openshell_run_token(handle: &std::path::Path, run_token: &str) -> Result<(), BoxError> {
+    let path = openshell_run_token_path(handle);
+    let temp_path = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp_path)?;
+    let artifact = OpenShellRunTokenArtifact {
+        run_token: run_token.to_owned(),
+    };
+    serde_json::to_writer(&mut file, &artifact)?;
+    file.sync_all()?;
+    std::fs::rename(&temp_path, &path)?;
+    Ok(())
+}
+
+fn read_openshell_run_token(handle: &std::path::Path) -> Result<Option<String>, BoxError> {
+    let path = openshell_run_token_path(handle);
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    require_spawn_file_authority(&file, "run token")?;
+    if file.metadata()?.len() > 4096 {
+        return Err("OpenShell run token file is too large".into());
+    }
+    let artifact: OpenShellRunTokenArtifact = serde_json::from_reader(file)?;
+    if uuid::Uuid::parse_str(&artifact.run_token).is_err() {
+        return Err("OpenShell run token artifact has an invalid token".into());
+    }
+    Ok(Some(artifact.run_token))
+}
+
+fn remove_openshell_run_token(handle: &std::path::Path) -> Result<(), BoxError> {
+    let path = openshell_run_token_path(handle);
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn openshell_lifecycle_proof(
     recipient: &relay_core::OpenShellRecipient,
 ) -> Result<relay_core::OpenShellLifecycleProof, BoxError> {
@@ -1780,14 +1857,23 @@ fn openshell_lifecycle_proof(
         .arg("--output")
         .arg("json");
     let get_output = get.output()?;
-    let state = if get_output.status.success() {
-        let value: serde_json::Value = serde_json::from_slice(&get_output.stdout)?;
-        match exact_sandbox_state(&value, recipient)? {
-            Some(state) => state,
-            None => list_sandbox_state(recipient)?,
+    let state = (|| -> Result<relay_core::OpenShellLifecycleState, BoxError> {
+        if get_output.status.success() {
+            let value: serde_json::Value = serde_json::from_slice(&get_output.stdout)?;
+            match exact_sandbox_state(&value, recipient)? {
+                Some(state) => Ok(state),
+                None => list_sandbox_state(recipient),
+            }
+        } else {
+            list_sandbox_state(recipient)
         }
-    } else {
-        list_sandbox_state(recipient)?
+    })();
+    let state = match state {
+        Ok(state) => state,
+        Err(error) if error.is::<OpenShellGatewayUnreachable>() => {
+            relay_core::OpenShellLifecycleState::GatewayUnreachable
+        }
+        Err(error) => return Err(error),
     };
     Ok(relay_core::OpenShellLifecycleProof {
         gateway: recipient.gateway.clone(),
@@ -1797,6 +1883,17 @@ fn openshell_lifecycle_proof(
         state,
     })
 }
+
+#[derive(Debug)]
+struct OpenShellGatewayUnreachable;
+
+impl std::fmt::Display for OpenShellGatewayUnreachable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("recorded OpenShell gateway is unreachable")
+    }
+}
+
+impl std::error::Error for OpenShellGatewayUnreachable {}
 
 fn list_sandbox_state(
     recipient: &relay_core::OpenShellRecipient,
@@ -1818,6 +1915,9 @@ fn list_sandbox_state(
             .arg("json")
             .output()?;
         if !output.status.success() {
+            if gateway_unreachable(&output.stderr) {
+                return Err(OpenShellGatewayUnreachable.into());
+            }
             return Err("OpenShell sandbox list readback failed".into());
         }
         let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
@@ -1836,6 +1936,27 @@ fn list_sandbox_state(
         page_token = next;
     }
     Err("OpenShell sandbox list exceeded the pagination bound".into())
+}
+
+fn gateway_unreachable(stderr: &[u8]) -> bool {
+    let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    [
+        "connection refused",
+        "connection timed out",
+        "context deadline exceeded",
+        "i/o timeout",
+        "network is unreachable",
+        "no route to host",
+        "gateway unreachable",
+        "gateway is unreachable",
+        "could not connect",
+        "failed to connect",
+        "connection reset",
+        "temporary failure in name resolution",
+        "name or service not known",
+    ]
+    .iter()
+    .any(|needle| stderr.contains(needle))
 }
 
 fn exact_sandbox_state(
@@ -2042,6 +2163,33 @@ mod unregister_cli_tests {
         std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(file.as_file().metadata().unwrap().mode() & 0o7777, 0o644);
         assert!(read_openshell_handle(file.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[trace("FR-19430-AC-8")]
+    fn unregister_run_token_artifact_is_owner_only_and_round_trips() {
+        use std::os::unix::fs::MetadataExt;
+
+        let handle = tempfile::NamedTempFile::new().unwrap();
+        let token = uuid::Uuid::new_v4().to_string();
+        write_openshell_run_token(handle.path(), &token).unwrap();
+        assert_eq!(
+            read_openshell_run_token(handle.path()).unwrap(),
+            Some(token)
+        );
+        let path = openshell_run_token_path(handle.path());
+        assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o7777, 0o600);
+        remove_openshell_run_token(handle.path()).unwrap();
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-8")]
+    fn unregister_only_network_errors_classify_the_gateway_as_unreachable() {
+        assert!(gateway_unreachable(b"dial tcp: connection refused"));
+        assert!(gateway_unreachable(b"no route to host"));
+        assert!(!gateway_unreachable(b"permission denied"));
+        assert!(!gateway_unreachable(b"invalid sandbox JSON"));
     }
 
     #[test]
