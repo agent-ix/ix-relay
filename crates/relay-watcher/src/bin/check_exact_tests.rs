@@ -12,6 +12,10 @@ const SELECTORS: &[&str] = &[
     "tests::native_worker_queue_is_bounded_and_dispatch_never_waits_for_capacity",
     "watch::tests::codex_delivery_uses_each_registration_home_and_refuses_missing_home",
 ];
+const REDIS_SELECTORS: &[&str] = &[
+    "tests::unanswered_native_delivery_times_out_without_blocking_tick_heartbeat_or_herdr",
+    "tests::persisted_codex_homes_route_private_bus_delivery_and_missing_home_refuses",
+];
 
 fn cargo_test(selector: &str, list_only: bool) -> Option<std::process::Output> {
     let mut command = Command::new("cargo");
@@ -38,6 +42,16 @@ fn main() -> ExitCode {
     } else {
         requested.iter().map(String::as_str).collect()
     };
+    if selectors
+        .iter()
+        .any(|selector| REDIS_SELECTORS.contains(selector))
+        && std::env::var_os("IX_RELAY_TEST_URL").is_none()
+    {
+        eprintln!(
+            "Redis-backed selectors require IX_RELAY_TEST_URL to point at a private Redis instance"
+        );
+        return ExitCode::FAILURE;
+    }
     for selector in selectors {
         let Some(listed) = cargo_test(selector, true) else {
             return ExitCode::FAILURE;
@@ -65,6 +79,10 @@ fn main() -> ExitCode {
         };
         let _ = io::stdout().write_all(&result.stdout);
         let _ = io::stderr().write_all(&result.stderr);
+        if String::from_utf8_lossy(&result.stderr).contains("skipping: IX_RELAY_TEST_URL unset") {
+            eprintln!("selected test {selector} skipped; private Redis is required");
+            return ExitCode::FAILURE;
+        }
         if !result.status.success() {
             eprintln!("selected test {selector} failed: {}", result.status);
             return ExitCode::FAILURE;

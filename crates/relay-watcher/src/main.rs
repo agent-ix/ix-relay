@@ -1792,6 +1792,25 @@ fn tick<H: Herdr + Deliverer>(
             ));
         }
     }
+    if let Some(pending) = state
+        .native_pending
+        .as_ref()
+        .filter(|pending| !pending.worker_finished)
+    {
+        let renewed = relay.renew_batch(
+            &pending.lead,
+            pending.batch.batch,
+            relay_core::WATCHER_LEASE,
+            Now::Server,
+            Popper::Watcher,
+        )?;
+        if renewed == 0 {
+            log(format!(
+                "{}: native batch {} no longer has its watcher lease while delivery is outstanding",
+                pending.lead, pending.batch.batch
+            ));
+        }
+    }
     settle_native_pending(relay, state, log);
     if state.wake == Wake::Sweep {
         let sampled = Instant::now();
@@ -4431,6 +4450,7 @@ mod tests {
             )
             .unwrap();
         let batch = popped.batch.unwrap();
+        let popped_at_ms = now_ms();
 
         let (second_native_reg, second_native_recipient) = native_registration(
             "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
@@ -4524,7 +4544,7 @@ mod tests {
                 timed_out: false,
                 worker_finished: false,
                 attempt_id: 1,
-                started_at: Instant::now() - NATIVE_DELIVERY_TIMEOUT,
+                started_at: Instant::now(),
                 reply_sent: HashSet::new(),
             }),
             live: Liveness::publishing(HeartbeatConfig {
@@ -4541,6 +4561,12 @@ mod tests {
         };
 
         let mut logs = Vec::new();
+        tick(&mut relay, &herdr, &machine, &mut state, &mut |line| {
+            logs.push(line)
+        })
+        .unwrap();
+        state.native_pending.as_mut().unwrap().started_at =
+            Instant::now() - NATIVE_DELIVERY_TIMEOUT;
         tick(&mut relay, &herdr, &machine, &mut state, &mut |line| {
             logs.push(line)
         })
@@ -4577,6 +4603,16 @@ mod tests {
             relay
                 .batch_is_inflight(&native_reg.name, batch, Popper::Watcher)
                 .unwrap()
+        );
+        let renewed_lease_probe_ms =
+            popped_at_ms + i64::try_from(relay_core::WATCHER_LEASE.as_millis()).unwrap() + 1;
+        let still_owned = relay
+            .reap_expired(&native_reg.name, Now::AtMs(renewed_lease_probe_ms))
+            .unwrap();
+        assert_eq!(
+            still_owned.requeued + still_owned.dead + still_owned.stuck,
+            0,
+            "the tick renewed the outstanding native batch lease before its original deadline"
         );
         assert_eq!(relay.inbox_len(&second_native_reg.name).unwrap(), 1);
 
