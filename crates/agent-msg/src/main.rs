@@ -2364,7 +2364,7 @@ mod unregister_cli_tests {
         assert!(matches!(
             parsed.cmd,
             Cmd::Unregister { openshell_handle }
-                if openshell_handle == std::path::PathBuf::from("/private/run/lead-handle.json")
+                if openshell_handle == std::path::Path::new("/private/run/lead-handle.json")
         ));
         assert!(
             Cli::try_parse_from(["agent-msg", "unregister", "titan:dev:someone-else"]).is_err()
