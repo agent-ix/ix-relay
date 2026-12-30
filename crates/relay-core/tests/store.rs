@@ -1157,11 +1157,25 @@ fn commit_identity_does_not_copy_malformed_stored_codex_homes() {
         std::process::id()
     );
     let malformed_previous = [
-        "17",
-        r#"{"name":"node-a:codex-session","machine":"node-a","kind":"codex","session_id":"codex-session","codex_home":42}"#,
-        r#"{"name":"node-a:codex-session","machine":"node-a","kind":"codex","session_id":"codex-session","codex_home":"relative/home"}"#,
+        "17".to_owned(),
+        serde_json::json!({
+            "name": name.as_str(),
+            "machine": "node-a",
+            "kind": "codex",
+            "session_id": "codex-session",
+            "codex_home": 42,
+        })
+        .to_string(),
+        serde_json::json!({
+            "name": name.as_str(),
+            "machine": "node-a",
+            "kind": "codex",
+            "session_id": "codex-session",
+            "codex_home": "relative/home",
+        })
+        .to_string(),
     ];
-    for previous in malformed_previous {
+    for previous in &malformed_previous {
         let _: () = redis::cmd("HSET")
             .arg(&key)
             .arg(name.as_str())

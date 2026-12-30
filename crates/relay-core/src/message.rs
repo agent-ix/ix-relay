@@ -546,7 +546,7 @@ mod tests {
             serde_json::to_value(&reg).unwrap(),
             serde_json::json!({
                 "name": "qsl-lead", "machine": "node-a", "kind": "claude",
-                "session_id": "s", "cwd": "/w", "codex_home": null, "herdr_pane": "w1:p1",
+                "session_id": "s", "cwd": "/w", "herdr_pane": "w1:p1",
                 "place": {"workspace": "EA", "tab": "1", "herdr_ids": null},
                 "last_seen_ms": 7,
             })
