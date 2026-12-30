@@ -93,6 +93,13 @@ if old_reg then
       and old_target_record.recipient.thread_id == new_target_record.recipient.thread_id
       and old_target_record.recipient.lane == new_target_record.recipient.lane
       and cjson.encode(old_target_record.exec_env or {}) == cjson.encode(new_target_record.exec_env or {}) then
+    local old_verifier = old_target_record.run_token_verifier
+    local new_verifier = new_target_record.run_token_verifier
+    if old_verifier and old_verifier ~= cjson.null and old_verifier ~= '' then
+      if not new_verifier or new_verifier == cjson.null then return 0 end
+      if new_verifier == old_verifier then return 0 end
+      if ARGV[8] ~= old_verifier then return -4 end
+    end
     redis.call('HSET', KEYS[2], ARGV[1], ARGV[4])
     return 0
   end
@@ -191,6 +198,7 @@ if ARGV[9] == 'unreachable' then
     if type(target_record.run_token_verifier) ~= 'string'
         or target_record.run_token_verifier == ''
         or ARGV[10] ~= target_record.run_token_verifier then return { -6, 0, inflight_count } end
+    if inflight_count > 0 then return { -7, 0, inflight_count } end
 elseif ARGV[9] ~= 'active' and ARGV[9] ~= 'stopped' and ARGV[9] ~= 'absent' then
     return { -5, 0, inflight_count }
 end
@@ -487,8 +495,7 @@ impl Relay {
         target: &crate::OpenShellRecipient,
         exec_env: &[crate::OpenShellExecEnv],
     ) -> Result<()> {
-        self.register_openshell_with_run_token(reg, target, exec_env)
-            .map(|_| ())
+        self.register_openshell_record(reg, target, exec_env, None, None, None)
     }
 
     /// Registers the exact native recipient and mints a token scoped to this run.
@@ -500,7 +507,40 @@ impl Relay {
         reg: &Registration,
         target: &crate::OpenShellRecipient,
         exec_env: &[crate::OpenShellExecEnv],
+        client_profile: Option<&crate::OpenShellClientProfile>,
+        run_token: &str,
+        prior_run_token: Option<&str>,
     ) -> Result<String> {
+        if uuid::Uuid::parse_str(run_token).is_err() {
+            return Err(Error::UnverifiedEnrollment {
+                reason: "invalid OpenShell run token".into(),
+            });
+        }
+        self.register_openshell_record(
+            reg,
+            target,
+            exec_env,
+            client_profile,
+            Some(openshell_run_token_verifier(run_token)),
+            prior_run_token,
+        )?;
+        Ok(run_token.to_owned())
+    }
+
+    /// Mints a bearer token for one OpenShell registration run.
+    pub fn mint_openshell_run_token() -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
+
+    fn register_openshell_record(
+        &mut self,
+        reg: &Registration,
+        target: &crate::OpenShellRecipient,
+        exec_env: &[crate::OpenShellExecEnv],
+        client_profile: Option<&crate::OpenShellClientProfile>,
+        run_token_verifier: Option<String>,
+        prior_run_token: Option<&str>,
+    ) -> Result<()> {
         let address = target.validate()?;
         if reg.kind != crate::OPENSHELL_KIND
             || reg.machine.as_str() != address.server()
@@ -521,10 +561,13 @@ impl Relay {
                 });
             }
         }
-        let run_token = uuid::Uuid::new_v4().to_string();
+        if let Some(profile) = client_profile {
+            profile.validate()?;
+        }
         let registration = crate::OpenShellRegistration {
             recipient: target.clone(),
-            run_token_verifier: Some(openshell_run_token_verifier(&run_token)),
+            run_token_verifier,
+            client_profile: client_profile.cloned(),
             exec_env: exec_env.to_vec(),
         };
         let tab = address.tab().ok_or_else(|| Error::UnverifiedEnrollment {
@@ -541,6 +584,11 @@ impl Relay {
             .arg(address.server())
             .arg(address.workspace())
             .arg(tab)
+            .arg(
+                prior_run_token
+                    .map(openshell_run_token_verifier)
+                    .unwrap_or_default(),
+            )
             .invoke(&mut self.conn)?;
         match reply {
             0 | 1 => {}
@@ -549,13 +597,19 @@ impl Relay {
                     reason: "OpenShell lane conflicts with an ordinary identity".into(),
                 });
             }
+            -4 => {
+                return Err(Error::UnverifiedEnrollment {
+                    reason: "re-registering this OpenShell run requires its current run token"
+                        .into(),
+                });
+            }
             _ => {
                 return Err(Error::UnverifiedEnrollment {
                     reason: "OpenShell registration conflicts with an existing identity".into(),
                 });
             }
         }
-        Ok(run_token)
+        Ok(())
     }
 
     /// Retires only the exact native registration named by its immutable handle
@@ -643,6 +697,9 @@ impl Relay {
             (-6, _, _) => Err(Error::UnverifiedEnrollment {
                 reason: "unreachable OpenShell gateway requires this run's exact token".into(),
             }),
+            (-7, _, _) => Err(Error::UnverifiedEnrollment {
+                reason: "OpenShell delivery is still in flight while its gateway is unreachable; unregister refused".into(),
+            }),
             (-4, _, _) => Err(Error::UnverifiedEnrollment {
                 reason: "leased directory snapshot is unreadable; unregister refused".into(),
             }),
@@ -729,6 +786,31 @@ impl Relay {
                 .map(|registration| registration.exec_env)
         })
         .transpose()
+    }
+
+    /// Reads the exact registered client profile for one native handle.
+    pub fn openshell_client_profile(
+        &mut self,
+        recipient: &crate::OpenShellRecipient,
+    ) -> Result<Option<crate::OpenShellClientProfile>> {
+        let address = recipient.validate()?;
+        let machine: MachineName = address.server().parse()?;
+        let session: SessionId = recipient.thread_id.parse()?;
+        let name = AgentName::for_session(&machine, &session);
+        let raw: Option<String> = self
+            .conn
+            .hget(self.keys.openshell_recipients_key(), name.as_str())?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let registration: crate::OpenShellRegistration =
+            decode(&self.keys.openshell_recipients_key(), &raw)?;
+        if registration.recipient != *recipient {
+            return Err(Error::UnverifiedEnrollment {
+                reason: "OpenShell client profile does not match the exact handle".into(),
+            });
+        }
+        Ok(registration.client_profile)
     }
 
     /// Stores explicitly supplied capacity for one server with a Redis timestamp.

@@ -60,9 +60,20 @@ fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
         .unwrap(),
     )
     .unwrap();
+    let client_bin = scratch.path().join("profile-bin");
+    let xdg_config = scratch.path().join("profile-config");
+    let xdg_data = scratch.path().join("profile-data");
+    let xdg_state = scratch.path().join("profile-state");
+    std::fs::create_dir_all(&client_bin).unwrap();
+    std::fs::create_dir_all(&xdg_config).unwrap();
+    std::fs::create_dir_all(&xdg_data).unwrap();
+    std::fs::create_dir_all(&xdg_state).unwrap();
+    let openshell_path = client_bin.join("openshell");
+    std::fs::write(&openshell_path, b"fixture executable path only").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&openshell_path, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&handle_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let denied_handle = run(
             {
@@ -128,7 +139,12 @@ fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
     );
     command
         .env("IX_RELAY_URL", &url)
-        .env("IX_RELAY_PREFIX", &prefix);
+        .env("IX_RELAY_PREFIX", &prefix)
+        .env("PATH", &client_bin)
+        .env("HOME", scratch.path())
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_STATE_HOME", &xdg_state);
     let run_result = run(command, "");
     assert_eq!(run_result.status, 0, "{}", run_result.stderr);
     assert_eq!(
@@ -151,7 +167,12 @@ fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
             );
             command
                 .env("IX_RELAY_URL", &url)
-                .env("IX_RELAY_PREFIX", &prefix);
+                .env("IX_RELAY_PREFIX", &prefix)
+                .env("PATH", &client_bin)
+                .env("HOME", scratch.path())
+                .env("XDG_CONFIG_HOME", &xdg_config)
+                .env("XDG_DATA_HOME", &xdg_data)
+                .env("XDG_STATE_HOME", &xdg_state);
             command
         },
         "",
@@ -187,6 +208,20 @@ fn spawn_handle_registers_a_native_recipient_at_its_verified_lane() {
                 value: "127.0.0.1,localhost".into(),
             },
         ])
+    );
+    assert_eq!(
+        relay.openshell_client_profile(&handle).unwrap(),
+        Some(relay_core::OpenShellClientProfile {
+            executable: openshell_path
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            home: scratch.path().to_string_lossy().into_owned(),
+            xdg_config_home: xdg_config.to_string_lossy().into_owned(),
+            xdg_data_home: xdg_data.to_string_lossy().into_owned(),
+            xdg_state_home: xdg_state.to_string_lossy().into_owned(),
+        })
     );
     assert_eq!(
         relay

@@ -1198,6 +1198,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 let launch_path = openshell_launch_manifest
                     .ok_or("--openshell-handle requires --openshell-launch-manifest")?;
                 let exec_env = openshell_exec_env_from_manifest(&launch_path, &path, &target)?;
+                let client_profile = resolve_openshell_client_profile()?;
                 let machine: MachineName = address.server().parse()?;
                 let session: relay_core::SessionId = target.thread_id.parse()?;
                 let registration = Registration {
@@ -1217,9 +1218,36 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                     }),
                     last_seen_ms: now_ms(),
                 };
-                let run_token =
-                    relay.register_openshell_with_run_token(&registration, &target, &exec_env)?;
-                write_openshell_run_token(&path, &run_token)?;
+                let previous = read_openshell_run_token(&path)?;
+                let current_token = previous
+                    .as_ref()
+                    .and_then(|artifact| artifact.current_token.clone());
+                let pending_token = previous
+                    .as_ref()
+                    .and_then(|artifact| artifact.pending_token.clone())
+                    .unwrap_or_else(relay_core::Relay::mint_openshell_run_token);
+                write_openshell_run_token(
+                    &path,
+                    &OpenShellRunTokenArtifact {
+                        current_token: current_token.clone(),
+                        pending_token: Some(pending_token.clone()),
+                    },
+                )?;
+                let run_token = relay.register_openshell_with_run_token(
+                    &registration,
+                    &target,
+                    &exec_env,
+                    Some(&client_profile),
+                    &pending_token,
+                    current_token.as_deref(),
+                )?;
+                write_openshell_run_token(
+                    &path,
+                    &OpenShellRunTokenArtifact {
+                        current_token: Some(run_token),
+                        pending_token: None,
+                    },
+                )?;
                 writeln!(out, "registered {}", target.lane)?;
                 return Ok(());
             }
@@ -1249,25 +1277,51 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
         }
         Cmd::Unregister { openshell_handle } => {
             let recipient = read_openshell_handle(&openshell_handle)?;
-            let proof = openshell_lifecycle_proof(&recipient)?;
-            let run_token =
-                if proof.state == relay_core::OpenShellLifecycleState::GatewayUnreachable {
-                    read_openshell_run_token(&openshell_handle)?
-                } else {
-                    None
-                };
-            let (removed, dead_lettered, in_flight) = relay.unregister_openshell_with_run_token(
-                &recipient,
-                &proof,
-                run_token.as_deref(),
-            )?;
-            if removed || run_token.is_some() {
+            let client_profile = relay
+                .openshell_client_profile(&recipient)?
+                .ok_or("OpenShell registration has no recorded client profile")?;
+            let proof = openshell_lifecycle_proof(&recipient, &client_profile)?;
+            let artifact = if proof.state == relay_core::OpenShellLifecycleState::GatewayUnreachable
+            {
+                read_openshell_run_token(&openshell_handle)?
+            } else {
+                None
+            };
+            let mut candidates = artifact
+                .as_ref()
+                .into_iter()
+                .flat_map(|artifact| {
+                    [
+                        artifact.pending_token.as_deref(),
+                        artifact.current_token.as_deref(),
+                    ]
+                })
+                .flatten()
+                .collect::<Vec<_>>();
+            candidates.dedup();
+            let mut result = None;
+            for token in candidates {
+                match relay.unregister_openshell_with_run_token(&recipient, &proof, Some(token)) {
+                    Ok(value) => {
+                        result = Some(value);
+                        break;
+                    }
+                    Err(relay_core::Error::UnverifiedEnrollment { ref reason })
+                        if reason.contains("requires this run's exact token") => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let (removed, dead_lettered, in_flight) = match result {
+                Some(value) => value,
+                None => relay.unregister_openshell_with_run_token(&recipient, &proof, None)?,
+            };
+            if removed {
                 remove_openshell_run_token(&openshell_handle)?;
             }
             if removed {
                 writeln!(
                     out,
-                    "unregistered {}; marked {dead_lettered} queued message(s) undeliverable; reconciled {in_flight} in-flight message(s) after provider readback",
+                    "unregistered {}; marked {dead_lettered} queued message(s) undeliverable; settled {in_flight} in-flight message(s)",
                     recipient.lane,
                 )?;
             } else {
@@ -1780,10 +1834,80 @@ fn read_openshell_handle(
     Ok(recipient)
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
+fn resolve_openshell_client_profile() -> Result<relay_core::OpenShellClientProfile, BoxError> {
+    let home =
+        std::env::var_os("HOME").ok_or("HOME is required for an OpenShell client profile")?;
+    let home = PathBuf::from(home);
+    if !home.is_absolute() {
+        return Err("HOME must be an absolute path for an OpenShell client profile".into());
+    }
+    let path =
+        std::env::var_os("PATH").ok_or("PATH is required to resolve OpenShell at registration")?;
+    let executable = std::env::split_paths(&path)
+        .map(|directory| directory.join("openshell"))
+        .find(|candidate| {
+            let Ok(metadata) = std::fs::metadata(candidate) else {
+                return false;
+            };
+            if !metadata.is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                metadata.mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        })
+        .ok_or("PATH has no executable openshell client")?;
+    let executable = std::fs::canonicalize(executable)?;
+    let xdg_home = |name: &str, default_suffix: &str| -> Result<String, BoxError> {
+        let path = std::env::var_os(name)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(default_suffix));
+        let value = path
+            .to_str()
+            .ok_or("OpenShell profile path is not valid UTF-8")?
+            .to_owned();
+        Ok(value)
+    };
+    let profile = relay_core::OpenShellClientProfile {
+        executable: executable
+            .to_str()
+            .ok_or("OpenShell executable path is not valid UTF-8")?
+            .to_owned(),
+        home: home
+            .to_str()
+            .ok_or("HOME path is not valid UTF-8")?
+            .to_owned(),
+        xdg_config_home: xdg_home("XDG_CONFIG_HOME", ".config")?,
+        xdg_data_home: xdg_home("XDG_DATA_HOME", ".local/share")?,
+        xdg_state_home: xdg_home("XDG_STATE_HOME", ".local/state")?,
+    };
+    profile.validate()?;
+    Ok(profile)
+}
+
+fn openshell_command(profile: &relay_core::OpenShellClientProfile) -> Command {
+    let mut command = Command::new(&profile.executable);
+    command
+        .env("HOME", &profile.home)
+        .env("XDG_CONFIG_HOME", &profile.xdg_config_home)
+        .env("XDG_DATA_HOME", &profile.xdg_data_home)
+        .env("XDG_STATE_HOME", &profile.xdg_state_home);
+    command
+}
+
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct OpenShellRunTokenArtifact {
-    run_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_token: Option<String>,
 }
 
 fn openshell_run_token_path(handle: &std::path::Path) -> PathBuf {
@@ -1792,7 +1916,10 @@ fn openshell_run_token_path(handle: &std::path::Path) -> PathBuf {
     handle.with_file_name(name)
 }
 
-fn write_openshell_run_token(handle: &std::path::Path, run_token: &str) -> Result<(), BoxError> {
+fn write_openshell_run_token(
+    handle: &std::path::Path,
+    artifact: &OpenShellRunTokenArtifact,
+) -> Result<(), BoxError> {
     let path = openshell_run_token_path(handle);
     let temp_path = path.with_file_name(format!(
         ".{}.{}.tmp",
@@ -1807,16 +1934,15 @@ fn write_openshell_run_token(handle: &std::path::Path, run_token: &str) -> Resul
         options.mode(0o600);
     }
     let mut file = options.open(&temp_path)?;
-    let artifact = OpenShellRunTokenArtifact {
-        run_token: run_token.to_owned(),
-    };
     serde_json::to_writer(&mut file, &artifact)?;
     file.sync_all()?;
     std::fs::rename(&temp_path, &path)?;
     Ok(())
 }
 
-fn read_openshell_run_token(handle: &std::path::Path) -> Result<Option<String>, BoxError> {
+fn read_openshell_run_token(
+    handle: &std::path::Path,
+) -> Result<Option<OpenShellRunTokenArtifact>, BoxError> {
     let path = openshell_run_token_path(handle);
     let file = match std::fs::File::open(&path) {
         Ok(file) => file,
@@ -1828,10 +1954,15 @@ fn read_openshell_run_token(handle: &std::path::Path) -> Result<Option<String>, 
         return Err("OpenShell run token file is too large".into());
     }
     let artifact: OpenShellRunTokenArtifact = serde_json::from_reader(file)?;
-    if uuid::Uuid::parse_str(&artifact.run_token).is_err() {
-        return Err("OpenShell run token artifact has an invalid token".into());
+    for token in [&artifact.current_token, &artifact.pending_token]
+        .into_iter()
+        .flatten()
+    {
+        if uuid::Uuid::parse_str(token).is_err() {
+            return Err("OpenShell run token artifact has an invalid token".into());
+        }
     }
-    Ok(Some(artifact.run_token))
+    Ok(Some(artifact))
 }
 
 fn remove_openshell_run_token(handle: &std::path::Path) -> Result<(), BoxError> {
@@ -1845,8 +1976,10 @@ fn remove_openshell_run_token(handle: &std::path::Path) -> Result<(), BoxError> 
 
 fn openshell_lifecycle_proof(
     recipient: &relay_core::OpenShellRecipient,
+    profile: &relay_core::OpenShellClientProfile,
 ) -> Result<relay_core::OpenShellLifecycleProof, BoxError> {
-    let mut get = Command::new("openshell");
+    profile.validate()?;
+    let mut get = openshell_command(profile);
     get.arg("sandbox")
         .arg("get")
         .arg(&recipient.sandbox_name)
@@ -1862,10 +1995,10 @@ fn openshell_lifecycle_proof(
             let value: serde_json::Value = serde_json::from_slice(&get_output.stdout)?;
             match exact_sandbox_state(&value, recipient)? {
                 Some(state) => Ok(state),
-                None => list_sandbox_state(recipient),
+                None => list_sandbox_state(recipient, profile),
             }
         } else {
-            list_sandbox_state(recipient)
+            list_sandbox_state(recipient, profile)
         }
     })();
     let state = match state {
@@ -1897,10 +2030,11 @@ impl std::error::Error for OpenShellGatewayUnreachable {}
 
 fn list_sandbox_state(
     recipient: &relay_core::OpenShellRecipient,
+    profile: &relay_core::OpenShellClientProfile,
 ) -> Result<relay_core::OpenShellLifecycleState, BoxError> {
     let mut page_token = String::new();
     for _ in 0..1024 {
-        let output = Command::new("openshell")
+        let output = openshell_command(profile)
             .arg("sandbox")
             .arg("list")
             .arg("--gateway")
@@ -1939,24 +2073,10 @@ fn list_sandbox_state(
 }
 
 fn gateway_unreachable(stderr: &[u8]) -> bool {
-    let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    [
-        "connection refused",
-        "connection timed out",
-        "context deadline exceeded",
-        "i/o timeout",
-        "network is unreachable",
-        "no route to host",
-        "gateway unreachable",
-        "gateway is unreachable",
-        "could not connect",
-        "failed to connect",
-        "connection reset",
-        "temporary failure in name resolution",
-        "name or service not known",
-    ]
-    .iter()
-    .any(|needle| stderr.contains(needle))
+    stderr
+        .split(|byte| *byte == b'\n' || *byte == b'\r')
+        .map(|line| String::from_utf8_lossy(line).trim().to_ascii_lowercase())
+        .any(|line| line == "connect error: transport error")
 }
 
 fn exact_sandbox_state(
@@ -2175,11 +2295,15 @@ mod unregister_cli_tests {
 
         let handle = tempfile::NamedTempFile::new().unwrap();
         let token = uuid::Uuid::new_v4().to_string();
-        write_openshell_run_token(handle.path(), &token).unwrap();
-        assert_eq!(
-            read_openshell_run_token(handle.path()).unwrap(),
-            Some(token)
-        );
+        let pending = uuid::Uuid::new_v4().to_string();
+        let artifact = OpenShellRunTokenArtifact {
+            current_token: Some(token.clone()),
+            pending_token: Some(pending.clone()),
+        };
+        write_openshell_run_token(handle.path(), &artifact).unwrap();
+        let loaded = read_openshell_run_token(handle.path()).unwrap().unwrap();
+        assert_eq!(loaded.current_token.as_deref(), Some(token.as_str()));
+        assert_eq!(loaded.pending_token.as_deref(), Some(pending.as_str()));
         let path = openshell_run_token_path(handle.path());
         assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o7777, 0o600);
         remove_openshell_run_token(handle.path()).unwrap();
@@ -2188,10 +2312,48 @@ mod unregister_cli_tests {
     #[test]
     #[trace("FR-19430-AC-8")]
     fn unregister_only_network_errors_classify_the_gateway_as_unreachable() {
-        assert!(gateway_unreachable(b"dial tcp: connection refused"));
-        assert!(gateway_unreachable(b"no route to host"));
+        assert!(gateway_unreachable(b"connect error: transport error"));
         assert!(!gateway_unreachable(b"permission denied"));
+        assert!(!gateway_unreachable(b"transport error"));
+        assert!(!gateway_unreachable(b"context deadline exceeded"));
+        assert!(!gateway_unreachable(
+            b"connect error: transport error: context deadline exceeded"
+        ));
         assert!(!gateway_unreachable(b"invalid sandbox JSON"));
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-8")]
+    fn unregister_uses_recorded_executable_and_xdg_profile() {
+        let profile = relay_core::OpenShellClientProfile {
+            executable: "/run/client/bin/openshell".into(),
+            home: "/run/client/home".into(),
+            xdg_config_home: "/run/client/config".into(),
+            xdg_data_home: "/run/client/data".into(),
+            xdg_state_home: "/run/client/state".into(),
+        };
+        let command = openshell_command(&profile);
+        assert_eq!(
+            command.get_program(),
+            std::ffi::OsStr::new(&profile.executable)
+        );
+        let env = command
+            .get_envs()
+            .filter_map(|(name, value)| Some((name.to_str()?, value?.to_str()?)))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(env.get("HOME"), Some(&profile.home.as_str()));
+        assert_eq!(
+            env.get("XDG_CONFIG_HOME"),
+            Some(&profile.xdg_config_home.as_str())
+        );
+        assert_eq!(
+            env.get("XDG_DATA_HOME"),
+            Some(&profile.xdg_data_home.as_str())
+        );
+        assert_eq!(
+            env.get("XDG_STATE_HOME"),
+            Some(&profile.xdg_state_home.as_str())
+        );
     }
 
     #[test]

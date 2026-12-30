@@ -31,9 +31,53 @@ pub struct OpenShellRegistration {
     /// SHA-256 verifier for the token minted by the registering run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_token_verifier: Option<String>,
+    /// Exact client executable and XDG roots used by this registering run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_profile: Option<OpenShellClientProfile>,
     /// Explicitly approved process environment from the launch manifest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exec_env: Vec<OpenShellExecEnv>,
+}
+
+/// Client profile captured when this native registration was created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenShellClientProfile {
+    /// Absolute executable path resolved by the registering run.
+    pub executable: String,
+    /// Home directory used when this client profile was registered.
+    pub home: String,
+    /// XDG configuration root for the OpenShell client.
+    pub xdg_config_home: String,
+    /// XDG data root for the OpenShell client.
+    pub xdg_data_home: String,
+    /// XDG state root for the OpenShell client.
+    pub xdg_state_home: String,
+}
+
+impl OpenShellClientProfile {
+    /// Validates that all client paths are explicit absolute paths.
+    pub fn validate(&self) -> Result<()> {
+        if [
+            &self.executable,
+            &self.home,
+            &self.xdg_config_home,
+            &self.xdg_data_home,
+            &self.xdg_state_home,
+        ]
+        .iter()
+        .any(|path| {
+            path.is_empty()
+                || path.len() > 4096
+                || path.chars().any(char::is_control)
+                || !std::path::Path::new(path).is_absolute()
+        }) {
+            return Err(Error::InvalidName {
+                name: "invalid OpenShell client profile".into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Lifecycle state from an authenticated exact-sandbox read, or a transport
