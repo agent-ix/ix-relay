@@ -32,7 +32,6 @@ use relay_ops::{
 
 use crate::deliver::{DeliverError, Deliverer};
 
-#[cfg(target_os = "linux")]
 pub(crate) mod codex_home;
 mod composer;
 pub use composer::Composer;
@@ -151,9 +150,14 @@ pub trait Herdr {
     fn composer(&self, _pane: &PaneId) -> Composer {
         Composer::Unreadable
     }
-    /// Verifies the current embedded Codex process, session, and queue home.
-    /// This is a freshness check only: delivery must still use the stored home.
-    fn codex_home(&self, _pane: &PaneId, _session: &SessionId) -> Result<PathBuf, DeliverError> {
+    /// Verifies the current Codex process and session of a pane and names the home that
+    /// process works in, or `None` when this host cannot tell. A registration that names a
+    /// home is still delivered through that home only.
+    fn codex_home(
+        &self,
+        _pane: &PaneId,
+        _session: &SessionId,
+    ) -> Result<Option<PathBuf>, DeliverError> {
         Err(DeliverError::Deferred(
             "Codex recovery cannot verify the current foreground process".into(),
         ))
@@ -301,18 +305,12 @@ impl Herdr for RealHerdr {
     }
 
     #[implements("FR-075-AC-10")]
-    fn codex_home(&self, pane: &PaneId, session: &SessionId) -> Result<PathBuf, DeliverError> {
-        #[cfg(target_os = "linux")]
-        {
-            codex_home::resolve_registered(&herdr_cli::RealProcessRunner, pane, session)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (pane, session);
-            Err(DeliverError::Deferred(
-                "Codex recovery cannot verify the current foreground process on this host".into(),
-            ))
-        }
+    fn codex_home(
+        &self,
+        pane: &PaneId,
+        session: &SessionId,
+    ) -> Result<Option<PathBuf>, DeliverError> {
+        codex_home::resolve_registered(&herdr_cli::RealProcessRunner, pane, session)
     }
 
     fn layout(&self, machine: &MachineName) -> Result<Layout, ProcessError> {

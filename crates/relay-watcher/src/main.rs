@@ -3046,7 +3046,6 @@ mod tests {
 
     struct HomeCapture {
         homes: std::cell::RefCell<Vec<std::path::PathBuf>>,
-        posts: std::cell::Cell<usize>,
     }
 
     impl Herdr for HomeCapture {
@@ -3064,13 +3063,16 @@ mod tests {
             deliver::Route::Codex
         }
 
+        fn shared_codex_home(&self) -> Option<std::path::PathBuf> {
+            Some("/private/standard".into())
+        }
+
         fn post_codex_home(
             &self,
             _target: &deliver::BatchTarget<'_>,
             _text: &str,
             home: Option<&std::path::Path>,
         ) -> Result<relay_core::receipts::DeliveryEvidence, DeliverError> {
-            self.posts.set(self.posts.get() + 1);
             let home = home.ok_or_else(|| DeliverError::NotSent("missing home".into()))?;
             self.homes.borrow_mut().push(home.to_path_buf());
             Ok(relay_core::receipts::DeliveryEvidence::CodexQueued)
@@ -4987,7 +4989,8 @@ mod tests {
 
     #[test]
     #[trace("FR-19430-AC-6")]
-    fn persisted_codex_homes_route_private_bus_delivery_and_missing_home_refuses() {
+    fn persisted_codex_homes_route_private_bus_delivery_and_a_missing_one_means_the_standard_home()
+    {
         let Some(mut relay) = test_relay("persisted-codex-home-routing") else {
             eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
             return;
@@ -5045,9 +5048,8 @@ mod tests {
 
         let herdr = HomeCapture {
             homes: std::cell::RefCell::new(Vec::new()),
-            posts: std::cell::Cell::new(0),
         };
-        for registration in &reloaded[..2] {
+        for registration in &reloaded {
             let book = OnceCell::new();
             let mut inbox = RelayInbox {
                 relay: &mut relay,
@@ -5075,40 +5077,10 @@ mod tests {
             herdr.homes.borrow().as_slice(),
             [
                 std::path::PathBuf::from("/private/home-a"),
-                std::path::PathBuf::from("/private/home-b")
+                std::path::PathBuf::from("/private/home-b"),
+                std::path::PathBuf::from("/private/standard"),
             ]
         );
-
-        let missing = &reloaded[2];
-        let book = OnceCell::new();
-        let mut inbox = RelayInbox {
-            relay: &mut relay,
-            lead: &missing.name,
-            registry: &reloaded,
-            book: &book,
-            lost: None,
-        };
-        let outcome = try_deliver(
-            &herdr,
-            watch::DeliveryContext {
-                lead: missing.name.as_str(),
-                kind: &missing.kind,
-                pane: missing.herdr_pane.as_ref().unwrap(),
-                registered_session_id: missing.session_id.as_ref(),
-                registered_codex_home: missing.codex_home.as_deref(),
-            },
-            Notice::Needed,
-            false,
-            &mut inbox,
-        );
-        assert!(matches!(
-            outcome,
-            Outcome::SocketNotSent { requeued: 1, ref why }
-                if why == "registration missing CODEX_HOME"
-        ));
-        assert_eq!(herdr.posts.get(), 2, "missing home never reached post");
-        assert_eq!(herdr.homes.borrow().len(), 2);
-        assert_eq!(relay.inbox_len(&missing.name).unwrap(), 1);
     }
 
     #[test]

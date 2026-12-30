@@ -437,7 +437,7 @@ pub struct DeliveryContext<'a> {
     pub pane: &'a PaneId,
     /// Session identity from the same registration.
     pub registered_session_id: Option<&'a SessionId>,
-    /// Verified Codex home from the same registration.
+    /// Verified Codex home from the same registration, when it names one.
     pub registered_codex_home: Option<&'a std::path::Path>,
 }
 
@@ -493,6 +493,9 @@ pub fn try_deliver<H: Herdr + Deliverer>(
             Via::Terminal
         }
     };
+    let codex_home = matches!(via, Via::Codex)
+        .then(|| lane_codex_home(herdr, pane, registered_session_id, registered_codex_home))
+        .flatten();
     let batch = match inbox.pop() {
         PopOutcome::Empty => return Outcome::RaceEmptied,
         PopOutcome::AtCap => return Outcome::InflightFull,
@@ -577,8 +580,9 @@ pub fn try_deliver<H: Herdr + Deliverer>(
                 msg.assignment.is_some() || msg.from.as_str() == "ix-board-recovery"
             }) =>
         {
-            registered_codex_home
-                .ok_or_else(|| DeliverError::NotSent("registration missing CODEX_HOME".into()))
+            codex_home
+                .as_deref()
+                .ok_or_else(|| DeliverError::NotSent("no Codex home is known".into()))
                 .and_then(|home| {
                     registered_session_id
                         .ok_or_else(|| {
@@ -588,7 +592,7 @@ pub fn try_deliver<H: Herdr + Deliverer>(
                         })
                         .and_then(|session| herdr.codex_home(pane, session))
                         .and_then(|current_home| {
-                            if current_home != home {
+                            if current_home.is_some_and(|current| current != home) {
                                 return Err(DeliverError::Deferred(
                                     "Codex recovery foreground home changed since registration"
                                         .into(),
@@ -603,8 +607,9 @@ pub fn try_deliver<H: Herdr + Deliverer>(
                         })
                 })
         }
-        Via::Codex => registered_codex_home
-            .ok_or_else(|| DeliverError::NotSent("registration missing CODEX_HOME".into()))
+        Via::Codex => codex_home
+            .as_deref()
+            .ok_or_else(|| DeliverError::NotSent("no Codex home is known".into()))
             .and_then(|home| {
                 herdr.post_codex_prepared(&target, Some(home), &mut prepare, &mut reserve)
             }),
@@ -711,6 +716,23 @@ pub fn try_deliver_openshell<H: Herdr + Deliverer>(
         &batch,
         result,
     )
+}
+
+/// The Codex home of a lane. A registration without one was written before homes were
+/// recorded, or by a process that could not name it: the lane's live process then says
+/// which home it works in, and when that cannot be read it is the shared daemon's, which a
+/// Codex without `CODEX_HOME` uses. A thread that is not in that home is refused there.
+#[implements("FR-075-AC-10")]
+fn lane_codex_home<H: Herdr + Deliverer>(
+    herdr: &H,
+    pane: &PaneId,
+    session: Option<&SessionId>,
+    registered: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    registered
+        .map(std::path::Path::to_owned)
+        .or_else(|| herdr.codex_home(pane, session?).ok().flatten())
+        .or_else(|| herdr.shared_codex_home())
 }
 
 /// The transport a popped batch was handed to.
@@ -922,6 +944,7 @@ mod tests {
         midturn: bool,
         queue_homes: RefCell<Vec<std::path::PathBuf>>,
         foreground_codex_home: RefCell<Option<std::path::PathBuf>>,
+        shared_codex_home: Option<std::path::PathBuf>,
         codex_home_checks: RefCell<Vec<(String, String)>>,
     }
 
@@ -946,6 +969,7 @@ mod tests {
                 midturn: false,
                 queue_homes: RefCell::default(),
                 foreground_codex_home: RefCell::default(),
+                shared_codex_home: None,
                 codex_home_checks: RefCell::default(),
             }
         }
@@ -970,13 +994,14 @@ mod tests {
             &self,
             pane: &PaneId,
             session: &SessionId,
-        ) -> Result<std::path::PathBuf, DeliverError> {
+        ) -> Result<Option<std::path::PathBuf>, DeliverError> {
             self.codex_home_checks
                 .borrow_mut()
                 .push((pane.to_string(), session.to_string()));
             self.foreground_codex_home
                 .borrow()
                 .clone()
+                .map(Some)
                 .ok_or_else(|| DeliverError::Deferred("test has no foreground Codex home".into()))
         }
     }
@@ -987,6 +1012,9 @@ mod tests {
         }
         fn route(&self, _lead: &str, _kind: &str, _session: Option<&SessionId>) -> Route {
             self.route.clone()
+        }
+        fn shared_codex_home(&self) -> Option<std::path::PathBuf> {
+            self.shared_codex_home.clone()
         }
 
         fn post(
@@ -1482,7 +1510,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_delivery_uses_each_registration_home_and_refuses_missing_home() {
+    fn codex_delivery_uses_each_registration_home_and_finds_a_missing_one() {
         for (lead, home) in [
             ("lead-a", std::path::Path::new("/private/home-a")),
             ("lead-b", std::path::Path::new("/private/home-b")),
@@ -1507,32 +1535,42 @@ mod tests {
             assert_eq!(herdr.queue_homes.borrow().as_slice(), &[home.to_path_buf()]);
         }
 
-        let mut herdr = FakeHerdr::with_gets(Vec::new());
-        herdr.route = Route::Codex;
-        let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("hello")));
-        let outcome = try_deliver(
-            &herdr,
-            DeliveryContext {
-                lead: "lead-without-home",
-                kind: "codex",
-                pane: &"w1:p1".parse().unwrap(),
-                registered_session_id: Some(&SID.parse().unwrap()),
-                registered_codex_home: None,
-            },
-            Notice::Needed,
-            false,
-            &mut inbox,
+        // Registered without a home: the live process's home, then the shared daemon's.
+        let deliver_without_home = |process: Option<&str>, shared: Option<&str>| {
+            let mut herdr = FakeHerdr::with_gets(Vec::new());
+            herdr.route = Route::Codex;
+            herdr.foreground_codex_home.replace(process.map(Into::into));
+            herdr.shared_codex_home = shared.map(Into::into);
+            let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("hello")));
+            let outcome = try_deliver(
+                &herdr,
+                DeliveryContext {
+                    lead: "lead-without-home",
+                    kind: "codex",
+                    pane: &"w1:p1".parse().unwrap(),
+                    registered_session_id: Some(&SID.parse().unwrap()),
+                    registered_codex_home: None,
+                },
+                Notice::Needed,
+                false,
+                &mut inbox,
+            );
+            (outcome, herdr.queue_homes.into_inner())
+        };
+        assert_eq!(
+            deliver_without_home(Some("/own"), Some("/standard")),
+            (Outcome::Delivered { messages: 1 }, vec!["/own".into()])
         );
+        assert_eq!(
+            deliver_without_home(None, Some("/standard")),
+            (Outcome::Delivered { messages: 1 }, vec!["/standard".into()])
+        );
+        let (outcome, homes) = deliver_without_home(None, None);
         assert!(matches!(
             outcome,
-            Outcome::SocketNotSent {
-                requeued: 1,
-                why,
-            } if why == "registration missing CODEX_HOME"
+            Outcome::SocketNotSent { requeued: 1, .. }
         ));
-        assert!(herdr.queue_homes.borrow().is_empty());
-        assert!(herdr.posts.borrow().is_empty());
-        assert_eq!(inbox.requeued.len(), 1);
+        assert!(homes.is_empty());
     }
 
     #[test]

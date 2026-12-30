@@ -274,6 +274,12 @@ pub trait Deliverer {
         false
     }
 
+    /// The Codex home that the shared daemon serves: `CODEX_HOME` of this process, or the
+    /// standard `~/.codex`. The default has no Codex transport.
+    fn shared_codex_home(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// Which transport may carry this lead's mail now. Asked before anything is popped.
     /// The default transport only types.
     fn route(&self, _lead: &str, _kind: &str, _session: Option<&SessionId>) -> Route {

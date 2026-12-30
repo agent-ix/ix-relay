@@ -95,12 +95,13 @@ fn preserve_registered_codex_home(
     previous: Option<&Registration>,
 ) -> Registration {
     let mut registration = registration.clone();
-    if registration.kind == "codex" && registration.codex_home.is_none() {
-        if let Some(previous) = previous.filter(|previous| {
+    if registration.kind == "codex"
+        && registration.codex_home.is_none()
+        && let Some(previous) = previous.filter(|previous| {
             previous.kind == registration.kind && previous.session_id == registration.session_id
-        }) {
-            registration.codex_home = previous.codex_home.clone();
-        }
+        })
+    {
+        registration.codex_home = previous.codex_home.clone();
     }
     registration
 }
@@ -148,10 +149,20 @@ pub fn current(
     let mut registration = found.clone();
     registration.codex_home = verified_codex_home(
         (&registration.kind == "codex")
-            .then(|| std::env::var_os("CODEX_HOME"))
+            .then(|| declared_codex_home(std::env::var_os("CODEX_HOME"), std::env::var_os("HOME")))
             .flatten(),
     );
     Ok(registration)
+}
+
+/// The home that a Codex process with these variables uses: `CODEX_HOME`, or the standard
+/// `~/.codex` without it. Its hooks inherit the variable, so for them unset means standard.
+#[implements("FR-075-AC-10")]
+fn declared_codex_home(
+    codex_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<std::ffi::OsString> {
+    codex_home.or_else(|| home.map(|home| std::path::Path::new(&home).join(".codex").into()))
 }
 
 /// Resolve the home declared by the registering Codex process. Callers that
@@ -304,6 +315,8 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test fixtures")]
 mod tests {
+    use ix_trace_rs::trace;
+
     use super::*;
 
     #[test]
@@ -319,6 +332,28 @@ mod tests {
             verified_codex_home(Some(home.path().join("missing").into_os_string())),
             None
         );
+    }
+
+    #[test]
+    #[trace("FR-075-AC-10")]
+    fn a_codex_process_without_codex_home_registers_the_standard_home() {
+        let user = tempfile::tempdir().unwrap();
+        let standard = user.path().join(".codex");
+        std::fs::create_dir(&standard).unwrap();
+        let home = || Some(user.path().as_os_str().to_owned());
+        assert_eq!(
+            verified_codex_home(declared_codex_home(None, home())),
+            Some(standard.canonicalize().unwrap())
+        );
+        let own = tempfile::tempdir().unwrap();
+        assert_eq!(
+            verified_codex_home(declared_codex_home(
+                Some(own.path().as_os_str().to_owned()),
+                home()
+            )),
+            Some(own.path().canonicalize().unwrap())
+        );
+        assert_eq!(declared_codex_home(None, None), None);
     }
 
     #[test]

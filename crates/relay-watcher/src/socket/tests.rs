@@ -949,9 +949,14 @@ impl crate::herdr::Herdr for FakeHerdr {
     fn notify(&self, _t: &str, _b: &str) -> Result<(), crate::herdr::ProcessError> {
         Ok(())
     }
-    fn codex_home(&self, _pane: &PaneId, _session: &SessionId) -> Result<PathBuf, DeliverError> {
+    fn codex_home(
+        &self,
+        _pane: &PaneId,
+        _session: &SessionId,
+    ) -> Result<Option<PathBuf>, DeliverError> {
         self.codex_home
             .clone()
+            .map(Some)
             .ok_or_else(|| DeliverError::Deferred("test has no foreground Codex home".into()))
     }
 }
@@ -976,7 +981,7 @@ fn routed_herdr_delegates_foreground_codex_home_verification() {
 
     assert_eq!(
         crate::herdr::Herdr::codex_home(&routed, &pane, &session),
-        Ok(expected)
+        Ok(Some(expected))
     );
 }
 

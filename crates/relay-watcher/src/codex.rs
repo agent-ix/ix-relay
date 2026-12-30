@@ -92,6 +92,8 @@ const CLIENT_NAMESPACE: Uuid = Uuid::from_u128(0x66d7_0f4d_a9d4_4d34_9dce_2d7f_1
 /// `CODEX_HOME`, or the standard `~/.codex` directory.
 #[derive(Debug, Clone)]
 pub(crate) struct CodexDeliverer {
+    /// The home the shared daemon serves.
+    home: PathBuf,
     socket_path: PathBuf,
     state_dir: PathBuf,
     client_namespace: Uuid,
@@ -199,6 +201,7 @@ impl CodexDeliverer {
 
     fn with_dirs(home: &Path, state_dir: PathBuf, tick_wait: TickWait) -> Self {
         Self {
+            home: home.to_owned(),
             socket_path: control_socket(home),
             floor: Arc::new(OrderFloor::new(&state_dir)),
             state_dir,
@@ -224,6 +227,16 @@ impl CodexDeliverer {
         transport.client_namespace = Uuid::new_v5(&CLIENT_NAMESPACE, prefix.as_bytes());
         transport.until_read = false;
         transport
+    }
+
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// Whether the shared daemon's home is `home`, under any of its names.
+    fn serves(&self, home: &Path) -> bool {
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        real(home) == real(&self.home)
     }
 
     fn client_message_id(&self, lead: &str, batch: BatchId) -> String {
@@ -412,6 +425,8 @@ impl CodexDeliverer {
         prepare: Option<&mut crate::deliver::Preparation<'_>>,
         reserve: Option<&mut FleetReserve<'_>>,
     ) -> Result<(), Refusal> {
+        // The shared daemon answers for its own home: no server is started for it.
+        let home = home.filter(|home| !self.serves(home));
         let session = target.session.ok_or_else(|| Refusal {
             error: DeliverError::NotSent(
                 "Codex registration has no verified session id".to_owned(),
@@ -2059,7 +2074,7 @@ mod tests {
                     fleet_claims: Some(vec![claim.clone()])
                 })),
                 &mut |claims| {
-                    assert_eq!(claims, [claim.clone()]);
+                    assert_eq!(claims, std::slice::from_ref(&claim));
                     assert!(
                         !delivery
                             .read_pending_attempt(&marker)

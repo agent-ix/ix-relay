@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
     os::unix::net::UnixListener,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
@@ -254,6 +254,14 @@ struct Panes {
 }
 
 impl Herdr for Panes {
+    fn codex_home(
+        &self,
+        _pane: &PaneId,
+        _session: &SessionId,
+    ) -> Result<Option<PathBuf>, DeliverError> {
+        Ok(None)
+    }
+
     fn get(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
         Ok(self.sessions.get(pane).map(|session| {
             let running = self
