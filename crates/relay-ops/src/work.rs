@@ -4,7 +4,7 @@
 
 use crate::{OpsError, Result};
 use herdr_cli::{ProcessRunner, call, with_machine};
-use relay_core::codex_resume::{self, ResumeSite};
+use relay_core::codex_resume::{self, ResumeSite, VerifiedResume};
 use relay_core::{
     Address, HerdrPlaceIds, MachineName, PaneId, Place, SessionId, TabId, WorkspaceId,
     work::WorkBinding,
@@ -80,11 +80,20 @@ pub struct WorkObservation {
     pub binding: WorkBinding,
     /// The native report was absent and the local launch proof supplied the thread.
     /// The caller must require the existing canonical scoped lease before use.
-    pub declared_resume: Option<Place>,
+    pub declared_resume: Option<DeclaredResume>,
     /// Herdr's lead lifecycle state, distinct from ticket workflow.
     pub status: String,
     /// Other observable pane agent states, paired with verified native sessions.
     pub panes: Vec<PaneActivity>,
+}
+
+/// Supplemental placement tied to one generated role's exact scoped program.
+#[derive(Clone, Debug)]
+pub struct DeclaredResume {
+    /// Exact protected program proved by the role files.
+    pub program: String,
+    /// Local place freshly corroborated by Herdr's process and topology.
+    pub place: Place,
 }
 
 /// Session-qualified runtime activity of one pane agent.
@@ -200,7 +209,7 @@ fn declared_session(
     runner: &impl ProcessRunner,
     site: &ResumeSite<'_>,
     pane: &Pane,
-) -> Result<SessionId> {
+) -> Result<VerifiedResume> {
     let proof = codex_resume::verify(site)
         .map_err(|_| OpsError::WorkSessionUnavailable)?
         .ok_or(OpsError::WorkSessionUnavailable)?;
@@ -250,8 +259,8 @@ fn declared_session(
             confirmed.session == proof.session
                 && confirmed.turn_id == proof.turn_id
                 && confirmed.home == proof.home
+                && confirmed.program == proof.program
         })
-        .map(|confirmed| confirmed.session)
         .ok_or(OpsError::WorkSessionUnavailable)
 }
 
@@ -293,12 +302,12 @@ fn observe_pane(
     {
         return Err(OpsError::WorkIdentityConflict);
     }
-    let session = if declared_resume {
+    let (session, program) = if declared_resume {
         if !allow_declared_resume || reported_pane.as_ref() != Some(&pane.pane_id) {
             return Err(OpsError::WorkSessionUnavailable);
         }
         let socket = local_socket(runner)?;
-        declared_session(
+        let proof = declared_session(
             runner,
             &ResumeSite {
                 machine: &machine,
@@ -308,24 +317,28 @@ fn observe_pane(
                 process_id: process.pid,
             },
             pane,
-        )?
+        )?;
+        (proof.session, Some(proof.program))
     } else {
-        process_session(pane, &process, kind)?
+        (process_session(pane, &process, kind)?, None)
     };
-    let declared_resume = declared_resume.then(|| Place {
-        workspace: workspace.label.clone(),
-        tab: tab.label.clone(),
-        herdr_ids: Some(HerdrPlaceIds {
-            workspace: workspace.workspace_id.clone(),
-            tab: tab.tab_id.clone(),
-            pane: pane.pane_id.clone(),
-            session_id: session.clone(),
-            verified_at_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |duration| {
-                    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
-                }),
-        }),
+    let declared_resume = program.map(|program| DeclaredResume {
+        program,
+        place: Place {
+            workspace: workspace.label.clone(),
+            tab: tab.label.clone(),
+            herdr_ids: Some(HerdrPlaceIds {
+                workspace: workspace.workspace_id.clone(),
+                tab: tab.tab_id.clone(),
+                pane: pane.pane_id.clone(),
+                session_id: session.clone(),
+                verified_at_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |duration| {
+                        i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+                    }),
+            }),
+        },
     });
     Ok(WorkObservation {
         binding: WorkBinding {

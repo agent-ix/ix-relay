@@ -83,6 +83,7 @@ pub(super) fn resolve(
 pub(crate) fn resolve_scoped(
     runner: &impl ProcessRunner,
     binding: &WorkBinding,
+    program: &str,
     idle_only: bool,
 ) -> Result<PathBuf, DeliverError> {
     resolve_with(
@@ -100,7 +101,10 @@ pub(crate) fn resolve_scoped(
             .is_ok_and(|current| {
                 current.binding == *binding
                     && (!idle_only || matches!(current.status.as_str(), "idle" | "done"))
-                    && (current.declared_resume.is_some()
+                    && (current
+                        .declared_resume
+                        .as_ref()
+                        .is_some_and(|proof| proof.program == program)
                         || current.panes.iter().any(|pane| {
                             pane.pane == binding.pane
                                 && pane.session.as_ref() == Some(&binding.session)

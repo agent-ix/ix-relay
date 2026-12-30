@@ -203,32 +203,27 @@ impl Relay {
         }
         let lane = self.scope_lane(&binding.address)?;
         let scoped = wake_delivery.as_ref().and_then(|wake| wake.scoped.as_ref());
-        let check = scoped.map_or_else(
-            || {
-                format!(
-                    "ix-board lead check --program {} --lane <your verified lane>",
-                    req.program
-                )
-            },
-            |wake| {
-                format!(
-                    "ix-board lead check --program {} --lane '{}' --build-wake codex-wake-v2:{}",
-                    req.program,
-                    binding.address.replace('\'', "'\\''"),
-                    wake.lease_id
-                )
-            },
-        );
+        let check = match scoped {
+            Some(wake) => format!(
+                "Recheck {} with this command.\nix-board lead check --program {} --lane '{}' --build-wake codex-wake-v2:{}\n",
+                req.ticket,
+                req.program,
+                binding.address.replace('\'', "'\\''"),
+                wake.lease_id
+            ),
+            None => format!(
+                "Recheck {} with ix-board lead check --program {} --lane <your verified lane>. ",
+                req.ticket, req.program
+            ),
+        };
         let message = Message {
             from: "ix-board-recovery".parse()?,
             to: Target::Agent(binding.address.parse()?),
             text: format!(
-                "Recheck {} with {check}. \
-                 ALREADY_PROMPTED means this reminder was claimed. Even if next is null, \
+                "{check}ALREADY_PROMPTED means this reminder was claimed. Even if next is null, \
                  find the named ticket in candidates. Only for CONTINUE or ALREADY_PROMPTED, \
                  verify its action and subject against current evidence and carry out that duty. \
-                 Stop if absent, paused, withdrawn, blocked or uncertain.",
-                req.ticket
+                 Stop if absent, paused, withdrawn, blocked or uncertain."
             ),
             sent_at_ms: now,
             forwarded: false,

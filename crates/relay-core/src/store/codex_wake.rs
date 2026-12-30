@@ -6,15 +6,18 @@
 use super::{
     DirectoryRead, Relay, Result,
     codex_wake_route::{ScopedWakeReady, WakeRoute},
-    decode_bytes, encode,
+    decode_bytes,
+    directory::{Publication, validate_entries},
+    encode,
     lane::revision_key,
     recovery::{ScopedWakeDelivery, WakeDelivery},
 };
 use crate::{
-    AgentName, RecoveryMode, RecoveryOutcome, RecoveryRequest, ScopeRefKind, TicketId,
-    work::WorkBinding,
+    AgentName, Place, RecoveryMode, RecoveryOutcome, RecoveryRequest, Registration, ScopeRefKind,
+    TicketId, work::WorkBinding,
 };
 use ix_trace_rs::implements;
+use redis::Commands;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -43,6 +46,21 @@ if ARGV[6] ~= '' then
   return 1
 end
 redis.call('SET', KEYS[1], ARGV[1], 'PXAT', ARGV[4])
+return 1
+";
+
+const PUBLISH_RESUME: &str = r"
+local time = redis.call('TIME')
+local now = time[1] * 1000 + math.floor(time[2] / 1000)
+if now >= tonumber(ARGV[1]) or redis.call('GET', KEYS[1]) ~= ARGV[2]
+    or redis.call('GET', KEYS[2]) ~= ARGV[3]
+    or redis.call('GET', KEYS[3]) ~= ARGV[4]
+    or redis.call('GET', KEYS[4]) ~= ARGV[4]
+    or redis.call('GET', KEYS[5]) ~= ARGV[5]
+    or redis.call('HGET', KEYS[6], ARGV[6]) ~= ARGV[7]
+    or redis.call('HGET', KEYS[7], ARGV[8]) then return 0 end
+if not redis.call('SET', KEYS[5], ARGV[9], 'XX', 'KEEPTTL') then return 0 end
+redis.call('HSET', KEYS[6], ARGV[6], ARGV[10])
 return 1
 ";
 
@@ -487,31 +505,155 @@ impl Relay {
     /// # Errors
     /// An identity is invalid or relay state is unavailable.
     #[implements("FR-078-AC-9")]
-    pub fn retains_codex_resume_registration(&mut self, observed: &WorkBinding) -> Result<bool> {
+    pub fn retains_codex_resume_registration(
+        &mut self,
+        observed: &WorkBinding,
+        program: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .with_codex_resume_registration(observed, program, &[], |relay, _, _, _, _, _| {
+                redis::pipe()
+                    .atomic()
+                    .cmd("PING")
+                    .ignore()
+                    .query::<Option<()>>(&mut relay.conn)
+                    .map_err(Into::into)
+            })?
+            .is_some())
+    }
+
+    /// Join a verified same-thread resume to an already published, still-current
+    /// directory. The watcher supplies one independently verified local process
+    /// and the exact known registration. Commit the restored place and its
+    /// directory entry together without extending the directory lease.
+    ///
+    /// # Errors
+    /// An identity, current directory or registry row could not be read or the
+    /// transaction outcome is uncertain.
+    #[implements("FR-078-AC-9")]
+    pub fn publish_scoped_codex_resume(
+        &mut self,
+        observed: &WorkBinding,
+        program: &str,
+        revision: u64,
+        seen: &Registration,
+        place: &Place,
+    ) -> Result<Option<Registration>> {
+        let directory = self.keys.directory_key(&observed.machine);
+        let sequence = self.keys.directory_sequence_key(&observed.machine);
+        let committed = self.keys.directory_committed_key(&observed.machine);
+        self.with_codex_resume_registration(
+            observed,
+            program,
+            &[sequence.clone(), committed.clone()],
+            |relay, key, lease, ready, current, raw| {
+                if current != *seen
+                    || !place.herdr_ids.as_ref().is_some_and(|ids| {
+                        ids.pane == observed.pane && ids.session_id == observed.session
+                    })
+                    || place.tab_address(&observed.machine).to_string() != observed.address
+                {
+                    return Ok(None);
+                }
+                let Some(snapshot): Option<String> = relay.conn.get(&directory)? else {
+                    return Ok(None);
+                };
+                let mut publication: Publication = super::decode(&directory, &snapshot)?;
+                validate_entries(&observed.machine, &publication.registrations)?;
+                if publication.revision != revision
+                    || publication.registrations.iter().any(|entry| {
+                        entry.name == current.name
+                            || entry.session_id.as_ref() == Some(&observed.session)
+                            || entry.herdr_pane.as_ref() == Some(&observed.pane)
+                            || entry.full_address().is_some_and(|address| {
+                                address.to_string().eq_ignore_ascii_case(&observed.address)
+                            })
+                    })
+                {
+                    return Ok(None);
+                }
+                let mut updated_row: serde_json::Value =
+                    decode_bytes(&relay.keys.agents_key(), &raw)?;
+                updated_row["place"] = serde_json::to_value(place).map_err(|error| {
+                    crate::Error::UnverifiedEnrollment {
+                        reason: error.to_string(),
+                    }
+                })?;
+                let registration = Registration {
+                    place: Some(place.clone()),
+                    ..current
+                };
+                validate_entries(&observed.machine, std::slice::from_ref(&registration))?;
+                publication.registrations.push(registration.clone());
+                let published: Option<(i64,)> = redis::pipe()
+                    .atomic()
+                    .cmd("EVAL")
+                    .arg(PUBLISH_RESUME)
+                    .arg(7)
+                    .arg(key)
+                    .arg(&ready.key)
+                    .arg(&sequence)
+                    .arg(&committed)
+                    .arg(&directory)
+                    .arg(relay.keys.agents_key())
+                    .arg(relay.keys.openshell_lanes_key())
+                    .arg(lease.expires_at_ms)
+                    .arg(encode(&StoredLease::new(lease.clone(), WakeRoute::Scoped)))
+                    .arg(&ready.owner)
+                    .arg(revision)
+                    .arg(&snapshot)
+                    .arg(registration.name.as_str())
+                    .arg(raw)
+                    .arg(&observed.address)
+                    .arg(encode(&publication))
+                    .arg(encode(&updated_row))
+                    .query(&mut relay.conn)?;
+                Ok((published == Some((1,))).then_some(registration))
+            },
+        )
+    }
+
+    fn with_codex_resume_registration<T>(
+        &mut self,
+        observed: &WorkBinding,
+        program: &str,
+        extra_keys: &[String],
+        on_verified: impl FnOnce(
+            &mut Self,
+            &str,
+            &CodexWakeLease,
+            &ScopedWakeReady,
+            Registration,
+            Vec<u8>,
+        ) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
         observed.validate()?;
         let key = self.codex_wake_lane_key(&observed.address)?;
         let Some(candidate) = self.codex_wake_record(&key)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let lease = candidate.lease();
         if candidate.route() != WakeRoute::Scoped
             || observed.kind != "codex"
+            || lease.request.program != program
             || *observed
                 != (WorkBinding {
                     process_id: observed.process_id,
                     ..lease.recipient.clone()
                 })
         {
-            return Ok(false);
+            return Ok(None);
         }
         let request = &lease.request;
         let watcher = &lease.watcher;
         let ready = self.scoped_codex_wake_ready(&request.program, &request.lane, watcher)?;
         let mut keys = self.codex_wake_watch_keys(&key, &request.program, watcher, observed);
         keys.push(ready.key.clone());
+        keys.push(self.keys.openshell_lanes_key());
+        keys.extend_from_slice(extra_keys);
         self.watched_handoff(&keys, |relay| {
             let Some(current) = relay.codex_wake_record(&key)? else {
-                return Ok(false);
+                return Ok(None);
             };
             if current.route() != WakeRoute::Scoped
                 || current.lease() != lease
@@ -524,28 +666,32 @@ impl Relay {
                         && scope.retained_tickets == lease.retained_tickets
                 })
             {
-                return Ok(false);
+                return Ok(None);
             }
             let name = AgentName::for_session(&observed.machine, &observed.session);
-            if !relay.agent(&name)?.is_some_and(|registration| {
-                registration.name == name
-                    && registration.machine == observed.machine
-                    && registration.kind == observed.kind
-                    && registration.session_id.as_ref() == Some(&observed.session)
-                    && registration.herdr_pane.as_ref() == Some(&observed.pane)
-                    && (registration.place.is_none()
-                        || registration
-                            .full_address()
-                            .is_some_and(|address| address.to_string() == observed.address))
-            }) {
-                return Ok(false);
+            let agents = relay.keys.agents_key();
+            let Some(raw): Option<Vec<u8>> = relay.conn.hget(&agents, name.as_str())? else {
+                return Ok(None);
+            };
+            let registration: Registration = decode_bytes(&agents, &raw)?;
+            let openshell_lanes: Vec<String> =
+                relay.conn.hkeys(relay.keys.openshell_lanes_key())?;
+            if registration.name != name
+                || registration.machine != observed.machine
+                || registration.kind != observed.kind
+                || registration.session_id.as_ref() != Some(&observed.session)
+                || registration.herdr_pane.as_ref() != Some(&observed.pane)
+                || (registration.place.is_some()
+                    && registration
+                        .full_address()
+                        .is_none_or(|address| address.to_string() != observed.address))
+                || openshell_lanes
+                    .iter()
+                    .any(|lane| lane.eq_ignore_ascii_case(&observed.address))
+            {
+                return Ok(None);
             }
-            let verified: Option<()> = redis::pipe()
-                .atomic()
-                .cmd("PING")
-                .ignore()
-                .query(&mut relay.conn)?;
-            Ok(verified.is_some())
+            on_verified(relay, &key, lease, &ready, registration, raw)
         })
     }
 

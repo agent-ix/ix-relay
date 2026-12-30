@@ -27,6 +27,8 @@ pub struct ResumeSite<'a> {
 /// Verified native launch of an already existing Codex thread.
 #[derive(Debug)]
 pub struct VerifiedResume {
+    /// Exact program named by the protected generated role.
+    pub program: String,
     /// Thread named in the native shell completion.
     pub session: SessionId,
     /// Protected, configured Codex home belonging to the live process.

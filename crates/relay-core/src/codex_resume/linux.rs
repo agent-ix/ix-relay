@@ -141,7 +141,7 @@ impl Process {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Role {
     role: String,
@@ -172,6 +172,7 @@ struct RoleFiles {
     directory: File,
     bin: File,
     socket: FileId,
+    role: Role,
 }
 
 impl RoleFiles {
@@ -211,11 +212,14 @@ impl RoleFiles {
             directory,
             bin,
             socket: socket_id(socket)?,
+            role,
         })
     }
 
     fn check_current(&self, socket: &Path) -> io::Result<()> {
-        if socket_id(socket)? != self.socket
+        let role: Role = read_json(&relative_to(&self.directory, ROLE_FILE), MAX_ROLE_BYTES)?;
+        if role != self.role
+            || socket_id(socket)? != self.socket
             || FileId::of(&self.directory.metadata()?)
                 != FileId::of(&private_directory(&self.home)?.metadata()?)
             || FileId::of(&self.bin.metadata()?)
@@ -259,6 +263,7 @@ impl RoleFiles {
 #[serde(deny_unknown_fields)]
 struct Intent {
     version: u8,
+    program: String,
     nonce: String,
     generation: Generation,
     binding: WorkBinding,
@@ -282,6 +287,7 @@ struct ChildObservation {
 impl Intent {
     fn matches(&self, process: &Process, files: &RoleFiles, site: &ResumeSite<'_>) -> bool {
         self.version == 1
+            && self.program == files.role.program
             && valid_nonce(&self.nonce)
             && self.generation == process.generation
             && self.binding.process_id == site.process_id
@@ -372,6 +378,7 @@ pub fn prepare(
     let filename = process.generation.filename("intent");
     let intent = Intent {
         version: 1,
+        program: files.role.program,
         nonce,
         generation: process.generation,
         binding: binding.clone(),
@@ -496,6 +503,7 @@ pub fn verify(site: &ResumeSite<'_>) -> io::Result<Option<VerifiedResume>> {
     files.check_current(site.socket)?;
     process.recheck()?;
     Ok(Some(VerifiedResume {
+        program: intent.program,
         session: intent.binding.session,
         home: files.home,
         turn_id,
@@ -749,6 +757,7 @@ mod tests {
     fn intent() -> Intent {
         Intent {
             version: 1,
+            program: "SWM".to_owned(),
             nonce: "1".repeat(64),
             generation: Generation {
                 boot: THREAD.to_owned(),

@@ -38,10 +38,13 @@ evidence from the replacement and terminal evidence for the original attempt.
 A declared local code lead can have an established native Codex thread before
 Herdr reports its session. Its pinned launcher's one-use challenge ties the
 actual native shell and protected completed command to the exact role, pane,
-thread and live kernel process incarnation. The supplemental evidence can
-retain a canonical registration for the current scoped lease. It cannot enroll
-a new session, replace a contrary Herdr report or authorize ordinary inbox
-delivery. Under the supported stock Herdr/Codex launch, a native session report
+thread, protected program and live kernel process incarnation. The supplemental
+evidence can retain a canonical registration for the current scoped lease. The
+restored place and supplemental directory entry commit together against the
+live lease, registry and current directory revision. A competing OpenShell
+owner or an entry already present in that directory refuses the operation. The
+supplement cannot enroll a new session, replace a contrary Herdr report or
+authorize ordinary inbox delivery. Under the supported stock Herdr/Codex launch, a native session report
 for this process supplies the concrete thread ID. The native attachment persists
 through ordinary agent state transitions in that process. A changed native ID
 refuses the supplemental association. A scoped consumer names the exact

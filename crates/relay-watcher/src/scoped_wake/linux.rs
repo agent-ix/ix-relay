@@ -332,7 +332,7 @@ fn poll_lane(
             && observed.binding.session == *session
             && registration.herdr_pane.as_ref() == Some(&observed.binding.pane)
             && let Ok(home) =
-                codex_home::resolve_scoped(&RealProcessRunner, &observed.binding, false)
+                codex_home::resolve_scoped(&RealProcessRunner, &observed.binding, program, false)
         {
             settle(queue, delivery, &lead, &home)?;
         }
@@ -385,7 +385,7 @@ fn poll_lane(
         queue.requeue_batch(&lead, batch, Popper::Watcher)?;
         return Ok(());
     };
-    let Ok(home) = codex_home::resolve_scoped(&RealProcessRunner, &recipient, true) else {
+    let Ok(home) = codex_home::resolve_scoped(&RealProcessRunner, &recipient, program, true) else {
         queue.requeue_batch(&lead, batch, Popper::Watcher)?;
         return Ok(());
     };
@@ -406,7 +406,7 @@ fn poll_lane(
     };
     let mut prepared = None;
     let mut prepare = || {
-        if codex_home::resolve_scoped(&RealProcessRunner, &recipient, true)? != home {
+        if codex_home::resolve_scoped(&RealProcessRunner, &recipient, program, true)? != home {
             return Err(crate::deliver::DeliverError::NotSent(
                 "scoped wake recipient changed during native preflight".into(),
             ));

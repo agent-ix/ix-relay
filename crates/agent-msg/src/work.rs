@@ -284,8 +284,8 @@ pub(crate) fn run(
     if args.session.is_some_and(|id| id != binding.session) {
         return Err(relay_ops::OpsError::WorkSessionReplaced.into());
     }
-    if observation.declared_resume.is_some()
-        && !relay.retains_codex_resume_registration(&binding)?
+    if let Some(proof) = observation.declared_resume
+        && !relay.retains_codex_resume_registration(&binding, &proof.program)?
     {
         return Err(relay_ops::OpsError::WorkSessionUnavailable.into());
     }

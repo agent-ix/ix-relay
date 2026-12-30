@@ -824,9 +824,9 @@ fn retain_declared_resumes(
     herdr: &impl Herdr,
     view: &relay_ops::find::MachineView,
     registered: &mut [relay_core::Registration],
-    native: &[relay_core::Registration],
-) -> relay_core::Result<Vec<relay_core::Registration>> {
-    let mut retained = Vec::new();
+    revision: u64,
+) -> relay_core::Result<HashSet<AgentName>> {
+    let mut retained = HashSet::new();
     for registration in registered {
         let Some(pane) = registration.pane_on(&view.machine) else {
             continue;
@@ -853,16 +853,10 @@ fn retain_declared_resumes(
         let Some(lane) = relay_ops::find::agent_lane(view, agent) else {
             continue;
         };
-        if native
-            .iter()
-            .any(|entry| entry.full_address().as_ref() == Some(&lane))
-        {
-            continue;
-        }
         let Some(observed) = herdr.codex_resume(&lane, &view.machine) else {
             continue;
         };
-        let Some(place) = observed.declared_resume else {
+        let Some(proof) = observed.declared_resume else {
             continue;
         };
         let binding = &observed.binding;
@@ -872,21 +866,18 @@ fn retain_declared_resumes(
         {
             continue;
         }
-        let restored = relay
-            .retains_codex_resume_registration(binding)
-            .and_then(|current| {
-                if current {
-                    relay.restore_codex_resume_place(registration, &place)
-                } else {
-                    Ok(false)
-                }
-            });
-        match restored {
-            Ok(true) => {
-                registration.place = Some(place);
-                retained.push(registration.clone());
+        match relay.publish_scoped_codex_resume(
+            binding,
+            &proof.program,
+            revision,
+            registration,
+            &proof.place,
+        ) {
+            Ok(Some(published)) => {
+                retained.insert(published.name.clone());
+                *registration = published;
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(error) => per_lead(
                 error,
                 format_args!(
@@ -1059,7 +1050,7 @@ fn refresh_places(
     let mut resumed = HashSet::new();
     if let Some(view) = &layout.view {
         match relay_ops::enrollment::registrations(view) {
-            Ok(mut live) => {
+            Ok(live) => {
                 for registration in &live {
                     if view
                         .agents
@@ -1084,13 +1075,6 @@ fn refresh_places(
                     }
                 }
                 if let Some(revision) = directory_revision {
-                    let retained = retain_declared_resumes(relay, herdr, view, regs, &live)?;
-                    resumed.extend(
-                        retained
-                            .iter()
-                            .map(|registration| registration.name.clone()),
-                    );
-                    live.extend(retained);
                     let native_current = relay.current_openshell_names()?;
                     recover_native_places(relay, regs, &native_current, machine)?;
                     let kept = last_verified(regs, &protected, &live, &native_current, machine);
@@ -1109,7 +1093,9 @@ fn refresh_places(
                             .any(|claim| claim.full_address() == r.full_address())
                     });
                     publication.extend(claims);
-                    relay.publish_directory(machine, revision, &publication)?;
+                    if relay.publish_directory(machine, revision, &publication)? {
+                        resumed = retain_declared_resumes(relay, herdr, view, regs, revision)?;
+                    }
                 }
             }
             Err(error) => log(format!("cannot enroll Herdr sessions: {error}")),
