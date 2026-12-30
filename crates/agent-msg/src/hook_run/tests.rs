@@ -304,6 +304,9 @@ impl Bus for FakeBus {
         Ok(BudgetPopResult {
             pending: w.inbox.len(),
             redelivered: vec![false; messages.len()],
+            original_ids: (0..messages.len())
+                .map(|index| Some(format!("hook-fixture-original-{index}")))
+                .collect(),
             at_cap: w.capped,
             stuck: w.stuck,
             evicted: 0,
@@ -1947,7 +1950,11 @@ fn managed_start_only_registers_without_claiming_mail() {
             &cx,
             &*harness.clock,
             None,
-            (&mut input(event).as_bytes(), &mut stdout, &mut Sink::default()),
+            (
+                &mut input(event).as_bytes(),
+                &mut stdout,
+                &mut Sink::default(),
+            ),
             &mut |timeout| connect(&harness.world, timeout),
         );
     }
@@ -1955,7 +1962,10 @@ fn managed_start_only_registers_without_claiming_mail() {
     assert_eq!(world.native.len(), 1);
     let (_, _, event, registration) = &world.native[0];
     assert_eq!(*event, NativeStart::SessionStart);
-    assert_eq!(registration.as_ref(), world.commits[0].registration.as_ref());
+    assert_eq!(
+        registration.as_ref(),
+        world.commits[0].registration.as_ref()
+    );
     assert!(registration.is_some());
     assert_eq!(world.inbox.len(), 1);
     assert!(!world.calls.contains(&Op::Pop));

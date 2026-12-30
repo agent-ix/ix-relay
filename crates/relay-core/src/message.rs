@@ -163,6 +163,13 @@ impl Registration {
     #[implements("FR-074-AC-1")]
     pub fn placement_state(&self) -> PlacementState<'_> {
         match (&self.herdr_pane, &self.session_id, &self.place) {
+            (None, Some(session), Some(place))
+                if self.kind == OPENSHELL_KIND
+                    && place.herdr_ids.is_none()
+                    && self.name == AgentName::for_session(&self.machine, session) =>
+            {
+                PlacementState::OpenShellVerified { place }
+            }
             (None, _, None) => PlacementState::Unplaced,
             (Some(pane), _, None) => PlacementState::Claimed { pane },
             (Some(_), Some(session), Some(place))
@@ -188,7 +195,9 @@ impl Registration {
     #[must_use]
     pub fn verified_place(&self) -> Option<&Place> {
         match self.placement_state() {
-            PlacementState::Verified { place } => Some(place),
+            PlacementState::Verified { place } | PlacementState::OpenShellVerified { place } => {
+                Some(place)
+            }
             PlacementState::Unplaced
             | PlacementState::Claimed { .. }
             | PlacementState::Unverifiable { .. } => None,
@@ -228,6 +237,8 @@ pub enum PlacementState<'a> {
     Claimed { pane: &'a PaneId },
     /// The claim and verified Herdr pane identity agree.
     Verified { place: &'a Place },
+    /// A native OpenShell handle was registered for this canonical session.
+    OpenShellVerified { place: &'a Place },
     /// A location record contradicts the process's pane claim.
     Unverifiable {
         /// The pane id claimed by the process, if one is available.
@@ -246,6 +257,8 @@ pub const CLAUDE_OPERATOR_CLAIM_KIND: &str = "claude-operator-claimed";
 
 /// Marker for the former queue owner retained only until stranded mail moves.
 pub const CLAUDE_OPERATOR_DISPLACED_KIND: &str = "claude-operator-displaced";
+/// A Codex lead registered from its exact OpenShell spawn handle.
+pub const OPENSHELL_KIND: &str = "openshell-codex";
 
 /// Whether the watcher tries Claude Code's inbox socket for a lead of harness `kind`
 /// (FR-054): normal Claude registrations and explicit socket-backed operator claims do;
@@ -441,6 +454,31 @@ mod tests {
             None,
             "legacy pane and Herdr IDs have no session binding and are not proof"
         );
+    }
+
+    #[test]
+    fn openshell_registration_uses_handle_lane_without_claiming_herdr_ids() {
+        let machine: MachineName = "titan".parse().unwrap();
+        let session: SessionId = "01a2c006-b93d-7671-b427-f0970a5fc1c3".parse().unwrap();
+        let registration = Registration {
+            name: AgentName::for_session(&machine, &session),
+            machine,
+            kind: OPENSHELL_KIND.into(),
+            session_id: Some(session),
+            cwd: None,
+            herdr_pane: None,
+            place: Some(Place {
+                workspace: "dev".into(),
+                tab: "aidlc-sandbox".into(),
+                herdr_ids: None,
+            }),
+            last_seen_ms: 1,
+        };
+        assert_eq!(
+            registration.full_address().unwrap().to_string(),
+            "titan:dev:aidlc-sandbox"
+        );
+        assert!(registration.verified_place().unwrap().herdr_ids.is_none());
     }
 
     /// The stored registration and message JSON have exactly these members:

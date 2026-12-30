@@ -463,7 +463,7 @@ impl Relay {
     ///
     /// [`Error::InflightUnreadable`] when the inbox, the in-flight list or the
     /// batch counter holds a value of the wrong type: nothing was changed.
-    #[implements("FR-078-AC-3", "FR-078-AC-6")]
+    #[implements("FR-078-AC-3", "FR-078-AC-6", "FR-19430-AC-4")]
     pub fn pop_inbox_budget(
         &mut self,
         agent: &AgentName,
@@ -527,10 +527,11 @@ impl Relay {
                 .unzip()
         };
         let batch = (id != 0 && !raw.is_empty()).then_some(BatchId(id));
-        let (messages, redelivered, rejected) = decode_claimed(&key, raw, &counts);
+        let (messages, redelivered, original_ids, rejected) = decode_claimed(&key, raw, &counts);
         Ok(BudgetPopResult {
             messages,
             redelivered,
+            original_ids,
             rejected,
             pending: pending.saturating_add(deferred.len()),
             batch,
@@ -923,19 +924,27 @@ type ReapReply = (i64, usize, usize, usize);
 
 /// [`decode_entries`] for a claimed batch, keeping each decoded message's
 /// redelivery flag aligned with it.
+#[implements("FR-19430-AC-4")]
 fn decode_claimed(
     key: &str,
     raw: Vec<Vec<u8>>,
     counts: &[u32],
-) -> (Vec<crate::Message>, Vec<bool>, Vec<Error>) {
+) -> (
+    Vec<crate::Message>,
+    Vec<bool>,
+    Vec<Option<String>>,
+    Vec<Error>,
+) {
     let mut messages = Vec::new();
     let mut redelivered = Vec::new();
+    let mut original_ids = Vec::new();
     let mut rejected = Vec::new();
     for (entry, count) in raw.into_iter().zip(counts) {
-        match super::receipts::decode_message(&entry) {
-            Ok(m) => {
-                messages.push(m);
+        match super::receipts::decode_message_with_original(&entry) {
+            Ok((message, original_id)) => {
+                messages.push(message);
                 redelivered.push(*count > 0);
+                original_ids.push(original_id);
             }
             Err(source) => rejected.push(Error::Decode {
                 key: key.to_owned(),
@@ -943,7 +952,7 @@ fn decode_claimed(
             }),
         }
     }
-    (messages, redelivered, rejected)
+    (messages, redelivered, original_ids, rejected)
 }
 
 /// One lead's reply of the reap script, as this crate's answer.
