@@ -16,11 +16,13 @@ The relay SHALL verify the intended recipient and arbitrate one claim per
 assignment and obligation transition across Stop, watcher and tick callers.
 The board evaluates actionable evidence. A reminder only requests a fresh check.
 
-An explicitly enabled Codex recovery watcher can register an independently
-observed running build with an expiring lease for one recipient, ticket and
-attempt. Relay verifies the coordinator, recipient, program and assignment
-before issuing the lease. A wake requires terminal evidence for that same
-attempt and spends the existing recovery claim in the guarded enqueue.
+An explicitly enabled Codex recovery watcher can register a build with an
+expiring lease. Version 1 binds a verified running attempt. Version 2 binds
+an accepted, nonterminal request from an exact provider host and store to its
+case, ticket, assignment epoch, and native thread. The versions share one
+slot per lane. An existing version 1 wait uses its original lease and claim
+through settlement. Once its claim is spent and its scoped mailbox for that
+recipient has drained, Board can release the exact settled lease.
 
 A verified Claude Code or Codex coordinator can opt into a separate build-wake
 queue for an explicit list of local Codex recipient lanes. The scoped consumer
@@ -54,7 +56,19 @@ result readback are separate observations.
 On a later observation of the same still-running attempt, Board may renew the
 rebound lease. Relay compares the exact live lease, verifies current authority
 and confirms that no terminal claim was spent. Renewal changes observation and
-expiry fields only. An expired lease cannot be recreated by renewal.
+expiry fields only. An expired lease cannot be recreated by renewal. Version 2
+can renew while the exact request remains queued, admitted, or running.
+
+For version 2, Relay binds the job and attempt handles together after Board
+verifies admission. An identical binding retains the first admission evidence.
+Board verifies the original accepted Stop and the terminal event's order in
+the same provider log. Relay compares the exact current lease, request, scope,
+program, native recipient, and readiness at claim time. A terminal result from
+an admitted request must match the bound pair. A proved pre-admission
+cancellation or refusal must have no pair. The delivery claim belongs to the
+original request, so changes to admission, process, or reported outcome do not
+grant a second delivery. The scoped reminder carries the exact lease selector
+for Board readback.
 
 ## Acceptance Criteria
 
@@ -69,7 +83,10 @@ expiry fields only. An expired lease cannot be recreated by renewal.
 | FR-078-AC-7 | With the existing shared watcher and the scoped consumer both running, record an accepted waiting Stop for a short build and for a build that finishes beyond the Stop readback window. For each build, verify the receiving pane stays idle until the build finishes, the scoped queue records delivery and acknowledgement, and the original Codex thread starts a new turn and reads the result. | Demonstration |
 | FR-078-AC-8 | Rebind a live declared scoped wait only from the exact current lease to a different verified Codex process of the same machine, lane, pane and thread, with the same coordinator, scoped readiness, scope revision and ticket epoch. Compare those sources and commit the recipient replacement atomically. Preserve the lease ID, attempt, delivery claim and expiration. Reject a stale lease, changed authority or scope, missing assignment epoch, and an intervening update. | Test |
 | FR-078-AC-9 | When the local declared lead has no Herdr session report, require its short-lived, single-use native shell challenge, exact successful completion in the protected native history, and current kernel process and role placement. While the original scoped lease remains current, permit the work snapshot and directory to retain only its existing canonical session. Refuse competing placement and recheck native identity and scoped authority before delivery. | Test and demonstration |
-| FR-078-AC-10 | Renew the exact current scoped lease only with a fresh observation of the same running attempt, current coordinator and recipient authority, current scope and an unspent claim. Preserve lease ID, attempt, assignment, native ownership and claim. Refuse an expired lease and authority changing before commit. | Test |
+| FR-078-AC-10 | Renew the exact live scoped lease with current coordinator, recipient and assignment authority and an unspent claim. Require a fresh observation of the same running attempt for v1 or the same accepted queued, admitted or running request for v2. Preserve the lease ID, assignment, native ownership, claim and, once bound, the admission pair. Refuse an expired lease and authority changing before commit. | Test |
+| FR-078-AC-11 | Register v2 from an accepted nonterminal provider record for the exact case, raw request ID, provider host and store, ticket, native thread and assignment epoch. Repeated observations retain one registration in the lane slot. While a v1 wait is live, retain its original registration and claim and refuse v2 registration. Release the exact settled scoped registration only after its claim is spent and the scoped mailbox for its recipient drains. | Test |
+| FR-078-AC-12 | Bind both job and attempt handles atomically after Board proves admission for the exact request. Preserve the first compatible evidence, lease ID, expiry and delivery claim. Refuse partial or conflicting handles, changed authority and stale expected records. | Test |
+| FR-078-AC-13 | Enqueue at most one scoped wake for the exact v2 request with Board's proof of the original accepted Stop and the terminal event's ordering in the same provider log. Require the bound pair after admission or explicit proof of pre-admission cancellation or refusal and an empty pair. Compare expiry, current recipient, scope and readiness at enqueue. A result correction grants no additional claim. Keep the route scoped for a verified same-thread successor awaiting PID rebind, and include the exact lease selector in the wake. | Test |
 
 ## Dependencies
 

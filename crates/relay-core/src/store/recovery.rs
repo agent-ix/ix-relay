@@ -117,6 +117,8 @@ pub(super) struct ScopedWakeDelivery<'a> {
     pub(super) ready: &'a ScopedWakeReady,
     pub(super) lease_key: &'a str,
     pub(super) lease_id: &'a str,
+    pub(super) lease_record: &'a str,
+    pub(super) source_observed_at_ms: Option<i64>,
 }
 
 impl Relay {
@@ -278,6 +280,12 @@ impl Relay {
             .arg(wake_delivery.as_ref().map_or(0, |wake| wake.deadline))
             .arg(scoped.map_or("", |scoped| &scoped.ready.owner))
             .arg(scoped.map_or("", |scoped| scoped.lease_id))
+            .arg(scoped.map_or("", |scoped| scoped.lease_record))
+            .arg(
+                scoped
+                    .and_then(|scoped| scoped.source_observed_at_ms)
+                    .unwrap_or(0),
+            )
             // The shared receipt prelude reads its keys from the final two arguments.
             .arg(delivery_keys.receipt_stream_key())
             .arg(delivery_keys.receipt_meta_key());
