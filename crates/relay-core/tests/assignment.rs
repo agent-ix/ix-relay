@@ -9,6 +9,9 @@ use relay_core::{
 };
 use relay_test_support::Bus;
 
+#[path = "fixtures/redis_fault.rs"]
+mod redis_fault;
+
 const LANE: &str = "host-c:SWM:code";
 
 fn approval(bus: &mut Bus) -> relay_core::ProgramDoc {
@@ -720,8 +723,8 @@ fn unicode_aliases_cannot_bypass_a_pause_an_occupant_or_a_scope() {
 mod recovery {
     use super::*;
     use relay_core::{
-        ActivityEvent, ActivityKind, Claim, CodexWakeCompletion, CodexWakeRequest, Harness,
-        LaneWriter, PauseEnd, Popper, RecoveryMode, RecoveryOutcome, RecoveryRequest,
+        ActivityEvent, ActivityKind, Claim, CodexWakeCompletion, CodexWakeLease, CodexWakeRequest,
+        Harness, LaneWriter, PauseEnd, Popper, RecoveryMode, RecoveryOutcome, RecoveryRequest,
         receipts::{DeliveryEvidence, ReceiptOutcome, ReceiptRequest},
         work::WorkBinding,
     };
@@ -887,6 +890,237 @@ mod recovery {
         ))
         .unwrap();
         format!("{:x}", Sha256::digest(encoded))
+    }
+
+    #[trace("FR-078-AC-8")]
+    #[test]
+    fn scoped_build_wake_rebinds_only_the_exact_live_assignment() {
+        let name = "recovery::scoped_build_wake_rebinds_only_the_exact_live_assignment";
+        if std::env::var("IX_RELAY_CODEX_WAKE_ROUTE").as_deref() != Ok("scoped") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("IX_RELAY_CODEX_WAKE_ROUTE", "scoped")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let Some(mut bus) = Bus::connect("scoped-wake-rebind") else {
+            return;
+        };
+        let (recipient, old, watcher, mut recovery, mut request) = codex_build_fixture(&mut bus);
+        let accepted_claim = ordinary_wake_claim(&recovery);
+        let replacement = WorkBinding {
+            process_id: old.process_id + 1,
+            ..old.clone()
+        };
+        let renew = |bus: &mut Bus| {
+            assert!(
+                bus.relay
+                    .renew_scoped_codex_wake("SWM", LANE, &watcher)
+                    .unwrap()
+            );
+        };
+        renew(&mut bus);
+        let legacy_assignment = bus
+            .relay
+            .register_codex_wake(&request, &watcher, &old)
+            .unwrap()
+            .unwrap();
+        assert!(
+            bus.relay
+                .rebind_scoped_codex_wake(&legacy_assignment, &replacement)
+                .unwrap()
+                .is_none()
+        );
+
+        // Approved append establishes the existing ticket's real assignment epoch.
+        let program = bus.relay.program_doc("SWM").unwrap().unwrap();
+        let observed = bus.relay.lane_scopes().unwrap();
+        let (_, revision) = bus.relay.lane_scope_versioned(LANE).unwrap();
+        let assigned = bus
+            .relay
+            .assign_approved(
+                LANE,
+                &scope(&["A-1", "A-2"]),
+                &recipient.name,
+                old.process_id,
+                revision,
+                &program,
+                "lane",
+                &observed,
+            )
+            .unwrap();
+        request.scope_set_at_ms = assigned.scope.set_at_ms;
+        request.observed_at_ms = bus.relay.relay_now_ms().unwrap();
+        let lease = bus
+            .relay
+            .register_codex_wake(&request, &watcher, &old)
+            .unwrap()
+            .unwrap();
+        let lease_key = bus.key("codex-wake:host-c:swm:code");
+        let original_expiry: i64 = redis::cmd("PEXPIRETIME")
+            .arg(&lease_key)
+            .query(&mut bus.raw)
+            .unwrap();
+        let prefix = bus.relay.scoped_codex_wake_prefix("SWM").unwrap();
+        let ready_key = format!("{prefix}ready:{}", LANE.to_lowercase());
+        let _: () = redis::Commands::del(&mut bus.raw, &ready_key).unwrap();
+        assert!(
+            bus.relay
+                .rebind_scoped_codex_wake(&lease, &replacement)
+                .unwrap()
+                .is_none()
+        );
+        renew(&mut bus);
+        let directory = bus.relay.directory_entries(&old.machine).unwrap().unwrap();
+        let directory_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
+        bus.relay
+            .publish_directory(&old.machine, directory_revision, &[])
+            .unwrap();
+        assert!(
+            bus.relay
+                .rebind_scoped_codex_wake(&lease, &replacement)
+                .unwrap()
+                .is_none()
+        );
+        let directory_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
+        bus.relay
+            .publish_directory(&old.machine, directory_revision, &directory)
+            .unwrap();
+
+        let foreign = WorkBinding {
+            session: "other-session".parse().unwrap(),
+            ..replacement.clone()
+        };
+        let mut other_attempt = lease.clone();
+        other_attempt.request.attempt_sha256 = "b".repeat(64);
+        let mut other_epoch = lease.clone();
+        other_epoch.request.ticket_epoch_ms += 1;
+        for (expected, successor) in [
+            (&lease, &foreign),
+            (&lease, &old),
+            (&other_attempt, &replacement),
+            (&other_epoch, &replacement),
+        ] {
+            assert!(
+                bus.relay
+                    .rebind_scoped_codex_wake(expected, successor)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            bus.relay.read_codex_wake(LANE, &lease.id).unwrap(),
+            Some(lease.clone())
+        );
+        let original_record: Vec<u8> = redis::Commands::get(&mut bus.raw, &lease_key).unwrap();
+        let mut writer = redis::Client::open(bus.url.as_str())
+            .unwrap()
+            .get_connection()
+            .unwrap();
+        let (mut guarded, proxy) =
+            redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", move || {
+                // Authority has been read. Remove readiness before forwarding EXEC.
+                let removed: usize = redis::Commands::del(&mut writer, ready_key).unwrap();
+                assert_eq!(removed, 1);
+                false
+            });
+        let refused = guarded.rebind_scoped_codex_wake(&lease, &replacement);
+        drop(guarded);
+        proxy.join().unwrap();
+        assert_eq!(
+            refused.unwrap(),
+            None,
+            "readiness removal must abort rebind"
+        );
+        let retained_record: Vec<u8> = redis::Commands::get(&mut bus.raw, &lease_key).unwrap();
+        assert_eq!(
+            retained_record, original_record,
+            "retain the original lease"
+        );
+        let retained_expiry: i64 = redis::cmd("PEXPIRETIME")
+            .arg(&lease_key)
+            .query(&mut bus.raw)
+            .unwrap();
+        assert_eq!(
+            retained_expiry, original_expiry,
+            "retain the absolute expiry"
+        );
+
+        renew(&mut bus);
+        let rebound = bus
+            .relay
+            .rebind_scoped_codex_wake(&lease, &replacement)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rebound,
+            CodexWakeLease {
+                recipient: replacement.clone(),
+                ..lease.clone()
+            }
+        );
+        let expiry: i64 = redis::cmd("PEXPIRETIME")
+            .arg(&lease_key)
+            .query(&mut bus.raw)
+            .unwrap();
+        assert_eq!(expiry, original_expiry);
+        let competing = WorkBinding {
+            process_id: replacement.process_id + 1,
+            ..replacement.clone()
+        };
+        assert!(
+            bus.relay
+                .rebind_scoped_codex_wake(&lease, &competing)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            bus.relay
+                .scoped_codex_wake_recipient("SWM", LANE, &watcher)
+                .unwrap(),
+            Some(replacement.clone())
+        );
+
+        let completion = CodexWakeCompletion {
+            lease_id: lease.id,
+            attempt_sha256: request.attempt_sha256,
+            finished_at_ms: request.running_at_ms,
+            terminal_state: "succeeded".into(),
+        };
+        recovery.scope_set_at_ms = assigned.scope.set_at_ms;
+        recovery.assigned.push("A-2".into());
+        recovery.observed_at_ms = bus.relay.relay_now_ms().unwrap();
+        assert_eq!(
+            bus.relay
+                .recover_codex_wake(&recovery, &watcher, &old, true, &completion)
+                .unwrap(),
+            RecoveryOutcome::Refused
+        );
+        recovery.process_id = replacement.process_id;
+        assert_eq!(
+            bus.relay
+                .recover_codex_wake(&recovery, &watcher, &replacement, true, &completion)
+                .unwrap(),
+            RecoveryOutcome::Queued
+        );
+        assert_eq!(
+            bus.relay
+                .recover_codex_wake(&recovery, &watcher, &replacement, true, &completion)
+                .unwrap(),
+            RecoveryOutcome::Duplicate
+        );
+        assert_eq!(bus.relay.recovery_spent(LANE).unwrap(), [accepted_claim]);
+        bus.relay
+            .clear_lane_scope(LANE, rebound.scope_revision)
+            .unwrap();
+        assert!(
+            bus.relay
+                .rebind_scoped_codex_wake(&rebound, &competing)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[trace("FR-078-AC-1", "FR-078-AC-2", "FR-078-AC-4")]
