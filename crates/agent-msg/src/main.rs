@@ -1769,8 +1769,8 @@ fn read_openshell_handle(
 fn openshell_lifecycle_proof(
     recipient: &relay_core::OpenShellRecipient,
 ) -> Result<relay_core::OpenShellLifecycleProof, BoxError> {
-    let get = Command::new("openshell")
-        .arg("sandbox")
+    let mut get = Command::new("openshell");
+    get.arg("sandbox")
         .arg("get")
         .arg(&recipient.sandbox_name)
         .arg("--gateway")
