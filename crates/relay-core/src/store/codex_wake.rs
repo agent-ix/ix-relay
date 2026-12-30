@@ -151,6 +151,7 @@ struct TicketEpochs {
 struct WakeScope {
     revision: u64,
     retained_tickets: Vec<String>,
+    has_ticket_epochs: bool,
 }
 
 impl CodexWakeRequest {
@@ -325,6 +326,71 @@ impl Relay {
             .arg(ready.map_or("", |ready| &ready.owner))
             .query(&mut self.conn)?;
         Ok(committed == Some((1,)))
+    }
+
+    /// Continue a live declared scoped wake into the verified replacement process.
+    /// The caller verifies the accepted Stop, protected case and native replacement,
+    /// and fences the old process before requesting the rebind.
+    ///
+    /// # Errors
+    /// Invalid identities, unavailable relay state, or an uncertain response.
+    #[implements("FR-078-AC-8")]
+    pub fn rebind_scoped_codex_wake(
+        &mut self,
+        expected: &CodexWakeLease,
+        replacement: &WorkBinding,
+    ) -> Result<Option<CodexWakeLease>> {
+        if WakeRoute::configured()? != WakeRoute::Scoped
+            || replacement.process_id == expected.recipient.process_id
+            || *replacement
+                != (WorkBinding {
+                    process_id: replacement.process_id,
+                    ..expected.recipient.clone()
+                })
+        {
+            return Ok(None);
+        }
+        let request = &expected.request;
+        let watcher = &expected.watcher;
+        let key = self.codex_wake_lane_key(&request.lane)?;
+        let ready = self.scoped_codex_wake_ready(&request.program, &request.lane, watcher)?;
+        let mut keys = self.codex_wake_watch_keys(&key, &request.program, watcher, replacement);
+        keys.push(ready.key.clone());
+        self.watched_handoff(&keys, |relay| {
+            let Some(stored) = relay.codex_wake_record(&key)? else {
+                return Ok(None);
+            };
+            if stored.route() != WakeRoute::Scoped
+                || stored.lease() != expected
+                || expected.expires_at_ms <= relay.relay_now_ms()?
+                || !relay.scoped_codex_wake_ready_now(&ready)?
+                || !relay
+                    .codex_wake_authority(request, watcher, replacement)?
+                    .is_some_and(|scope| {
+                        scope.has_ticket_epochs
+                            && scope.revision == expected.scope_revision
+                            && scope.retained_tickets == expected.retained_tickets
+                    })
+            {
+                return Ok(None);
+            }
+            let rebound = CodexWakeLease {
+                recipient: replacement.clone(),
+                ..stored.into_lease()
+            };
+            let record = StoredLease::new(rebound, WakeRoute::Scoped);
+            let committed: Option<(Option<String>,)> = redis::pipe()
+                .atomic()
+                .cmd("SET")
+                .arg(&key)
+                .arg(encode(&record))
+                .arg("XX")
+                .arg("KEEPTTL")
+                .query(&mut relay.conn)?;
+            Ok(committed
+                .and_then(|(reply,)| reply)
+                .map(|_| record.into_lease()))
+        })
     }
 
     /// Read a current registration. Reading cannot reserve or send a reminder.
@@ -628,6 +694,7 @@ impl Relay {
             .arg(&key)
             .arg(format!("epoch:{}", revision_key(&lane)))
             .query(&mut self.conn)?;
+        let has_ticket_epochs = raw.is_some();
         let tickets: Vec<_> = scope
             .refs
             .into_iter()
@@ -668,6 +735,7 @@ impl Relay {
         Ok(Some(WakeScope {
             revision,
             retained_tickets,
+            has_ticket_epochs,
         }))
     }
 }
