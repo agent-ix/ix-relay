@@ -41,9 +41,12 @@ actual native shell and protected completed command to the exact role, pane,
 thread and live kernel process incarnation. The supplemental evidence can
 retain a canonical registration for the current scoped lease. It cannot enroll
 a new session, replace a contrary Herdr report or authorize ordinary inbox
-delivery. A scoped consumer names the exact original native thread. Queue
-acceptance and the receiving process's subsequent result readback are separate
-observations.
+delivery. Under the supported stock Herdr/Codex launch, a native session report
+for this process supplies the concrete thread ID. The native attachment persists
+through ordinary agent state transitions in that process. A changed native ID
+refuses the supplemental association. A scoped consumer names the exact
+original native thread. Queue acceptance and the receiving process's subsequent
+result readback are separate observations.
 
 On a later observation of the same still-running attempt, Board may renew the
 rebound lease. Relay compares the exact live lease, verifies current authority
