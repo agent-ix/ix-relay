@@ -702,10 +702,12 @@ mod tests {
         assert_eq!(result.reply, "acknowledged");
         let calls = runner.calls.borrow();
         assert_eq!(calls.len(), 3);
-        assert!(calls[1].windows(2).any(|pair| {
-            pair[0] == "CODEX_THREAD_ID=01a2c006-b93d-7671-b427-f0970a5fc1c3"
-                && pair[1] == "--gateway"
-        }));
+        let thread_env = calls[1]
+            .iter()
+            .position(|arg| arg == "CODEX_THREAD_ID=01a2c006-b93d-7671-b427-f0970a5fc1c3")
+            .unwrap();
+        let gateway_scope = calls[1].iter().position(|arg| arg == "--gateway").unwrap();
+        assert!(thread_env < gateway_scope);
         assert!(
             calls[1]
                 .windows(2)
