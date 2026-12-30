@@ -4,12 +4,12 @@
 use std::{collections::BTreeMap, num::NonZeroUsize, thread, time::Duration};
 
 use ix_trace_rs::trace;
-use redis::Commands;
+use redis::{Commands, streams::StreamRangeReply};
 use relay_core::{
-    AgentName, Claim, Message, Now, Popper, Registration, Relay,
+    AgentName, Claim, Message, Now, Popper, Registration, Relay, Target,
     receipts::{
         DeliveryEvidence, RECEIPT_EVENT_CAP, RECEIPT_WINDOW_MS, ReceiptCoverageReason,
-        ReceiptExport, ReceiptOutcome, ReceiptRequest,
+        ReceiptEvent, ReceiptExport, ReceiptOutcome, ReceiptRequest,
     },
 };
 use relay_test_support::Bus;
@@ -34,6 +34,103 @@ fn codex_queue_acceptance_receipt_has_a_stable_distinct_value() {
         serde_json::from_str::<DeliveryEvidence>("\"codex_queued\"").unwrap(),
         DeliveryEvidence::CodexQueued
     );
+}
+
+#[test]
+#[trace("FR-010-AC-1", "FR-067-AC-1")]
+fn ordinary_send_declares_receipt_keys_for_redis_acl() {
+    let Some(mut bus) = Bus::connect("ordinary_send_acl") else {
+        return;
+    };
+    let recipient = name("acl-receiver");
+    bus.relay
+        .register(&Registration {
+            name: recipient.clone(),
+            machine: "fixture".parse().unwrap(),
+            kind: "codex".into(),
+            session_id: None,
+            cwd: None,
+            herdr_pane: None,
+            place: None,
+            last_seen_ms: 0,
+        })
+        .unwrap();
+
+    let user = format!("acltest{}", std::process::id());
+    let password = "isolated-test-password";
+    let cleanup = AclUserCleanup {
+        admin: redis::Client::open(bus.url.as_str())
+            .and_then(|client| client.get_connection())
+            .unwrap(),
+        user: user.clone(),
+    };
+    redis::cmd("ACL")
+        .arg("SETUSER")
+        .arg(&user)
+        .arg("reset")
+        .arg("on")
+        .arg(format!(">{password}"))
+        .arg(format!("~{}*", bus.prefix))
+        .arg("+@all")
+        .exec(&mut bus.raw)
+        .unwrap();
+
+    let mut authenticated_url = redis::parse_redis_url(&bus.url).unwrap();
+    authenticated_url.set_username(&user).unwrap();
+    authenticated_url.set_password(Some(password)).unwrap();
+    let mut acl_relay = Relay::connect(authenticated_url.as_str(), Duration::from_secs(2))
+        .unwrap()
+        .with_prefix(bus.prefix.clone());
+    let text = "ordinary Herdr control";
+    let sent = acl_relay.send(&Message {
+        from: name("acl-sender"),
+        to: Target::Agent(recipient.clone()),
+        text: text.into(),
+        sent_at_ms: 42,
+        forwarded: false,
+    });
+
+    assert_eq!(sent.unwrap(), vec![recipient]);
+    let inbox: Vec<String> = redis::cmd("LRANGE")
+        .arg(bus.key("inbox:acl-receiver"))
+        .arg(0)
+        .arg(-1)
+        .query(&mut bus.raw)
+        .unwrap();
+    assert_eq!(inbox.len(), 1);
+    let stored: serde_json::Value = serde_json::from_str(&inbox[0]).unwrap();
+    assert_eq!(stored["text"], text);
+    assert_eq!(stored["from"], "acl-sender");
+    assert_eq!(stored["to"], "acl-receiver");
+
+    let receipts: StreamRangeReply = redis::cmd("XRANGE")
+        .arg(bus.key("receipts"))
+        .arg("-")
+        .arg("+")
+        .query(&mut bus.raw)
+        .unwrap();
+    assert_eq!(receipts.ids.len(), 1);
+    let event_json = receipts.ids[0].get::<String>("event").unwrap();
+    let event: ReceiptEvent = serde_json::from_str(&event_json).unwrap();
+    assert_eq!(event.outcome, ReceiptOutcome::Queued);
+    assert_eq!(event.sender, "acl-sender");
+    assert_eq!(event.target, "acl-receiver");
+
+    drop(cleanup);
+}
+
+struct AclUserCleanup {
+    admin: redis::Connection,
+    user: String,
+}
+
+impl Drop for AclUserCleanup {
+    fn drop(&mut self) {
+        let _ = redis::cmd("ACL")
+            .arg("DELUSER")
+            .arg(&self.user)
+            .exec(&mut self.admin);
+    }
 }
 
 fn bus() -> Option<Bus> {
