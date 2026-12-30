@@ -1,0 +1,30 @@
+// M16: model a binding decision for an authenticated native SessionStart
+// or a verified local topology observation. No mail custody is granted.
+language "ix:native" edition "1-draft";
+profile v = "filament.value.complete/v1";
+enum Move { Initial, SameIdentity, Relink, Replacement }
+enum Binding { Unverified, Live, Relinked, Replaced }
+
+function bind using v(move: Move, genuineOrigin: Boolean, sessionCurrent: Boolean,
+                       homeVerified: Boolean, topologyVerified: Boolean,
+                       priorFenced: Boolean, successorAuthorized: Boolean): Binding pure {
+  if not genuineOrigin or not sessionCurrent or not homeVerified or not topologyVerified then Binding::Unverified
+  else if move = Move::Relink then Binding::Relinked
+  else if move = Move::Replacement then
+    if priorFenced and successorAuthorized then Binding::Replaced else Binding::Unverified
+  else Binding::Live
+}
+function checkRegistration using v(): Boolean pure {
+  let values: Sequence<Boolean>[2, 2] = sequence[true, false] in
+  let moves: Sequence<Move>[4, 4] = sequence[Move::Initial, Move::SameIdentity, Move::Relink, Move::Replacement] in
+  (forall(move in moves: forall(originVerified in values: forall(sessionLive in values: forall(home in values:
+    forall(topology in values: forall(fenced in values: forall(authorized in values:
+      let verdict: Binding = bind(move, originVerified, sessionLive, home, topology, fenced, authorized) in
+      (verdict = Binding::Unverified or (originVerified and sessionLive and home and topology))
+      and (verdict != Binding::Replaced or (move = Move::Replacement and fenced and authorized))
+      and (verdict != Binding::Relinked or move = Move::Relink)
+  ))))))))
+  and bind(Move::Relink, true, true, true, true, false, false) = Binding::Relinked
+  and bind(Move::Replacement, true, true, true, true, false, true) = Binding::Unverified
+  and bind(Move::Replacement, true, true, true, true, true, true) = Binding::Replaced
+}

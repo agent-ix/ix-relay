@@ -1,0 +1,19 @@
+{
+  "format": "native-run/1",
+  "request": {
+    "models": [],
+    "program": {
+      "source": {
+        "file": "M22.fsl",
+        "authority": "agent-ix/ix-relay",
+        "identity": "agent-ix/ix-relay/M22/draft",
+        "document": "M22",
+        "formal_revision": 1
+      }
+    },
+    "call": {
+      "function": "checkRecovery",
+      "arguments": []
+    }
+  }
+}

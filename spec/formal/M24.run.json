@@ -1,0 +1,19 @@
+{
+  "format": "native-run/1",
+  "request": {
+    "models": [],
+    "program": {
+      "source": {
+        "file": "M24.fsl",
+        "authority": "agent-ix/ix-relay",
+        "identity": "agent-ix/ix-relay/M24/draft",
+        "document": "M24",
+        "formal_revision": 1
+      }
+    },
+    "call": {
+      "function": "checkWake",
+      "arguments": []
+    }
+  }
+}

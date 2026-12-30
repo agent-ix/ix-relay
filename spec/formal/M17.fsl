@@ -1,0 +1,36 @@
+// M17: one sender/destination/dedup scope, one atomic reserved append.
+// Scope comparison includes canonical message content and any grant/epoch.
+language "ix:native" edition "1-draft";
+profile v = "filament.value.complete/v1";
+enum Store { Empty, Queued, Cancelled }
+enum Action { Send, Cancel }
+enum KnownKey { Exact, Conflicting, Foreign }
+enum Disposition { Committed, ReturnedOriginal, Refused, Ended }
+
+function decideEnqueue using v(prior: Store, action: Action, keyMatch: KnownKey, authenticated: Boolean,
+                       validRecipient: Boolean, validAuthority: Boolean): Disposition pure {
+  if not authenticated then Disposition::Refused
+  else if prior = Store::Queued then
+    if keyMatch = KnownKey::Exact then Disposition::ReturnedOriginal else Disposition::Refused
+  else if prior = Store::Cancelled then Disposition::Ended
+  else if keyMatch != KnownKey::Exact then Disposition::Refused
+  else if action = Action::Cancel then Disposition::Ended
+  else if validRecipient and validAuthority then Disposition::Committed
+  else Disposition::Refused
+}
+function checkSend using v(): Boolean pure {
+  let states: Sequence<Store>[3, 3] = sequence[Store::Empty, Store::Queued, Store::Cancelled] in
+  let actions: Sequence<Action>[2, 2] = sequence[Action::Send, Action::Cancel] in
+  let keys: Sequence<KnownKey>[3, 3] = sequence[KnownKey::Exact, KnownKey::Conflicting, KnownKey::Foreign] in
+  let values: Sequence<Boolean>[2, 2] = sequence[true, false] in
+  (forall(prior in states: forall(action in actions: forall(keyMatch in keys: forall(authenticated in values:
+    forall(recipient in values: forall(authority in values:
+      let verdict: Disposition = decideEnqueue(prior, action, keyMatch, authenticated, recipient, authority) in
+      (verdict != Disposition::Committed or (prior = Store::Empty and action = Action::Send
+        and keyMatch = KnownKey::Exact and authenticated and recipient and authority))
+      and (verdict != Disposition::ReturnedOriginal or (prior = Store::Queued and keyMatch = KnownKey::Exact and authenticated))
+  )))))))
+  and decideEnqueue(Store::Empty, Action::Send, KnownKey::Exact, true, true, true) = Disposition::Committed
+  and decideEnqueue(Store::Queued, Action::Send, KnownKey::Conflicting, true, true, true) = Disposition::Refused
+  and decideEnqueue(Store::Queued, Action::Cancel, KnownKey::Exact, true, true, true) = Disposition::ReturnedOriginal
+}

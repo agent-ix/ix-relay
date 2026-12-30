@@ -1,0 +1,19 @@
+{
+  "format": "native-run/1",
+  "request": {
+    "models": [],
+    "program": {
+      "source": {
+        "file": "M16.fsl",
+        "authority": "agent-ix/ix-relay",
+        "identity": "agent-ix/ix-relay/M16/draft",
+        "document": "M16",
+        "formal_revision": 1
+      }
+    },
+    "call": {
+      "function": "checkRegistration",
+      "arguments": []
+    }
+  }
+}

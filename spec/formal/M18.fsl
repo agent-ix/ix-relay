@@ -1,0 +1,65 @@
+// M18. One original, two possible claimants. The store serializes CAS.
+// Native proofs are abstract truth values supplied by the owning adapter.
+language "ix:native" edition "1-draft";
+profile v = "filament.value.complete/v1";
+
+enum Holder { Inbox, Hook, Watcher, Quarantine, Settled }
+enum Signal { ClaimHook, ClaimWatcher, Expire, FenceAndRecover, Settle, Remove }
+record Evidence {
+  exactOriginal: Boolean;
+  currentLease: Boolean;
+  priorCannotAct: Boolean;
+  finalProviderProof: Boolean;
+}
+
+function canDeliver using v(holder: Holder, claimant: Holder, e: Evidence): Boolean pure {
+  e.exactOriginal and e.currentLease and holder = claimant
+    and (holder = Holder::Hook or holder = Holder::Watcher)
+}
+
+function advance using v(holder: Holder, signal: Signal, e: Evidence): Holder pure {
+  if not e.exactOriginal then holder
+  else if signal = Signal::ClaimHook and holder = Holder::Inbox then Holder::Hook
+  else if signal = Signal::ClaimWatcher and holder = Holder::Inbox then Holder::Watcher
+  else if signal = Signal::Expire and (holder = Holder::Hook or holder = Holder::Watcher)
+    then if e.priorCannotAct then Holder::Inbox else Holder::Quarantine
+  else if signal = Signal::FenceAndRecover and holder = Holder::Quarantine and e.priorCannotAct
+    then Holder::Inbox
+  else if signal = Signal::Settle and e.currentLease and e.finalProviderProof
+    and (holder = Holder::Hook or holder = Holder::Watcher) then Holder::Settled
+  else if signal = Signal::Remove and holder = Holder::Inbox and e.priorCannotAct
+    then Holder::Settled
+  else holder
+}
+
+function stepSafe using v(holder: Holder, signal: Signal, ev: Evidence): Boolean pure {
+  let nextOwner: Holder = advance(holder, signal, ev) in
+  (not canDeliver(nextOwner, Holder::Hook, ev) or not canDeliver(nextOwner, Holder::Watcher, ev))
+    and (ev.exactOriginal or nextOwner = holder)
+    and (holder != Holder::Settled or nextOwner = Holder::Settled)
+    and (holder != Holder::Quarantine or nextOwner != Holder::Inbox or ev.priorCannotAct)
+    and (signal != Signal::Expire or ev.priorCannotAct or nextOwner != Holder::Inbox or holder = Holder::Inbox)
+}
+
+function checkCustody using v(): Boolean pure {
+  let values: Sequence<Boolean>[2, 2] = sequence[true, false] in
+  let holders: Sequence<Holder>[5, 5] =
+    sequence[Holder::Inbox, Holder::Hook, Holder::Watcher, Holder::Quarantine, Holder::Settled] in
+  let signals: Sequence<Signal>[6, 6] =
+    sequence[Signal::ClaimHook, Signal::ClaimWatcher, Signal::Expire, Signal::FenceAndRecover, Signal::Settle, Signal::Remove] in
+  let good: Evidence = Evidence {exactOriginal: true, currentLease: true, priorCannotAct: true, finalProviderProof: true} in
+  let unresolved: Evidence = Evidence {exactOriginal: true, currentLease: false, priorCannotAct: false, finalProviderProof: false} in
+  let firstHolder: Holder = advance(Holder::Inbox, Signal::ClaimHook, good) in
+  let held: Holder = advance(firstHolder, Signal::Expire, unresolved) in
+  (forall(currentHolder in holders: forall(stepSignal in signals:
+    forall(exactMatch in values: forall(leaseCurrent in values: forall(fenced in values: forall(proofVerified in values:
+      stepSafe(currentHolder, stepSignal, Evidence {
+        exactOriginal: exactMatch, currentLease: leaseCurrent, priorCannotAct: fenced, finalProviderProof: proofVerified
+      })
+    )))))))
+  and firstHolder = Holder::Hook
+  and advance(firstHolder, Signal::ClaimWatcher, good) = Holder::Hook
+  and held = Holder::Quarantine
+  and advance(held, Signal::ClaimWatcher, unresolved) = Holder::Quarantine
+  and advance(advance(held, Signal::FenceAndRecover, good), Signal::ClaimWatcher, good) = Holder::Watcher
+}

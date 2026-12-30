@@ -1,0 +1,29 @@
+// M15: one host publication and one lookup. Classification is based on
+// a verified exact address, current host generation and complete coverage.
+language "ix:native" edition "1-draft";
+profile v = "filament.value.complete/v1";
+enum MatchSet { Empty, Exact, Multiple, Unverified }
+enum Answer { Absent, Unique, Ambiguous, Unavailable }
+
+function answer using v(addressOk: Boolean, currentHost: Boolean, leaseLive: Boolean,
+                         coverageComplete: Boolean, candidates: MatchSet): Answer pure {
+  if not addressOk then Answer::Absent
+  else if not currentHost or not leaseLive or not coverageComplete then Answer::Unavailable
+  else if candidates = MatchSet::Empty then Answer::Absent
+  else if candidates = MatchSet::Exact then Answer::Unique
+  else if candidates = MatchSet::Multiple then Answer::Ambiguous
+  else Answer::Unavailable
+}
+function checkDirectory using v(): Boolean pure {
+  let values: Sequence<Boolean>[2, 2] = sequence[true, false] in
+  let matches: Sequence<MatchSet>[4, 4] = sequence[MatchSet::Empty, MatchSet::Exact, MatchSet::Multiple, MatchSet::Unverified] in
+  (forall(addr in values: forall(hostCurrent in values: forall(fresh in values: forall(complete in values: forall(candidateSet in matches:
+    let verdict: Answer = answer(addr, hostCurrent, fresh, complete, candidateSet) in
+    (verdict != Answer::Unique or (addr and hostCurrent and fresh and complete and candidateSet = MatchSet::Exact))
+      and (verdict != Answer::Absent or not addr or (hostCurrent and fresh and complete and candidateSet = MatchSet::Empty))
+      and (verdict != Answer::Ambiguous or candidateSet = MatchSet::Multiple)
+  ))))))
+  and answer(true, true, true, true, MatchSet::Exact) = Answer::Unique
+  and answer(true, true, false, true, MatchSet::Empty) = Answer::Unavailable
+  and answer(true, true, true, true, MatchSet::Multiple) = Answer::Ambiguous
+}
