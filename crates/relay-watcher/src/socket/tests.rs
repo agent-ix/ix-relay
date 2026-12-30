@@ -5365,6 +5365,70 @@ fn both_delivery_routes_preserve_local_directory_observation_authority() {
     assert!(!Routed::herdr_only(FakeHerdr::default()).directory_observations());
 }
 
+#[test]
+#[trace("FR-078-AC-9")]
+fn both_delivery_routes_forward_the_exact_declared_codex_resume() {
+    use relay_core::{Address, MachineName, Place, work::WorkBinding};
+    use relay_ops::work::{DeclaredResume, WorkObservation};
+
+    use crate::herdr::{AgentGet, Herdr, ProcessError};
+
+    #[derive(Clone)]
+    struct ResumeHerdr(WorkObservation);
+
+    impl Herdr for ResumeHerdr {
+        fn get(&self, _: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
+            unreachable!("a resume observation does not use agent get on the route")
+        }
+
+        fn notify(&self, _: &str, _: &str) -> Result<(), ProcessError> {
+            unreachable!("a resume observation sends no notification")
+        }
+
+        fn codex_resume(&self, lane: &Address, machine: &MachineName) -> Option<WorkObservation> {
+            assert_eq!(lane.to_string(), self.0.binding.address);
+            assert_eq!(machine, &self.0.binding.machine);
+            Some(self.0.clone())
+        }
+    }
+
+    let lane: Address = "node-a:SWM:code".parse().unwrap();
+    let machine: MachineName = "node-a".parse().unwrap();
+    let binding = WorkBinding {
+        machine: machine.clone(),
+        pane: "w1:p1".parse().unwrap(),
+        session: SESSION.parse().unwrap(),
+        process_id: 4242,
+        kind: "codex".into(),
+        address: lane.to_string(),
+    };
+    let proof = DeclaredResume {
+        program: "SWM".into(),
+        place: Place {
+            workspace: "SWM".into(),
+            tab: "code".into(),
+            herdr_ids: None,
+        },
+    };
+    let herdr = ResumeHerdr(WorkObservation {
+        binding: binding.clone(),
+        declared_resume: Some(proof.clone()),
+        status: "idle".into(),
+        panes: vec![],
+    });
+    let rig = Rig::new(Act::Silent);
+    for route in [
+        Routed::herdr_only(herdr.clone()),
+        Routed::socket_first(herdr, rig.deliverer),
+    ] {
+        let observed = route.codex_resume(&lane, &machine).unwrap();
+        assert_eq!(observed.binding, binding);
+        let received = observed.declared_resume.unwrap();
+        assert_eq!(received.program, proof.program);
+        assert_eq!(received.place, proof.place);
+    }
+}
+
 // ---- FR-054: the socket belongs to the session, whatever the kind ------------
 
 /// Delivers one batch for a lead of harness `kind` through `routed`, on the transport
