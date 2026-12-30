@@ -294,7 +294,7 @@ struct NativeResult {
 fn prepare_native_task(
     relay: &mut Relay,
     task: &NativeTask,
-) -> Result<Option<String>, DeliverError> {
+) -> Result<Option<deliver::PreparedDelivery>, DeliverError> {
     let snapshot = relay
         .prepare_openshell_delivery(&task.lead, task.batch, &task.recipient)
         .map_err(|error| DeliverError::Deferred(error.to_string()))?;
@@ -304,7 +304,7 @@ fn prepare_native_task(
             "native final preparation withheld every entry".into(),
         ));
     }
-    Ok(Some(snapshot.render(&task.book)))
+    Ok(Some(snapshot.render(&task.book).into()))
 }
 
 struct NativePending {
@@ -2184,6 +2184,14 @@ fn apply_settlements<H: Herdr + Deliverer>(
                     .ack_delivered(&lead, s.batch, Popper::Watcher, evidence)
                     .map(usize::from)
             }
+            SettleAction::AckCodexTurn(turn) => relay
+                .ack_delivered(
+                    &lead,
+                    s.batch,
+                    Popper::Watcher,
+                    relay_core::receipts::DeliveryEvidence::CodexTurn(turn),
+                )
+                .map(usize::from),
             SettleAction::Requeue => relay.requeue_batch(&lead, s.batch, Popper::Watcher),
             SettleAction::Redeliver => relay.redeliver_batch(&lead, s.batch, Popper::Watcher),
             SettleAction::DeadLetter => relay.dead_letter_batch(
@@ -2217,7 +2225,8 @@ fn apply_settlements<H: Herdr + Deliverer>(
                         }
                         SettleAction::Ack
                         | SettleAction::AckUnconfirmed
-                        | SettleAction::AckQueued => waits.delivered(&lead),
+                        | SettleAction::AckQueued
+                        | SettleAction::AckCodexTurn(_) => waits.delivered(&lead),
                         SettleAction::DeadLetter | SettleAction::Renew(_) => {}
                     }
                 }

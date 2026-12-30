@@ -9,7 +9,7 @@ use relay_core::OpenShellRecipient;
 use relay_core::{BatchId, Message, PaneId, SessionId};
 
 use crate::{
-    deliver::{BatchTarget, DeliverError, Deliverer, Route},
+    deliver::{BatchTarget, DeliverError, Deliverer, PreparedDelivery, Route},
     episodes::{EpisodeKind, Notice},
     herdr::{AgentStatus, Herdr, ProcessError},
 };
@@ -456,12 +456,33 @@ pub fn try_deliver<H: Herdr + Deliverer>(
                 return Err(error);
             }
         };
-        let text = snapshot.as_ref().map_or_else(
-            || Some(batch.rendered.clone()),
-            |snapshot| (!snapshot.messages.is_empty()).then(|| inbox.render_prepared(snapshot)),
-        );
+        let messages = snapshot
+            .as_ref()
+            .map_or(&batch.messages, |value| &value.messages);
+        let mut requires_native_turn = false;
+        if matches!(via, Via::Codex) {
+            for stamp in messages
+                .iter()
+                .filter_map(|message| message.assignment.as_deref())
+            {
+                if registered_session_id != Some(&stamp.session) || lead != stamp.recipient.as_str()
+                {
+                    return Err(DeliverError::NotSent(
+                        "Fleet assignment does not name the registered Codex recipient".into(),
+                    ));
+                }
+                requires_native_turn = true;
+            }
+        }
+        let delivery = (!messages.is_empty()).then(|| PreparedDelivery {
+            text: snapshot.as_ref().map_or_else(
+                || batch.rendered.clone(),
+                |value| inbox.render_prepared(value),
+            ),
+            requires_native_turn,
+        });
         prepared = snapshot;
-        Ok(text)
+        Ok(delivery)
     };
     let result = match via {
         Via::Socket => herdr.post_prepared(&target, &mut prepare),
@@ -540,7 +561,7 @@ pub fn try_deliver_openshell<H: Herdr + Deliverer>(
             |snapshot| (!snapshot.messages.is_empty()).then(|| inbox.render_prepared(snapshot)),
         );
         prepared = snapshot;
-        Ok(text)
+        Ok(text.map(Into::into))
     });
     if let Some(why) = preparation_failed {
         return Outcome::PreparationFailed { why };

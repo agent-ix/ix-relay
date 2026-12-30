@@ -8,7 +8,7 @@ use redis::{Commands, streams::StreamRangeReply};
 use relay_core::{
     AgentName, Claim, Message, Now, Popper, Registration, Relay, Target,
     receipts::{
-        DeliveryEvidence, RECEIPT_EVENT_CAP, RECEIPT_WINDOW_MS, ReceiptCoverageReason,
+        CodexTurn, DeliveryEvidence, RECEIPT_EVENT_CAP, RECEIPT_WINDOW_MS, ReceiptCoverageReason,
         ReceiptEvent, ReceiptExport, ReceiptOutcome, ReceiptRequest,
     },
 };
@@ -34,6 +34,38 @@ fn codex_queue_acceptance_receipt_has_a_stable_distinct_value() {
         serde_json::from_str::<DeliveryEvidence>("\"codex_queued\"").unwrap(),
         DeliveryEvidence::CodexQueued
     );
+}
+
+#[test]
+#[trace("FR-075-AC-11")]
+fn codex_native_turn_receipt_retains_the_original_id_and_exact_attempt() {
+    let Some(mut bus) = bus() else { return };
+    send(&mut bus);
+    let at = now(&mut bus);
+    let batch = claim(&mut bus, at).batch.unwrap();
+    let evidence = DeliveryEvidence::CodexTurn(CodexTurn {
+        session: uuid::Uuid::from_u128(11),
+        turn: uuid::Uuid::from_u128(12),
+        client_message: uuid::Uuid::from_u128(13),
+    });
+    assert!(
+        bus.relay
+            .ack_delivered(&name("receiver"), batch, Popper::Watcher, evidence)
+            .unwrap()
+    );
+    assert!(
+        !bus.relay
+            .ack_delivered(&name("receiver"), batch, Popper::Watcher, evidence)
+            .unwrap()
+    );
+    let report = export(&mut bus);
+    let events: Vec<_> = report.events.iter().map(|entry| &entry.event).collect();
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[2].outcome, ReceiptOutcome::Delivered);
+    assert_eq!(events[2].evidence, Some(evidence));
+    assert_eq!(events[2].original_id, events[0].original_id);
+    assert_eq!(events[2].attempt_id, events[1].attempt_id);
+    assert_eq!(events[3].outcome, ReceiptOutcome::Acknowledged);
 }
 
 #[test]

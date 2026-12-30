@@ -216,7 +216,7 @@ impl Relay {
             .arg(self.keys.inflight_key(agent))
             .arg(batch.get())
             .arg(popper.letter().to_string())
-            .arg(evidence.code())
+            .arg(evidence.code().as_ref())
             .arg(now.arg())
             .arg(self.keys.receipt_stream_key())
             .arg(self.keys.receipt_meta_key())
@@ -433,8 +433,9 @@ fn populate_export(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use ix_trace_rs::trace;
+
+    use super::*;
 
     #[test]
     #[trace("FR-067-AC-5", "FR-067-AC-6", "FR-067-AC-7")]

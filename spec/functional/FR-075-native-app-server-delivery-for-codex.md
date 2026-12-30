@@ -34,6 +34,28 @@ which can differ from the shared daemon's home.
 | FR-075-AC-8 | Real-session acceptance verifies idle and working delivery, unchanged composer drafts, exact recipient identity and per-terminal environment isolation for the selected launch mode. A claim about the selected launch mode requires consumption in the original receiving terminal. | Demonstration |
 | FR-075-AC-9 | When the supplied startup unit is enabled, the host requests idempotent daemon start at login and every 30 seconds after each start job finishes. The unit never invokes restart or bootstrap and leaves an already-running daemon in place. | Demonstration |
 | FR-075-AC-10 | For an authenticated Board recovery wake to an embedded Codex session with a dedicated home, verify the exact foreground process and Herdr session before using that home's queue. Start a short-lived stock app server with an owner-only socket directory under any supported host umask. Its published path is ready when it resolves to a Unix socket, including when Codex publishes an alias. Verify the peer and its queue home before submission, and retain the home with the attempt for reconciliation. Report a readiness timeout as `endpoint_missing` with `no_response` in the session observation and requeue the unsent wake. Treat queue acceptance and native consumption as separate evidence. | Test |
+| FR-075-AC-11 | A managed Fleet assignment sent through the Codex queue is acknowledged only when its exact native turn is verified within the Fleet consumption window. | Test |
+
+## Fleet Consumption
+
+The watcher selects this settlement path from an internally minted managed assignment
+that survives final delivery preparation and names the verified recipient and native
+session. Queue acceptance keeps that Relay attempt in flight. The watcher reads the
+assigned thread's native history for a user item with the exact client message ID
+from the original submission. The success receipt records the native session, turn,
+and client message ID on the original Relay receipt and attempt.
+
+The window is 45 seconds, the controlled gate's observation period. It starts at the
+watcher's verified queue acceptance. If the add response is unavailable, it starts at
+the persisted submission attempt, with acceptance still unverified. An exact matching
+queue item establishes acceptance for that lost-reply path. Complete native history
+with known acceptance and no exact turn by the deadline yields
+`codex_accepted_not_consumed`. Missing sufficient proof yields
+`codex_consumption_unverified`. An exact turn first read after the deadline yields
+`codex_turn_observed_late` when the attempt is still outstanding. These are terminal
+dispositions of the Relay attempt and do not resubmit or touch the native queue.
+If the in-flight row disappeared before settlement, the watcher retains the attempt
+record to prevent a second add of reaped mail.
 
 ## Operating Notes
 

@@ -50,7 +50,7 @@ pub const RECEIPT_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 
 /// A transport observation, never evidence that a recipient read the content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(try_from = "String", into = "String")]
 pub enum DeliveryEvidence {
     /// Hook output was written and flushed.
     HookStdout,
@@ -58,6 +58,8 @@ pub enum DeliveryEvidence {
     HerdrPrompt,
     /// Codex app-server accepted the message into the verified thread queue.
     CodexQueued,
+    /// The exact Codex user message appears in this native turn.
+    CodexTurn(CodexTurn),
     /// The socket receiver's transcript confirmed consumption.
     SocketConfirmed,
     /// The socket receiver reported delivery without transcript confirmation.
@@ -66,17 +68,70 @@ pub enum DeliveryEvidence {
     InboxRead,
 }
 
+/// Content-free join from a claimed Relay delivery to native Codex history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodexTurn {
+    /// Native thread that owns the turn.
+    pub session: uuid::Uuid,
+    /// Native turn containing the exact user item.
+    pub turn: uuid::Uuid,
+    /// Client ID originally sent with the queue submission.
+    pub client_message: uuid::Uuid,
+}
+
 impl DeliveryEvidence {
     #[implements("FR-075-AC-2")]
-    pub(crate) fn code(self) -> &'static str {
-        match self {
+    pub(crate) fn code(self) -> std::borrow::Cow<'static, str> {
+        let code = match self {
             Self::HookStdout => "hook_stdout",
             Self::HerdrPrompt => "herdr_prompt",
             Self::CodexQueued => "codex_queued",
+            Self::CodexTurn(CodexTurn {
+                session,
+                turn,
+                client_message,
+            }) => {
+                return format!("codex_turn:{session}:{turn}:{client_message}").into();
+            }
             Self::SocketConfirmed => "socket_confirmed",
             Self::SocketUnconfirmed => "socket_unconfirmed",
             Self::InboxRead => "inbox_read",
-        }
+        };
+        code.into()
+    }
+}
+
+impl From<DeliveryEvidence> for String {
+    fn from(value: DeliveryEvidence) -> Self {
+        value.code().into_owned()
+    }
+}
+
+impl TryFrom<String> for DeliveryEvidence {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Ok(match value.as_str() {
+            "hook_stdout" => Self::HookStdout,
+            "herdr_prompt" => Self::HerdrPrompt,
+            "codex_queued" => Self::CodexQueued,
+            "socket_confirmed" => Self::SocketConfirmed,
+            "socket_unconfirmed" => Self::SocketUnconfirmed,
+            "inbox_read" => Self::InboxRead,
+            other => {
+                let ["codex_turn", session, turn, client_message] =
+                    other.splitn(5, ':').collect::<Vec<_>>()[..]
+                else {
+                    return Err("unknown delivery evidence");
+                };
+                let parse = |value: &str| value.parse().map_err(|_| "invalid Codex turn evidence");
+                Self::CodexTurn(CodexTurn {
+                    session: parse(session)?,
+                    turn: parse(turn)?,
+                    client_message: parse(client_message)?,
+                })
+            }
+        })
     }
 }
 
@@ -89,6 +144,12 @@ pub enum DeadLetterReason {
     Undeliverable,
     /// The receiver's approval hold expired unanswered.
     HoldExpired,
+    /// Codex accepted the Fleet item, and complete native history did not show its turn by the deadline.
+    CodexAcceptedNotConsumed,
+    /// Codex turn consumption could not be verified by the deadline.
+    CodexConsumptionUnverified,
+    /// The matching native turn first appeared after the Fleet delivery deadline.
+    CodexTurnObservedLate,
     /// Persisted settlement evidence did not retain a more specific cause.
     Unknown,
 }
@@ -99,6 +160,9 @@ impl DeadLetterReason {
             Self::ReceiverDenied => "receiver_denied",
             Self::Undeliverable => "undeliverable",
             Self::HoldExpired => "hold_expired",
+            Self::CodexAcceptedNotConsumed => "codex_accepted_not_consumed",
+            Self::CodexConsumptionUnverified => "codex_consumption_unverified",
+            Self::CodexTurnObservedLate => "codex_turn_observed_late",
             Self::Unknown => "unknown",
         }
     }
