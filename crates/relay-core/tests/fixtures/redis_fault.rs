@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, reason = "Redis fixture assertions")]
 
 use std::{
+    collections::VecDeque,
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     os::unix::net::UnixStream,
@@ -11,6 +12,8 @@ use std::{
 
 use redis::{ConnectionAddr, IntoConnectionInfo};
 use relay_core::Relay;
+
+type Change = Box<dyn FnOnce() -> bool + Send>;
 
 fn resp_frame(reader: &mut impl BufRead) -> Vec<u8> {
     let mut frame = Vec::new();
@@ -91,8 +94,25 @@ pub(crate) fn intercept(
     command: &str,
     before: impl FnOnce() -> bool + Send + 'static,
 ) -> (Relay, thread::JoinHandle<()>) {
+    intercept_sequence(url, prefix, vec![(command, Box::new(before))])
+}
+
+/// Apply each scheduled change before forwarding its matching command.
+pub(crate) fn intercept_sequence(
+    url: &str,
+    prefix: &str,
+    changes: Vec<(&str, Change)>,
+) -> (Relay, thread::JoinHandle<()>) {
     let address = url.into_connection_info().unwrap().addr().clone();
-    let marker = format!("\r\n${}\r\n{command}\r\n", command.len()).into_bytes();
+    let mut changes: VecDeque<_> = changes
+        .into_iter()
+        .map(|(command, change)| {
+            (
+                format!("\r\n${}\r\n{command}\r\n", command.len()).into_bytes(),
+                change,
+            )
+        })
+        .collect();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let worker = thread::spawn(move || {
@@ -112,12 +132,12 @@ pub(crate) fn intercept(
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let mut upstream = BufReader::new(upstream);
-        let mut before = Some(before);
         while !client.fill_buf().unwrap().is_empty() {
             let request = resp_frame(&mut client);
             let mut drop_reply = false;
-            if request.windows(marker.len()).any(|bytes| bytes == marker)
-                && let Some(change) = before.take()
+            if changes.front().is_some_and(|(marker, _)| {
+                request.windows(marker.len()).any(|bytes| bytes == marker)
+            }) && let Some((_, change)) = changes.pop_front()
             {
                 drop_reply = change();
             }
@@ -132,7 +152,7 @@ pub(crate) fn intercept(
             }
             client.get_mut().write_all(&response).unwrap();
         }
-        assert!(before.is_none(), "expected Redis command did not arrive");
+        assert!(changes.is_empty(), "expected Redis command did not arrive");
     });
     let relay = Relay::connect(&format!("redis://127.0.0.1:{port}"), Duration::from_secs(2))
         .unwrap()

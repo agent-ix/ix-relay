@@ -770,6 +770,119 @@ fn delivery_recovery_conflict_and_lost_committed_reply_never_return_a_successful
 }
 
 #[test]
+#[trace("FR-081-AC-3", "FR-081-AC-4", "FR-081-AC-5")]
+fn plain_pop_watches_assignments_arriving_after_discovery_before_removing_a_replacement() {
+    for clear_before_exec in [false, true] {
+        let Some((mut bus, receiver, _)) = setup("plain-pop-proof-discovery") else {
+            return;
+        };
+        assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 0);
+        let mut assigning = bus.another_connection();
+        let mut clearing = bus.another_connection();
+        let mut raw = redis::Client::open(bus.url.as_str())
+            .unwrap()
+            .get_connection()
+            .unwrap();
+        let inbox = bus.key(&format!("inbox:{}", receiver.name));
+        let original_inbox = inbox.clone();
+        let target = receiver.name.clone();
+        let (sent, received) = std::sync::mpsc::sync_channel(1);
+        let (mut guarded, proxy) = redis_fault::intercept_sequence(
+            &bus.url,
+            &bus.prefix,
+            vec![
+                (
+                    "WATCH",
+                    Box::new(move || {
+                        // On the original reader, empty discovery has already returned;
+                        // these writes finish before its first WATCH starts upstream.
+                        assigning
+                            .assign(LANE, &scope(AUTHOR, "A-1"), &message(&target, "old"), 0)
+                            .unwrap();
+                        assigning
+                            .assign(LANE, &scope(AUTHOR, "A-2"), &message(&target, "current"), 1)
+                            .unwrap();
+                        let queued: Vec<Vec<u8>> = raw.lrange(&original_inbox, 0, -1).unwrap();
+                        sent.send(queued).unwrap();
+                        false
+                    }),
+                ),
+                (
+                    "EXEC",
+                    Box::new(move || {
+                        if clear_before_exec {
+                            clearing.clear_lane_scope(LANE, 2).unwrap();
+                        }
+                        false
+                    }),
+                ),
+            ],
+        );
+        let result = guarded.pop_inbox(&receiver.name, NonZeroUsize::new(20).unwrap());
+        drop(guarded);
+        proxy.join().unwrap();
+        let original: Vec<Vec<u8>> = received
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(original.len(), 2);
+        let old: serde_json::Value = serde_json::from_slice(&original[0]).unwrap();
+        let old_id = old["_relay"]["original"].as_str().unwrap();
+        if clear_before_exec {
+            assert!(
+                result.is_err(),
+                "invalidated replacement proof must abort plain removal"
+            );
+            let retained: Vec<Vec<u8>> = bus.raw.lrange(&inbox, 0, -1).unwrap();
+            assert_eq!(
+                retained, original,
+                "both original envelopes and receipt identities must remain queued"
+            );
+        } else {
+            let delivered = result.unwrap();
+            assert_eq!(
+                delivered
+                    .messages
+                    .iter()
+                    .map(|message| message.text.as_str())
+                    .collect::<Vec<_>>(),
+                ["current"]
+            );
+            assert!(delivered.rejected.is_empty());
+            assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 0);
+        }
+        let now = bus.relay.relay_now_ms().unwrap();
+        let events = bus
+            .relay
+            .receipt_export(&ReceiptRequest {
+                since_ms: now - 60_000,
+                until_ms: now,
+                now_ms: now,
+                page_size: 1000,
+                after: None,
+            })
+            .unwrap()
+            .events;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|row| row.event.reason.as_deref() == Some("superseded_assignment"))
+                .count(),
+            usize::from(!clear_before_exec)
+        );
+        assert!(
+            events
+                .iter()
+                .filter(|row| row.event.original_id == old_id)
+                .all(|row| !matches!(
+                    row.event.outcome,
+                    ReceiptOutcome::Delivered | ReceiptOutcome::Acknowledged
+                )),
+            "superseded or retained A is never delivered/acknowledged"
+        );
+    }
+}
+
+#[test]
 #[trace("FR-081-AC-5")]
 fn delivery_recovery_ordinary_preparation_does_not_conflict_with_another_lanes_receipts() {
     let Some((mut bus, receiver, sender)) = setup("unrelated-receipt-traffic") else {
