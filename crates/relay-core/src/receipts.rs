@@ -58,6 +58,8 @@ pub enum DeliveryEvidence {
     HerdrPrompt,
     /// Codex app-server accepted the message into the verified thread queue.
     CodexQueued,
+    /// The exact Fleet submission is durably accepted in the native queue.
+    CodexQueueAccepted(CodexQueueAcceptance),
     /// The exact Codex user message appears in this native turn.
     CodexTurn(CodexTurn),
     /// The socket receiver's transcript confirmed consumption.
@@ -79,6 +81,19 @@ pub struct CodexTurn {
     pub client_message: uuid::Uuid,
 }
 
+/// Source-native evidence of a queued Fleet submission, before turn consumption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodexQueueAcceptance {
+    /// Native thread that owns the queue item.
+    pub session: uuid::Uuid,
+    /// Native queue submission ID.
+    pub queued_submission: uuid::Uuid,
+    /// Client ID originally sent with the queue addition.
+    pub client_message: uuid::Uuid,
+    /// Watcher clock at first verified observation of the queue item.
+    pub first_observed_at_ms: i64,
+}
+
 impl DeliveryEvidence {
     #[implements("FR-075-AC-2")]
     pub(crate) fn code(self) -> std::borrow::Cow<'static, str> {
@@ -86,6 +101,14 @@ impl DeliveryEvidence {
             Self::HookStdout => "hook_stdout",
             Self::HerdrPrompt => "herdr_prompt",
             Self::CodexQueued => "codex_queued",
+            Self::CodexQueueAccepted(CodexQueueAcceptance {
+                session,
+                queued_submission,
+                client_message,
+                first_observed_at_ms,
+            }) => {
+                return format!("codex_queue_accepted:{session}:{queued_submission}:{client_message}:{first_observed_at_ms}").into();
+            }
             Self::CodexTurn(CodexTurn {
                 session,
                 turn,
@@ -119,17 +142,29 @@ impl TryFrom<String> for DeliveryEvidence {
             "socket_unconfirmed" => Self::SocketUnconfirmed,
             "inbox_read" => Self::InboxRead,
             other => {
-                let ["codex_turn", session, turn, client_message] =
-                    other.splitn(5, ':').collect::<Vec<_>>()[..]
-                else {
-                    return Err("unknown delivery evidence");
-                };
                 let parse = |value: &str| value.parse().map_err(|_| "invalid Codex turn evidence");
-                Self::CodexTurn(CodexTurn {
-                    session: parse(session)?,
-                    turn: parse(turn)?,
-                    client_message: parse(client_message)?,
-                })
+                match other.splitn(6, ':').collect::<Vec<_>>()[..] {
+                    ["codex_turn", session, turn, client_message] => Self::CodexTurn(CodexTurn {
+                        session: parse(session)?,
+                        turn: parse(turn)?,
+                        client_message: parse(client_message)?,
+                    }),
+                    [
+                        "codex_queue_accepted",
+                        session,
+                        submission,
+                        client_message,
+                        observed,
+                    ] => Self::CodexQueueAccepted(CodexQueueAcceptance {
+                        session: parse(session)?,
+                        queued_submission: parse(submission)?,
+                        client_message: parse(client_message)?,
+                        first_observed_at_ms: observed
+                            .parse()
+                            .map_err(|_| "invalid Codex observation time")?,
+                    }),
+                    _ => return Err("unknown delivery evidence"),
+                }
             }
         })
     }
@@ -146,6 +181,8 @@ pub enum DeadLetterReason {
     HoldExpired,
     /// Codex accepted the Fleet item, and complete native history did not show its turn by the deadline.
     CodexAcceptedNotConsumed,
+    /// Codex queue acceptance was not verified by the Fleet deadline.
+    CodexAcceptanceUnverified,
     /// Codex turn consumption could not be verified by the deadline.
     CodexConsumptionUnverified,
     /// The matching native turn first appeared after the Fleet delivery deadline.
@@ -155,12 +192,24 @@ pub enum DeadLetterReason {
 }
 
 impl DeadLetterReason {
+    /// Whether this reason requires a protected Fleet settlement.
+    pub fn codex_fleet(self) -> bool {
+        matches!(
+            self,
+            Self::CodexAcceptedNotConsumed
+                | Self::CodexAcceptanceUnverified
+                | Self::CodexConsumptionUnverified
+                | Self::CodexTurnObservedLate
+        )
+    }
+
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::ReceiverDenied => "receiver_denied",
             Self::Undeliverable => "undeliverable",
             Self::HoldExpired => "hold_expired",
             Self::CodexAcceptedNotConsumed => "codex_accepted_not_consumed",
+            Self::CodexAcceptanceUnverified => "codex_acceptance_unverified",
             Self::CodexConsumptionUnverified => "codex_consumption_unverified",
             Self::CodexTurnObservedLate => "codex_turn_observed_late",
             Self::Unknown => "unknown",
@@ -178,6 +227,10 @@ pub enum ReceiptOutcome {
     AttemptStarted,
     /// A transport reported successful submission.
     Delivered,
+    /// An exact Fleet submission was observed in the native Codex queue.
+    CodexQueueAccepted,
+    /// Codex consumed the exact Fleet assignment after the delivery deadline.
+    CodexTurnObservedLate,
     /// The relay committed settlement of a valid in-flight attempt.
     Acknowledged,
     /// The verified recipient explicitly accepted a ticket-bound handoff.

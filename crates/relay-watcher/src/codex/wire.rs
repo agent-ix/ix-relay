@@ -99,8 +99,7 @@ pub(super) struct QueueAddResult {
 pub(super) struct QueuedSubmission {
     pub(super) id: String,
     pub(super) client_user_message_id: String,
-    #[serde(rename = "input")]
-    pub(super) _input: Vec<Value>,
+    pub(super) input: Vec<Value>,
     #[serde(default)]
     #[serde(rename = "responsesapiClientMetadata")]
     pub(super) _responses_api_client_metadata: Option<Value>,
@@ -130,7 +129,7 @@ pub(super) struct RowsResult<T> {
 }
 
 /// One turn of `thread/turns/list`, newest first by default.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct TurnRow {
     #[serde(default)]

@@ -11,14 +11,14 @@
 //! request is a few dozen bytes and cannot block), and it reads only what the
 //! sender already has (the recipient's registration) plus that reply.
 
-use ix_trace_rs::implements;
-use relay_ops::composer::RecipientInput;
 use std::time::Duration;
 
+use ix_trace_rs::implements;
 use relay_core::{
     AgentName, Registration, Relay,
     health::{HeartbeatRead, TICK_FUTURE_TOLERANCE_MS, tick_is_stale},
 };
+use relay_ops::composer::RecipientInput;
 
 /// The longest the whole probe may take once the message is queued (one request,
 /// one reply, each armed with this). Far under the CLI's 3 s: a slow Redis costs a
@@ -445,6 +445,8 @@ pub(crate) fn query(
                             "delivery_in_flight"
                         }
                         ReceiptOutcome::Delivered => "transport_delivered",
+                        ReceiptOutcome::CodexQueueAccepted => "codex_queue_accepted",
+                        ReceiptOutcome::CodexTurnObservedLate => "codex_turn_observed_late",
                         ReceiptOutcome::Acknowledged => "transport_acknowledged",
                         ReceiptOutcome::Acted => "ticket_handoff_accepted",
                         ReceiptOutcome::Removed => "inbox_removed",
@@ -483,8 +485,9 @@ pub(crate) fn query(
 
 #[cfg(test)]
 mod delivery_tests {
-    use super::*;
     use ix_trace_rs::trace;
+
+    use super::*;
 
     #[test]
     #[trace("FR-041-AC-1")]

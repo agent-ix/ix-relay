@@ -99,6 +99,14 @@ impl Keys {
         format!("{}inbox:{agent}", self.prefix)
     }
 
+    pub(super) fn codex_fleet_key(&self, agent: &AgentName) -> String {
+        format!("{}codex-fleet:{agent}", self.prefix)
+    }
+
+    pub(super) fn codex_fleet_settled_key(&self, agent: &AgentName, original: &str) -> String {
+        format!("{}codex-fleet-settled:{agent}:{original}", self.prefix)
+    }
+
     pub(super) fn agents_key(&self) -> String {
         format!("{}agents", self.prefix)
     }

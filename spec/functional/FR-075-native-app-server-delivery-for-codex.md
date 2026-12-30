@@ -40,22 +40,36 @@ which can differ from the shared daemon's home.
 
 The watcher selects this settlement path from an internally minted managed assignment
 that survives final delivery preparation and names the verified recipient and native
-session. Queue acceptance keeps that Relay attempt in flight. The watcher reads the
-assigned thread's native history for a user item with the exact client message ID
-from the original submission. The success receipt records the native session, turn,
-and client message ID on the original Relay receipt and attempt.
+session. Before submission the watcher durably records the original claims and a
+SHA-256 fingerprint of the exact native text input, then reserves those originals
+against the current assignment in Redis. Hook and watcher preparation both withhold
+reserved originals after lease recovery while continuing with other mail.
+
+Queue acceptance keeps the Relay attempt in flight. The watcher reads the assigned
+thread's full native history for a user item with both the original client message ID
+and the exact input fingerprint. The success receipt records the native session, turn,
+and client message ID on the original Relay receipt and attempt. A scan that stops
+before reading a contiguous history interval cannot prove absence.
+The `codex_queue_accepted` receipt records the original, attempt, native thread,
+queue item and client IDs, with the watcher's first verified observation time.
+It is separate from native turn evidence. A lost add reply requires an exact queue
+readback for the acceptance receipt. The provider's actual acceptance time is unknown.
 
 The window is 45 seconds, the controlled gate's observation period. It starts at the
 watcher's verified queue acceptance. If the add response is unavailable, it starts at
 the persisted submission attempt, with acceptance still unverified. An exact matching
 queue item establishes acceptance for that lost-reply path. Complete native history
 with known acceptance and no exact turn by the deadline yields
-`codex_accepted_not_consumed`. Missing sufficient proof yields
-`codex_consumption_unverified`. An exact turn first read after the deadline yields
-`codex_turn_observed_late` when the attempt is still outstanding. These are terminal
-dispositions of the Relay attempt and do not resubmit or touch the native queue.
-If the in-flight row disappeared before settlement, the watcher retains the attempt
-record to prevent a second add of reaped mail.
+`codex_accepted_not_consumed`. The reasons `codex_acceptance_unverified` and
+`codex_consumption_unverified` identify evidence gaps. A matching turn first read
+after the deadline produces a `codex_turn_observed_late` receipt attributed to the
+same original, attempt, session and turn. The watcher checks for late consumption
+through the receipt retention window while accepting unrelated mail.
+
+Settlement removes the reserved original from its current claim or from the inbox
+after lease recovery. Redis commits its receipt and fence transition in the same
+transaction. A repeated settlement reads back the exact committed decision after a
+lost response. Events observed after the deadline never resubmit the native item.
 
 ## Operating Notes
 

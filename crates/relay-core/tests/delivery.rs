@@ -12,7 +12,10 @@ use relay_core::{
         AssignmentSchema, AssignmentState, CLOCK_SKEW_MS, ManagedAssignmentStamp, STALE_AFTER_MS,
         assignment_state,
     },
-    receipts::{DeliveryEvidence, InboxEntry, ReceiptOutcome, ReceiptRequest},
+    receipts::{
+        CodexQueueAcceptance, CodexTurn, DeadLetterReason, DeliveryEvidence, InboxEntry,
+        ReceiptOutcome, ReceiptRequest,
+    },
 };
 use relay_test_support::Bus;
 
@@ -150,6 +153,10 @@ fn only_consistent_newer_same_authority_and_native_recipient_proves_replacement(
 }
 
 fn setup(test: &str) -> Option<(Bus, Registration, Registration)> {
+    setup_session(test, "recipient")
+}
+
+fn setup_session(test: &str, recipient_session: &str) -> Option<(Bus, Registration, Registration)> {
     let mut bus = Bus::connect(test)?;
     let now = bus.relay.relay_now_ms().unwrap();
     let registration = |session: &str, tab: &str, pane: &str| {
@@ -177,7 +184,7 @@ fn setup(test: &str) -> Option<(Bus, Registration, Registration)> {
             last_seen_ms: now,
         }
     };
-    let receiver = registration("recipient", "code", "w1:p1");
+    let receiver = registration(recipient_session, "code", "w1:p1");
     let sender = registration("sender", "plan", "w1:p2");
     bus.relay.register(&receiver).unwrap();
     bus.relay.register(&sender).unwrap();
@@ -232,6 +239,233 @@ fn proof(bus: &mut Bus, address: &str) -> relay_core::DirectoryRecipient {
         panic!("unique synthetic proof");
     };
     *proof
+}
+
+#[test]
+#[trace("FR-075-AC-11")]
+fn codex_fleet_fence_withholds_reaped_original_from_both_poppers_and_settles_once() {
+    for consumed in [true, false] {
+        let session_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let Some((mut bus, receiver, _sender)) = setup_session("codex-fleet-fence", session_id)
+        else {
+            return;
+        };
+        let session = receiver.session_id.as_ref().unwrap();
+        let wrong = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".parse().unwrap();
+        let reason = DeadLetterReason::CodexAcceptedNotConsumed;
+        let turn = CodexTurn {
+            session: session_id.parse().unwrap(),
+            turn: uuid::Uuid::from_u128(92),
+            client_message: uuid::Uuid::from_u128(93),
+        };
+        bus.relay
+            .assign(
+                LANE,
+                &scope(AUTHOR, "A-1"),
+                &message(&receiver.name, "original Fleet assignment"),
+                0,
+            )
+            .unwrap();
+        let original = claim(&mut bus, &receiver);
+        let original_batch = original.batch.unwrap();
+        let prepared = bus
+            .relay
+            .prepare_delivery(&receiver.name, original_batch, Popper::Watcher)
+            .unwrap();
+        assert_eq!(prepared.states, [AssignmentState::Current]);
+        let claims: Vec<_> = prepared.claims.into_iter().collect::<Option<_>>().unwrap();
+        assert!(
+            bus.relay
+                .reserve_codex_fleet(&receiver.name, original_batch, &wrong, &claims)
+                .is_err()
+        );
+        bus.relay
+            .reserve_codex_fleet(&receiver.name, original_batch, session, &claims)
+            .unwrap();
+        let now = bus.relay.relay_now_ms().unwrap();
+        let acceptance = CodexQueueAcceptance {
+            session: turn.session,
+            queued_submission: uuid::Uuid::from_u128(94),
+            client_message: turn.client_message,
+            first_observed_at_ms: now,
+        };
+        if !consumed {
+            let (mut dropping, proxy) =
+                redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", || true);
+            assert!(
+                dropping
+                    .record_codex_fleet_acceptance(
+                        &receiver.name,
+                        original_batch,
+                        session,
+                        &claims,
+                        acceptance
+                    )
+                    .is_err()
+            );
+            proxy.join().unwrap();
+            assert_eq!(
+                bus.relay
+                    .record_codex_fleet_acceptance(
+                        &receiver.name,
+                        original_batch,
+                        session,
+                        &claims,
+                        acceptance
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+        bus.relay
+            .reap_expired(&receiver.name, relay_core::Now::AtMs(now + 120_000))
+            .unwrap();
+        bus.relay
+            .send(&message(&receiver.name, "fresh unrelated mail"))
+            .unwrap();
+        for popper in [Popper::Hook, Popper::Watcher] {
+            let popped = bus
+                .relay
+                .pop_inbox_budget(
+                    &receiver.name,
+                    NonZeroUsize::new(20).unwrap(),
+                    16 * 1024,
+                    Claim::new(popper),
+                )
+                .unwrap();
+            let batch = popped.batch.unwrap();
+            assert!(
+                popped
+                    .messages
+                    .iter()
+                    .any(|msg| msg.text == "original Fleet assignment")
+            );
+            let prepared = bus
+                .relay
+                .prepare_delivery(&receiver.name, batch, popper)
+                .unwrap();
+            assert_eq!(prepared.withheld, 1);
+            if popper == Popper::Hook {
+                assert_eq!(
+                    prepared
+                        .messages
+                        .iter()
+                        .map(|msg| msg.text.as_str())
+                        .collect::<Vec<_>>(),
+                    ["fresh unrelated mail"]
+                );
+                assert!(
+                    bus.relay
+                        .ack_delivered(&receiver.name, batch, popper, DeliveryEvidence::HookStdout)
+                        .unwrap()
+                );
+            } else {
+                assert!(prepared.messages.is_empty());
+            }
+        }
+        let result = if consumed { Ok(turn) } else { Err(reason) };
+        let (mut dropping, proxy) = redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", || true);
+        assert!(
+            dropping
+                .settle_codex_fleet(&receiver.name, original_batch, session, &claims, result)
+                .is_err()
+        );
+        proxy.join().unwrap();
+        assert_eq!(
+            bus.relay
+                .settle_codex_fleet(&receiver.name, original_batch, session, &claims, result)
+                .unwrap(),
+            1
+        );
+        assert!(
+            bus.relay
+                .pop_inbox(&receiver.name, NonZeroUsize::MIN)
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        if !consumed {
+            assert!(
+                bus.relay
+                    .record_late_codex_fleet_turn(
+                        &receiver.name,
+                        original_batch,
+                        &wrong,
+                        &claims,
+                        reason,
+                        turn
+                    )
+                    .is_err()
+            );
+            for _ in 0..2 {
+                assert_eq!(
+                    bus.relay
+                        .record_late_codex_fleet_turn(
+                            &receiver.name,
+                            original_batch,
+                            session,
+                            &claims,
+                            reason,
+                            turn
+                        )
+                        .unwrap(),
+                    1
+                );
+            }
+        }
+        let at = bus.relay.relay_now_ms().unwrap() + 121_000;
+        let report = bus
+            .relay
+            .receipt_export(&ReceiptRequest {
+                since_ms: at - 180_000,
+                until_ms: at,
+                now_ms: at,
+                after: None,
+                page_size: 100,
+            })
+            .unwrap();
+        let outcome = if consumed {
+            ReceiptOutcome::Delivered
+        } else {
+            ReceiptOutcome::CodexTurnObservedLate
+        };
+        let accepted: Vec<_> = report
+            .events
+            .iter()
+            .map(|row| &row.event)
+            .filter(|event| {
+                event.original_id == claims[0].original_id
+                    && event.outcome == ReceiptOutcome::CodexQueueAccepted
+            })
+            .collect();
+        assert_eq!(accepted.len(), usize::from(!consumed));
+        if let Some(event) = accepted.first() {
+            assert_eq!(event.event_time_ms, None);
+            assert_eq!(
+                event.attempt_id.as_deref(),
+                Some(claims[0].attempt_id.as_str())
+            );
+            assert_eq!(
+                event.evidence,
+                Some(DeliveryEvidence::CodexQueueAccepted(acceptance))
+            );
+        }
+        let observations: Vec<_> = report
+            .events
+            .into_iter()
+            .map(|event| event.event)
+            .filter(|event| event.original_id == claims[0].original_id && event.outcome == outcome)
+            .collect();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(
+            observations[0].attempt_id.as_deref(),
+            Some(claims[0].attempt_id.as_str())
+        );
+        assert_eq!(
+            observations[0].evidence,
+            Some(DeliveryEvidence::CodexTurn(turn))
+        );
+    }
 }
 
 #[test]
