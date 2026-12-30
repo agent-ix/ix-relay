@@ -81,6 +81,7 @@ pub trait Inbox {
     fn dead_letter(&mut self, batch: &PoppedBatch, reason: relay_core::receipts::DeadLetterReason);
     /// Sends a completed native turn's final answer to the original senders.
     /// The correlation includes both the popped batch and the exact Codex thread.
+    #[cfg(test)]
     fn reply(&mut self, _batch: &PoppedBatch, _thread_id: &str, _text: &str) -> bool {
         false
     }
@@ -508,6 +509,7 @@ pub fn try_deliver<H: Herdr + Deliverer>(
 /// Delivers to a registered OpenShell recipient without consulting Herdr pane state.
 /// Native identity is checked by the transport from the exact saved SPAWN handle.
 #[implements("FR-081-AC-5")]
+#[cfg(test)]
 pub fn try_deliver_openshell<H: Herdr + Deliverer>(
     herdr: &H,
     lead: &str,
@@ -583,6 +585,13 @@ enum Via {
     Socket,
     Codex,
     Terminal,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the synchronous OpenShell settlement harness is test-only; production settles its off-tick worker"
+        )
+    )]
     OpenShell,
 }
 

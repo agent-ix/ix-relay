@@ -59,7 +59,7 @@ use std::{
     collections::{HashMap, HashSet},
     num::NonZeroUsize,
     process::ExitCode,
-    sync::mpsc::{self, Receiver, SyncSender, TrySendError},
+    sync::mpsc::{self, Receiver, SyncSender},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -322,13 +322,8 @@ fn native_reply_idempotency_key(thread_id: &str, original_id: &str) -> String {
 }
 
 #[implements("FR-19430-AC-6")]
-fn queue_native_task(
-    tx: &SyncSender<NativeTask>,
-    task: NativeTask,
-) -> std::result::Result<(), NativeTask> {
-    tx.try_send(task).map_err(|error| match error {
-        TrySendError::Full(task) | TrySendError::Disconnected(task) => task,
-    })
+fn queue_native_task(tx: &SyncSender<NativeTask>, task: NativeTask) -> bool {
+    tx.try_send(task).is_ok()
 }
 
 #[implements("FR-19430-AC-7")]
@@ -1803,12 +1798,12 @@ fn tick<H: Herdr + Deliverer>(
     for name in &retired_native {
         seen.insert(name.clone());
     }
-    if let Some(name) = next_retired_native(&retired_native, &mut state.retired_native_cursor) {
-        if settle_one_retired_native(relay, name)? {
-            log(format!(
-                "{name}: retired native identity; queued messages dead-lettered"
-            ));
-        }
+    if let Some(name) = next_retired_native(&retired_native, &mut state.retired_native_cursor)
+        && settle_one_retired_native(relay, name)?
+    {
+        log(format!(
+            "{name}: retired native identity; queued messages dead-lettered"
+        ));
     }
     for reg in native {
         if state.native_pending.is_some() {
@@ -1894,10 +1889,10 @@ fn tick<H: Herdr + Deliverer>(
         };
         let sent = match state.native_worker() {
             Some(worker) => queue_native_task(&worker.tx, task),
-            None => Err(task),
+            None => false,
         };
         match sent {
-            Ok(()) => {
+            true => {
                 state.native_pending = Some(NativePending {
                     lead: name.clone(),
                     batch,
@@ -1908,8 +1903,7 @@ fn tick<H: Herdr + Deliverer>(
                 });
                 log(format!("{name}: native delivery started off tick"));
             }
-            Err(task) => {
-                let _ = task;
+            false => {
                 relay.requeue_batch(name, batch_id, Popper::Watcher)?;
             }
         }
@@ -2472,6 +2466,7 @@ impl Inbox for RelayInbox<'_> {
         }
     }
 
+    #[cfg(test)]
     fn reply(&mut self, batch: &PoppedBatch, thread_id: &str, text: &str) -> bool {
         let mut senders = HashSet::new();
         for message in &batch.messages {
@@ -3916,8 +3911,8 @@ mod tests {
             rx: mpsc::sync_channel::<NativeResult>(1).1,
             _thread: std::thread::spawn(|| {}),
         };
-        assert!(queue_native_task(&worker.tx, task()).is_ok());
-        assert!(queue_native_task(&worker.tx, task()).is_err());
+        assert!(queue_native_task(&worker.tx, task()));
+        assert!(!queue_native_task(&worker.tx, task()));
     }
 
     #[test]
