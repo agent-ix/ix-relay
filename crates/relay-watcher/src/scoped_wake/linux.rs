@@ -27,7 +27,7 @@ use relay_core::{
     socket_status::proc_start_time,
     work::WorkBinding,
 };
-use relay_ops::work::{observe_work_binding, resolve_work_target};
+use relay_ops::work::{observe_work_binding, resolve_work_snapshot_target, resolve_work_target};
 use uuid::Uuid;
 
 use super::Args;
@@ -328,11 +328,11 @@ fn poll_lane(
     let label = lane.to_string();
     if delivery.holds(lead.as_str(), Some(session)) {
         if let Ok(observed) =
-            resolve_work_target(&RealProcessRunner, Some(&label), &coordinator.machine)
+            resolve_work_snapshot_target(&RealProcessRunner, Some(&label), &coordinator.machine)
             && observed.binding.session == *session
             && registration.herdr_pane.as_ref() == Some(&observed.binding.pane)
             && let Ok(home) =
-                codex_home::resolve_scoped(&RealProcessRunner, &observed.binding, false)
+                codex_home::resolve_scoped(&RealProcessRunner, &observed.binding, program, false)
         {
             settle(queue, delivery, &lead, &home)?;
         }
@@ -385,7 +385,7 @@ fn poll_lane(
         queue.requeue_batch(&lead, batch, Popper::Watcher)?;
         return Ok(());
     };
-    let Ok(home) = codex_home::resolve_scoped(&RealProcessRunner, &recipient, true) else {
+    let Ok(home) = codex_home::resolve_scoped(&RealProcessRunner, &recipient, program, true) else {
         queue.requeue_batch(&lead, batch, Popper::Watcher)?;
         return Ok(());
     };
@@ -406,6 +406,11 @@ fn poll_lane(
     };
     let mut prepared = None;
     let mut prepare = || {
+        if codex_home::resolve_scoped(&RealProcessRunner, &recipient, program, true)? != home {
+            return Err(crate::deliver::DeliverError::NotSent(
+                "scoped wake recipient changed during native preflight".into(),
+            ));
+        }
         if base
             .scoped_codex_wake_recipient(program, &label, coordinator)
             .map_err(|error| crate::deliver::DeliverError::NotSent(error.to_string()))?

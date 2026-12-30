@@ -20,6 +20,7 @@ struct Runner {
 impl ProcessRunner for Runner {
     fn run(&self, program: &str, args: &[&str], _: Duration) -> Result<Output, ProcessError> {
         assert_eq!(program, "herdr");
+        let args = args.strip_prefix(&["--machine", "host-b"]).unwrap_or(args);
         let body = if args == ["api", "snapshot"] {
             let session = self.session.map_or("null".into(), |s| {
                 format!(
@@ -62,7 +63,7 @@ impl ProcessRunner for Runner {
 /// Trace: FR-048-AC-1
 #[test]
 fn binding_uses_measured_resume_identity_and_refuses_ambiguity_conflict_and_replacement() {
-    let machine = "host-b".parse().unwrap();
+    let machine = "host-a".parse().unwrap();
     let runner = Runner {
         session: None,
         resume: "session-a",

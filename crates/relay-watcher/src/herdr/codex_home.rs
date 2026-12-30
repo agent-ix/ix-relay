@@ -75,7 +75,7 @@ pub(super) fn resolve(
     pane: &PaneId,
     session: &SessionId,
 ) -> Result<Option<PathBuf>, DeliverError> {
-    resolve_with(runner, pane, session, None, process_home)
+    resolve_with(runner, pane, session, None, process_home, || false)
 }
 
 /// Rechecks the exact idle embedded process named by a scoped queue's lease.
@@ -83,6 +83,7 @@ pub(super) fn resolve(
 pub(crate) fn resolve_scoped(
     runner: &impl ProcessRunner,
     binding: &WorkBinding,
+    program: &str,
     idle_only: bool,
 ) -> Result<PathBuf, DeliverError> {
     resolve_with(
@@ -91,6 +92,25 @@ pub(crate) fn resolve_scoped(
         &binding.session,
         Some((binding.process_id, idle_only)),
         process_home,
+        || {
+            relay_ops::work::resolve_work_snapshot_target(
+                runner,
+                Some(&binding.address),
+                &binding.machine,
+            )
+            .is_ok_and(|current| {
+                current.binding == *binding
+                    && (!idle_only || matches!(current.status.as_str(), "idle" | "done"))
+                    && (current
+                        .declared_resume
+                        .as_ref()
+                        .is_some_and(|proof| proof.program == program)
+                        || current.panes.iter().any(|pane| {
+                            pane.pane == binding.pane
+                                && pane.session.as_ref() == Some(&binding.session)
+                        }))
+            })
+        },
     )?
     .ok_or_else(|| deferred("scoped wake requires a verified embedded Codex queue home"))
 }
@@ -101,6 +121,7 @@ fn resolve_with(
     session: &SessionId,
     expected: Option<(u32, bool)>,
     observe_home: impl FnOnce(u32) -> Result<Option<PathBuf>, DeliverError>,
+    same_declared_resume: impl FnOnce() -> bool,
 ) -> Result<Option<PathBuf>, DeliverError> {
     let Some(pid) = process_id(runner, pane)? else {
         return Ok(None);
@@ -119,14 +140,16 @@ fn resolve_with(
     if result.agent.pane_id.as_ref() != Some(pane)
         || (expected.is_some_and(|(_, idle_only)| idle_only)
             && !matches!(result.agent.agent_status.as_str(), "idle" | "done"))
-        || result
-            .agent
-            .agent_session
-            .and_then(|state| state.session_id())
-            .as_ref()
-            != Some(session)
-        || process_id(runner, pane)? != Some(pid)
     {
+        return Err(deferred(
+            "Codex recovery session or foreground process changed",
+        ));
+    }
+    let matches = match result.agent.agent_session {
+        Some(state) => state.session_id().as_ref() == Some(session),
+        None => expected.is_some() && same_declared_resume(),
+    };
+    if !matches || process_id(runner, pane)? != Some(pid) {
         return Err(deferred(
             "Codex recovery session or foreground process changed",
         ));
@@ -221,7 +244,7 @@ mod tests {
                 proc(process),
             ])));
             assert_eq!(
-                resolve_with(&replies, &pane, &session, None, observe)
+                resolve_with(&replies, &pane, &session, None, observe, || false)
                     .ok()
                     .flatten(),
                 accepted.then(|| home.clone())
@@ -254,16 +277,26 @@ mod tests {
             "agent_session":{"agent":"codex","kind":"id","value":session}}});
         let replies = Replies(RefCell::new(VecDeque::from([process.clone()])));
         assert!(
-            resolve_with(&replies, &pane, &session, Some((2610600, true)), |_| {
-                unreachable!("replaced process home must not be read")
-            })
+            resolve_with(
+                &replies,
+                &pane,
+                &session,
+                Some((2610600, true)),
+                |_| { unreachable!("replaced process home must not be read") },
+                || false
+            )
             .is_err()
         );
         let replies = Replies(RefCell::new(VecDeque::from([process, working])));
         assert!(
-            resolve_with(&replies, &pane, &session, Some((2610599, true)), |_| {
-                Ok(Some(PathBuf::from("/fixture/coder-home")))
-            })
+            resolve_with(
+                &replies,
+                &pane,
+                &session,
+                Some((2610599, true)),
+                |_| { Ok(Some(PathBuf::from("/fixture/coder-home"))) },
+                || false
+            )
             .is_err()
         );
     }

@@ -6,14 +6,18 @@
 use super::{
     DirectoryRead, Relay, Result,
     codex_wake_route::{ScopedWakeReady, WakeRoute},
-    decode_bytes, encode,
+    decode_bytes,
+    directory::{Publication, validate_entries},
+    encode,
     lane::revision_key,
     recovery::{ScopedWakeDelivery, WakeDelivery},
 };
 use crate::{
-    RecoveryMode, RecoveryOutcome, RecoveryRequest, ScopeRefKind, TicketId, work::WorkBinding,
+    Address, AgentName, Place, RecoveryMode, RecoveryOutcome, RecoveryRequest, Registration,
+    ScopeRefKind, TicketId, work::WorkBinding,
 };
 use ix_trace_rs::implements;
+use redis::Commands;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -36,7 +40,27 @@ local now = time[1] * 1000 + math.floor(time[2] / 1000)
 local seen = tonumber(ARGV[2])
 if seen > now or now - seen > tonumber(ARGV[3]) then return 0 end
 if ARGV[5] ~= '' and redis.call('GET', KEYS[2]) ~= ARGV[5] then return 0 end
+if ARGV[6] ~= '' then
+  if now >= tonumber(ARGV[7]) or redis.call('GET', KEYS[1]) ~= ARGV[6] then return 0 end
+  if not redis.call('SET', KEYS[1], ARGV[1], 'PXAT', ARGV[4], 'XX') then return 0 end
+  return 1
+end
 redis.call('SET', KEYS[1], ARGV[1], 'PXAT', ARGV[4])
+return 1
+";
+
+const PUBLISH_RESUME: &str = r"
+local time = redis.call('TIME')
+local now = time[1] * 1000 + math.floor(time[2] / 1000)
+if now >= tonumber(ARGV[1]) or redis.call('GET', KEYS[1]) ~= ARGV[2]
+    or redis.call('GET', KEYS[2]) ~= ARGV[3]
+    or redis.call('GET', KEYS[3]) ~= ARGV[4]
+    or redis.call('GET', KEYS[4]) ~= ARGV[4]
+    or redis.call('GET', KEYS[5]) ~= ARGV[5]
+    or redis.call('HGET', KEYS[6], ARGV[6]) ~= ARGV[7]
+    or redis.call('HGET', KEYS[7], ARGV[8]) then return 0 end
+if not redis.call('SET', KEYS[5], ARGV[9], 'XX', 'KEEPTTL') then return 0 end
+redis.call('HSET', KEYS[6], ARGV[6], ARGV[10])
 return 1
 ";
 
@@ -300,7 +324,7 @@ impl Relay {
             };
             let record = StoredLease::new(lease, route);
             Ok(relay
-                .commit_codex_wake(&key, &record, ready.as_ref())?
+                .commit_codex_wake(&key, &record, ready.as_ref(), None)?
                 .then(|| record.into_lease()))
         })
     }
@@ -310,6 +334,7 @@ impl Relay {
         key: &str,
         record: &StoredLease,
         ready: Option<&ScopedWakeReady>,
+        expected: Option<&StoredLease>,
     ) -> Result<bool> {
         let lease = record.lease();
         let committed: Option<(i64,)> = redis::pipe()
@@ -324,8 +349,77 @@ impl Relay {
             .arg(SOURCE_AGE_MS)
             .arg(lease.expires_at_ms)
             .arg(ready.map_or("", |ready| &ready.owner))
+            .arg(expected.map_or_else(String::new, encode))
+            .arg(expected.map_or(0, |expected| expected.lease().expires_at_ms))
             .query(&mut self.conn)?;
         Ok(committed == Some((1,)))
+    }
+
+    /// Renew the exact existing scoped build wake from a fresh observation of
+    /// the same running build. The caller verifies the native bindings and the
+    /// retained accepted Stop. This cannot create, replace, or rebind a lease.
+    ///
+    /// # Errors
+    /// Invalid identities, unavailable relay state, or an uncertain response.
+    #[implements("FR-078-AC-10")]
+    pub fn renew_scoped_codex_wake_lease(
+        &mut self,
+        expected: &CodexWakeLease,
+        request: &CodexWakeRequest,
+    ) -> Result<Option<CodexWakeLease>> {
+        let watcher = &expected.watcher;
+        let recipient = &expected.recipient;
+        if WakeRoute::configured()? != WakeRoute::Scoped
+            || request.observed_at_ms <= expected.request.observed_at_ms
+            || !expected.matches_renewal(request, watcher, recipient, expected.scope_revision)
+        {
+            return Ok(None);
+        }
+        let key = self.codex_wake_lane_key(&request.lane)?;
+        let ready = self.scoped_codex_wake_ready(&request.program, &request.lane, watcher)?;
+        let mut keys = self.codex_wake_watch_keys(&key, &request.program, watcher, recipient);
+        keys.push(ready.key.clone());
+        self.watched_handoff(&keys, |relay| {
+            let Some(stored) = relay.codex_wake_record(&key)? else {
+                return Ok(None);
+            };
+            let now = relay.relay_now_ms()?;
+            if stored.route() != WakeRoute::Scoped
+                || stored.lease() != expected
+                || now >= expected.expires_at_ms
+                || !request.fresh(now)
+                || !relay.scoped_codex_wake_ready_now(&ready)?
+                || !relay
+                    .codex_wake_authority(request, watcher, recipient)?
+                    .is_some_and(|scope| {
+                        scope.has_ticket_epochs
+                            && scope.revision == expected.scope_revision
+                            && scope.retained_tickets == expected.retained_tickets
+                    })
+            {
+                return Ok(None);
+            }
+            let spent = relay.recovery_spent(&request.lane)?;
+            if TERMINAL_STATES.iter().any(|state| {
+                expected
+                    .claim(state)
+                    .is_some_and(|claim| spent.contains(&claim))
+            }) {
+                return Ok(None);
+            }
+            let record = StoredLease::new(
+                CodexWakeLease {
+                    request: request.clone(),
+                    observed_at_ms: now,
+                    expires_at_ms: now.saturating_add(LEASE_MS),
+                    ..expected.clone()
+                },
+                WakeRoute::Scoped,
+            );
+            Ok(relay
+                .commit_codex_wake(&key, &record, Some(&ready), Some(&stored))?
+                .then(|| record.into_lease()))
+        })
     }
 
     /// Continue a live declared scoped wake into the verified replacement process.
@@ -401,6 +495,204 @@ impl Relay {
     pub fn read_codex_wake(&mut self, lane: &str, id: &str) -> Result<Option<CodexWakeLease>> {
         let record = self.read_codex_wake_record(lane, Some(id))?;
         Ok(record.map(StoredLease::into_lease))
+    }
+
+    /// Tests whether independently verified local resume evidence can retain an
+    /// existing canonical registration while Herdr has no session report. This
+    /// authority comes from a current scoped lease with the same lane, pane and
+    /// thread. It can neither enroll a new registration nor rebind the lease.
+    ///
+    /// # Errors
+    /// An identity is invalid or relay state is unavailable.
+    #[implements("FR-078-AC-9")]
+    pub fn retains_codex_resume_registration(
+        &mut self,
+        observed: &WorkBinding,
+        program: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .with_codex_resume_registration(observed, program, &[], |relay, _, _, _, _, _| {
+                redis::pipe()
+                    .atomic()
+                    .cmd("PING")
+                    .ignore()
+                    .query::<Option<()>>(&mut relay.conn)
+                    .map_err(Into::into)
+            })?
+            .is_some())
+    }
+
+    /// Join a verified same-thread resume to an already published, still-current
+    /// directory. The watcher supplies one independently verified local process
+    /// and the exact known registration. Commit the restored place and its
+    /// directory entry together without extending the directory lease.
+    ///
+    /// # Errors
+    /// An identity, current directory or registry row could not be read or the
+    /// transaction outcome is uncertain.
+    #[implements("FR-078-AC-9")]
+    pub fn publish_scoped_codex_resume(
+        &mut self,
+        observed: &WorkBinding,
+        program: &str,
+        revision: u64,
+        seen: &Registration,
+        place: &Place,
+    ) -> Result<Option<Registration>> {
+        let address = crate::assignment::lane_address(&observed.address)?;
+        let directory = self.keys.directory_key(&observed.machine);
+        let sequence = self.keys.directory_sequence_key(&observed.machine);
+        let committed = self.keys.directory_committed_key(&observed.machine);
+        self.with_codex_resume_registration(
+            observed,
+            program,
+            &[sequence.clone(), committed.clone()],
+            |relay, key, lease, ready, current, raw| {
+                if current != *seen
+                    || !place.herdr_ids.as_ref().is_some_and(|ids| {
+                        ids.pane == observed.pane && ids.session_id == observed.session
+                    })
+                    || place.tab_address(&observed.machine).to_string() != observed.address
+                {
+                    return Ok(None);
+                }
+                let Some(snapshot): Option<String> = relay.conn.get(&directory)? else {
+                    return Ok(None);
+                };
+                let mut publication: Publication = super::decode(&directory, &snapshot)?;
+                validate_entries(&observed.machine, &publication.registrations)?;
+                if publication.revision != revision
+                    || publication.registrations.iter().any(|entry| {
+                        entry.name == current.name
+                            || entry.session_id.as_ref() == Some(&observed.session)
+                            || entry.herdr_pane.as_ref() == Some(&observed.pane)
+                            || entry.full_address().as_ref() == Some(&address)
+                    })
+                {
+                    return Ok(None);
+                }
+                let mut updated_row: serde_json::Value =
+                    decode_bytes(&relay.keys.agents_key(), &raw)?;
+                updated_row["place"] = serde_json::to_value(place).map_err(|error| {
+                    crate::Error::UnverifiedEnrollment {
+                        reason: error.to_string(),
+                    }
+                })?;
+                let registration = Registration {
+                    place: Some(place.clone()),
+                    ..current
+                };
+                validate_entries(&observed.machine, std::slice::from_ref(&registration))?;
+                publication.registrations.push(registration.clone());
+                let published: Option<(i64,)> = redis::pipe()
+                    .atomic()
+                    .cmd("EVAL")
+                    .arg(PUBLISH_RESUME)
+                    .arg(7)
+                    .arg(key)
+                    .arg(&ready.key)
+                    .arg(&sequence)
+                    .arg(&committed)
+                    .arg(&directory)
+                    .arg(relay.keys.agents_key())
+                    .arg(relay.keys.openshell_lanes_key())
+                    .arg(lease.expires_at_ms)
+                    .arg(encode(&StoredLease::new(lease.clone(), WakeRoute::Scoped)))
+                    .arg(&ready.owner)
+                    .arg(revision)
+                    .arg(&snapshot)
+                    .arg(registration.name.as_str())
+                    .arg(raw)
+                    .arg(&observed.address)
+                    .arg(encode(&publication))
+                    .arg(encode(&updated_row))
+                    .query(&mut relay.conn)?;
+                Ok((published == Some((1,))).then_some(registration))
+            },
+        )
+    }
+
+    fn with_codex_resume_registration<T>(
+        &mut self,
+        observed: &WorkBinding,
+        program: &str,
+        extra_keys: &[String],
+        on_verified: impl FnOnce(
+            &mut Self,
+            &str,
+            &CodexWakeLease,
+            &ScopedWakeReady,
+            Registration,
+            Vec<u8>,
+        ) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        observed.validate()?;
+        let address = crate::assignment::lane_address(&observed.address)?;
+        let key = self.codex_wake_lane_key(&observed.address)?;
+        let Some(candidate) = self.codex_wake_record(&key)? else {
+            return Ok(None);
+        };
+        let lease = candidate.lease();
+        if candidate.route() != WakeRoute::Scoped
+            || observed.kind != "codex"
+            || lease.request.program != program
+            || *observed
+                != (WorkBinding {
+                    process_id: observed.process_id,
+                    ..lease.recipient.clone()
+                })
+        {
+            return Ok(None);
+        }
+        let request = &lease.request;
+        let watcher = &lease.watcher;
+        let ready = self.scoped_codex_wake_ready(&request.program, &request.lane, watcher)?;
+        let mut keys = self.codex_wake_watch_keys(&key, &request.program, watcher, observed);
+        keys.push(ready.key.clone());
+        keys.push(self.keys.openshell_lanes_key());
+        keys.extend_from_slice(extra_keys);
+        self.watched_handoff(&keys, |relay| {
+            let Some(current) = relay.codex_wake_record(&key)? else {
+                return Ok(None);
+            };
+            if current.route() != WakeRoute::Scoped
+                || current.lease() != lease
+                || lease.expires_at_ms <= relay.relay_now_ms()?
+                || !relay.scoped_codex_wake_ready_now(&ready)?
+                || !relay.codex_wake_watcher_current(request, watcher)?
+                || !relay.codex_wake_scope(request)?.is_some_and(|scope| {
+                    scope.has_ticket_epochs
+                        && scope.revision == lease.scope_revision
+                        && scope.retained_tickets == lease.retained_tickets
+                })
+            {
+                return Ok(None);
+            }
+            let name = AgentName::for_session(&observed.machine, &observed.session);
+            let agents = relay.keys.agents_key();
+            let Some(raw): Option<Vec<u8>> = relay.conn.hget(&agents, name.as_str())? else {
+                return Ok(None);
+            };
+            let registration: Registration = decode_bytes(&agents, &raw)?;
+            let openshell_lanes: Vec<String> =
+                relay.conn.hkeys(relay.keys.openshell_lanes_key())?;
+            if registration.name != name
+                || registration.machine != observed.machine
+                || registration.kind != observed.kind
+                || registration.session_id.as_ref() != Some(&observed.session)
+                || registration.herdr_pane.as_ref() != Some(&observed.pane)
+                || (registration.place.is_some()
+                    && registration
+                        .full_address()
+                        .is_none_or(|address| address.to_string() != observed.address))
+                || openshell_lanes
+                    .iter()
+                    .any(|lane| lane.parse::<Address>().is_ok_and(|owner| owner == address))
+            {
+                return Ok(None);
+            }
+            on_verified(relay, &key, lease, &ready, registration, raw)
+        })
     }
 
     /// Read the current scoped consumer's exact native recipient for an explicit lane.
@@ -640,15 +932,25 @@ impl Relay {
         if recipient.kind != "codex" || !recipient.address.eq_ignore_ascii_case(&request.lane) {
             return Ok(None);
         }
-        let address = crate::assignment::lane_address(&request.lane)?;
-        if self.codex_wake_program_revision(&request.program, &address, watcher)?
-            != Some(request.program_revision)
-            || !self.codex_wake_session_current(watcher)?
+        if !self.codex_wake_watcher_current(request, watcher)?
             || !self.codex_wake_session_current(recipient)?
         {
             return Ok(None);
         }
         self.codex_wake_scope(request)
+    }
+
+    fn codex_wake_watcher_current(
+        &mut self,
+        request: &CodexWakeRequest,
+        watcher: &WorkBinding,
+    ) -> Result<bool> {
+        let address = crate::assignment::lane_address(&request.lane)?;
+        Ok(
+            self.codex_wake_program_revision(&request.program, &address, watcher)?
+                == Some(request.program_revision)
+                && self.codex_wake_session_current(watcher)?,
+        )
     }
 
     pub(super) fn codex_wake_session_current(&mut self, binding: &WorkBinding) -> Result<bool> {
@@ -828,7 +1130,7 @@ mod tests {
             let record = StoredLease::new(lease.clone(), WakeRoute::Shared);
             relay
                 .watched_handoff(std::slice::from_ref(&key), |relay| {
-                    relay.commit_codex_wake(&key, &record, None)
+                    relay.commit_codex_wake(&key, &record, None, None)
                 })
                 .unwrap()
         };

@@ -819,6 +819,77 @@ fn last_verified(
         .collect()
 }
 
+fn retain_declared_resumes(
+    relay: &mut Relay,
+    herdr: &impl Herdr,
+    view: &relay_ops::find::MachineView,
+    registered: &mut [relay_core::Registration],
+    revision: u64,
+) -> relay_core::Result<HashSet<AgentName>> {
+    let mut retained = HashSet::new();
+    for registration in registered {
+        let Some(pane) = registration.pane_on(&view.machine) else {
+            continue;
+        };
+        let Some(session) = &registration.session_id else {
+            continue;
+        };
+        if registration.kind != "codex"
+            || registration.name != AgentName::for_session(&view.machine, session)
+            || view
+                .agents
+                .iter()
+                .any(|agent| agent.session_id.as_ref() == Some(session))
+        {
+            continue;
+        }
+        let mut occupants = view.agents.iter().filter(|agent| &agent.pane_id == pane);
+        let Some(agent) = occupants.next() else {
+            continue;
+        };
+        if agent.kind != "codex" || agent.session_id.is_some() || occupants.next().is_some() {
+            continue;
+        }
+        let Some(lane) = relay_ops::find::agent_lane(view, agent) else {
+            continue;
+        };
+        let Some(observed) = herdr.codex_resume(&lane, &view.machine) else {
+            continue;
+        };
+        let Some(proof) = observed.declared_resume else {
+            continue;
+        };
+        let binding = &observed.binding;
+        if binding.pane != *pane
+            || binding.session != *session
+            || binding.address != lane.to_string()
+        {
+            continue;
+        }
+        match relay.publish_scoped_codex_resume(
+            binding,
+            &proof.program,
+            revision,
+            registration,
+            &proof.place,
+        ) {
+            Ok(Some(published)) => {
+                retained.insert(published.name.clone());
+                *registration = published;
+            }
+            Ok(None) => {}
+            Err(error) => per_lead(
+                error,
+                format_args!(
+                    "{}: could not retain its scoped Codex place",
+                    registration.name
+                ),
+            )?,
+        }
+    }
+    Ok(retained)
+}
+
 /// Restores a missing OpenShell place only when its exact session identity is
 /// still current and its stored recipient handle names a valid lane on this
 /// machine. Native places have no Herdr pane to rebuild them from.
@@ -976,6 +1047,7 @@ fn refresh_places(
     };
     // Reconcile all genuine Herdr sessions, including leads with no startup record.
     // Queue identity follows the session; mutable address labels never rename queues.
+    let mut resumed = HashSet::new();
     if let Some(view) = &layout.view {
         match relay_ops::enrollment::registrations(view) {
             Ok(live) => {
@@ -1021,7 +1093,9 @@ fn refresh_places(
                             .any(|claim| claim.full_address() == r.full_address())
                     });
                     publication.extend(claims);
-                    relay.publish_directory(machine, revision, &publication)?;
+                    if relay.publish_directory(machine, revision, &publication)? {
+                        resumed = retain_declared_resumes(relay, herdr, view, regs, revision)?;
+                    }
                 }
             }
             Err(error) => log(format!("cannot enroll Herdr sessions: {error}")),
@@ -1050,7 +1124,7 @@ fn refresh_places(
     // the address its queued mail was written to (FR-053).
     state.stranded.observe(regs, machine);
     for reg in regs.iter_mut() {
-        if reg.machine != *machine {
+        if reg.machine != *machine || resumed.contains(&reg.name) {
             continue;
         }
         // Native OpenShell places are verified by their current lane registration,

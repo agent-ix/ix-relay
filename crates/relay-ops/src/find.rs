@@ -201,6 +201,16 @@ fn tab_label<'a>(view: &'a MachineView, agent: &HerdrAgent) -> Option<&'a str> {
         .map(|t| t.label.as_str())
 }
 
+/// The exact observed workspace/tab address of this pane, independent of its
+/// session identity. Callers must prove the session separately.
+pub fn agent_lane(view: &MachineView, agent: &HerdrAgent) -> Option<Address> {
+    Some(Address::new(
+        view.machine.as_str(),
+        workspace_label(view, agent)?,
+        Some(tab_label(view, agent)?),
+    ))
+}
+
 fn place_map(view: &MachineView) -> HashMap<&PaneId, Place> {
     view.agents
         .iter()

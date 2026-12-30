@@ -12,12 +12,15 @@ use crate::{Address, AgentName, Error, MachineName, Message, Registration, Resul
 pub const DIRECTORY_LEASE: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Publication {
-    revision: u64,
-    registrations: Vec<Registration>,
+pub(super) struct Publication {
+    pub(super) revision: u64,
+    pub(super) registrations: Vec<Registration>,
 }
 
-fn validate_entries(machine: &MachineName, registrations: &[Registration]) -> Result<()> {
+pub(super) fn validate_entries(
+    machine: &MachineName,
+    registrations: &[Registration],
+) -> Result<()> {
     for registration in registrations {
         let valid = registration.session_id.as_ref().is_some_and(|session| {
             let Some(address) = registration.full_address() else {
