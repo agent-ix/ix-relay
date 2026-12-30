@@ -277,10 +277,12 @@ impl Relay {
     }
 
     /// Adds or refreshes a session-bound lead registration.
+    #[implements("FR-19430-AC-7")]
     pub fn register(&mut self, reg: &Registration) -> Result<()> {
-        let lane = reg
-            .full_address()
-            .map_or_else(String::new, |address| address.to_string());
+        // A claimed place selects only a collision-refusal key, never routing proof.
+        let lane = reg.place.as_ref().map_or_else(String::new, |place| {
+            place.tab_address(&reg.machine).to_string()
+        });
         let reply: i64 = redis::Script::new(REGISTER_ORDINARY)
             .key(self.keys.agents_key())
             .key(self.keys.openshell_recipients_key())
