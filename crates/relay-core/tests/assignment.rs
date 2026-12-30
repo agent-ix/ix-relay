@@ -906,6 +906,7 @@ mod recovery {
             return;
         };
         let (recipient, old, watcher, mut recovery, mut request) = codex_build_fixture(&mut bus);
+        let accepted_claim = ordinary_wake_claim(&recovery);
         let replacement = WorkBinding {
             process_id: old.process_id + 1,
             ..old.clone()
@@ -1072,10 +1073,7 @@ mod recovery {
                 .unwrap(),
             RecoveryOutcome::Duplicate
         );
-        assert_eq!(
-            bus.relay.recovery_spent(LANE).unwrap(),
-            [ordinary_wake_claim(&recovery)]
-        );
+        assert_eq!(bus.relay.recovery_spent(LANE).unwrap(), [accepted_claim]);
         bus.relay
             .clear_lane_scope(LANE, rebound.scope_revision)
             .unwrap();

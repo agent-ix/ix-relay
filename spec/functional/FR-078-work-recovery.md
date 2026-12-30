@@ -47,3 +47,8 @@ evidence from the replacement and terminal evidence for the original attempt.
 | FR-078-AC-6 | Commit a scoped wake and its receipt to the separate queue using the existing recovery claim, identity and stale-message fences. The shared watcher continues to own every regular inbox. Defer a valid wake at the head of the scoped queue while ordinary mail is queued or in flight. Remove a stale or malformed wake with an observable removal receipt and no delivery claim. The scoped consumer uses the verified recipient's native Codex queue and its durable attempt and acknowledgement protocol. Readiness and delivery evidence omit message content. | Test |
 | FR-078-AC-7 | With the existing shared watcher and the scoped consumer both running, record an accepted waiting Stop for a short build and for a build that finishes beyond the Stop readback window. For each build, verify the receiving pane stays idle until the build finishes, the scoped queue records delivery and acknowledgement, and the original Codex thread starts a new turn and reads the result. | Demonstration |
 | FR-078-AC-8 | Rebind a live declared scoped wait only from the exact current lease to a different verified Codex process of the same machine, lane, pane and thread, with the same coordinator, scoped readiness, scope revision and ticket epoch. Compare those sources and commit the recipient replacement atomically. Preserve the lease ID, attempt, delivery claim and expiration. Reject a stale lease, changed authority or scope, missing assignment epoch, and an intervening update. | Test |
+
+## Dependencies
+
+- [FR-057](./FR-057-lane-scope-is-explicit-and-visible.md) supplies explicit lane scope.
+- [FR-067](./FR-067-persistent-delivery-receipts.md) supplies delivery receipts.
