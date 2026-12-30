@@ -39,10 +39,15 @@ pub struct Resource {
 }
 
 impl Resource {
-    /// The resource of a watcher: `service.name`, `host.name` and
-    /// `service.version`, then `extra` (`OTEL_RESOURCE_ATTRIBUTES`) for any key
-    /// not already set. `service_name` wins over an extra `service.name`, which
-    /// wins over `default_service`.
+    /// The resource of a watcher: `service.name`, `service.instance.id`,
+    /// `host.name` and `service.version`, then `extra`
+    /// (`OTEL_RESOURCE_ATTRIBUTES`) for any key not already set. `service_name`
+    /// wins over an extra `service.name`, which wins over `default_service`.
+    ///
+    /// The instance id is the host name (one watcher per host). A collector
+    /// tells the watchers' series apart by it: Prometheus makes it the
+    /// `instance` label and does not put `host.name` on a series, so without it
+    /// the hosts write one series and their pushes are refused as out of order.
     #[must_use]
     pub fn new(
         default_service: &str,
@@ -58,6 +63,7 @@ impl Resource {
         let service = service_name.or(from_extra).unwrap_or(default_service);
         let mut attrs = vec![
             ("service.name".to_owned(), label_value(service)),
+            ("service.instance.id".to_owned(), label_value(host)),
             ("host.name".to_owned(), label_value(host)),
             ("service.version".to_owned(), label_value(version)),
         ];
@@ -405,6 +411,7 @@ mod tests {
         let expected = concat!(
             r#"{"resourceMetrics":[{"resource":{"attributes":["#,
             r#"{"key":"service.name","value":{"stringValue":"ix-relay-watcher"}},"#,
+            r#"{"key":"service.instance.id","value":{"stringValue":"hub"}},"#,
             r#"{"key":"host.name","value":{"stringValue":"hub"}},"#,
             r#"{"key":"service.version","value":{"stringValue":"0.1.0"}},"#,
             r#"{"key":"team","value":{"stringValue":"relay"}}]},"#,
@@ -431,7 +438,7 @@ mod tests {
     }
 
     /// `OTEL_SERVICE_NAME` beats a `service.name` in `OTEL_RESOURCE_ATTRIBUTES`,
-    /// which beats the default; the resource keeps the three standard attributes
+    /// which beats the default; the resource keeps the four standard attributes
     /// first and ignores a duplicate key.
     ///
     /// Tracing: TC-045-03
@@ -454,6 +461,7 @@ mod tests {
             by(Some("from-env")),
             [
                 "service.name=from-env",
+                "service.instance.id=hub",
                 "host.name=hub",
                 "service.version=1",
                 "k=v"
@@ -464,6 +472,27 @@ mod tests {
             Resource::new("default", None, "hub", "1", &[]).attrs[0].1,
             "default"
         );
+    }
+
+    /// Two hosts' watchers push the same instruments. Their resources differ in
+    /// the instance id, which the collector keys series by, and a shared
+    /// `OTEL_RESOURCE_ATTRIBUTES` cannot make them equal again.
+    ///
+    /// Tracing: TC-045-03
+    /// ACs: FR-045-AC-3
+    #[test]
+    fn tc_045_03_each_host_pushes_under_its_own_instance_id() {
+        let extra = [("service.instance.id".to_owned(), "shared".to_owned())];
+        let instance = |host: &str| {
+            Resource::new("ix-relay-watcher", None, host, "1", &extra)
+                .attrs
+                .into_iter()
+                .filter(|(key, _)| key == "service.instance.id")
+                .map(|(_, value)| value)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(instance("luna"), ["luna"]);
+        assert_eq!(instance("titan"), ["titan"]);
     }
 
     /// Hostile label text cannot break the JSON: quotes, backslashes, newlines,

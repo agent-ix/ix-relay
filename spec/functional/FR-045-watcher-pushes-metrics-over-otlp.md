@@ -96,9 +96,12 @@ survey and the TLS question are recorded in the README and the pull request, not
   `agent-msg doctor` shall report `watcher_otlp_config_invalid` as a warning, naming the
   key and position.
 - The resource shall carry `service.name` (`OTEL_SERVICE_NAME`, else a `service.name` in
-  `OTEL_RESOURCE_ATTRIBUTES`, else `ix-relay-watcher`), `host.name` (this machine's bus
-  name), `service.version`, then the other `OTEL_RESOURCE_ATTRIBUTES` pairs for keys not
-  already set.
+  `OTEL_RESOURCE_ATTRIBUTES`, else `ix-relay-watcher`), `service.instance.id` and
+  `host.name` (both this machine's bus name), `service.version`, then the other
+  `OTEL_RESOURCE_ATTRIBUTES` pairs for keys not already set. `service.instance.id` tells
+  the hosts' series of one instrument apart at a collector that does not label series with
+  `host.name` (Prometheus puts it on the `instance` label); two watchers writing one series
+  are refused as out of order, and the whole push is lost.
 
 ### Start-up and isolation
 
