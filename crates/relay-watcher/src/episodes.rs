@@ -69,7 +69,7 @@ impl EpisodeKind {
             Self::NotifyFailed => "blocked, notification failing",
             Self::InflightFull => "in-flight cap reached",
             Self::SocketHeld => "mail held until the session takes it",
-            Self::SocketWaiting => "mail waiting for the inbox socket",
+            Self::SocketWaiting => "mail waiting for its recipient",
             Self::HerdrShape => "mail waiting for a readable herdr",
         }
     }

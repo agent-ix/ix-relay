@@ -112,11 +112,11 @@ pub(crate) struct CodexDeliverer {
     until_read: bool,
     tick_wait: TickWait,
     probes: OffTick<Result<Probe, String>>,
-    /// Connections that a readiness check of this tick opened, by session.
+    /// Connections that a readiness check of this tick opened, by session and home.
     kept: Arc<Mutex<BTreeMap<String, (Instant, Opened)>>>,
     /// Submissions on their way, by client message id.
     sends: OffTick<Result<(), Refusal>>,
-    /// Whether an order may be typed into a lane's terminal, by session.
+    /// Whether an order may be typed into a lane's terminal, by pane and session.
     typeables: OffTick<Result<(), String>>,
     /// Codex homes read from live processes, by pane and session.
     homes: OffTick<Result<Option<PathBuf>, DeliverError>>,

@@ -88,6 +88,13 @@ impl CodexDeliverer {
         home.canonicalize().unwrap_or_else(|_| home.to_owned())
     }
 
+    /// What the daemon says about a thread, and a connection to it, hold for one home only: a
+    /// lane that registers another home starts over.
+    #[implements("FR-075-AC-10")]
+    pub(super) fn thread_key(&self, session: &SessionId, home: Option<&Path>) -> String {
+        format!("{session} {}", self.lane_home(home).display())
+    }
+
     /// The least time between two looks at a thread in `home`: a home that the shared daemon
     /// does not serve needs a server started for each.
     pub(super) fn look_every(&self, home: Option<&Path>) -> Duration {
@@ -129,12 +136,12 @@ impl CodexDeliverer {
     }
 
     /// Keeps the connection a readiness check opened outside the tick, for the submission
-    /// that follows in the same tick.
-    pub(super) fn keep_opened(&self, session: &SessionId, opened: Opened) {
+    /// that follows in the same tick. `key` is the thread's [`CodexDeliverer::thread_key`].
+    pub(super) fn keep_opened(&self, key: String, opened: Opened) {
         self.kept
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(session.to_string(), (Instant::now(), opened));
+            .insert(key, (Instant::now(), opened));
     }
 
     /// Closes the kept connections that no submission took.
@@ -145,14 +152,15 @@ impl CodexDeliverer {
             .clear();
     }
 
-    /// A connection for one submission to `session`: the one its readiness check opened.
+    /// A connection for one submission to `session` in `home`: the one that a readiness
+    /// check of the same thread in the same home opened.
     #[implements("FR-075-AC-15")]
     pub(super) fn opened(&self, session: &SessionId, home: &Path) -> Result<Opened, Refusal> {
         let kept = self
             .kept
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(session.as_str());
+            .remove(&self.thread_key(session, Some(home)));
         match kept {
             Some((at, opened)) if at.elapsed() < FRESH => Ok(opened),
             _ => self

@@ -173,10 +173,10 @@ impl CodexDeliverer {
         pane: &dyn Fn() -> PaneJob,
         order_waiting: &mut dyn FnMut() -> bool,
     ) -> Readiness {
-        let key = session.as_str();
+        let key = self.thread_key(session, home);
         let clear_orders = {
             let mut waiting = self.lock_order_leftovers();
-            waiting.remove(key) && order_waiting()
+            waiting.remove(&key) && order_waiting()
         };
         let question = Question {
             asked: self.clone(),
@@ -187,19 +187,19 @@ impl CodexDeliverer {
         };
         let answer = self
             .probes
-            .ask(key, self.look_every(home), move || question.answer());
+            .ask(&key, self.look_every(home), move || question.answer());
         match answer {
             None => Readiness::Held("Codex has not said yet whether a turn runs".into()),
             Some(Err(why)) => Readiness::Unreachable(why),
             Some(Ok(probe)) if probe.unread.items > 0 => {
                 if probe.unread.orders {
-                    self.lock_order_leftovers().insert(key.to_owned());
+                    self.lock_order_leftovers().insert(key);
                 }
                 Readiness::Held("an earlier message waits unread in its Codex queue".into())
             }
             Some(Ok(probe)) => {
                 if let Some(opened) = probe.opened {
-                    self.keep_opened(session, opened);
+                    self.keep_opened(key, opened);
                 }
                 probe.turn
             }

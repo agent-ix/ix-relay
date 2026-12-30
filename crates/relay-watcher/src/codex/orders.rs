@@ -151,7 +151,7 @@ impl CodexDeliverer {
                 (Way::Steer(Box::new(opened), id.clone()), Some(id.clone()))
             }
             RunningTurn::Embedded(id) => (
-                Way::Type(self.typeable(session, &|| panes(pane))?),
+                Way::Type(self.typeable((session, pane), panes)?),
                 id.clone(),
             ),
         };
@@ -210,18 +210,18 @@ impl CodexDeliverer {
     /// part of the checks, before the order's authority is checked for the last time.
     fn typeable(
         &self,
-        session: &SessionId,
-        calls: &dyn Fn() -> Option<Box<dyn OrderPane>>,
+        (session, pane): (&SessionId, &PaneId),
+        panes: Panes<'_>,
     ) -> Result<Box<dyn OrderPane>, DeliverError> {
         let reach = || {
-            calls().ok_or_else(|| {
+            panes(pane).ok_or_else(|| {
                 DeliverError::NotSent("this transport cannot reach the terminal".into())
             })
         };
         let (first, thread) = (reach()?, session.clone());
         let looked = self
             .typeables
-            .ask(session.as_str(), Duration::ZERO, move || {
+            .ask(&format!("{pane} {session}"), Duration::ZERO, move || {
                 may_type(first.as_ref(), &thread)
             });
         match looked {

@@ -475,12 +475,13 @@ pub fn try_deliver<H: Herdr + Deliverer>(
         return Outcome::SocketHeldQuiet;
     }
     let mut codex_home = None;
+    let mut home_is_live = false;
     let via = match herdr.route(lead, kind, registered_session_id) {
         Route::Wait(why) => return Outcome::SocketWaiting { why },
         Route::Socket => Via::Socket,
         Route::Codex => {
             match lane_codex_home(herdr, pane, registered_session_id, registered_codex_home) {
-                Ok(home) => codex_home = home,
+                Ok(home) => (codex_home, home_is_live) = home,
                 Err(why) => return Outcome::CodexWaiting { why },
             }
             let lane = (registered_session_id, codex_home.as_deref());
@@ -601,6 +602,11 @@ pub fn try_deliver<H: Herdr + Deliverer>(
                             )
                         })
                         .and_then(|session| {
+                            // One read per attempt: a second one could not finish within
+                            // the same tick when Herdr is slow, and would never deliver.
+                            if home_is_live {
+                                return Ok(None);
+                            }
                             herdr.codex_home_of(pane, session, herdr.codex_home_job(pane, session))
                         })
                         .and_then(|current_home| {
@@ -734,6 +740,7 @@ pub fn try_deliver_openshell<H: Herdr + Deliverer>(
 /// recorded, or by a process that could not name it: the lane's live process then says
 /// which home it works in, and when that cannot be read it is the shared daemon's, which a
 /// Codex without `CODEX_HOME` uses. A thread that is not in that home is refused there.
+/// Also tells whether the live process was asked, which verified it for this attempt.
 ///
 /// # Errors
 ///
@@ -745,17 +752,17 @@ fn lane_codex_home<H: Herdr + Deliverer>(
     pane: &PaneId,
     session: Option<&SessionId>,
     registered: Option<&std::path::Path>,
-) -> Result<Option<std::path::PathBuf>, String> {
+) -> Result<(Option<std::path::PathBuf>, bool), String> {
     if let Some(home) = registered {
-        return Ok(Some(home.to_owned()));
+        return Ok((Some(home.to_owned()), false));
     }
-    let live = match session {
-        Some(session) => herdr
-            .codex_home_of(pane, session, herdr.codex_home_job(pane, session))
-            .map_err(|error| format!("the lane's Codex home is not known: {error}"))?,
-        None => None,
+    let Some(session) = session else {
+        return Ok((herdr.shared_codex_home(), false));
     };
-    Ok(live.or_else(|| herdr.shared_codex_home()))
+    let live = herdr
+        .codex_home_of(pane, session, herdr.codex_home_job(pane, session))
+        .map_err(|error| format!("the lane's Codex home is not known: {error}"))?;
+    Ok((live.or_else(|| herdr.shared_codex_home()), true))
 }
 
 /// The transport a popped batch was handed to.

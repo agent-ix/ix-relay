@@ -16,8 +16,8 @@ use std::{
 
 use ix_trace_rs::trace;
 use relay_core::{
-    AgentName, HerdrPlaceIds, LaneScope, MachineName, Message, PaneId, Place, Registration, Relay,
-    ScopeRef, ScopeRefKind, SessionId, Target,
+    AgentName, BatchId, HerdrPlaceIds, LaneScope, MachineName, Message, PaneId, Place,
+    Registration, Relay, ScopeRef, ScopeRefKind, SessionId, Target,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -25,8 +25,10 @@ use uuid::Uuid;
 use crate::{
     Wake, WatcherState,
     codex::CodexDeliverer,
-    deliver::{DeliverError, Deliverer},
-    herdr::{AgentGet, AgentStatus, Composer, Herdr, Layout, OrderPane, ProcessError},
+    deliver::{BatchTarget, DeliverError, Deliverer, Readiness},
+    herdr::{
+        AgentGet, AgentStatus, Composer, Herdr, HomeJob, Layout, OrderPane, PaneJob, ProcessError,
+    },
     now_ms,
     socket::Routed,
     tick,
@@ -285,6 +287,8 @@ struct Panes {
     notified: RefCell<Vec<(String, String)>>,
     /// Reading the home of a pane's process fails.
     unverified: Cell<bool>,
+    /// How long Herdr takes to name a pane's process.
+    home_takes: Cell<Duration>,
 }
 
 /// The lanes' terminals.
@@ -399,6 +403,7 @@ impl Panes {
             typing: Arc::default(),
             notified: RefCell::default(),
             unverified: Cell::new(false),
+            home_takes: Cell::new(Duration::ZERO),
         }
     }
 
@@ -428,6 +433,14 @@ impl Herdr for Panes {
             ));
         }
         Ok(None)
+    }
+
+    fn codex_home_job(&self, pane: &PaneId, session: &SessionId) -> HomeJob {
+        let (home, takes) = (self.codex_home(pane, session), self.home_takes.get());
+        Box::new(move || {
+            thread::sleep(takes);
+            home
+        })
     }
 
     fn get(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
@@ -1071,6 +1084,93 @@ fn a_batch_is_settled_in_the_home_it_was_sent_to_after_a_restart_under_another()
         bodies(&fleet.thread(0).reads),
         [(Read::Turn, vec!["take T-0"])]
     );
+}
+
+/// The live process is asked once per attempt, so an answer that always needs longer than
+/// a tick waits is used by the next one.
+#[test]
+#[trace("FR-075-AC-10", "FR-075-AC-15")]
+fn an_assignment_arrives_although_every_home_read_outlasts_its_tick() {
+    for homes in [false, true] {
+        let test = format!("slow-home-{homes}");
+        let Some(mut fleet) = Fleet::registered(&test, &[Runs::Loaded], homes) else {
+            return;
+        };
+        fleet.herdr = impatient(Panes::new(&fleet.daemon, &fleet.lanes), fleet.home.path());
+        let slow = &fleet.herdr.herdr().home_takes;
+        slow.set(Duration::from_millis(600));
+        fleet.order(0, now_ms());
+        fleet.ticks_until(Duration::from_secs(20), |fleet| {
+            fleet.tick();
+            !fleet.thread(0).reads.is_empty()
+        });
+        assert_eq!(
+            bodies(&fleet.thread(0).reads),
+            [(Read::Turn, vec!["take T-0"])],
+            "registered with a home: {homes}"
+        );
+    }
+}
+
+/// A lane registers another home while the question about its thread is on its way: the
+/// answer, and the connection it came on, are of the old home.
+#[test]
+#[trace("FR-075-AC-3", "FR-075-AC-10")]
+fn an_answer_from_the_home_a_lane_left_hands_nothing_over() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = serve(home.path());
+    let session: SessionId = Uuid::new_v4().to_string().parse().unwrap();
+    daemon.lock().unwrap().threads.insert(
+        session.to_string(),
+        Thread {
+            runs: Runs::Loaded,
+            turns: Vec::new(),
+            queue: Vec::new(),
+            reads: Vec::new(),
+            human_first: true,
+        },
+    );
+    let codex = CodexDeliverer::hurried(home.path().to_owned());
+    // No server can start in the new home.
+    let moved = home.path().join("moved");
+    let ask = |home: &Path| {
+        codex.settle();
+        let pane = || -> PaneJob { Box::new(|| Ok(None)) };
+        codex.readiness(&session, Some(home), &pane, &mut || false)
+    };
+    let submit = |home: &Path, batch: u64| {
+        let target = BatchTarget {
+            lead: "lane",
+            kind: "codex",
+            session: Some(&session),
+            batch: BatchId::new(batch),
+            senders: "sender",
+        };
+        codex.deliver_prepared(&target, Some(home), &mut || Ok(Some("mail".into())))
+    };
+    let queued = || daemon.lock().unwrap().threads[session.as_str()].queue.len();
+
+    let held_up = daemon.lock().unwrap();
+    assert!(matches!(ask(home.path()), Readiness::Held(_)));
+    drop(held_up);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !daemon.lock().unwrap().methods.contains("thread/read") {
+        assert!(Instant::now() < deadline, "the question arrives late");
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(300));
+    let answer = ask(&moved);
+    assert_ne!(answer, Readiness::Ready, "that was the old home's answer");
+
+    // The check and the submission of one tick, with the change between them.
+    assert_eq!(ask(home.path()), Readiness::Ready);
+    let sent = submit(&moved, 1);
+    assert!(sent.is_err(), "{sent:?}");
+    assert_eq!(queued(), 0, "the old connection was used for the new home");
+
+    assert_eq!(ask(home.path()), Readiness::Ready);
+    let sent = submit(home.path(), 2);
+    assert_eq!(queued(), 1, "{sent:?}");
 }
 
 /// The bodies the first lane read inside a turn.
