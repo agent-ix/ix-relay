@@ -9,6 +9,9 @@ use relay_core::{
 };
 use relay_test_support::Bus;
 
+#[path = "fixtures/redis_fault.rs"]
+mod redis_fault;
+
 const LANE: &str = "host-c:SWM:code";
 
 fn approval(bus: &mut Bus) -> relay_core::ProgramDoc {
@@ -962,7 +965,7 @@ mod recovery {
             .unwrap();
         let prefix = bus.relay.scoped_codex_wake_prefix("SWM").unwrap();
         let ready_key = format!("{prefix}ready:{}", LANE.to_lowercase());
-        let _: () = redis::Commands::del(&mut bus.raw, ready_key).unwrap();
+        let _: () = redis::Commands::del(&mut bus.raw, &ready_key).unwrap();
         assert!(
             bus.relay
                 .rebind_scoped_codex_wake(&lease, &replacement)
@@ -1011,6 +1014,41 @@ mod recovery {
             bus.relay.read_codex_wake(LANE, &lease.id).unwrap(),
             Some(lease.clone())
         );
+        let original_record: Vec<u8> = redis::Commands::get(&mut bus.raw, &lease_key).unwrap();
+        let mut writer = redis::Client::open(bus.url.as_str())
+            .unwrap()
+            .get_connection()
+            .unwrap();
+        let (mut guarded, proxy) =
+            redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", move || {
+                // Authority has been read. Remove readiness before forwarding EXEC.
+                let removed: usize = redis::Commands::del(&mut writer, ready_key).unwrap();
+                assert_eq!(removed, 1);
+                false
+            });
+        let refused = guarded.rebind_scoped_codex_wake(&lease, &replacement);
+        drop(guarded);
+        proxy.join().unwrap();
+        assert_eq!(
+            refused.unwrap(),
+            None,
+            "readiness removal must abort rebind"
+        );
+        let retained_record: Vec<u8> = redis::Commands::get(&mut bus.raw, &lease_key).unwrap();
+        assert_eq!(
+            retained_record, original_record,
+            "retain the original lease"
+        );
+        let retained_expiry: i64 = redis::cmd("PEXPIRETIME")
+            .arg(&lease_key)
+            .query(&mut bus.raw)
+            .unwrap();
+        assert_eq!(
+            retained_expiry, original_expiry,
+            "retain the absolute expiry"
+        );
+
+        renew(&mut bus);
         let rebound = bus
             .relay
             .rebind_scoped_codex_wake(&lease, &replacement)
