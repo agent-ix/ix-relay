@@ -819,6 +819,56 @@ fn last_verified(
         .collect()
 }
 
+/// Restores a missing OpenShell place only when its exact session identity is
+/// still current and its stored recipient handle names a valid lane on this
+/// machine. Native places have no Herdr pane to rebuild them from.
+fn recover_native_places(
+    relay: &mut Relay,
+    regs: &mut [relay_core::Registration],
+    native_current: &HashSet<AgentName>,
+    machine: &MachineName,
+) -> relay_core::Result<()> {
+    for reg in regs.iter_mut().filter(|reg| {
+        reg.kind == relay_core::OPENSHELL_KIND
+            && reg.machine == *machine
+            && reg.place.is_none()
+            && native_current.contains(&reg.name)
+    }) {
+        let Some(recipient) = relay.openshell_recipient(&reg.name)? else {
+            continue;
+        };
+        let Some(session) = reg.session_id.as_ref() else {
+            continue;
+        };
+        if reg.name != AgentName::for_session(machine, session)
+            || recipient.thread_id != session.as_str()
+        {
+            continue;
+        }
+        let Ok(address) = recipient.validate() else {
+            continue;
+        };
+        let Some(tab) = address.tab() else {
+            continue;
+        };
+        if address.server() != machine.as_str() {
+            continue;
+        }
+        let place = relay_core::Place {
+            workspace: address.workspace().to_owned(),
+            tab: tab.to_owned(),
+            herdr_ids: None,
+        };
+        if matches!(
+            relay.refresh_place(&reg.name, &place, now_ms(), false)?,
+            PlaceRefresh::Refreshed | PlaceRefresh::Renamed(_)
+        ) {
+            reg.place = Some(place);
+        }
+    }
+    Ok(())
+}
+
 /// Keeps each local lead's registered `server:workspace[:tab[:pane]]` place true to
 /// herdr's live layout. Hooks record a place at `SessionStart` and cannot
 /// refresh it (they make no herdr calls mid-session); without this a closed
@@ -893,6 +943,7 @@ fn refresh_places(
             if let Some(revision) = directory_revision {
                 let alive = alive_leads(herdr, regs, machine);
                 let native_current = relay.current_openshell_names()?;
+                recover_native_places(relay, regs, &native_current, machine)?;
                 let socket_only = last_verified(regs, &alive, &[], &native_current, machine);
                 if !socket_only.is_empty() {
                     relay.publish_directory_if_absent(machine, revision, &socket_only)?;
@@ -951,6 +1002,7 @@ fn refresh_places(
                 }
                 if let Some(revision) = directory_revision {
                     let native_current = relay.current_openshell_names()?;
+                    recover_native_places(relay, regs, &native_current, machine)?;
                     let kept = last_verified(regs, &protected, &live, &native_current, machine);
                     let socket_alive = alive_leads(herdr, regs, machine);
                     let claims: Vec<_> = regs
@@ -2727,7 +2779,7 @@ mod tests {
     }
 
     #[test]
-    #[trace("SWM-1465")]
+    #[trace("FR-19430-AC-7")]
     fn native_openshell_place_survives_refresh_and_remains_unique_directory_recipient() {
         let Some(mut relay) = test_relay("native-openshell-place-refresh") else {
             eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
@@ -2749,7 +2801,13 @@ mod tests {
             .register_openshell(&registration, &recipient, &[])
             .unwrap();
         let lane = registration.full_address().unwrap();
-        let mut cached = vec![registration.clone()];
+        assert!(relay.invalidate_place(&registration).unwrap());
+        let persisted = relay.agent(&registration.name).unwrap().unwrap();
+        assert!(
+            persisted.place.is_none(),
+            "fixture starts from the persisted null state"
+        );
+        let mut cached = vec![persisted];
         let mut state = WatcherState::default();
 
         refresh_places(
@@ -2770,7 +2828,11 @@ mod tests {
 
         assert_eq!(
             cached[0].place, registration.place,
-            "a native OpenShell placement has no Herdr pane to invalidate"
+            "the exact current native recipient handle restores its place"
+        );
+        assert_eq!(
+            relay.agent(&registration.name).unwrap().unwrap().place,
+            registration.place
         );
         let relay_core::DirectoryRead::Unique(current) = relay.directory_recipient(&lane).unwrap()
         else {
