@@ -353,6 +353,48 @@ operating_contract:
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
+    - id: m20_step_043
+      operation: m20_step_043
+      event: ix://agent-ix/ix-relay/E370
+      actor: actor_01
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
+    - id: m20_step_044
+      operation: m20_step_044
+      event: ix://agent-ix/ix-relay/E370
+      actor: actor_01
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
+    - id: m20_step_045
+      operation: m20_step_045
+      event: ix://agent-ix/ix-relay/E370
+      actor: actor_01
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
+    - id: m20_step_046
+      operation: m20_step_046
+      event: ix://agent-ix/ix-relay/E370
+      actor: actor_01
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
+    - id: m20_step_047
+      operation: m20_step_047
+      event: ix://agent-ix/ix-relay/E370
+      actor: actor_01
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
+    - id: m20_step_048
+      operation: m20_step_048
+      event: ix://agent-ix/ix-relay/E370
+      actor: actor_01
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
   guards:
     - clause: m20_guard_001
       evidence:
@@ -606,6 +648,42 @@ operating_contract:
           authority: ix://agent-ix/ix-relay/FR-1583
           freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
       on_unknown: wait-for-evidence
+    - clause: m20_guard_043
+      evidence:
+        - fact: ix://agent-ix/ix-relay/E370
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+      on_unknown: wait-for-evidence
+    - clause: m20_guard_044
+      evidence:
+        - fact: ix://agent-ix/ix-relay/E370
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+      on_unknown: wait-for-evidence
+    - clause: m20_guard_045
+      evidence:
+        - fact: ix://agent-ix/ix-relay/E370
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+      on_unknown: wait-for-evidence
+    - clause: m20_guard_046
+      evidence:
+        - fact: ix://agent-ix/ix-relay/E370
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+      on_unknown: wait-for-evidence
+    - clause: m20_guard_047
+      evidence:
+        - fact: ix://agent-ix/ix-relay/E370
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+      on_unknown: wait-for-evidence
+    - clause: m20_guard_048
+      evidence:
+        - fact: ix://agent-ix/ix-relay/E370
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+      on_unknown: wait-for-evidence
   clocks:
     - id: managed_proof
       authority: ix://agent-ix/ix-relay/FR-1583
@@ -664,27 +742,35 @@ This draft binds catalogue events through the merged SWM-1545 operating contract
 | evidence_040 | Boolean | 0..1 | |
 | evidence_041 | Boolean | 0..1 | |
 | evidence_042 | Boolean | 0..1 | |
+| authority_result | String | 0..1 | minLength: 1 |
+| assignment_scope_current | Boolean | 0..1 | |
+| deadline_scope | String | 0..1 | minLength: 1 |
+| scope_mismatch_before_submit | Boolean | 0..1 | |
+| scope_after_submit | Boolean | 0..1 | |
+| scope_unknown_before_submit | Boolean | 0..1 | |
 
 The E101 issuer rule names only the native recipient or an independent verified observer. The Relay controller consumes that evidence and compares it with current assignment and generation before commit.
+
+The `authority_result` comes from the original protected attempt's E370. `current` and the `assignment_scope_current` guard require an exact current Board assignment, case of the declared task kind, role and task-kind definition revisions. The original verified scope travels with E371. Unknown reads name their exact missing coordinate. A proved mismatch before submit refuses; after possible submission it preserves historical custody and cannot authorize current adoption. Ordinary route deadline bindings require the `delivery` arm. M24 reconciles wake clock arms separately.
 
 ## Invariants
 
 ### m20_guard_001
 
 ```filament
-self.evidence_001 = true
+self.evidence_001 = true and self.authority_result = "unmanaged"
 ```
 
 ### m20_guard_002
 
 ```filament
-self.evidence_002 = true
+self.evidence_002 = true and self.authority_result = "current" and self.assignment_scope_current = true
 ```
 
 ### m20_guard_003
 
 ```filament
-self.evidence_003 = true
+self.evidence_003 = true and self.assignment_scope_current = true
 ```
 
 ### m20_guard_004
@@ -708,7 +794,7 @@ self.evidence_006 = true
 ### m20_guard_007
 
 ```filament
-self.evidence_007 = true
+self.evidence_007 = true and self.assignment_scope_current = true
 ```
 
 ### m20_guard_008
@@ -726,13 +812,13 @@ self.evidence_009 = true
 ### m20_guard_010
 
 ```filament
-self.evidence_010 = true
+self.evidence_010 = true and self.assignment_scope_current = true
 ```
 
 ### m20_guard_011
 
 ```filament
-self.evidence_011 = true
+self.evidence_011 = true and self.deadline_scope = "delivery"
 ```
 
 ### m20_guard_012
@@ -750,19 +836,19 @@ self.evidence_013 = true
 ### m20_guard_014
 
 ```filament
-self.evidence_014 = true
+self.evidence_014 = true and self.deadline_scope = "delivery"
 ```
 
 ### m20_guard_015
 
 ```filament
-self.evidence_015 = true
+self.evidence_015 = true and self.deadline_scope = "delivery"
 ```
 
 ### m20_guard_016
 
 ```filament
-self.evidence_016 = true
+self.evidence_016 = true and self.authority_result = "superseded"
 ```
 
 ### m20_guard_017
@@ -774,7 +860,7 @@ self.evidence_017 = true
 ### m20_guard_018
 
 ```filament
-self.evidence_018 = true
+self.evidence_018 = true and self.authority_result = "superseded"
 ```
 
 ### m20_guard_019
@@ -786,7 +872,7 @@ self.evidence_019 = true
 ### m20_guard_020
 
 ```filament
-self.evidence_020 = true
+self.evidence_020 = true and self.authority_result = "superseded"
 ```
 
 ### m20_guard_021
@@ -798,37 +884,37 @@ self.evidence_021 = true
 ### m20_guard_022
 
 ```filament
-self.evidence_022 = true
+self.evidence_022 = true and self.authority_result = "authority_uncertain"
 ```
 
 ### m20_guard_023
 
 ```filament
-self.evidence_023 = true
+self.evidence_023 = true and self.authority_result = "authority_uncertain"
 ```
 
 ### m20_guard_024
 
 ```filament
-self.evidence_024 = true
+self.evidence_024 = true and self.authority_result = "recipient_uncertain"
 ```
 
 ### m20_guard_025
 
 ```filament
-self.evidence_025 = true
+self.evidence_025 = true and self.authority_result = "recipient_uncertain"
 ```
 
 ### m20_guard_026
 
 ```filament
-self.evidence_026 = true
+self.evidence_026 = true and self.authority_result = "current" and self.assignment_scope_current = true
 ```
 
 ### m20_guard_027
 
 ```filament
-self.evidence_027 = true
+self.evidence_027 = true and self.authority_result = "current" and self.assignment_scope_current = true
 ```
 
 ### m20_guard_028
@@ -919,6 +1005,42 @@ self.evidence_041 = true
 
 ```filament
 self.evidence_042 = true
+```
+
+### m20_guard_043
+
+```filament
+self.scope_mismatch_before_submit = true and self.authority_result = "assignment_scope_mismatch"
+```
+
+### m20_guard_044
+
+```filament
+self.scope_mismatch_before_submit = true and self.authority_result = "assignment_scope_mismatch"
+```
+
+### m20_guard_045
+
+```filament
+self.scope_mismatch_before_submit = true and self.authority_result = "assignment_scope_mismatch"
+```
+
+### m20_guard_046
+
+```filament
+self.scope_unknown_before_submit = true and self.authority_result = "authority_uncertain"
+```
+
+### m20_guard_047
+
+```filament
+self.scope_after_submit = true and (self.authority_result = "assignment_scope_mismatch" or self.authority_result = "authority_uncertain")
+```
+
+### m20_guard_048
+
+```filament
+self.scope_after_submit = true and (self.authority_result = "assignment_scope_mismatch" or self.authority_result = "authority_uncertain")
 ```
 
 ## Operations
@@ -1175,6 +1297,42 @@ Source `M20-T19`. Actor Relay managed delivery. Trigger E106 `message.superseded
 
 Pre: m20_guard_042
 
+### m20_step_043
+
+Generic assignment scope reconciliation. Verified role/task/case disagreement before possible submission refuses this managed attempt. No ordinary delivery fallback.
+
+Pre: m20_guard_043
+
+### m20_step_044
+
+Generic assignment scope reconciliation. Verified role/task/case disagreement before possible submission refuses this managed attempt. No ordinary delivery fallback.
+
+Pre: m20_guard_044
+
+### m20_step_045
+
+Generic assignment scope reconciliation. Verified disagreement under the exact unsubmitted reservation prevents submit. Settle only that reservation.
+
+Pre: m20_guard_045
+
+### m20_step_046
+
+Generic assignment scope reconciliation. An unavailable binding holds the managed reservation before submit and records its named gap.
+
+Pre: m20_guard_046
+
+### m20_step_047
+
+Generic assignment scope reconciliation. Retain the original submitted attempt as historical. Verified mismatch or missing current proof cannot authorize further submit or adoption.
+
+Pre: m20_guard_047
+
+### m20_step_048
+
+Generic assignment scope reconciliation. Retain historical original custody and proof, without current adoption or a second submission.
+
+Pre: m20_guard_048
+
 ## States
 
 | State | Description |
@@ -1238,6 +1396,12 @@ Pre: m20_guard_042
 | Reserved | Superseded | m20_step_040 | m20_guard_040 | |
 | Submitted | Submitted | m20_step_041 | m20_guard_041 | |
 | ConsumptionPending | ConsumptionPending | m20_step_042 | m20_guard_042 | |
+| Classifying | Failed | m20_step_043 | m20_guard_043 | |
+| Current | Failed | m20_step_044 | m20_guard_044 | |
+| Reserved | Failed | m20_step_045 | m20_guard_045 | |
+| Reserved | AuthorityUncertain | m20_step_046 | m20_guard_046 | |
+| Submitted | Submitted | m20_step_047 | m20_guard_047 | |
+| ConsumptionPending | ConsumptionPending | m20_step_048 | m20_guard_048 | |
 
 ## Unbound source rows
 

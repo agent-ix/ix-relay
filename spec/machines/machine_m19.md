@@ -1053,15 +1053,19 @@ This draft binds catalogue events through the merged SWM-1545 operating contract
 | evidence_068 | Boolean | 0..1 | |
 | evidence_069 | Boolean | 0..1 | |
 | completion_policy | String | 0..1 | minLength: 1 |
+| route_authority | String | 0..1 | minLength: 1 |
+| deadline_scope | String | 0..1 | minLength: 1 |
 
 The accepted receipt must use the same selected route and immutable declaration as the attempt. The completion mode has one value, `acceptance_terminal` or `consumption_required`. Missing, conflicting or stale policy preserves the attempt and prevents either completion row from taking custody.
+
+`ordinary` requires affirmative unmanaged classification. `managed_exact` means the exact current assignment, role, task and case scope was verified under the same reservation readback. Check again at submit and consumption. Unknown and mismatch never fall into `ordinary`. R04 also needs the matching Runtime M34 authorization. Generic route timers accept only the `delivery` arm of E138. M24 handles P1/P19 wake arms and custody under R14.
 
 ## Invariants
 
 ### m19_guard_001
 
 ```filament
-self.evidence_001 = true
+self.evidence_001 = true and (self.route_authority = "ordinary" or self.route_authority = "managed_exact")
 ```
 
 ### m19_guard_002
@@ -1073,7 +1077,7 @@ self.evidence_002 = true
 ### m19_guard_003
 
 ```filament
-self.evidence_003 = true
+self.evidence_003 = true and self.deadline_scope = "delivery"
 ```
 
 ### m19_guard_004
@@ -1115,13 +1119,13 @@ self.evidence_009 = true
 ### m19_guard_010
 
 ```filament
-self.evidence_010 = true
+self.evidence_010 = true and self.deadline_scope = "delivery"
 ```
 
 ### m19_guard_011
 
 ```filament
-self.evidence_011 = true
+self.evidence_011 = true and (self.route_authority = "ordinary" or self.route_authority = "managed_exact")
 ```
 
 ### m19_guard_012
@@ -1163,25 +1167,25 @@ self.evidence_017 = true
 ### m19_guard_018
 
 ```filament
-self.evidence_018 = true
+self.evidence_018 = true and (self.route_authority = "ordinary" or self.route_authority = "managed_exact")
 ```
 
 ### m19_guard_019
 
 ```filament
-self.evidence_019 = true
+self.evidence_019 = true and self.deadline_scope = "delivery"
 ```
 
 ### m19_guard_020
 
 ```filament
-self.evidence_020 = true
+self.evidence_020 = true and (self.route_authority = "ordinary" or self.route_authority = "managed_exact")
 ```
 
 ### m19_guard_021
 
 ```filament
-self.evidence_021 = true
+self.evidence_021 = true and self.deadline_scope = "delivery"
 ```
 
 ### m19_guard_022
@@ -1193,13 +1197,13 @@ self.evidence_022 = true
 ### m19_guard_023
 
 ```filament
-self.evidence_023 = true and self.completion_policy = "acceptance_terminal"
+self.evidence_023 = true and self.completion_policy = "acceptance_terminal" and (self.route_authority = "ordinary" or self.route_authority = "managed_exact")
 ```
 
 ### m19_guard_024
 
 ```filament
-self.evidence_024 = true and self.completion_policy = "consumption_required"
+self.evidence_024 = true and self.completion_policy = "consumption_required" and (self.route_authority = "ordinary" or self.route_authority = "managed_exact")
 ```
 
 ### m19_guard_025
@@ -1536,7 +1540,7 @@ Pre: m19_guard_010
 
 ### m19_step_011
 
-Source `M19-T12`. Actor Route adapter. Trigger E364 `message.submitted`. The applied evidence is **G3**. Source effects: Perform the one submission. The owning requirements specify the permitted effect and its proof obligations.
+Source `M19-T12`. Actor Route adapter. Trigger E364 `message.submitted`. The applied evidence is **G3**. Project the already recorded submission from the exact authorized attempt. The adapter compares the original assignment scope again immediately before the single submission.
 
 Pre: m19_guard_011
 

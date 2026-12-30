@@ -17,7 +17,7 @@ function consumes using v(proofEpoch: Link, epochAtCommit: Link, generationAtCom
     and proof = Proof::NativeConsumed
 }
 
-function checkNativeConsumption using v(): Boolean pure {
+function checkNativeReceipt using v(): Boolean pure {
   let links: Sequence<Link>[4, 4] = sequence[Link::Current, Link::Old, Link::Foreign, Link::Unknown] in
   let proofs: Sequence<Proof>[3, 3] = sequence[Proof::None, Proof::TransportAccepted, Proof::NativeConsumed] in
   let values: Sequence<Boolean>[2, 2] = sequence[true, false] in
@@ -34,4 +34,48 @@ function checkNativeConsumption using v(): Boolean pure {
   and consumes(Link::Current, Link::Current, Link::Current, Link::Current, Proof::NativeConsumed, true)
   and not consumes(Link::Current, Link::Old, Link::Current, Link::Current, Proof::NativeConsumed, true)
   and not consumes(Link::Old, Link::Current, Link::Current, Link::Current, Proof::NativeConsumed, true)
+}
+
+record DeclaredScope {
+  roleDefinition: Integer;
+  roleRevision: Integer;
+  taskKind: Integer;
+  taskRevision: Integer;
+  caseIdentity: Integer;
+  caseRevision: Integer;
+}
+
+enum ScopeOutcome { Qualified, NamedHold, Refuse, Historical }
+
+function compareDeclaredScope using v(original: DeclaredScope, observed: DeclaredScope,
+                                     proved: Boolean, caseOfTaskKind: Boolean, mayHaveSubmitted: Boolean): ScopeOutcome pure {
+  if not proved then
+    if mayHaveSubmitted then ScopeOutcome::Historical else ScopeOutcome::NamedHold
+  else if original.roleDefinition = observed.roleDefinition and original.roleRevision = observed.roleRevision
+    and original.taskKind = observed.taskKind and original.taskRevision = observed.taskRevision
+    and original.caseIdentity = observed.caseIdentity and original.caseRevision = observed.caseRevision and caseOfTaskKind
+  then ScopeOutcome::Qualified
+  else if mayHaveSubmitted then ScopeOutcome::Historical else ScopeOutcome::Refuse
+}
+
+function declaredScopeCases using v(): Boolean pure {
+  let declared: DeclaredScope = DeclaredScope { roleDefinition: 44, roleRevision: 102, taskKind: 340, taskRevision: 93, caseIdentity: 67, caseRevision: 8 } in
+  let otherRole: DeclaredScope = DeclaredScope { roleDefinition: 54, roleRevision: 102, taskKind: 340, taskRevision: 93, caseIdentity: 67, caseRevision: 8 } in
+  let otherTask: DeclaredScope = DeclaredScope { roleDefinition: 44, roleRevision: 102, taskKind: 341, taskRevision: 93, caseIdentity: 67, caseRevision: 8 } in
+  let otherCase: DeclaredScope = DeclaredScope { roleDefinition: 44, roleRevision: 102, taskKind: 340, taskRevision: 93, caseIdentity: 68, caseRevision: 8 } in
+  let amendedTask: DeclaredScope = DeclaredScope { roleDefinition: 44, roleRevision: 102, taskKind: 340, taskRevision: 94, caseIdentity: 67, caseRevision: 8 } in
+  compareDeclaredScope(declared, declared, true, true, false) = ScopeOutcome::Qualified
+    and compareDeclaredScope(otherRole, otherRole, true, true, false) = ScopeOutcome::Qualified
+    and compareDeclaredScope(declared, declared, false, true, false) = ScopeOutcome::NamedHold
+    and compareDeclaredScope(declared, declared, false, true, true) = ScopeOutcome::Historical
+    and compareDeclaredScope(declared, declared, true, false, false) = ScopeOutcome::Refuse
+    and compareDeclaredScope(declared, otherRole, true, true, false) = ScopeOutcome::Refuse
+    and compareDeclaredScope(declared, otherTask, true, true, false) = ScopeOutcome::Refuse
+    and compareDeclaredScope(declared, amendedTask, true, true, false) = ScopeOutcome::Refuse
+    and compareDeclaredScope(declared, otherCase, true, true, false) = ScopeOutcome::Refuse
+    and compareDeclaredScope(declared, otherTask, true, true, true) = ScopeOutcome::Historical
+}
+
+function checkNativeConsumption using v(): Boolean pure {
+  checkNativeReceipt() and declaredScopeCases()
 }
