@@ -645,6 +645,10 @@ impl CodexDeliverer {
     }
 
     fn write_fleet_cursor(&self, marker: &Path, search: &Search) -> Result<(), CodexReason> {
+        // Preserve the discovery path until the caller saves exact turn evidence.
+        if matches!(search, Search::Consumed(_)) {
+            return Ok(());
+        }
         let mut saved = self
             .read_pending_attempt(marker)
             .ok_or(CodexReason::AttemptRecord)?;
@@ -2532,7 +2536,7 @@ mod tests {
         ];
         let daemon = replay_daemon_with_queue(
             UnixListener::bind(&delivery.socket_path).unwrap(),
-            3,
+            4,
             client,
             pages,
             serde_json::json!({"data":[]}),
@@ -2561,16 +2565,23 @@ mod tests {
             );
             assert!(restarted.cursors.lock().unwrap().is_empty());
         }
-        let mut restarted = CodexDeliverer::at_home(directory.path().to_owned());
-        restarted.search_budget = Duration::ZERO;
-        let durable = restarted.read_pending_attempt(&marker).unwrap();
-        assert_eq!(
-            restarted.reconcile(&session, &durable, &marker).unwrap(),
-            Search::Consumed(turn.parse().unwrap())
-        );
+        for _ in 0..2 {
+            // Restart after exact observation, before the disposition reaches disk.
+            let mut restarted = CodexDeliverer::at_home(directory.path().to_owned());
+            restarted.search_budget = Duration::ZERO;
+            let durable = restarted.read_pending_attempt(&marker).unwrap();
+            assert_eq!(
+                durable.fleet.as_ref().unwrap().positive_cursor.as_deref(),
+                Some("page-3")
+            );
+            assert_eq!(
+                restarted.reconcile(&session, &durable, &marker).unwrap(),
+                Search::Consumed(turn.parse().unwrap())
+            );
+        }
         assert_eq!(
             history_cursors(&daemon.join().unwrap()),
-            [None, Some("page-2"), None, Some("page-3")]
+            [None, Some("page-2"), None, Some("page-3"), Some("page-3")]
         );
     }
 
