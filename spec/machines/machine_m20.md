@@ -395,6 +395,27 @@ operating_contract:
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
+    - id: m20_step_049
+      operation: m20_step_049
+      event: ix://agent-ix/ix-relay/E370
+      actor: actor_01
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
+    - id: m20_step_050
+      operation: m20_step_050
+      event: ix://agent-ix/ix-relay/E370
+      actor: actor_01
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
+    - id: m20_step_051
+      operation: m20_step_051
+      event: ix://agent-ix/ix-relay/E370
+      actor: actor_01
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
   guards:
     - clause: m20_guard_001
       evidence:
@@ -407,11 +428,20 @@ operating_contract:
         - fact: ix://agent-ix/ix-relay/E370
           authority: ix://agent-ix/ix-relay/FR-1583
           freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/dev-team/E001
+          authority: ix://agent-ix/ix-board/FR-1572
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
       on_unknown: wait-for-evidence
     - clause: m20_guard_003
       evidence:
         - fact: ix://agent-ix/ix-relay/E371
           authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/ix-relay/E370
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/dev-team/E001
+          authority: ix://agent-ix/ix-board/FR-1572
           freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
       on_unknown: wait-for-evidence
     - clause: m20_guard_004
@@ -437,6 +467,15 @@ operating_contract:
         - fact: ix://agent-ix/ix-relay/E364
           authority: ix://agent-ix/ix-relay/FR-1583
           freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/ix-relay/E370
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/dev-team/E001
+          authority: ix://agent-ix/ix-board/FR-1572
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/ix-relay/E371
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
       on_unknown: wait-for-evidence
     - clause: m20_guard_008
       evidence:
@@ -454,6 +493,15 @@ operating_contract:
       evidence:
         - fact: ix://agent-ix/ix-relay/E101
           authority: ix://agent-ix/ix-relay/E101
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/ix-relay/E370
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/dev-team/E001
+          authority: ix://agent-ix/ix-board/FR-1572
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/ix-relay/E371
+          authority: ix://agent-ix/ix-relay/FR-1583
           freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
       on_unknown: wait-for-evidence
     - clause: m20_guard_011
@@ -551,11 +599,17 @@ operating_contract:
         - fact: ix://agent-ix/ix-relay/E370
           authority: ix://agent-ix/ix-relay/FR-1583
           freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/dev-team/E001
+          authority: ix://agent-ix/ix-board/FR-1572
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
       on_unknown: wait-for-evidence
     - clause: m20_guard_027
       evidence:
         - fact: ix://agent-ix/ix-relay/E370
           authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/dev-team/E001
+          authority: ix://agent-ix/ix-board/FR-1572
           freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
       on_unknown: wait-for-evidence
     - clause: m20_guard_028
@@ -682,6 +736,33 @@ operating_contract:
       evidence:
         - fact: ix://agent-ix/ix-relay/E370
           authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+      on_unknown: wait-for-evidence
+    - clause: m20_guard_049
+      evidence:
+        - fact: ix://agent-ix/ix-relay/E370
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/dev-team/E001
+          authority: ix://agent-ix/ix-board/FR-1572
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+      on_unknown: wait-for-evidence
+    - clause: m20_guard_050
+      evidence:
+        - fact: ix://agent-ix/ix-relay/E370
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/dev-team/E001
+          authority: ix://agent-ix/ix-board/FR-1572
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+      on_unknown: wait-for-evidence
+    - clause: m20_guard_051
+      evidence:
+        - fact: ix://agent-ix/ix-relay/E370
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/dev-team/E001
+          authority: ix://agent-ix/ix-board/FR-1572
           freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
       on_unknown: wait-for-evidence
   clocks:
@@ -1043,6 +1124,24 @@ self.scope_after_submit = true and (self.authority_result = "assignment_scope_mi
 self.scope_after_submit = true and (self.authority_result = "assignment_scope_mismatch" or self.authority_result = "authority_uncertain")
 ```
 
+### m20_guard_049
+
+```filament
+self.scope_mismatch_before_submit = true and self.authority_result = "assignment_scope_mismatch"
+```
+
+### m20_guard_050
+
+```filament
+self.scope_mismatch_before_submit = true and self.authority_result = "assignment_scope_mismatch"
+```
+
+### m20_guard_051
+
+```filament
+self.scope_after_submit = true and (self.authority_result = "assignment_scope_mismatch" or self.authority_result = "authority_uncertain")
+```
+
 ## Operations
 
 ### m20_step_001
@@ -1197,13 +1296,13 @@ Pre: m20_guard_025
 
 ### m20_step_026
 
-Source `M20-T14`. Actor Relay managed delivery. Trigger E370 `managed.authority_checked`. Verified guard: Current assignment and recipient authority re-established by exact readback. This row binds the recorded transition evidence and does not itself permit an external effect.
+Source `M20-T14`. Actor Relay managed delivery. Trigger E370 `managed.authority_checked`. Verified guard: Current assignment and recipient authority re-established by exact readback. Reuse the same unresolved reservation, including its original attempt, if present. A new claim cannot replace it. This row binds the recorded transition evidence and does not itself permit an external effect.
 
 Pre: m20_guard_026
 
 ### m20_step_027
 
-Source `M20-T14`. Actor Relay managed delivery. Trigger E370 `managed.authority_checked`. Verified guard: Current assignment and recipient authority re-established by exact readback. This row binds the recorded transition evidence and does not itself permit an external effect.
+Source `M20-T14`. Actor Relay managed delivery. Trigger E370 `managed.authority_checked`. Verified guard: Current assignment and recipient authority re-established by exact readback. Reuse the same unresolved reservation, including its original attempt, if present. A new claim cannot replace it. This row binds the recorded transition evidence and does not itself permit an external effect.
 
 Pre: m20_guard_027
 
@@ -1333,6 +1432,24 @@ Generic assignment scope reconciliation. Retain historical original custody and 
 
 Pre: m20_guard_048
 
+### m20_step_049
+
+Generic assignment scope reconciliation. A verified mismatch resolves the previous named hold and refuses before submission.
+
+Pre: m20_guard_049
+
+### m20_step_050
+
+Generic assignment scope reconciliation. A verified scope mismatch refuses even while recipient evidence remains uncertain.
+
+Pre: m20_guard_050
+
+### m20_step_051
+
+Generic assignment scope reconciliation. M34 has claimed the protected call or submission is otherwise possible although E364 has not been projected. Preserve the original reservation and historical custody for exact readback. Neither unknown nor mismatch releases or repeats the attempt.
+
+Pre: m20_guard_051
+
 ## States
 
 | State | Description |
@@ -1402,6 +1519,9 @@ Pre: m20_guard_048
 | Reserved | AuthorityUncertain | m20_step_046 | m20_guard_046 | |
 | Submitted | Submitted | m20_step_047 | m20_guard_047 | |
 | ConsumptionPending | ConsumptionPending | m20_step_048 | m20_guard_048 | |
+| AuthorityUncertain | Failed | m20_step_049 | m20_guard_049 | |
+| RecipientUncertain | Failed | m20_step_050 | m20_guard_050 | |
+| Reserved | Reserved | m20_step_051 | m20_guard_051 | |
 
 ## Unbound source rows
 

@@ -12,6 +12,8 @@ function managedRoute using v(route: Route, steeringEnabled: Boolean): Boolean p
 function routeDisposition using v(route: Route, proof: Proof, managed: Boolean, steeringEnabled: Boolean,
                                   boundRecipient: Boolean, readyRoute: Boolean, mayHaveSubmitted: Boolean): Result pure {
   if not boundRecipient then Result::Hold
+  else if route = Route::R04 and (not managed or not steeringEnabled or not readyRoute) then Result::Hold
+  else if route = Route::R04 and (proof = Proof::FinalNoEffect or (mayHaveSubmitted and proof != Proof::NativeConsumption)) then Result::Hold
   else if proof = Proof::NoSubmission or proof = Proof::FinalNoEffect then Result::Fallback
   else if proof = Proof::NativeConsumption and readyRoute and (not managed or managedRoute(route, steeringEnabled))
     then Result::Consumed
@@ -19,7 +21,7 @@ function routeDisposition using v(route: Route, proof: Proof, managed: Boolean, 
     or (managed and not managedRoute(route, steeringEnabled)) then Result::Hold
   else Result::Dispatch
 }
-function checkRoutes using v(): Boolean pure {
+function checkCommonRoutes using v(): Boolean pure {
   let routes: Sequence<Route>[16, 16] = sequence[Route::R01, Route::R02, Route::R03, Route::R04, Route::R05, Route::R06, Route::R07, Route::R08,
     Route::R09, Route::R10, Route::R11, Route::R12, Route::R13, Route::R14, Route::R15, Route::R16] in
   let proofs: Sequence<Proof>[5, 5] = sequence[Proof::None, Proof::AcceptedOnly, Proof::NativeConsumption, Proof::NoSubmission, Proof::FinalNoEffect] in
@@ -37,4 +39,36 @@ function checkRoutes using v(): Boolean pure {
   and routeDisposition(Route::R03, Proof::None, true, false, true, true, false) = Result::Dispatch
   and routeDisposition(Route::R04, Proof::None, true, false, true, true, false) = Result::Hold
   and routeDisposition(Route::R01, Proof::AcceptedOnly, true, false, true, true, true) = Result::Hold
+}
+
+enum R04Evidence { None, VerifiedNoSubmit, ExactAcceptance, NativeConsumption, Ambiguous }
+enum R04Outcome { HoldOriginal, InvokeOnce, NotSent, AwaitingProof, Consumed, Historical }
+
+function managedSteering using v(qualified: Boolean, exactCurrentScope: Boolean, liveGrant: Boolean,
+                                 crossedCallBoundary: Boolean, operationMatches: Boolean,
+                                 evidence: R04Evidence): R04Outcome pure {
+  if crossedCallBoundary then
+    if not exactCurrentScope then R04Outcome::Historical
+    else if operationMatches and evidence = R04Evidence::NativeConsumption then R04Outcome::Consumed
+    else if operationMatches and evidence = R04Evidence::ExactAcceptance then R04Outcome::AwaitingProof
+    else R04Outcome::HoldOriginal
+  else if evidence = R04Evidence::VerifiedNoSubmit then R04Outcome::NotSent
+  else if qualified and exactCurrentScope and liveGrant and evidence = R04Evidence::None
+    then R04Outcome::InvokeOnce else R04Outcome::HoldOriginal
+}
+
+function checkSteeringJoin using v(): Boolean pure {
+  managedSteering(false, true, true, false, true, R04Evidence::None) = R04Outcome::HoldOriginal
+    and managedSteering(true, true, true, false, true, R04Evidence::None) = R04Outcome::InvokeOnce
+    and managedSteering(true, true, false, false, true, R04Evidence::VerifiedNoSubmit) = R04Outcome::NotSent
+    and managedSteering(true, true, true, true, true, R04Evidence::VerifiedNoSubmit) = R04Outcome::HoldOriginal
+    and managedSteering(true, true, true, true, false, R04Evidence::Ambiguous) = R04Outcome::HoldOriginal
+    and managedSteering(true, true, true, true, false, R04Evidence::ExactAcceptance) = R04Outcome::HoldOriginal
+    and managedSteering(true, true, true, true, true, R04Evidence::ExactAcceptance) = R04Outcome::AwaitingProof
+    and managedSteering(true, true, true, true, true, R04Evidence::NativeConsumption) = R04Outcome::Consumed
+    and managedSteering(true, false, true, true, true, R04Evidence::NativeConsumption) = R04Outcome::Historical
+}
+
+function checkRoutes using v(): Boolean pure {
+  checkCommonRoutes() and checkSteeringJoin()
 }

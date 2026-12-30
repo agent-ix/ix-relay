@@ -1058,7 +1058,7 @@ This draft binds catalogue events through the merged SWM-1545 operating contract
 
 The accepted receipt must use the same selected route and immutable declaration as the attempt. The completion mode has one value, `acceptance_terminal` or `consumption_required`. Missing, conflicting or stale policy preserves the attempt and prevents either completion row from taking custody.
 
-`ordinary` requires affirmative unmanaged classification. `managed_exact` means the exact current assignment, role, task and case scope was verified under the same reservation readback. Check again at submit and consumption. Unknown and mismatch never fall into `ordinary`. R04 also needs the matching Runtime M34 authorization. Generic route timers accept only the `delivery` arm of E138. M24 handles P1/P19 wake arms and custody under R14.
+`ordinary` requires affirmative unmanaged classification. `managed_exact` means the exact current assignment, role, task and case scope was verified under the same reservation readback. For managed attempts, verify exact E370/E371 evidence at selection, re-selection, submit and consumption. Ordinary scope needs affirmative unmanaged classification and does not need an E371 reservation. Unknown and mismatch never fall into `ordinary`. R04 also needs the matching Runtime M34 authorization. Generic route timers accept only the `delivery` arm of E138. M24 handles P1/P19 wake arms and custody under R14.
 
 ## Invariants
 
@@ -1071,7 +1071,7 @@ self.evidence_001 = true and (self.route_authority = "ordinary" or self.route_au
 ### m19_guard_002
 
 ```filament
-self.evidence_002 = true
+self.evidence_002 = true and (self.route_authority = "ordinary" or self.route_authority = "managed_exact")
 ```
 
 ### m19_guard_003
