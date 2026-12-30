@@ -299,7 +299,7 @@ impl Relay {
                 .arg(&inbox)
                 .arg(batch.get())
                 .arg(popper.letter().to_string())
-                .arg(evidence.map(String::from).unwrap_or_default());
+                .arg(evidence.map_or("", DeliveryEvidence::code));
             if !acknowledge {
                 txn.arg(Now::Server.arg());
             }
@@ -1080,7 +1080,7 @@ impl ClaimedHandoff {
     }
 
     fn mark_delivered(mut self, evidence: DeliveryEvidence) -> String {
-        self.entry["_relay"]["delivered"] = String::from(evidence).into();
+        self.entry["_relay"]["delivered"] = evidence.code().into();
         self.encode()
     }
 

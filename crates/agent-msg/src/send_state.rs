@@ -445,8 +445,6 @@ pub(crate) fn query(
                             "delivery_in_flight"
                         }
                         ReceiptOutcome::Delivered => "transport_delivered",
-                        ReceiptOutcome::CodexQueueAccepted => "codex_queue_accepted",
-                        ReceiptOutcome::CodexTurnObservedLate => "codex_turn_observed_late",
                         ReceiptOutcome::Acknowledged => "transport_acknowledged",
                         ReceiptOutcome::Acted => "ticket_handoff_accepted",
                         ReceiptOutcome::Removed => "inbox_removed",

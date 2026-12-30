@@ -25,7 +25,7 @@ use std::{
 use ix_trace_rs::implements;
 use relay_core::{
     codex_status::{CodexCode, CodexReason, CodexSession, CodexStatus},
-    receipts::{CodexQueueAcceptance, CodexTurn, DeadLetterReason, DeliveryEvidence},
+    receipts::{CodexQueueAcceptance, CodexTurn, DeadLetterReason},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -782,16 +782,18 @@ impl CodexDeliverer {
             .as_ref()
             .map_or(fleet.started_at_ms, |accepted| accepted.at_ms)
             .saturating_add(FLEET_TURN_TIMEOUT_MS);
-        let before_deadline = crate::now_ms() < deadline;
+        let observed_at = crate::now_ms();
+        let before_deadline = observed_at < deadline;
         fleet.disposition = if let Ok(Search::Consumed(turn)) = observed
             && let Ok(session_id) = session.as_str().parse()
             && let Ok(client_message) = attempt.client_message_id.parse()
         {
-            let evidence = DeliveryEvidence::CodexTurn(CodexTurn {
+            let evidence = CodexTurn {
                 session: session_id,
                 turn,
                 client_message,
-            });
+                first_observed_at_ms: observed_at,
+            };
             if !before_deadline {
                 fleet.late_turn = Some(evidence);
                 Some(FleetDisposition::TurnObservedLate(turn.to_string()))
@@ -836,7 +838,7 @@ impl CodexDeliverer {
         disposition: &FleetDisposition,
     ) {
         let (reason, status) = match disposition {
-            FleetDisposition::Consumed(DeliveryEvidence::CodexTurn(turn)) => {
+            FleetDisposition::Consumed(turn) => {
                 self.report(CodexCode::Consumed, None, Some(session));
                 settlement.action = SettleAction::AckCodexTurn(*turn);
                 settlement.why = format!(
@@ -860,7 +862,7 @@ impl CodexDeliverer {
                     CodexReason::TurnObservedLate,
                 )
             }
-            FleetDisposition::ConsumptionUnverified | FleetDisposition::Consumed(_) => (
+            FleetDisposition::ConsumptionUnverified => (
                 DeadLetterReason::CodexConsumptionUnverified,
                 CodexReason::ConsumptionUnverified,
             ),
@@ -1129,7 +1131,7 @@ struct FleetAttempt {
     input_sha256: [u8; 32],
     armed: bool,
     settled_at_ms: Option<i64>,
-    late_turn: Option<DeliveryEvidence>,
+    late_turn: Option<CodexTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     disposition: Option<FleetDisposition>,
 }
@@ -1172,7 +1174,7 @@ impl FleetAcceptance {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum FleetDisposition {
-    Consumed(DeliveryEvidence),
+    Consumed(CodexTurn),
     AcceptedNotConsumed,
     AcceptanceUnverified,
     ConsumptionUnverified,

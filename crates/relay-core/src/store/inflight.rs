@@ -595,7 +595,7 @@ impl Relay {
             .arg(self.keys.inflight_key(agent))
             .arg(batch.0)
             .arg(popper.letter().to_string())
-            .arg(evidence.map(String::from).unwrap_or_default())
+            .arg(evidence.map_or("", crate::receipts::DeliveryEvidence::code))
             .arg(self.keys.receipt_stream_key())
             .arg(self.keys.receipt_meta_key())
             .query(&mut self.conn)?;

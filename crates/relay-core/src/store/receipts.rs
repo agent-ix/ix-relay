@@ -216,7 +216,7 @@ impl Relay {
             .arg(self.keys.inflight_key(agent))
             .arg(batch.get())
             .arg(popper.letter().to_string())
-            .arg(evidence.code().as_ref())
+            .arg(evidence.code())
             .arg(now.arg())
             .arg(self.keys.receipt_stream_key())
             .arg(self.keys.receipt_meta_key())

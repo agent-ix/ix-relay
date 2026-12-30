@@ -2249,13 +2249,17 @@ fn apply_settlements<H: Herdr + Deliverer>(
                             "unsent Fleet claim unavailable",
                         ));
                 proof.and_then(|proof| {
-                    relay.release_unsent_codex_fleet(
+                    let restored = relay.release_unsent_codex_fleet(
                         &lead,
                         s.batch,
                         &proof.session,
                         &proof.claims,
                     )?;
-                    relay.requeue_batch(&lead, s.batch, Popper::Watcher)
+                    if restored == 0 {
+                        relay.requeue_batch(&lead, s.batch, Popper::Watcher)
+                    } else {
+                        Ok(restored)
+                    }
                 })
             }
             SettleAction::Requeue => relay.requeue_batch(&lead, s.batch, Popper::Watcher),

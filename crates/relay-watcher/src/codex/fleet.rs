@@ -4,7 +4,7 @@ use std::{path::Path, sync::atomic::Ordering};
 
 use relay_core::{
     SessionId,
-    receipts::{CodexTurn, DeadLetterReason, DeliveryEvidence, RECEIPT_WINDOW_MS},
+    receipts::{CodexTurn, DeadLetterReason},
 };
 
 use super::{
@@ -53,12 +53,7 @@ impl CodexDeliverer {
             .checked_rem(attempts.len())?;
         let (path, attempt) = attempts.get(index)?;
         let fleet = attempt.fleet.as_ref()?;
-        let settled = fleet.settled_at_ms?;
-        if crate::now_ms().saturating_sub(settled) >= RECEIPT_WINDOW_MS {
-            let _ = remove_attempt(path);
-            self.forget(&attempt.client_message_id);
-            return None;
-        }
+        fleet.settled_at_ms?;
         if let Some(acceptance) = attempt.fleet_acceptance(true) {
             return Some(acceptance);
         }
@@ -70,7 +65,7 @@ impl CodexDeliverer {
             FleetDisposition::Consumed(_) => return None,
         };
         let session: SessionId = attempt.session.parse().ok()?;
-        let turn = if let Some(DeliveryEvidence::CodexTurn(turn)) = fleet.late_turn {
+        let turn = if let Some(turn) = fleet.late_turn {
             turn
         } else {
             let observed = self.reconcile(&session, attempt, path);
@@ -82,8 +77,9 @@ impl CodexDeliverer {
                 session: session.as_str().parse().ok()?,
                 turn,
                 client_message: attempt.client_message_id.parse().ok()?,
+                first_observed_at_ms: crate::now_ms(),
             };
-            updated.fleet.as_mut()?.late_turn = Some(DeliveryEvidence::CodexTurn(turn));
+            updated.fleet.as_mut()?.late_turn = Some(turn);
             replace_attempt(path, &updated).ok()?;
             if let Some(acceptance) = updated.fleet_acceptance(true) {
                 return Some(acceptance);
