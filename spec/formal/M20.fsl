@@ -1,0 +1,37 @@
+// M20. One original order with two timing phases. Epoch and generation
+// validity are checked at commit, independently of proof and original ID.
+language "ix:native" edition "1-draft";
+profile v = "filament.value.complete/v1";
+
+enum Link { Current, Old, Foreign, Unknown }
+enum Proof { None, TransportAccepted, NativeConsumed }
+
+function canReserve using v(epoch: Link, generation: Link, routeQualified: Boolean): Boolean pure {
+  epoch = Link::Current and generation = Link::Current and routeQualified
+}
+
+function consumes using v(proofEpoch: Link, epochAtCommit: Link, generationAtCommit: Link,
+                          original: Link, proof: Proof, reserved: Boolean): Boolean pure {
+  reserved and original = Link::Current and proofEpoch = Link::Current
+    and epochAtCommit = Link::Current and generationAtCommit = Link::Current
+    and proof = Proof::NativeConsumed
+}
+
+function checkNativeConsumption using v(): Boolean pure {
+  let links: Sequence<Link>[4, 4] = sequence[Link::Current, Link::Old, Link::Foreign, Link::Unknown] in
+  let proofs: Sequence<Proof>[3, 3] = sequence[Proof::None, Proof::TransportAccepted, Proof::NativeConsumed] in
+  let values: Sequence<Boolean>[2, 2] = sequence[true, false] in
+  (forall(pe in links: forall(ce in links: forall(g in links: forall(o in links:
+    forall(p in proofs: forall(r in values:
+      let accepted: Boolean = consumes(pe, ce, g, o, p, r) in
+      (not accepted or
+        (pe = Link::Current and ce = Link::Current and g = Link::Current
+         and o = Link::Current and p = Proof::NativeConsumed and r))
+      and (ce = Link::Current or not accepted)
+      and (p != Proof::TransportAccepted or not accepted)
+    )))))))
+  and canReserve(Link::Current, Link::Current, true)
+  and consumes(Link::Current, Link::Current, Link::Current, Link::Current, Proof::NativeConsumed, true)
+  and not consumes(Link::Current, Link::Old, Link::Current, Link::Current, Proof::NativeConsumed, true)
+  and not consumes(Link::Old, Link::Current, Link::Current, Link::Current, Proof::NativeConsumed, true)
+}

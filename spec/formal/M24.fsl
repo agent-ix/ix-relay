@@ -1,0 +1,150 @@
+// M24 transport. One wait, one trigger/request, current or foreign scope.
+// Resumption is a possible path under fair delivery and verified native
+// proof, not a guarantee that an unavailable native agent will run.
+language "ix:native" edition "1-draft";
+profile v = "filament.value.complete/v1";
+
+enum Phase { Armed, Due, Claimed, Held, Delivered, Resumed, Lost }
+enum Signal { ProviderEnded, Claim, LostReply, DeliveryReceipt, Deadline, NativeResume, ScopeChanged }
+
+record Evidence {
+  activeRegistration: Boolean;
+  exactWaitAndRequest: Boolean;
+  currentAssignmentEpoch: Boolean;
+  currentSessionGeneration: Boolean;
+  originalClaim: Boolean;
+  finalNoSubmission: Boolean;
+  nativeReadback: Boolean;
+}
+
+function currentWait using v(e: Evidence): Boolean pure {
+  e.activeRegistration and e.exactWaitAndRequest and e.currentAssignmentEpoch and e.currentSessionGeneration
+}
+
+function advance using v(phase: Phase, s: Signal, e: Evidence): Phase pure {
+  if phase = Phase::Resumed or phase = Phase::Lost then phase
+  else if s = Signal::ScopeChanged and e.exactWaitAndRequest and not e.currentAssignmentEpoch then Phase::Lost
+  else if not currentWait(e) then phase
+  else if phase = Phase::Armed and s = Signal::ProviderEnded then Phase::Due
+  else if phase = Phase::Due and s = Signal::Claim and e.originalClaim then Phase::Claimed
+  else if phase = Phase::Claimed and s = Signal::LostReply and e.originalClaim then Phase::Held
+  else if (phase = Phase::Claimed or phase = Phase::Held) and s = Signal::DeliveryReceipt and e.originalClaim then Phase::Delivered
+  else if (phase = Phase::Claimed or phase = Phase::Held) and s = Signal::Deadline and e.originalClaim
+    then if e.finalNoSubmission then Phase::Due else Phase::Held
+  else if phase = Phase::Delivered and s = Signal::NativeResume and e.originalClaim and e.nativeReadback then Phase::Resumed
+  else phase
+}
+
+function reachResume using v(e: Evidence): Phase pure {
+  let due: Phase = advance(Phase::Armed, Signal::ProviderEnded, e) in
+  let claimOk: Phase = advance(due, Signal::Claim, e) in
+  let delivered: Phase = advance(claimOk, Signal::DeliveryReceipt, e) in
+  advance(delivered, Signal::NativeResume, e)
+}
+
+function preDeliveryAndResume using v(): Boolean pure {
+  let phases: Sequence<Phase>[7, 7] = sequence[Phase::Armed, Phase::Due, Phase::Claimed, Phase::Held, Phase::Delivered, Phase::Resumed, Phase::Lost] in
+  let signals: Sequence<Signal>[7, 7] = sequence[Signal::ProviderEnded, Signal::Claim, Signal::LostReply, Signal::DeliveryReceipt, Signal::Deadline, Signal::NativeResume, Signal::ScopeChanged] in
+  let values: Sequence<Boolean>[2, 2] = sequence[true, false] in
+  let proved: Evidence = Evidence {activeRegistration: true, exactWaitAndRequest: true, currentAssignmentEpoch: true,
+    currentSessionGeneration: true, originalClaim: true, finalNoSubmission: false, nativeReadback: true} in
+  let held: Phase = advance(Phase::Claimed, Signal::LostReply, proved) in
+  (forall(phase in phases: forall(signal in signals:
+    forall(reg in values: forall(request in values: forall(epoch in values: forall(gen in values:
+      forall(claimOk in values: forall(absence in values: forall(nativeProof in values:
+        let e: Evidence = Evidence {activeRegistration: reg, exactWaitAndRequest: request, currentAssignmentEpoch: epoch,
+          currentSessionGeneration: gen, originalClaim: claimOk, finalNoSubmission: absence, nativeReadback: nativeProof} in
+        let nextPhase: Phase = advance(phase, signal, e) in
+        (phase = Phase::Resumed or nextPhase != Phase::Resumed
+          or (phase = Phase::Delivered and signal = Signal::NativeResume and reg and request and epoch and gen and claimOk and nativeProof))
+        and (signal != Signal::Deadline or (phase != Phase::Claimed and phase != Phase::Held)
+          or nextPhase != Phase::Due or absence)
+        and (phase != Phase::Lost or nextPhase = Phase::Lost)
+      ))))))))))
+  and reachResume(proved) = Phase::Resumed
+  and held = Phase::Held
+  and advance(held, Signal::Deadline, proved) = Phase::Held
+  and advance(advance(held, Signal::DeliveryReceipt, proved), Signal::NativeResume, proved) = Phase::Resumed
+}
+
+// P19 begins after native transport acceptance. Even after expiry the
+// transport record is the authority for the original claim and receipt.
+enum Readback { Unresolved, FinalNoEffect, ReplaySameKey, Conflicted }
+enum RetryVerdict { RetainCustody, ReturnDue, ReplayOriginal }
+enum BindingPart { Original, Different, Missing }
+enum NativeBinding { Prior, Successor }
+
+record Custody {
+  claimId: BindingPart;
+  deliveryKey: BindingPart;
+  deliveryReceipt: BindingPart;
+  nativeBinding: NativeBinding;
+}
+
+function p19 using v(proof: Readback, exactAcceptedCustody: Boolean, retryEligible: Boolean,
+                     replayKey: BindingPart): RetryVerdict pure {
+  if not exactAcceptedCustody or not retryEligible then RetryVerdict::RetainCustody
+  else if proof = Readback::FinalNoEffect then RetryVerdict::ReturnDue
+  else if proof = Readback::ReplaySameKey and replayKey = BindingPart::Original
+    then RetryVerdict::ReplayOriginal
+  else RetryVerdict::RetainCustody
+}
+
+function sameCustody using v(a: Custody, b: Custody): Boolean pure {
+  a.claimId = b.claimId and a.deliveryKey = b.deliveryKey and a.deliveryReceipt = b.deliveryReceipt
+}
+
+function rebind using v(committed: Custody, observed: Custody, sameEpoch: Boolean,
+                        verifiedSuccessor: Boolean): Custody pure {
+  if sameEpoch and verifiedSuccessor and sameCustody(committed, observed)
+    and committed.claimId != BindingPart::Missing and committed.deliveryKey != BindingPart::Missing
+  then Custody {
+    claimId: committed.claimId, deliveryKey: committed.deliveryKey,
+    deliveryReceipt: committed.deliveryReceipt, nativeBinding: NativeBinding::Successor
+  }
+  else committed
+}
+
+function p19Safe using v(proof: Readback, exactCustody: Boolean, eligible: Boolean, keyChoice: BindingPart): Boolean pure {
+  let disposition: RetryVerdict = p19(proof, exactCustody, eligible, keyChoice) in
+  (disposition != RetryVerdict::ReturnDue or (exactCustody and eligible and proof = Readback::FinalNoEffect))
+  and (disposition != RetryVerdict::ReplayOriginal
+       or (exactCustody and eligible and proof = Readback::ReplaySameKey and keyChoice = BindingPart::Original))
+  and (proof != Readback::Unresolved or disposition = RetryVerdict::RetainCustody)
+  and (proof != Readback::Conflicted or disposition = RetryVerdict::RetainCustody)
+}
+
+function successorSafe using v(committed: Custody, observed: Custody, epochMatches: Boolean,
+                               successorProved: Boolean): Boolean pure {
+  let newBinding: Custody = rebind(committed, observed, epochMatches, successorProved) in
+  let mustBind: Boolean = epochMatches and successorProved and sameCustody(committed, observed) in
+  sameCustody(committed, newBinding)
+    and (mustBind or newBinding.nativeBinding = NativeBinding::Prior)
+    and (not mustBind or newBinding.nativeBinding = NativeBinding::Successor)
+}
+
+function custodyCases using v(): Boolean pure {
+  let truths: Sequence<Boolean>[2, 2] = sequence[true, false] in
+  let proofs: Sequence<Readback>[4, 4] = sequence[Readback::Unresolved, Readback::FinalNoEffect, Readback::ReplaySameKey, Readback::Conflicted] in
+  let existing: Sequence<BindingPart>[2, 2] = sequence[BindingPart::Original, BindingPart::Different] in
+  let allParts: Sequence<BindingPart>[3, 3] = sequence[BindingPart::Original, BindingPart::Different, BindingPart::Missing] in
+  (forall(proof in proofs: forall(matchesCustody in truths: forall(hasBudget in truths: forall(keyChoice in allParts:
+    p19Safe(proof, matchesCustody, hasBudget, keyChoice)
+  )))))
+  and (forall(oldClaim in existing: forall(oldKey in existing: forall(oldReceipt in allParts:
+    forall(seenClaim in allParts: forall(seenKey in allParts: forall(seenReceipt in allParts:
+    forall(sameEpoch in truths: forall(successorProof in truths:
+      successorSafe(
+        Custody {claimId: oldClaim, deliveryKey: oldKey, deliveryReceipt: oldReceipt, nativeBinding: NativeBinding::Prior},
+        Custody {claimId: seenClaim, deliveryKey: seenKey, deliveryReceipt: seenReceipt, nativeBinding: NativeBinding::Prior},
+        sameEpoch, successorProof
+      )
+  )))))))))
+  and p19(Readback::FinalNoEffect, true, true, BindingPart::Original) = RetryVerdict::ReturnDue
+  and p19(Readback::ReplaySameKey, true, true, BindingPart::Original) = RetryVerdict::ReplayOriginal
+  and p19(Readback::ReplaySameKey, true, true, BindingPart::Different) = RetryVerdict::RetainCustody
+}
+
+function checkWake using v(): Boolean pure {
+  preDeliveryAndResume() and custodyCases()
+}

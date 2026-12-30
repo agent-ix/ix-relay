@@ -1,0 +1,19 @@
+{
+  "format": "native-run/1",
+  "request": {
+    "models": [],
+    "program": {
+      "source": {
+        "file": "M20.fsl",
+        "authority": "agent-ix/ix-relay",
+        "identity": "agent-ix/ix-relay/M20/draft",
+        "document": "M20",
+        "formal_revision": 1
+      }
+    },
+    "call": {
+      "function": "checkNativeConsumption",
+      "arguments": []
+    }
+  }
+}

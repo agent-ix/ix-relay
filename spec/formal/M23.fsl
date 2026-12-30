@@ -1,0 +1,29 @@
+// M23: one escalation, one immutable operator decision. Reminder and
+// delivery receipt are evidence, not alternate decision commands.
+language "ix:native" edition "1-draft";
+profile v = "filament.value.complete/v1";
+enum Phase { Waiting, Investigating, Resolved }
+enum Signal { Investigate, Decide, ResolveObsolete, Reminder, Receipt }
+
+function decide using v(phase: Phase, signal: Signal, exactEscalation: Boolean,
+                         verifiedOperator: Boolean, revisionCurrent: Boolean): Phase pure {
+  if phase = Phase::Resolved or not exactEscalation or not verifiedOperator or not revisionCurrent then phase
+  else if signal = Signal::Investigate then Phase::Investigating
+  else if signal = Signal::Decide or signal = Signal::ResolveObsolete then Phase::Resolved
+  else phase
+}
+function checkDecision using v(): Boolean pure {
+  let phases: Sequence<Phase>[3, 3] = sequence[Phase::Waiting, Phase::Investigating, Phase::Resolved] in
+  let signals: Sequence<Signal>[5, 5] = sequence[Signal::Investigate, Signal::Decide, Signal::ResolveObsolete, Signal::Reminder, Signal::Receipt] in
+  let values: Sequence<Boolean>[2, 2] = sequence[true, false] in
+  (forall(phase in phases: forall(signal in signals: forall(matches in values: forall(operatorOk in values: forall(currentRevision in values:
+    let outcome: Phase = decide(phase, signal, matches, operatorOk, currentRevision) in
+    (outcome = phase or (matches and operatorOk and currentRevision))
+    and (phase != Phase::Resolved or outcome = Phase::Resolved)
+    and (phase = Phase::Resolved or outcome != Phase::Resolved or
+         (signal = Signal::Decide or signal = Signal::ResolveObsolete))
+    and ((signal != Signal::Reminder and signal != Signal::Receipt) or phase = outcome)
+  ))))))
+  and decide(Phase::Waiting, Signal::Decide, true, true, true) = Phase::Resolved
+  and decide(Phase::Investigating, Signal::ResolveObsolete, true, true, true) = Phase::Resolved
+}

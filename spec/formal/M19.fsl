@@ -1,0 +1,40 @@
+// M19: route selection for one pinned recipient and disposition of a
+// possibly submitted attempt. Route availability is a provider fact.
+language "ix:native" edition "1-draft";
+profile v = "filament.value.complete/v1";
+enum Route { R01, R02, R03, R04, R05, R06, R07, R08, R09, R10, R11, R12, R13, R14, R15, R16 }
+enum Proof { None, AcceptedOnly, NativeConsumption, NoSubmission, FinalNoEffect }
+enum Result { Hold, Dispatch, Consumed, Fallback }
+
+function managedRoute using v(route: Route, steeringEnabled: Boolean): Boolean pure {
+  route = Route::R01 or route = Route::R03 or route = Route::R11 or (route = Route::R04 and steeringEnabled)
+}
+function routeDisposition using v(route: Route, proof: Proof, managed: Boolean, steeringEnabled: Boolean,
+                                  boundRecipient: Boolean, readyRoute: Boolean, mayHaveSubmitted: Boolean): Result pure {
+  if not boundRecipient then Result::Hold
+  else if proof = Proof::NoSubmission or proof = Proof::FinalNoEffect then Result::Fallback
+  else if proof = Proof::NativeConsumption and readyRoute and (not managed or managedRoute(route, steeringEnabled))
+    then Result::Consumed
+  else if mayHaveSubmitted or proof = Proof::AcceptedOnly or not readyRoute or route = Route::R16
+    or (managed and not managedRoute(route, steeringEnabled)) then Result::Hold
+  else Result::Dispatch
+}
+function checkRoutes using v(): Boolean pure {
+  let routes: Sequence<Route>[16, 16] = sequence[Route::R01, Route::R02, Route::R03, Route::R04, Route::R05, Route::R06, Route::R07, Route::R08,
+    Route::R09, Route::R10, Route::R11, Route::R12, Route::R13, Route::R14, Route::R15, Route::R16] in
+  let proofs: Sequence<Proof>[5, 5] = sequence[Proof::None, Proof::AcceptedOnly, Proof::NativeConsumption, Proof::NoSubmission, Proof::FinalNoEffect] in
+  let values: Sequence<Boolean>[2, 2] = sequence[true, false] in
+  (forall(route in routes: forall(proof in proofs: forall(managed in values: forall(enabled in values:
+    forall(targetBound in values: forall(ready in values: forall(submitted in values:
+      let outcome: Result = routeDisposition(route, proof, managed, enabled, targetBound, ready, submitted) in
+      (targetBound or outcome = Result::Hold)
+      and (outcome != Result::Fallback or (proof = Proof::NoSubmission or proof = Proof::FinalNoEffect))
+      and (outcome != Result::Consumed or (proof = Proof::NativeConsumption and (not managed or managedRoute(route, enabled))))
+      and (outcome != Result::Dispatch or (not submitted and ready and proof != Proof::AcceptedOnly
+        and (not managed or route = Route::R01 or route = Route::R03 or route = Route::R11
+          or (route = Route::R04 and enabled))))
+  ))))))))
+  and routeDisposition(Route::R03, Proof::None, true, false, true, true, false) = Result::Dispatch
+  and routeDisposition(Route::R04, Proof::None, true, false, true, true, false) = Result::Hold
+  and routeDisposition(Route::R01, Proof::AcceptedOnly, true, false, true, true, true) = Result::Hold
+}

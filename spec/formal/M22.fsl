@@ -1,0 +1,36 @@
+// M22: same-original forward, authorized explicit replay, and retention
+// are distinct; a possible prior native effect keeps custody unresolved.
+language "ix:native" edition "1-draft";
+profile v = "filament.value.complete/v1";
+enum Action { Forward, Replay, Purge }
+enum Owner { Operator, OriginalSender, Other }
+enum Prior { Unknown, MayAct, Settled }
+enum Successor { Missing, Unique, Several }
+enum Disposition { Retain, ForwardOriginal, NewReplay, Remove }
+
+function decideRecovery using v(action: Action, actor: Owner, custody: Prior, successor: Successor,
+                          ordinary: Boolean, currentAuthority: Boolean, retentionEligible: Boolean): Disposition pure {
+  if custody != Prior::Settled or not currentAuthority then Disposition::Retain
+  else if action = Action::Forward and successor = Successor::Unique then Disposition::ForwardOriginal
+  else if action = Action::Replay and (actor = Owner::Operator or (actor = Owner::OriginalSender and ordinary)) then Disposition::NewReplay
+  else if action = Action::Purge and actor = Owner::Operator and retentionEligible then Disposition::Remove
+  else Disposition::Retain
+}
+function checkRecovery using v(): Boolean pure {
+  let actions: Sequence<Action>[3, 3] = sequence[Action::Forward, Action::Replay, Action::Purge] in
+  let actors: Sequence<Owner>[3, 3] = sequence[Owner::Operator, Owner::OriginalSender, Owner::Other] in
+  let custodyStates: Sequence<Prior>[3, 3] = sequence[Prior::Unknown, Prior::MayAct, Prior::Settled] in
+  let recipients: Sequence<Successor>[3, 3] = sequence[Successor::Missing, Successor::Unique, Successor::Several] in
+  let values: Sequence<Boolean>[2, 2] = sequence[true, false] in
+  (forall(action in actions: forall(actor in actors: forall(custody in custodyStates: forall(recipient in recipients:
+    forall(ordinary in values: forall(authority in values: forall(eligible in values:
+      let outcome: Disposition = decideRecovery(action, actor, custody, recipient, ordinary, authority, eligible) in
+      (outcome = Disposition::Retain or (custody = Prior::Settled and authority))
+      and (outcome != Disposition::ForwardOriginal or (action = Action::Forward and recipient = Successor::Unique))
+      and (outcome != Disposition::NewReplay or (action = Action::Replay and
+           (actor = Owner::Operator or (actor = Owner::OriginalSender and ordinary))))
+      and (outcome != Disposition::Remove or (action = Action::Purge and actor = Owner::Operator and eligible))
+  ))))))))
+  and decideRecovery(Action::Forward, Owner::Operator, Prior::Settled, Successor::Unique, true, true, false) = Disposition::ForwardOriginal
+  and decideRecovery(Action::Replay, Owner::OriginalSender, Prior::Settled, Successor::Missing, true, true, false) = Disposition::NewReplay
+}
