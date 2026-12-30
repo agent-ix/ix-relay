@@ -74,6 +74,36 @@ impl Relay {
         self.set_timeout(timeout)
     }
 
+    /// Extend the queue fence with proof keys from its actual guarded rows.
+    /// Call before reading authority; later row changes invalidate the queue WATCH.
+    #[implements("FR-081-AC-3", "FR-081-AC-4", "FR-081-AC-5")]
+    pub(super) fn watch_assignment_proofs<'a>(
+        &mut self,
+        entries: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<()> {
+        let mut keys = Vec::new();
+        for entry in entries {
+            if let Ok((message, _)) = decode_delivery_entry(entry)
+                && let Some(stamp) = message.assignment
+            {
+                keys.extend([
+                    self.keys.agents_key(),
+                    self.keys.scope_versions_key(),
+                    self.keys.lane_scope_key(),
+                    self.keys.openshell_recipients_key(),
+                    self.keys.openshell_lanes_key(),
+                ]);
+                keys.push(self.keys.directory_key(&stamp.lane.server().parse()?));
+            }
+        }
+        if !keys.is_empty() {
+            keys.sort();
+            keys.dedup();
+            redis::cmd("WATCH").arg(keys).exec(&mut self.conn)?;
+        }
+        Ok(())
+    }
+
     #[implements("FR-081-AC-3", "FR-081-AC-4", "FR-081-AC-5")]
     fn prepare_delivery_until(
         &mut self,
@@ -94,25 +124,6 @@ impl Relay {
             ]);
         }
         self.preparation_timeout(deadline, 1)?;
-        let initial: Vec<Vec<u8>> = self.conn.lrange(&inflight, 0, -1)?;
-        for raw in &initial {
-            if let Some(body) = claimed_body(raw, batch, popper)
-                && let Ok((message, _)) = decode_delivery_entry(body)
-                && let Some(stamp) = message.assignment
-            {
-                keys.extend([
-                    self.keys.agents_key(),
-                    self.keys.scope_versions_key(),
-                    self.keys.lane_scope_key(),
-                    self.keys.openshell_recipients_key(),
-                    self.keys.openshell_lanes_key(),
-                ]);
-                keys.push(self.keys.directory_key(&stamp.lane.server().parse()?));
-            }
-        }
-        keys.sort();
-        keys.dedup();
-        self.preparation_timeout(deadline, 1)?;
         self.watched_handoff(&keys, |relay| {
             if let Some(expected) = native {
                 relay.preparation_timeout(deadline, 4)?;
@@ -125,6 +136,11 @@ impl Relay {
             relay.preparation_timeout(deadline, 2)?;
             let now = relay.relay_now_ms()?;
             let rows: Vec<Vec<u8>> = relay.conn.lrange(&inflight, 0, -1)?;
+            relay.preparation_timeout(deadline, 1)?;
+            relay.watch_assignment_proofs(
+                rows.iter()
+                    .filter_map(|row| claimed_body(row, batch, popper)),
+            )?;
             let mut snapshot = DeliverySnapshot {
                 checked_at_ms: Some(now),
                 ..Default::default()

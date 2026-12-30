@@ -1119,26 +1119,6 @@ return added
     #[implements("FR-078-AC-3", "FR-067-AC-12", "FR-081-AC-3", "FR-081-AC-4")]
     pub fn pop_inbox(&mut self, agent: &AgentName, max: NonZeroUsize) -> Result<PopResult> {
         let key = self.keys.inbox_key(agent);
-        let initial: Vec<Vec<u8>> = self.conn.lrange(
-            &key,
-            0,
-            isize::try_from(max.get().saturating_sub(1)).unwrap_or(isize::MAX),
-        )?;
-        let mut watch_keys = vec![key.clone()];
-        for entry in &initial {
-            if let Ok(message) = receipts::decode_message(entry)
-                && let Some(stamp) = message.assignment
-            {
-                watch_keys.extend([
-                    self.keys.agents_key(),
-                    self.keys.scope_versions_key(),
-                    self.keys.lane_scope_key(),
-                ]);
-                watch_keys.push(self.keys.directory_key(&stamp.lane.server().parse()?));
-            }
-        }
-        watch_keys.sort();
-        watch_keys.dedup();
         // Bytes, not `String`: the server has already removed the batch when
         // the reply is converted, so an entry that is not UTF-8 must be
         // reported as rejected, not fail the pop and lose its neighbours.
@@ -1150,9 +1130,10 @@ return added
                 include_str!("store/lua/receipt_plain_pop.lua")
             ),
         );
-        let raw = self.watched_handoff(&watch_keys, |relay| {
+        let raw = self.watched_handoff(std::slice::from_ref(&key), |relay| {
             let stop = isize::try_from(max.get().saturating_sub(1)).unwrap_or(isize::MAX);
             let rows: Vec<Vec<u8>> = relay.conn.lrange(&key, 0, stop)?;
+            relay.watch_assignment_proofs(rows.iter().map(Vec::as_slice))?;
             let mut held: Vec<_> = rows
                 .iter()
                 .filter(|entry| handoff::handoff_original(entry).is_some())
