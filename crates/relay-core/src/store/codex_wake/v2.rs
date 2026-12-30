@@ -4,9 +4,10 @@
 //! Scoped wake transport for one accepted ix-build request, including its queue time.
 
 use super::{
-    AgentName, CodexWakeLease, Digest, LEASE_MS, LeaseView, RecoveryMode, RecoveryOutcome,
-    RecoveryRequest, Relay, Result, SOURCE_AGE_MS, ScopedWakeDelivery, ScopedWakeReady, Sha256,
-    StoredLease, TERMINAL_STATES, WakeAssignment, WakeDelivery, WakeRoute, WorkBinding, encode,
+    AgentName, CodexWakeChildGuard, CodexWakeLease, Digest, LEASE_MS, LeaseView, RecoveryMode,
+    RecoveryOutcome, RecoveryRequest, Relay, Result, SOURCE_AGE_MS, ScopedWakeDelivery,
+    ScopedWakeReady, Sha256, StoredLease, TERMINAL_STATES, WakeAssignment, WakeDelivery, WakeRoute,
+    WorkBinding, encode,
 };
 use crate::store::keys::Keys;
 use ix_trace_rs::implements;
@@ -463,6 +464,7 @@ impl Relay {
         self.change_codex_wake_v2(
             expected,
             &expected.recipient,
+            None,
             |relay, key, ready, prior, now| {
                 if !admission.matches(&expected.request, now)
                     || expected
@@ -498,6 +500,7 @@ impl Relay {
         self.change_codex_wake_v2(
             expected,
             &expected.recipient,
+            None,
             |relay, key, ready, prior, now| {
                 if !request.fresh(now)
                     || expected
@@ -534,6 +537,30 @@ impl Relay {
         expected: &CodexWakeLeaseV2,
         replacement: &WorkBinding,
     ) -> Result<Option<CodexWakeLeaseV2>> {
+        self.rebind_scoped_codex_wake_v2_inner(expected, replacement, None)
+    }
+
+    /// Rebind the accepted request only if the declared parent's protected child
+    /// and assignment evidence still matches Board's observation at commit.
+    ///
+    /// # Errors
+    /// Invalid identities, unavailable Relay state, or an uncertain transaction response.
+    #[implements("FR-078-AC-8", "FR-078-AC-14")]
+    pub fn rebind_scoped_codex_wake_v2_guarded(
+        &mut self,
+        expected: &CodexWakeLeaseV2,
+        replacement: &WorkBinding,
+        guard: CodexWakeChildGuard<'_>,
+    ) -> Result<Option<CodexWakeLeaseV2>> {
+        self.rebind_scoped_codex_wake_v2_inner(expected, replacement, Some(guard))
+    }
+
+    fn rebind_scoped_codex_wake_v2_inner(
+        &mut self,
+        expected: &CodexWakeLeaseV2,
+        replacement: &WorkBinding,
+        guard: Option<CodexWakeChildGuard<'_>>,
+    ) -> Result<Option<CodexWakeLeaseV2>> {
         if replacement.process_id == expected.recipient.process_id
             || *replacement
                 != (WorkBinding {
@@ -543,19 +570,25 @@ impl Relay {
         {
             return Ok(None);
         }
-        self.change_codex_wake_v2(expected, replacement, |relay, key, ready, prior, _| {
-            let next = CodexWakeLeaseV2 {
-                recipient: replacement.clone(),
-                ..expected.clone()
-            };
-            relay.replace_current_codex_wake_v2(key, ready, prior, next)
-        })
+        self.change_codex_wake_v2(
+            expected,
+            replacement,
+            guard,
+            |relay, key, ready, prior, _| {
+                let next = CodexWakeLeaseV2 {
+                    recipient: replacement.clone(),
+                    ..expected.clone()
+                };
+                relay.replace_current_codex_wake_v2(key, ready, prior, next)
+            },
+        )
     }
 
     fn change_codex_wake_v2(
         &mut self,
         expected: &CodexWakeLeaseV2,
         recipient: &WorkBinding,
+        guard: Option<CodexWakeChildGuard<'_>>,
         change: impl FnOnce(
             &mut Self,
             &str,
@@ -573,7 +606,7 @@ impl Relay {
         let ready = self.scoped_codex_wake_ready(&request.program, &request.lane, watcher)?;
         let mut keys = self.codex_wake_watch_keys(&key, &request.program, watcher, recipient);
         keys.push(ready.key.clone());
-        self.watched_handoff(&keys, |relay| {
+        self.watched_child_wake(keys, &request.program, recipient, guard, None, |relay| {
             let Some(prior) = relay.codex_wake_record(&key)? else {
                 return Ok(None);
             };
@@ -637,6 +670,34 @@ impl Relay {
         idle: bool,
         completion: &CodexWakeCompletionV2,
     ) -> Result<RecoveryOutcome> {
+        self.recover_codex_wake_v2_inner(recovery, expected, idle, completion, None)
+    }
+
+    /// Claim the terminal request and enqueue only while Board's exact protected
+    /// child and assignment evidence for the declared parent remains current.
+    ///
+    /// # Errors
+    /// Invalid identities, unavailable Relay state, or an uncertain transaction response.
+    #[implements("FR-078-AC-13", "FR-078-AC-14")]
+    pub fn recover_codex_wake_v2_guarded(
+        &mut self,
+        recovery: &RecoveryRequest,
+        expected: &CodexWakeLeaseV2,
+        idle: bool,
+        completion: &CodexWakeCompletionV2,
+        guard: CodexWakeChildGuard<'_>,
+    ) -> Result<RecoveryOutcome> {
+        self.recover_codex_wake_v2_inner(recovery, expected, idle, completion, Some(guard))
+    }
+
+    fn recover_codex_wake_v2_inner(
+        &mut self,
+        recovery: &RecoveryRequest,
+        expected: &CodexWakeLeaseV2,
+        idle: bool,
+        completion: &CodexWakeCompletionV2,
+        guard: Option<CodexWakeChildGuard<'_>>,
+    ) -> Result<RecoveryOutcome> {
         if WakeRoute::configured()? != WakeRoute::Scoped {
             return Ok(RecoveryOutcome::Refused);
         }
@@ -647,36 +708,47 @@ impl Relay {
         let ready = self.scoped_codex_wake_ready(&request.program, &request.lane, watcher)?;
         let mut keys = self.codex_wake_watch_keys(&key, &request.program, watcher, recipient);
         keys.push(ready.key.clone());
-        self.watched_handoff(&keys, |relay| {
-            let Some(record) =
-                relay.current_codex_wake(&key, &request.lane, &expected.id, WakeRoute::Scoped)?
-            else {
-                return Ok(RecoveryOutcome::Refused);
-            };
-            if !matches!(&record, StoredLease::V2 { scoped } if scoped == expected)
-                || !relay.scoped_codex_wake_ready_now(&ready)?
-                || !expected.matches_completion(recovery, completion, relay.relay_now_ms()?)
-            {
-                return Ok(RecoveryOutcome::Refused);
-            }
-            let recovery = RecoveryRequest {
-                claim: expected.claim.clone(),
-                ..recovery.clone()
-            };
-            let lease_record = encode(&record);
-            let delivery = WakeDelivery {
-                deadline: expected
-                    .expires_at_ms
-                    .min(completion.finished_at_ms.saturating_add(LEASE_MS)),
-                scoped: Some(ScopedWakeDelivery {
-                    ready: &ready,
-                    lease_key: &key,
-                    lease_id: &expected.id,
-                    lease_record: &lease_record,
-                    source_observed_at_ms: Some(completion.terminal_observed_at_ms),
-                }),
-            };
-            relay.recover_work_inner(&recovery, recipient, idle, true, Some(delivery))
-        })
+        self.watched_child_wake(
+            keys,
+            &request.program,
+            recipient,
+            guard,
+            RecoveryOutcome::Refused,
+            |relay| {
+                let Some(record) = relay.current_codex_wake(
+                    &key,
+                    &request.lane,
+                    &expected.id,
+                    WakeRoute::Scoped,
+                )?
+                else {
+                    return Ok(RecoveryOutcome::Refused);
+                };
+                if !matches!(&record, StoredLease::V2 { scoped } if scoped == expected)
+                    || !relay.scoped_codex_wake_ready_now(&ready)?
+                    || !expected.matches_completion(recovery, completion, relay.relay_now_ms()?)
+                {
+                    return Ok(RecoveryOutcome::Refused);
+                }
+                let recovery = RecoveryRequest {
+                    claim: expected.claim.clone(),
+                    ..recovery.clone()
+                };
+                let lease_record = encode(&record);
+                let delivery = WakeDelivery {
+                    deadline: expected
+                        .expires_at_ms
+                        .min(completion.finished_at_ms.saturating_add(LEASE_MS)),
+                    scoped: Some(ScopedWakeDelivery {
+                        ready: &ready,
+                        lease_key: &key,
+                        lease_id: &expected.id,
+                        lease_record: &lease_record,
+                        source_observed_at_ms: Some(completion.terminal_observed_at_ms),
+                    }),
+                };
+                relay.recover_work_inner(&recovery, recipient, idle, true, Some(delivery))
+            },
+        )
     }
 }

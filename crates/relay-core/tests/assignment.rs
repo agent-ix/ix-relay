@@ -15,6 +15,9 @@ mod redis_fault;
 #[path = "fixtures/codex_wake_v2.rs"]
 mod codex_wake_v2;
 
+#[path = "fixtures/codex_wake_child_guard.rs"]
+mod codex_wake_child_guard;
+
 const LANE: &str = "host-c:SWM:code";
 
 struct PrivateRedis {
