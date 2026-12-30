@@ -916,6 +916,7 @@ mod tests {
     /// were given.
     #[derive(Default)]
     struct FakeInbox {
+        prepared: Option<Result<relay_core::delivery::DeliverySnapshot, DeliverError>>,
         pops: VecDeque<PopOutcome>,
         requeued: Vec<Vec<Message>>,
         acked: Vec<relay_core::BatchId>,
@@ -926,6 +927,7 @@ mod tests {
         fn once(outcome: PopOutcome) -> Self {
             Self {
                 pops: VecDeque::from([outcome]),
+                prepared: None,
                 requeued: Vec::new(),
                 acked: Vec::new(),
                 dead: Vec::new(),
@@ -938,6 +940,9 @@ mod tests {
     }
 
     impl Inbox for FakeInbox {
+        fn prepare(&mut self, _batch: &PoppedBatch) -> Result<Option<relay_core::delivery::DeliverySnapshot>, DeliverError> {
+            self.prepared.take().transpose()
+        }
         fn pop(&mut self) -> PopOutcome {
             self.pops
                 .pop_front()
@@ -973,6 +978,24 @@ mod tests {
             false,
             inbox,
         )
+    }
+
+    #[test]
+    #[trace("FR-081-AC-4", "FR-081-AC-5")]
+    fn final_preparation_withholding_and_failure_never_send_or_ack_on_any_route() {
+        for route in [Route::Terminal, Route::Socket, Route::Codex] {
+            for failure in [false, true] {
+                let gets = if route == Route::Terminal { vec![ready(AgentStatus::Idle, 1), ready(AgentStatus::Idle, 1)] } else { Vec::new() };
+                let mut herdr = FakeHerdr::with_gets(gets);
+                herdr.route = route.clone();
+                let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("must not send")));
+                inbox.prepared = Some(if failure { Err(DeliverError::NotSent("authority store unavailable".into())) } else { Ok(relay_core::delivery::DeliverySnapshot { suppressed: 1, ..Default::default() }) });
+                let outcome = deliver(&herdr, Notice::Needed, &mut inbox);
+                assert!(herdr.posts.borrow().is_empty() && herdr.prompts.borrow().is_empty(), "{route:?}: {outcome:?}");
+                assert!(inbox.acked.is_empty());
+                if failure { assert_eq!(inbox.requeued.len(), 1); } else { assert_eq!(outcome, Outcome::Withheld { suppressed: 1, retained: 0 }); assert!(inbox.requeued.is_empty()); }
+            }
+        }
     }
 
     /// Tracing: TC-075-02

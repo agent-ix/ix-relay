@@ -187,6 +187,8 @@ impl ErrorKind {
     pub(crate) fn of(error: &relay_core::Error) -> Self {
         use relay_core::Error as E;
         match error {
+            E::DeliveryPreparation(_) => Self::Rejected,
+            E::ExternalAssignmentStamp | E::InvalidCodexWakeRoute => Self::Rejected,
             E::Redis(e) if e.is_timeout() => Self::Timeout,
             E::Redis(e)
                 if e.is_connection_refusal() || e.is_connection_dropped() || e.is_io_error() =>
