@@ -61,29 +61,37 @@ fn foreground(runner: &impl ProcessRunner, pane: &PaneId) -> Result<Foreground, 
         HERDR_CALL_TIMEOUT,
     )
     .map_err(|_| deferred("Codex recovery could not read the foreground process"))?;
-    let [process] = result.process_info.foreground_processes.as_slice() else {
+    let is_codex = |argv: &Vec<String>| {
+        argv.first().is_some_and(|arg| {
+            Path::new(arg)
+                .file_name()
+                .is_some_and(|name| name == "codex")
+        })
+    };
+    // Codex may share the foreground with the launcher that started it.
+    let mut codexes = result
+        .process_info
+        .foreground_processes
+        .into_iter()
+        .filter_map(|process| {
+            let argv = process.argv.or_else(|| arguments(process.pid))?;
+            is_codex(&argv).then_some((process.pid, argv))
+        });
+    let (pid, argv) = codexes
+        .next()
+        .ok_or_else(|| deferred("Codex recovery could not verify the foreground executable"))?;
+    if codexes.next().is_some() {
         return Err(deferred(
             "Codex recovery found ambiguous foreground processes",
         ));
-    };
-    let argv = process
-        .argv
-        .as_deref()
-        .filter(|args| {
-            args.first().is_some_and(|arg| {
-                Path::new(arg)
-                    .file_name()
-                    .is_some_and(|name| name == "codex")
-            })
-        })
-        .ok_or_else(|| deferred("Codex recovery could not verify the foreground executable"))?;
-    if result.process_info.pane_id != *pane || process.pid == 0 {
+    }
+    if result.process_info.pane_id != *pane || pid == 0 {
         return Err(deferred(
             "Codex recovery could not verify the foreground pane",
         ));
     }
     Ok(Foreground {
-        pid: process.pid,
+        pid,
         embedded: argv
             .iter()
             .skip(1)
@@ -92,9 +100,24 @@ fn foreground(runner: &impl ProcessRunner, pane: &PaneId) -> Result<Foreground, 
     })
 }
 
+/// The arguments of a process, for a Herdr that does not report them.
+fn arguments(pid: u32) -> Option<Vec<String>> {
+    let line = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(
+        line.split(|&byte| byte == 0)
+            .map(|arg| String::from_utf8_lossy(arg).into_owned())
+            .collect(),
+    )
+}
+
 /// Verifies the foreground Codex process and Herdr session of a registered recipient and
-/// returns the home that process works in, or `None` when this host cannot read the home
-/// of a process that uses the shared daemon.
+/// returns the home that process works in, or `None` on a host where the home of a process
+/// cannot be read.
+///
+/// # Errors
+///
+/// [`DeliverError::Deferred`] when the process or its session is not verified: that says
+/// nothing about its home.
 #[implements("FR-075-AC-10")]
 pub(crate) fn resolve_registered(
     runner: &impl ProcessRunner,
@@ -186,12 +209,7 @@ fn resolve_with(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn process_home(process: Foreground) -> Result<Option<ProcessHome>, DeliverError> {
-    if process.embedded {
-        return Err(deferred(
-            "Codex recovery cannot verify an embedded process on this host",
-        ));
-    }
+fn process_home(_process: Foreground) -> Result<Option<ProcessHome>, DeliverError> {
     Ok(None)
 }
 
@@ -312,6 +330,44 @@ mod tests {
                 accepted.then(|| home.clone())
             );
         }
+    }
+
+    #[test]
+    #[trace("FR-075-AC-10")]
+    fn the_one_codex_among_the_foreground_processes_is_the_lanes_process() {
+        struct Processes(Value);
+        impl ProcessRunner for Processes {
+            fn run(&self, _: &str, _: &[&str], _: Duration) -> Result<Output, ProcessError> {
+                let result = json!({"process_info": {
+                    "pane_id": "w1:p1", "foreground_processes": self.0
+                }});
+                Ok(Output {
+                    status_code: 0,
+                    success: true,
+                    stdout: serde_json::to_vec(&json!({"id": "fixture", "result": result}))
+                        .unwrap(),
+                    stderr: vec![],
+                })
+            }
+        }
+        let pane: PaneId = "w1:p1".parse().unwrap();
+        let codex = json!({"pid": 7, "argv": ["/opt/bin/codex", "--no-daemon"]});
+        let launcher = json!({"pid": 6, "argv": ["node", "/opt/bin/codex", "--no-daemon"]});
+        let found = |processes: Value| foreground(&Processes(processes), &pane).ok();
+        let lane = Foreground {
+            pid: 7,
+            embedded: true,
+        };
+        assert_eq!(found(json!([codex, launcher])), Some(lane));
+        assert_eq!(found(json!([launcher])), None);
+        assert_eq!(found(json!([])), None);
+        let second = json!({"pid": 8, "argv": ["codex", "exec"]});
+        assert_eq!(found(json!([codex, second])), None);
+        // A Herdr that gives no arguments: they are read from the process itself, and this
+        // test is not Codex.
+        assert_eq!(found(json!([{"pid": std::process::id()}])), None);
+        #[cfg(target_os = "linux")]
+        assert!(arguments(std::process::id()).is_some_and(|args| args.len() > 1));
     }
 
     #[test]
