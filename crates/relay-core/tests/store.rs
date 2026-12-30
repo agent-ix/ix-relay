@@ -1090,6 +1090,47 @@ fn commit_identity_writes_registration_cache_and_suppression_together() {
     );
 }
 
+#[test]
+fn commit_identity_retry_preserves_codex_home_for_the_same_session() {
+    let Some(mut r) = relay("commit-codex-home-retry") else {
+        return;
+    };
+    let session: SessionId = "codex-session".parse().unwrap();
+    let machine: relay_core::MachineName = "node-a".parse().unwrap();
+    let name = AgentName::for_session(&machine, &session);
+    let mut first = Registration {
+        name: name.clone(),
+        machine: machine.clone(),
+        kind: "codex".into(),
+        session_id: Some(session.clone()),
+        cwd: None,
+        codex_home: Some(std::path::PathBuf::from("/verified/codex-home")),
+        herdr_pane: None,
+        place: None,
+        last_seen_ms: 1,
+    };
+    r.commit_identity(&IdentityCommit {
+        registration: Some(first.clone()),
+        session_name: Some((session.clone(), name.clone())),
+        ..IdentityCommit::default()
+    })
+    .unwrap();
+
+    first.codex_home = None;
+    first.last_seen_ms = 2;
+    r.commit_identity(&IdentityCommit {
+        registration: Some(first),
+        session_name: Some((session, name.clone())),
+        ..IdentityCommit::default()
+    })
+    .unwrap();
+
+    assert_eq!(
+        r.agent(&name).unwrap().unwrap().codex_home,
+        Some(std::path::PathBuf::from("/verified/codex-home"))
+    );
+}
+
 /// Tracing: TC-018-06
 /// ACs: FR-018-AC-6
 ///

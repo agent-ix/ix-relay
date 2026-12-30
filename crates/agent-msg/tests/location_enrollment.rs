@@ -42,6 +42,51 @@ fn genuine_startup_ignores_stale_pane_and_explicit_alias_then_caches_session() {
         Some(regs[0].name.clone())
     );
 }
+
+#[test]
+fn session_start_retry_without_codex_home_preserves_the_verified_registration_home() {
+    let Some(f) = Fixture::new("location-session-start-home-retry") else {
+        return;
+    };
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(f.dir.join("state.json")).unwrap()).unwrap();
+    for agent in state["host-a"]["agents"].as_array_mut().unwrap() {
+        if agent["agent_session"]["value"] == "sender-session" {
+            agent["agent"] = serde_json::Value::String("codex".into());
+        }
+    }
+    f.write_state(&state);
+    let home = f.dir.join("registered-codex-home");
+    std::fs::create_dir(&home).unwrap();
+
+    let mut first_cmd = f.cmd(&["hook", "codex"]);
+    first_cmd.env("CODEX_HOME", &home);
+    let first = run(
+        first_cmd,
+        r#"{"hook_event_name":"SessionStart","session_id":"sender-session","cwd":"/work"}"#,
+    );
+    assert_eq!(first.status, 0, "{}", first.stderr);
+    let name = AgentName::for_session(
+        &"host-a".parse().unwrap(),
+        &"sender-session".parse().unwrap(),
+    );
+    let registered = f.relay().agent(&name).unwrap().unwrap();
+    assert_eq!(
+        registered.codex_home,
+        Some(std::fs::canonicalize(&home).unwrap())
+    );
+
+    let mut retry_cmd = f.cmd(&["hook", "codex"]);
+    retry_cmd.env_remove("CODEX_HOME");
+    let retry = run(
+        retry_cmd,
+        r#"{"hook_event_name":"SessionStart","session_id":"sender-session","cwd":"/work"}"#,
+    );
+    assert_eq!(retry.status, 0, "{}", retry.stderr);
+    let after_retry = f.relay().agent(&name).unwrap().unwrap();
+    assert_eq!(after_retry.codex_home, registered.codex_home);
+}
+
 #[test]
 fn cold_send_enrolls_local_and_remote_recipient_and_shortcuts_work() {
     let Some(f) = Fixture::new("location-cold-send") else {
