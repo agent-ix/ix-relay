@@ -1,0 +1,16 @@
+{
+  "format": "native-run/1",
+  "request": {
+    "models": [],
+    "program": {
+      "source": {
+        "file": "watcher-cycle.fsl",
+        "authority": "agent-ix/ix-relay",
+        "identity": "agent-ix/ix-relay/watcher-cycle",
+        "document": "watcher-cycle",
+        "formal_revision": 1
+      }
+    },
+    "call": { "function": "checkCycle", "arguments": [] }
+  }
+}
