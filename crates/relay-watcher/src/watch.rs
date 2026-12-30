@@ -1026,6 +1026,28 @@ mod tests {
         }
     }
 
+    #[test]
+    #[trace("FR-081-AC-1", "FR-081-AC-5")]
+    fn a_message_left_behind_a_long_turn_is_age_marked_when_the_recipient_becomes_ready() {
+        let mut pending = batch("queued yesterday");
+        pending.messages[0].from = "hub:work:plan".parse().unwrap();
+        pending.messages[0].sent_at_ms = 1_800_000_000_000;
+        let snapshot = relay_core::delivery::DeliverySnapshot {
+            messages: pending.messages.clone(), redelivered: vec![true], states: vec![relay_core::delivery::AssignmentState::Unmanaged],
+            checked_at_ms: Some(1_800_086_400_000), ..Default::default()
+        };
+        let mut inbox = FakeInbox::once(PopOutcome::Popped(pending));
+        inbox.prepared = Some(Ok(snapshot));
+        let busy = FakeHerdr::with_gets(vec![ready(AgentStatus::Working, 1)]);
+        assert_eq!(deliver(&busy, Notice::Needed, &mut inbox), Outcome::SkippedWorking);
+        assert!(inbox.prepared.is_some(), "busy check must leave the message and final preparation for later");
+        let ready = FakeHerdr::with_gets(vec![ready(AgentStatus::Idle, 2), ready(AgentStatus::Idle, 2)]);
+        assert_eq!(deliver(&ready, Notice::Needed, &mut inbox), Outcome::Delivered { messages: 1 });
+        let sent = &ready.prompts.borrow()[0].1;
+        assert!(sent.contains("age 86400s") && sent.contains("STALE; verify current scope before acting"));
+        assert!(sent.contains("(redelivered)"));
+    }
+
     /// Tracing: TC-075-02
     /// ACs: FR-075-AC-2, FR-075-AC-5
     #[test]

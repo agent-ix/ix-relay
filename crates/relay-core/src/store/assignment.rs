@@ -104,7 +104,8 @@ impl Relay {
         "FR-072-AC-11",
         "FR-072-AC-12",
         "FR-057-AC-11",
-        "FR-079-AC-2"
+        "FR-079-AC-2",
+        "FR-081-AC-2"
     )]
     pub fn assign(
         &mut self,
