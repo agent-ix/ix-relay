@@ -20,6 +20,7 @@ use redis::{Commands, streams::StreamRangeReply};
 
 use super::{Relay, Result, decode_bytes, encode};
 use crate::{
+    OpenShellRecipient, OpenShellRegistration,
     address::Place,
     error::Error,
     ids::PaneId,
@@ -100,6 +101,29 @@ static SWAP_AND_RECORD: LazyLock<redis::Script> = LazyLock::new(|| {
     )
 });
 
+/// Restores the native place only while the exact unplaced registration, its
+/// stored handle, and the lane's current-owner index all still match.
+static RESTORE_OPEN_SHELL_PLACE: LazyLock<redis::Script> = LazyLock::new(|| {
+    redis::Script::new(
+        r"
+    local function readable(key, want)
+        local kind = redis.call('TYPE', key)['ok']
+        return kind == 'none' or kind == want
+    end
+    if not readable(KEYS[1], 'hash') or not readable(KEYS[2], 'hash')
+        or not readable(KEYS[3], 'hash') or not readable(KEYS[4], 'string') then
+        return 2
+    end
+    if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2]
+        or redis.call('HGET', KEYS[2], ARGV[1]) ~= ARGV[3]
+        or redis.call('HGET', KEYS[3], ARGV[4]) ~= ARGV[1] then
+        return 0
+    end
+    redis.call('HSET', KEYS[1], ARGV[1], ARGV[5])
+    return 1",
+    )
+});
+
 impl Relay {
     /// Sets `name`'s recorded [`Place`] to `place` — how `relay-watcher`, which
     /// sees herdr's live state, keeps `server:workspace[:tab[:pane]]` addresses true
@@ -128,6 +152,90 @@ impl Relay {
         record: bool,
     ) -> Result<PlaceRefresh> {
         self.refresh_place_between(name, place, at_ms, record, |_| Ok(()))
+    }
+
+    /// Restores a place erased from one exact current OpenShell registration.
+    /// The agent row, stored recipient, and lane owner are compared in the same
+    /// Redis script that writes the place, so a Herdr refresh or lane replacement
+    /// committed in the meantime wins.
+    pub fn restore_openshell_place(
+        &mut self,
+        seen: &Registration,
+        recipient: &OpenShellRecipient,
+        place: &Place,
+    ) -> Result<bool> {
+        self.restore_openshell_place_between(seen, recipient, place, |_| Ok(()))
+    }
+
+    fn restore_openshell_place_between(
+        &mut self,
+        seen: &Registration,
+        recipient: &OpenShellRecipient,
+        place: &Place,
+        between: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<bool> {
+        if seen.kind != crate::OPENSHELL_KIND
+            || seen.place.is_some()
+            || seen.session_id.as_ref().map(crate::SessionId::as_str)
+                != Some(recipient.thread_id.as_str())
+            || seen.name != AgentName::for_session(&seen.machine, &recipient.thread_id.parse()?)
+        {
+            return Ok(false);
+        }
+        let address = recipient.validate()?;
+        if address.server() != seen.machine.as_str() || place.tab_address(&seen.machine) != address
+        {
+            return Ok(false);
+        }
+
+        let agents_key = self.keys.agents_key();
+        let recipients_key = self.keys.openshell_recipients_key();
+        let lanes_key = self.keys.openshell_lanes_key();
+        let raw: Option<Vec<u8>> = self.conn.hget(&agents_key, seen.name.as_str())?;
+        let Some(raw) = raw else {
+            return Ok(false);
+        };
+        let current: Registration = decode_bytes(&agents_key, &raw)?;
+        if current != *seen {
+            return Ok(false);
+        }
+        let target_raw: Option<Vec<u8>> = self.conn.hget(&recipients_key, seen.name.as_str())?;
+        let Some(target_raw) = target_raw else {
+            return Ok(false);
+        };
+        let target: OpenShellRegistration = decode_bytes(&recipients_key, &target_raw)?;
+        if target.recipient != *recipient {
+            return Ok(false);
+        }
+
+        let mut updated: serde_json::Value = decode_bytes(&agents_key, &raw)?;
+        let Some(members) = updated.as_object_mut() else {
+            return Ok(false);
+        };
+        members.insert("place".to_owned(), to_value(&agents_key, place)?);
+        between(self)?;
+        let reply: i64 = RESTORE_OPEN_SHELL_PLACE
+            .key(&agents_key)
+            .key(&recipients_key)
+            .key(&lanes_key)
+            .key(self.keys.health_replaced_key(&seen.name))
+            .arg(seen.name.as_str())
+            .arg(&raw)
+            .arg(&target_raw)
+            .arg(recipient.lane.as_str())
+            .arg(encode(&updated))
+            .invoke(&mut self.conn)?;
+        match reply {
+            1 => Ok(true),
+            0 => Ok(false),
+            2 => Err(Error::MoveUnreadable {
+                lead: seen.name.clone(),
+            }),
+            other => Err(Error::UnexpectedScriptReply {
+                script: "restore_openshell_place",
+                reply: other.to_string(),
+            }),
+        }
     }
 
     /// Removes cached address evidence when the watcher can no longer verify
@@ -504,6 +612,35 @@ mod tests {
         }
     }
 
+    fn openshell_registration() -> (Registration, OpenShellRecipient, Place) {
+        let session: crate::SessionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse().unwrap();
+        let machine = "hub".parse().unwrap();
+        let place = Place {
+            workspace: "dev".into(),
+            tab: "lane".into(),
+            herdr_ids: None,
+        };
+        let recipient = OpenShellRecipient {
+            gateway: "gateway-a".into(),
+            workspace: "default".into(),
+            sandbox_name: "native-lane".into(),
+            sandbox_id: "sandbox-native-lane".into(),
+            thread_id: session.to_string(),
+            lane: "hub:dev:lane".into(),
+        };
+        let registration = Registration {
+            name: AgentName::for_session(&machine, &session),
+            machine,
+            kind: crate::OPENSHELL_KIND.into(),
+            session_id: Some(session),
+            cwd: None,
+            herdr_pane: None,
+            place: Some(place.clone()),
+            last_seen_ms: 1,
+        };
+        (registration, recipient, place)
+    }
+
     fn place(workspace: &str) -> Place {
         Place {
             workspace: workspace.into(),
@@ -559,5 +696,35 @@ mod tests {
         assert_eq!(r.agent(&lead).unwrap().unwrap().last_seen_ms, 250);
         assert!(r.recent_moves(10).unwrap().entries.is_empty());
         cleanup(&mut r);
+    }
+
+    #[test]
+    fn openshell_place_recovery_loses_to_a_concurrent_place_update() {
+        let Some(mut r) = relay("native-place-recovery-cas") else {
+            return;
+        };
+        let (registration, recipient, native_place) = openshell_registration();
+        r.register_openshell(&registration, &recipient, &[])
+            .unwrap();
+        assert!(r.invalidate_place(&registration).unwrap());
+        let seen = r.agent(&registration.name).unwrap().unwrap();
+        assert!(seen.place.is_none());
+
+        let concurrent_place = place("herdr-wins");
+        let restored = r
+            .restore_openshell_place_between(&seen, &recipient, &native_place, |r| {
+                assert_eq!(
+                    r.refresh_place(&seen.name, &concurrent_place, 200, false)?,
+                    PlaceRefresh::Refreshed
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(!restored, "the exact registration-row CAS loses the race");
+        assert_eq!(
+            r.agent(&registration.name).unwrap().unwrap().place,
+            Some(concurrent_place)
+        );
     }
 }

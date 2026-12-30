@@ -859,11 +859,13 @@ fn recover_native_places(
             tab: tab.to_owned(),
             herdr_ids: None,
         };
-        if matches!(
-            relay.refresh_place(&reg.name, &place, now_ms(), false)?,
-            PlaceRefresh::Refreshed | PlaceRefresh::Renamed(_)
-        ) {
-            reg.place = Some(place);
+        match relay.restore_openshell_place(reg, &recipient, &place) {
+            Ok(true) => reg.place = Some(place),
+            Ok(false) => {}
+            Err(e) => per_lead(
+                e,
+                format_args!("{}: could not recover its native address", reg.name),
+            )?,
         }
     }
     Ok(())
@@ -2839,6 +2841,94 @@ mod tests {
             panic!("the native OpenShell lane remains a unique directory recipient");
         };
         assert_eq!(current.registration.place, registration.place);
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-7")]
+    fn unreadable_native_replaced_marker_does_not_block_peer_recovery_or_heartbeat() {
+        let Some(mut relay) = test_relay("native-place-recovery-per-lead") else {
+            eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
+            return;
+        };
+        let machine: MachineName = "here".parse().unwrap();
+        let (mut broken, mut broken_recipient) = native_registration(
+            "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            "native-broken",
+            "sandbox-native-broken",
+        );
+        broken.place.as_mut().unwrap().tab = "broken".into();
+        broken.last_seen_ms = now_ms();
+        broken_recipient.lane = "here:dev:broken".into();
+        let (mut healthy, mut healthy_recipient) = native_registration(
+            "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+            "native-healthy",
+            "sandbox-native-healthy",
+        );
+        healthy.place.as_mut().unwrap().tab = "healthy".into();
+        healthy.last_seen_ms = now_ms();
+        healthy_recipient.lane = "here:dev:healthy".into();
+        for (registration, recipient) in
+            [(&broken, &broken_recipient), (&healthy, &healthy_recipient)]
+        {
+            relay
+                .register_openshell(registration, recipient, &[])
+                .unwrap();
+            assert!(relay.invalidate_place(registration).unwrap());
+        }
+
+        let url = std::env::var("IX_RELAY_TEST_URL").expect("test relay uses Redis");
+        let mut raw = redis::Client::open(url)
+            .and_then(|client| client.get_connection())
+            .expect("raw connection to test Redis");
+        redis::cmd("LPUSH")
+            .arg(format!(
+                "{}health:replaced:{}",
+                test_prefix("native-place-recovery-per-lead"),
+                broken.name
+            ))
+            .arg("wrong-type")
+            .exec(&mut raw)
+            .expect("plant a wrong-type replaced marker for one native lead");
+
+        let empty_layout = relay_ops::find::MachineView {
+            machine: machine.clone(),
+            agents: vec![],
+            workspaces: vec![],
+            tabs: vec![],
+            dropped: 0,
+        };
+        let mut state = WatcherState::default();
+        state.live = Liveness::publishing(liveness::HeartbeatConfig {
+            machine: machine.clone(),
+            pid: 4242,
+            version: "test".into(),
+            started_at_ms: now_ms(),
+            sweep: Duration::from_secs(15),
+            ttl: Duration::from_secs(60),
+            otlp: otlp::export::StatusHandle::disabled(),
+            fleet: fleet::StatusHandle::default(),
+        });
+        let tick_result = tick(
+            &mut relay,
+            &ViewHerdr(Some(empty_layout)),
+            &machine,
+            &mut state,
+            &mut |_| {},
+        );
+        state
+            .live
+            .finish_tick(&mut relay, Wake::Sweep, tick_result)
+            .unwrap();
+
+        assert!(relay.agent(&broken.name).unwrap().unwrap().place.is_none());
+        assert_eq!(
+            relay.agent(&healthy.name).unwrap().unwrap().place,
+            healthy.place
+        );
+        assert!(
+            relay.heartbeat(&machine).unwrap().is_some(),
+            "the successful tick reaches heartbeat publication despite one unreadable marker"
+        );
     }
 
     #[test]
