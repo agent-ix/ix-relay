@@ -36,6 +36,8 @@ relationships:
     target: ix://agent-ix/ix-relay/E118
   - type: consumes
     target: ix://agent-ix/ix-relay/E119
+  - type: consumes
+    target: ix://agent-ix/ix-runtime/E148
 operating_contract:
   owner: ix://agent-ix/ix-relay/FR-1583
   subject: ix://agent-ix/ix-relay/subject_m20
@@ -430,6 +432,20 @@ operating_contract:
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
+    - id: m20_step_054
+      operation: m20_step_054
+      event: ix://agent-ix/ix-relay/E101
+      actor: actor_native_recipient_or_verified_observer
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
+    - id: m20_step_055
+      operation: m20_step_055
+      event: ix://agent-ix/ix-relay/E101
+      actor: actor_native_recipient_or_verified_observer
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
   guards:
     - clause: m20_guard_001
       evidence:
@@ -784,7 +800,7 @@ operating_contract:
         - fact: ix://agent-ix/ix-relay/E101
           authority: ix://agent-ix/ix-relay/E101
           freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
-        - fact: ix://agent-ix/ix-relay/E137
+        - fact: ix://agent-ix/dev-team/E001
           authority: ix://agent-ix/ix-runtime/M34
           freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
         - fact: ix://agent-ix/ix-relay/E370
@@ -802,7 +818,7 @@ operating_contract:
         - fact: ix://agent-ix/ix-relay/E101
           authority: ix://agent-ix/ix-relay/E101
           freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
-        - fact: ix://agent-ix/ix-relay/E137
+        - fact: ix://agent-ix/dev-team/E001
           authority: ix://agent-ix/ix-runtime/M34
           freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
         - fact: ix://agent-ix/ix-relay/E370
@@ -813,6 +829,45 @@ operating_contract:
           freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
         - fact: ix://agent-ix/dev-team/E001
           authority: ix://agent-ix/ix-board/FR-1572
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+      on_unknown: wait-for-evidence
+    - clause: m20_guard_054
+      evidence:
+        - fact: ix://agent-ix/ix-relay/E101
+          authority: ix://agent-ix/ix-relay/E101
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/ix-relay/E370
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/ix-relay/E371
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/dev-team/E001
+          authority: ix://agent-ix/ix-board/FR-1572
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/dev-team/E001
+          authority: ix://agent-ix/ix-runtime/M34
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+      on_unknown: wait-for-evidence
+    - clause: m20_guard_055
+      evidence:
+        - fact: ix://agent-ix/ix-relay/E101
+          authority: ix://agent-ix/ix-relay/E101
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/ix-relay/E370
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/ix-relay/E371
+          authority: ix://agent-ix/ix-relay/FR-1583
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/dev-team/E001
+          authority: ix://agent-ix/ix-board/FR-1572
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/ix-runtime/E148
+          authority: ix://agent-ix/ix-runtime/E148
+          freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
+        - fact: ix://agent-ix/dev-team/E001
+          authority: ix://agent-ix/ix-runtime/M34
           freshness_rule: ix://agent-ix/ix-relay/FR-1583-AC-2
       on_unknown: wait-for-evidence
   clocks:
@@ -880,6 +935,7 @@ This draft binds catalogue events through the merged SWM-1545 operating contract
 | scope_after_submit | Boolean | 0..1 | |
 | scope_unknown_before_submit | Boolean | 0..1 | |
 | r04_consumption_without_ack | Boolean | 0..1 | |
+| consumption_proof_mode | String | 0..1 | minLength: 1 |
 
 The E101 issuer rule names only the native recipient or an independent verified observer. The Relay controller consumes that evidence and compares it with current assignment and generation before commit.
 
@@ -944,7 +1000,7 @@ self.evidence_009 = true
 ### m20_guard_010
 
 ```filament
-self.evidence_010 = true and self.assignment_scope_current = true
+self.evidence_010 = true and self.assignment_scope_current = true and self.consumption_proof_mode = "non_r04"
 ```
 
 ### m20_guard_011
@@ -1196,13 +1252,25 @@ self.scope_after_submit = true and (self.authority_result = "assignment_scope_mi
 ### m20_guard_052
 
 ```filament
-self.r04_consumption_without_ack = true and self.assignment_scope_current = true
+self.r04_consumption_without_ack = true and self.assignment_scope_current = true and self.consumption_proof_mode = "r04_recovered"
 ```
 
 ### m20_guard_053
 
 ```filament
-self.r04_consumption_without_ack = true and self.assignment_scope_current = true
+self.r04_consumption_without_ack = true and self.assignment_scope_current = true and self.consumption_proof_mode = "r04_recovered"
+```
+
+### m20_guard_054
+
+```filament
+self.assignment_scope_current = true and self.consumption_proof_mode = "r04_recovered"
+```
+
+### m20_guard_055
+
+```filament
+self.assignment_scope_current = true and self.consumption_proof_mode = "r04_acknowledged"
 ```
 
 ## Operations
@@ -1515,15 +1583,27 @@ Pre: m20_guard_051
 
 ### m20_step_052
 
-Source `M20-T24`. Without an E148 acceptance, verify the original durable M34 R04 reservation and qualified provider lookup. Match original input, provider operation ID, Relay attempt and exact current declared and native scope. Bind the operation once when admitting E101. A conflicting ID refuses and no E148 or E098 is synthesized.
+Source `M20-T24`. Without an E148 acceptance, verify the original durable M34 T31 reservation and same-fence T31b provider entry, protected provider namespace and qualified lookup. Match original input, provider operation ID, Relay attempt and exact current declared and native scope. Bind the operation once when admitting E101. A conflicting ID refuses and no E148 or E098 is synthesized.
 
 Pre: m20_guard_052
 
 ### m20_step_053
 
-Source `M20-T24`. Without an E148 acceptance, verify the original durable M34 R04 reservation and qualified provider lookup. Match original input, provider operation ID, Relay attempt and exact current declared and native scope. Bind the operation once when admitting E101. A conflicting ID refuses and no E148 or E098 is synthesized.
+Source `M20-T24`. Without an E148 acceptance, verify the original durable M34 T31 reservation and same-fence T31b provider entry, protected provider namespace and qualified lookup. Match original input, provider operation ID, Relay attempt and exact current declared and native scope. Bind the operation once when admitting E101. A conflicting ID refuses and no E148 or E098 is synthesized.
 
 Pre: m20_guard_053
+
+### m20_step_054
+
+E099 retained this order after an uncertain submission. Verified M34 original protected readback binds T31, same-fence T31b provider entry, protected provider namespace and lookup, and exact original input. Independent E101 joins that operation and the current scoped attempt without synthetic E148 or E098.
+
+Pre: m20_guard_054
+
+### m20_step_055
+
+An exact attributable E148 identifies the original operation under the same T31/T31b cut. Independent E101 also verifies the exact input, same native scope and original assignment. Bind and consume the operation once.
+
+Pre: m20_guard_055
 
 ## States
 
@@ -1599,6 +1679,8 @@ Pre: m20_guard_053
 | Reserved | Reserved | m20_step_051 | m20_guard_051 | |
 | Reserved | Consumed | m20_step_052 | m20_guard_052 | |
 | Submitted | Consumed | m20_step_053 | m20_guard_053 | |
+| ConsumptionPending | Consumed | m20_step_054 | m20_guard_054 | |
+| ConsumptionPending | Consumed | m20_step_055 | m20_guard_055 | |
 
 ## Unbound source rows
 

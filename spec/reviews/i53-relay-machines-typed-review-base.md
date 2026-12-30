@@ -11,7 +11,7 @@ review_set: subset
 
 ## Summary
 
-Quire semantic extraction against the scoped public candidates found zero diagnostics for the ten Relay submachines. Their 402 binding variants cover 180 of 202 common rows, with 22 remaining common source rows located in their FRs. The M19 FR retains 91 provider alternatives.
+Quire semantic extraction against the scoped public candidates found zero diagnostics for the ten Relay submachines. Their 404 binding variants cover 180 of 202 common rows, with 22 remaining common source rows located in their FRs. The M19 FR retains 91 provider alternatives.
 
 ### Review selection
 

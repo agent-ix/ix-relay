@@ -57,6 +57,11 @@ function managedSteering using v(qualified: Boolean, exactCurrentScope: Boolean,
     then R04Outcome::InvokeOnce else R04Outcome::HoldOriginal
 }
 
+function fencedEntry using v(reservationMatches: Boolean, sameSerializedFence: Boolean,
+                             unusedAuthorization: Boolean, providerEnforcesCut: Boolean): Boolean pure {
+  reservationMatches and sameSerializedFence and unusedAuthorization and providerEnforcesCut
+}
+
 function checkSteeringJoin using v(): Boolean pure {
   managedSteering(false, true, true, false, true, R04Evidence::None) = R04Outcome::HoldOriginal
     and managedSteering(true, true, true, false, true, R04Evidence::None) = R04Outcome::InvokeOnce
@@ -67,6 +72,10 @@ function checkSteeringJoin using v(): Boolean pure {
     and managedSteering(true, true, true, true, true, R04Evidence::ExactAcceptance) = R04Outcome::AwaitingProof
     and managedSteering(true, true, true, true, true, R04Evidence::NativeConsumption) = R04Outcome::Consumed
     and managedSteering(true, false, true, true, true, R04Evidence::NativeConsumption) = R04Outcome::Historical
+    and fencedEntry(true, true, true, true)
+    and not fencedEntry(true, false, true, true)
+    and not fencedEntry(true, true, false, true)
+    and not fencedEntry(true, true, true, false)
 }
 
 function checkRoutes using v(): Boolean pure {
