@@ -825,7 +825,6 @@ fn retain_declared_resumes(
     view: &relay_ops::find::MachineView,
     registered: &mut [relay_core::Registration],
     native: &[relay_core::Registration],
-    log: &mut impl FnMut(String),
 ) -> relay_core::Result<Vec<relay_core::Registration>> {
     let mut retained = Vec::new();
     for registration in registered {
@@ -894,7 +893,6 @@ fn retain_declared_resumes(
                     "{}: could not retain its scoped Codex place",
                     registration.name
                 ),
-                log,
             )?,
         }
     }
@@ -1086,7 +1084,7 @@ fn refresh_places(
                     }
                 }
                 if let Some(revision) = directory_revision {
-                    let retained = retain_declared_resumes(relay, herdr, view, regs, &live, log)?;
+                    let retained = retain_declared_resumes(relay, herdr, view, regs, &live)?;
                     resumed.extend(
                         retained
                             .iter()
