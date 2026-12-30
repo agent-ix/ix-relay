@@ -1120,6 +1120,7 @@ impl SocketDeliverer {
 
     /// Resolves the target and posts the line: everything before the wait. Returns what
     /// the wait needs.
+    #[implements("FR-081-AC-5")]
     fn post(
         &self,
         target: &BatchTarget<'_>,

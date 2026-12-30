@@ -40,6 +40,7 @@ impl Relay {
         result
     }
 
+    #[implements("FR-081-AC-5")]
     fn preparation_timeout(&self, deadline: Instant, reads: u32) -> Result<()> {
         let timeout = deadline.saturating_duration_since(Instant::now()) / reads;
         if timeout.is_zero() {
@@ -50,6 +51,7 @@ impl Relay {
         self.set_timeout(timeout)
     }
 
+    #[implements("FR-081-AC-3", "FR-081-AC-4", "FR-081-AC-5")]
     fn prepare_delivery_until(
         &mut self,
         agent: &AgentName,

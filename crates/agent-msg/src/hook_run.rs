@@ -330,6 +330,7 @@ impl Bus for RelayBus {
         )
     }
 
+    #[implements("FR-081-AC-5")]
     fn prepare_delivery(
         &mut self,
         name: &AgentName,

@@ -302,7 +302,7 @@ fn publish(
     Ok(true)
 }
 
-#[implements("FR-078-AC-6")]
+#[implements("FR-078-AC-6", "FR-081-AC-5")]
 fn poll_lane(
     base: &mut Relay,
     queue: &mut Relay,

@@ -609,6 +609,7 @@ pub(crate) type BoxError = Box<dyn std::error::Error>;
 #[implements("FR-010-AC-8")]
 #[implements("FR-010-AC-9")]
 #[implements("FR-039-AC-5")]
+#[implements("FR-081-AC-1")]
 fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxError> {
     let body = if let Cmd::Send { text, file, .. } = &cli.cmd {
         Some(

@@ -116,6 +116,7 @@ pub(super) fn decode_delivery_entry(
 }
 
 impl Relay {
+    #[implements("FR-081-AC-2")]
     pub(super) fn enqueue_receipted(
         &mut self,
         message: &Message,

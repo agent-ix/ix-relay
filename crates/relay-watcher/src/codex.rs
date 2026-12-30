@@ -314,7 +314,7 @@ impl CodexDeliverer {
     /// acknowledged the batch, whose id is then never popped again. A batch
     /// without a record was therefore never submitted and is sent without a
     /// queue or history read; a batch with one is only ever searched for.
-    #[implements("FR-075-AC-2", "FR-075-AC-3", "FR-075-AC-4")]
+    #[implements("FR-075-AC-2", "FR-075-AC-3", "FR-075-AC-4", "FR-081-AC-5")]
     fn submit(
         &self,
         target: &BatchTarget<'_>,
