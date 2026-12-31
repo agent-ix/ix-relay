@@ -1545,7 +1545,10 @@ fn withheld_assignments_keep_their_place_and_hold_no_other_mail_back() {
     bus.relay.send(&message(agent, "mail")).unwrap();
     let _: usize = bus.raw.del(bus.key("directory:fixture")).unwrap();
     let waiting = |bus: &mut Bus| -> Vec<String> {
-        let waiting = bus.relay.peek_inbox(agent).unwrap();
+        let waiting = bus
+            .relay
+            .peek_inbox(agent, NonZeroUsize::new(20).unwrap())
+            .unwrap();
         waiting.messages.iter().map(|m| m.text.clone()).collect()
     };
     let mut pop = |bus: &mut Bus, count: usize| {
@@ -1654,7 +1657,10 @@ fn ordinary_validity_preserves_valid_mixed_survivors_and_expires_without_ack() {
     assert_eq!(notices, 1);
     assert_eq!(bus.relay.publish_validity_notices().unwrap(), 1);
     assert_eq!(bus.relay.publish_validity_notices().unwrap(), 0);
-    let notices = bus.relay.peek_inbox(&sender.name).unwrap();
+    let notices = bus
+        .relay
+        .peek_inbox(&sender.name, NonZeroUsize::new(20).unwrap())
+        .unwrap();
     assert_eq!(notices.messages.len(), 1);
     assert!(notices.messages[0].text.contains(&original));
 }
