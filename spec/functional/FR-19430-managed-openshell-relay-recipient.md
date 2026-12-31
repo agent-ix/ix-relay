@@ -32,7 +32,17 @@ failed native transport never falls through to Herdr terminal input.
 | FR-19430-AC-7 | One native binding is current. Replacement/unregister retains exact handle/run-unique lane as a non-routable tombstone with owner-only authorization and exact provider readback. Definitely-unsubmitted queued mail may settle undeliverable. Stopped/deleted/absent sandbox after possible exec cannot settle the original operation as no-effect; preserve its correlation, custody and original reply intent. Active in-flight unregister is refused atomically. Old directory proofs cannot enqueue after unregister; ordinary Herdr remains functional. | Test |
 | FR-19430-AC-8 | Registration mints a unique run token, returns it to the registering run, and persists only a verifier with the exact native registration. The run stages the token in an owner-only local artifact before the Redis verifier commit and promotes the staged token after commit, so retries can recover either side of an interrupted commit. Re-registering an exact handle preserves the current verifier unless its current token is presented to authorize rotation. Each registration records the exact OpenShell executable and HOME/XDG roots used by its client; unregister uses those recorded values instead of ambient PATH/XDG settings. When the registered gateway is unreachable, unregister is refused without that registration's exact token and succeeds with it only when no native delivery is in flight; uncertain in-flight receipts remain untouched. Reachable gateways still require the existing exact provider readback. | Private Redis and CLI tests |
 
+| FR-19430-AC-9 | The durable original-operation journal admits at most 10,000 retained operations and one unresolved operation per exact recipient; output is bounded at 1 MiB and reply at existing MAX_MESSAGE_BYTES. Full, oversized or unreadable evidence retains original custody and refuses admission, never fabricates no-execution. Unresolved operations and pending replies survive receipt retention and cannot be pruned by the seven-day receipt age. | Test |
+
 ## Operating Notes
+
+The original-operation journal is bounded by the existing receipt cap of 10,000
+retained operations, with one unresolved operation per exact recipient. Retained
+output is at most 1 MiB and a reply respects existing `MAX_MESSAGE_BYTES`.
+Full, oversized or unreadable evidence holds the original and refuses new
+admission. Unresolved operations and pending replies are never pruned; existing
+seven-day receipt retention cannot delete them or establish no-execution.
+
 
 R11 recipient availability and original operation outcome are distinct. Before
 possible exec, authoritative exact stopped/absent/replaced identity is
