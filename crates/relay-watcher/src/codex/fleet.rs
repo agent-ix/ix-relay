@@ -170,11 +170,11 @@ impl CodexDeliverer {
             // An item that a turn took meanwhile shows in history at the next check.
             // Queue removal is only an observation. The store's one original P4
             // clock decides managed failure; a delete reply cannot restore custody.
-            if overdue(socket, session, Some(fleet.started_at_ms)).map_err(failed)? {
-                if queue_delete(socket, session.as_str(), &item.id).map_err(failed)? {
-                    fleet.takeback_removed_at_ms = Some(crate::now_ms());
-                    save(&fleet)?;
-                }
+            if overdue(socket, session, Some(fleet.started_at_ms)).map_err(failed)?
+                && queue_delete(socket, session.as_str(), &item.id).map_err(failed)?
+            {
+                fleet.takeback_removed_at_ms = Some(crate::now_ms());
+                save(&fleet)?;
             }
             return Ok(());
         }
