@@ -217,7 +217,7 @@ impl Relay {
                     let notice = crate::validity::ExpiryNotice {
                         original_id: metadata.original.clone(),
                         sender: message.from.clone(),
-                        sender_queue: validity.sender_queue,
+                        sender_queue: super::receipts::entry_sender_queue(body)?,
                         target: agent.clone(),
                         expires_at_ms: validity.expires_at_ms,
                     };

@@ -54,7 +54,7 @@ fn setup(test: &str) -> Option<(Bus, Registration, OpenShellRecipient, Registrat
     let now = bus.relay.relay_now_ms().unwrap();
     bus.relay
         .send(&Message {
-            from: sender.name.clone(),
+            from: "fixture:work:plan".parse().unwrap(),
             to: Target::Agent(receiver.name.clone()),
             text: "original native question".into(),
             sent_at_ms: now,
@@ -174,8 +174,11 @@ fn native_completed_original_reply_survives_retirement_before_commit_and_restart
         .pop_inbox(&sender.name, NonZeroUsize::new(2).unwrap())
         .unwrap();
     assert_eq!(reply.messages.len(), 1);
-    assert_eq!(reply.messages[0].from, receiver.name);
-    assert_eq!(reply.messages[0].to, Target::Agent(sender.name));
+    assert_eq!(reply.messages[0].from, recipient.lane.parse().unwrap());
+    assert_eq!(
+        reply.messages[0].to,
+        Target::Agent("fixture:work:plan".parse().unwrap())
+    );
     assert!(reply.messages[0].text.ends_with("original answer"));
     assert_eq!(restarted.inbox_len(&receiver.name).unwrap(), 0);
 }

@@ -1,0 +1,2445 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+//! Disposable Linux/OpenShell qualification with a synthetic Responses provider.
+//!
+//! `relay-managed-qualification run CONFIG.json` provisions only run-owned resources.
+//! `fixture RUN_ID` serves the image-local HTTPS model without contacting a provider.
+//! The run config is owner-private JSON; every executable and OCI input is explicit.
+
+#![forbid(unsafe_code)]
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{BufReader, Read, Write},
+    net::{SocketAddr, TcpListener},
+    num::NonZeroUsize,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitCode, Stdio},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use ix_trace_rs::implements;
+use relay_core::{
+    AgentName, Message, OpenShellRecipient, Registration, Relay, Target,
+    native_operation::{NativeOperation, NativeOutcome},
+    receipts::{ReceiptOutcome, ReceiptRequest},
+};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+const MODEL_PORT: u16 = 18465;
+const MAX_BODY: usize = 2 * 1024 * 1024;
+const WAIT: Duration = Duration::from_secs(90);
+const FIXTURE_ROOT: &str = "/opt/relay-fixture";
+
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error("I/O: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Relay: {0}")]
+    Relay(#[from] relay_core::Error),
+    #[error("Redis: {0}")]
+    Redis(#[from] redis::RedisError),
+    #[error("TLS: {0}")]
+    Tls(#[from] rustls::Error),
+    #[error("invalid qualification input: {0}")]
+    Input(&'static str),
+    #[error("qualification assertion failed: {0}")]
+    Assertion(&'static str),
+    #[error("command {name} failed; see retained stdout/stderr (status {status:?})")]
+    Command { name: String, status: Option<i32> },
+    #[error("command {0} exceeded its bound; see retained output")]
+    Timeout(String),
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    run_id: String,
+    evidence_dir: PathBuf,
+    redis_url: String,
+    redis_container: String,
+    network: String,
+    prefix: String,
+    gateway: String,
+    gateway_port: u16,
+    gateway_image: String,
+    sandbox_runtime_image: String,
+    supervisor_image: String,
+    base_image: String,
+    docker: PathBuf,
+    openssl: PathBuf,
+    openshell: PathBuf,
+    codex: PathBuf,
+    watcher: PathBuf,
+    agent_msg: PathBuf,
+    herdr: PathBuf,
+    launcher: PathBuf,
+    source_revision: String,
+    codex_version: String,
+}
+
+#[derive(Serialize)]
+struct RunSummary<'a> {
+    schema: u8,
+    run_id: &'a str,
+    source_revision: &'a str,
+    model: &'static str,
+    platform: &'static str,
+    native_result: &'a str,
+    herdr_control: &'static str,
+    macos: &'static str,
+    cleanup_errors: Vec<String>,
+}
+
+struct Lab {
+    config: Config,
+    sequence: usize,
+    env: BTreeMap<String, String>,
+    gateway_process: Option<Child>,
+    watcher_process: Option<Child>,
+    sandbox_created: bool,
+    image_created: bool,
+    extraction_created: bool,
+    control_created: bool,
+}
+
+fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    private_write(path, &serde_json::to_vec_pretty(value)?)
+}
+
+fn now_ms() -> Result<i64> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Input("host clock predates Unix epoch"))?;
+    i64::try_from(elapsed.as_millis()).map_err(|_| Error::Input("host clock overflow"))
+}
+
+fn safe_name(value: &str, max: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+fn pinned_image(value: &str) -> bool {
+    value.split_once("@sha256:").is_some_and(|(name, digest)| {
+        !name.is_empty() && digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+impl Lab {
+    fn new(config: Config) -> Result<Self> {
+        if std::env::consts::OS != "linux" {
+            return Err(Error::Input(
+                "real qualification is Linux Docker only; no Docker on Draco",
+            ));
+        }
+        if !safe_name(&config.run_id, 12)
+            || !safe_name(&config.gateway, 48)
+            || !config.gateway.starts_with("factory-relay-")
+            || config.gateway_port == 0
+            || config.prefix != format!("factory-relay:{}:", config.run_id)
+            || !config.network.starts_with("factory-relay-")
+            || !config.redis_container.starts_with("factory-relay-")
+            || !config.evidence_dir.is_absolute()
+            || config.source_revision.len() != 40
+            || !config
+                .source_revision
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(Error::Input(
+                "fresh Relay names, full source revision and absolute evidence path required",
+            ));
+        }
+        for image in [
+            &config.gateway_image,
+            &config.sandbox_runtime_image,
+            &config.supervisor_image,
+            &config.base_image,
+        ] {
+            if !pinned_image(image) {
+                return Err(Error::Input("every OCI input must be digest pinned"));
+            }
+        }
+        for executable in [
+            &config.docker,
+            &config.openssl,
+            &config.openshell,
+            &config.codex,
+            &config.watcher,
+            &config.agent_msg,
+            &config.herdr,
+            &config.launcher,
+        ] {
+            if !executable.is_absolute() || !executable.is_file() {
+                return Err(Error::Input(
+                    "every executable must be an existing absolute path",
+                ));
+            }
+        }
+        fs::create_dir(&config.evidence_dir)?;
+        fs::set_permissions(&config.evidence_dir, fs::Permissions::from_mode(0o700))?;
+        let mut env = BTreeMap::new();
+        for key in ["HOME", "USER", "AGENT_MSG_NAME"] {
+            if let Ok(value) = std::env::var(key) {
+                env.insert(key.to_owned(), value);
+            }
+        }
+        let path = std::env::join_paths([
+            config
+                .openshell
+                .parent()
+                .ok_or(Error::Input("OpenShell path has no parent"))?,
+            config
+                .herdr
+                .parent()
+                .ok_or(Error::Input("Herdr path has no parent"))?,
+            Path::new("/usr/bin"),
+            Path::new("/bin"),
+        ])
+        .map_err(|_| Error::Input("invalid executable directories"))?;
+        env.insert("PATH".into(), path.to_string_lossy().into_owned());
+        for (key, directory) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_STATE_HOME", "state"),
+        ] {
+            let directory = config.evidence_dir.join(directory);
+            fs::create_dir(&directory)?;
+            env.insert(key.into(), directory.to_string_lossy().into_owned());
+        }
+        env.insert(
+            "IX_RELAY_CONFIG".into(),
+            config
+                .evidence_dir
+                .join("relay.toml")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        env.insert(
+            "IX_RELAY_MACHINE".into(),
+            format!("relay-{}", config.run_id),
+        );
+        env.insert("IX_RELAY_URL".into(), config.redis_url.clone());
+        env.insert("IX_RELAY_PREFIX".into(), config.prefix.clone());
+        env.insert(
+            "OPENSHELL_LOCAL_TLS_DIR".into(),
+            config
+                .evidence_dir
+                .join("tls")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        // Native delivery does not need host Herdr. Fence every incidental discovery
+        // to an absent run-private socket rather than inheriting the host topology.
+        env.insert(
+            "HERDR_HOME".into(),
+            config
+                .evidence_dir
+                .join("native-herdr")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        env.insert(
+            "HERDR_SESSION".into(),
+            format!("relay-native-{}", config.run_id),
+        );
+        env.insert(
+            "HERDR_SOCKET_PATH".into(),
+            config
+                .evidence_dir
+                .join("native-herdr.sock")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        env.insert(
+            "HERDR_CONFIG_PATH".into(),
+            config
+                .evidence_dir
+                .join("native-herdr.toml")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        private_write(
+            &config.evidence_dir.join("relay.toml"),
+            b"[watcher]\ndelivery = \"herdr\"\n",
+        )?;
+        Ok(Self {
+            config,
+            sequence: 0,
+            env,
+            gateway_process: None,
+            watcher_process: None,
+            sandbox_created: false,
+            image_created: false,
+            extraction_created: false,
+            control_created: false,
+        })
+    }
+
+    fn sandbox(&self) -> String {
+        format!("relay-{}", self.config.run_id)
+    }
+    fn image(&self) -> String {
+        format!("factory-relay-fixture:{}", self.config.run_id)
+    }
+    fn extraction(&self) -> String {
+        format!("factory-relay-extract-{}", self.config.run_id)
+    }
+    fn control(&self) -> String {
+        format!("factory-relay-control-{}", self.config.run_id)
+    }
+    fn lane(&self) -> String {
+        format!("relay-{}:qualification:recipient", self.config.run_id)
+    }
+
+    fn command(&self, program: &Path) -> Command {
+        let mut command = Command::new(program);
+        command.env_clear().envs(&self.env).stdin(Stdio::null());
+        command
+    }
+
+    fn execute(
+        &mut self,
+        name: &str,
+        program: &Path,
+        args: &[String],
+        bound: Duration,
+    ) -> Result<Vec<u8>> {
+        self.sequence += 1;
+        let stem = format!("{:03}-{name}", self.sequence);
+        let stdout_path = self.config.evidence_dir.join(format!("{stem}.stdout"));
+        let stderr_path = self.config.evidence_dir.join(format!("{stem}.stderr"));
+        let mut command = self.command(program);
+        command
+            .args(args)
+            .stdout(
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&stdout_path)?,
+            )
+            .stderr(
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&stderr_path)?,
+            );
+        let mut child = command.spawn()?;
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if started.elapsed() >= bound {
+                child.kill()?;
+                child.wait()?;
+                return Err(Error::Timeout(name.to_owned()));
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        save_json(
+            &self.config.evidence_dir.join(format!("{stem}.status.json")),
+            &json!({"name":name,"exit_code":status.code(),"elapsed_ms":started.elapsed().as_millis()}),
+        )?;
+        if !status.success() {
+            return Err(Error::Command {
+                name: name.to_owned(),
+                status: status.code(),
+            });
+        }
+        Ok(fs::read(stdout_path)?)
+    }
+
+    fn docker(&mut self, name: &str, args: &[String]) -> Result<Vec<u8>> {
+        self.execute(
+            name,
+            &self.config.docker.clone(),
+            args,
+            Duration::from_secs(300),
+        )
+    }
+
+    fn shell(&mut self, name: &str, args: &[String]) -> Result<Vec<u8>> {
+        let mut scoped = vec![
+            "--gateway".into(),
+            self.config.gateway.clone(),
+            "--workspace".into(),
+            "default".into(),
+        ];
+        scoped.extend_from_slice(args);
+        self.execute(
+            name,
+            &self.config.openshell.clone(),
+            &scoped,
+            Duration::from_secs(300),
+        )
+    }
+
+    fn agent(&mut self, name: &str, args: &[String]) -> Result<Vec<u8>> {
+        self.execute(name, &self.config.agent_msg.clone(), args, WAIT)
+    }
+
+    fn start(&mut self, name: &str, program: &Path, args: &[String]) -> Result<Child> {
+        let stdout = self.config.evidence_dir.join(format!("{name}.stdout"));
+        let stderr = self.config.evidence_dir.join(format!("{name}.stderr"));
+        Ok(self
+            .command(program)
+            .args(args)
+            .stdout(
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(stdout)?,
+            )
+            .stderr(
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(stderr)?,
+            )
+            .spawn()?)
+    }
+
+    fn preflight(&mut self) -> Result<Relay> {
+        for name in [self.extraction(), self.control()] {
+            let existing = self.docker(
+                "run-name-preflight",
+                &[
+                    "ps".into(),
+                    "--all".into(),
+                    "--quiet".into(),
+                    "--filter".into(),
+                    format!("name=^{name}$"),
+                ],
+            )?;
+            if !existing.iter().all(u8::is_ascii_whitespace) {
+                return Err(Error::Input(
+                    "a selected disposable container name already exists",
+                ));
+            }
+        }
+        let existing = self.docker(
+            "image-name-preflight",
+            &[
+                "image".into(),
+                "ls".into(),
+                "--quiet".into(),
+                "--filter".into(),
+                format!("reference={}", self.image()),
+            ],
+        )?;
+        if !existing.iter().all(u8::is_ascii_whitespace) {
+            return Err(Error::Input("selected run image tag already exists"));
+        }
+        let network: Value = serde_json::from_slice(&self.docker(
+            "network",
+            &[
+                "network".into(),
+                "inspect".into(),
+                self.config.network.clone(),
+            ],
+        )?)?;
+        let entry = network
+            .get(0)
+            .ok_or(Error::Input("network inspect omitted network"))?;
+        if entry["Internal"] != true || entry["Labels"]["aidlc.owner"] != "FACTORY-RELAY" {
+            return Err(Error::Input(
+                "Redis network is not the owned internal Relay network",
+            ));
+        }
+        let redis: Value = serde_json::from_slice(&self.docker(
+            "redis-container",
+            &["inspect".into(), self.config.redis_container.clone()],
+        )?)?;
+        let entry = redis
+            .get(0)
+            .ok_or(Error::Input("Redis inspect omitted container"))?;
+        let networks = entry["NetworkSettings"]["Networks"]
+            .as_object()
+            .ok_or(Error::Input("Redis networks omitted"))?;
+        let ip = networks
+            .get(&self.config.network)
+            .and_then(|v| v["IPAddress"].as_str())
+            .ok_or(Error::Input("Redis is outside selected network"))?;
+        if networks.len() != 1
+            || entry["Config"]["Labels"]["aidlc.owner"] != "FACTORY-RELAY"
+            || self.config.redis_url != format!("redis://{ip}:6379/")
+            || entry["HostConfig"]["PortBindings"]
+                .as_object()
+                .is_some_and(|ports| !ports.is_empty())
+        {
+            return Err(Error::Input(
+                "Redis must be unexposed and match the exact owned private IP",
+            ));
+        }
+        let mut connection =
+            redis::Client::open(self.config.redis_url.as_str())?.get_connection()?;
+        let (_, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(0)
+            .arg("MATCH")
+            .arg(format!("{}*", self.config.prefix))
+            .arg("COUNT")
+            .arg(1000)
+            .query(&mut connection)?;
+        // Fresh dedicated Redis plus the exact prefix is required, not an empty first scan page.
+        let count: u64 = redis::cmd("DBSIZE").query(&mut connection)?;
+        if !keys.is_empty() || count != 0 {
+            return Err(Error::Input("qualification Redis is not fresh"));
+        }
+        let version = self.execute(
+            "openshell-version",
+            &self.config.openshell.clone(),
+            &["--version".into()],
+            WAIT,
+        )?;
+        if !String::from_utf8_lossy(&version)
+            .split_whitespace()
+            .any(|word| word == "0.1.9")
+        {
+            return Err(Error::Input("OpenShell 0.1.9 required"));
+        }
+        let version = self.execute(
+            "codex-version",
+            &self.config.codex.clone(),
+            &["--version".into()],
+            WAIT,
+        )?;
+        if !String::from_utf8_lossy(&version)
+            .split_whitespace()
+            .any(|word| word == self.config.codex_version)
+        {
+            return Err(Error::Input(
+                "Codex differs from the selected exact version",
+            ));
+        }
+        let artifacts = [
+            self.config.openshell.clone(),
+            self.config.codex.clone(),
+            self.config.watcher.clone(),
+            self.config.agent_msg.clone(),
+            self.config.herdr.clone(),
+            self.config.launcher.clone(),
+            std::env::current_exe()?,
+        ];
+        for (index, artifact) in artifacts.iter().enumerate() {
+            self.execute(
+                &format!("artifact-{index}"),
+                Path::new("/usr/bin/sha256sum"),
+                &[artifact.to_string_lossy().into_owned()],
+                WAIT,
+            )?;
+        }
+        for image in [
+            self.config.gateway_image.clone(),
+            self.config.sandbox_runtime_image.clone(),
+            self.config.supervisor_image.clone(),
+            self.config.base_image.clone(),
+        ] {
+            self.docker("image-source", &["image".into(), "inspect".into(), image])?;
+        }
+        Ok(
+            Relay::connect(&self.config.redis_url, Duration::from_secs(3))?
+                .with_prefix(self.config.prefix.clone()),
+        )
+    }
+
+    fn provision_gateway(&mut self) -> Result<()> {
+        let extraction = self.extraction();
+        self.extraction_created = true;
+        self.docker(
+            "extract-create",
+            &[
+                "create".into(),
+                "--name".into(),
+                extraction.clone(),
+                "--network".into(),
+                "none".into(),
+                "--label".into(),
+                "aidlc.owner=FACTORY-RELAY".into(),
+                "--label".into(),
+                format!("aidlc.run={}", self.config.run_id),
+                self.config.gateway_image.clone(),
+            ],
+        )?;
+        let gateway = self.config.evidence_dir.join("openshell-gateway");
+        self.docker(
+            "extract-gateway",
+            &[
+                "cp".into(),
+                format!("{extraction}:/usr/local/bin/openshell-gateway"),
+                gateway.to_string_lossy().into_owned(),
+            ],
+        )?;
+        self.docker("extract-remove", &["rm".into(), extraction])?;
+        self.extraction_created = false;
+        fs::set_permissions(&gateway, fs::Permissions::from_mode(0o700))?;
+        let version = self.execute("gateway-version", &gateway, &["--version".into()], WAIT)?;
+        if !String::from_utf8_lossy(&version)
+            .split_whitespace()
+            .any(|word| word == "0.1.9")
+        {
+            return Err(Error::Input("extracted gateway is not 0.1.9"));
+        }
+        self.execute(
+            "gateway-artifact",
+            Path::new("/usr/bin/sha256sum"),
+            &[gateway.to_string_lossy().into_owned()],
+            WAIT,
+        )?;
+        self.execute(
+            "gateway-certs",
+            &gateway,
+            &[
+                "generate-certs".into(),
+                "--output-dir".into(),
+                self.config
+                    .evidence_dir
+                    .join("tls")
+                    .to_string_lossy()
+                    .into_owned(),
+                "--server-san".into(),
+                "127.0.0.1".into(),
+                "--server-san".into(),
+                "localhost".into(),
+            ],
+            WAIT,
+        )?;
+        let config = format!(
+            "[openshell]\nversion = 2\n[openshell.gateway]\nname = {:?}\nbind_address = {:?}\ncompute_driver = \"docker\"\nguest_tls_ca = {:?}\n[openshell.drivers.docker]\nsocket_path = \"/var/run/docker.sock\"\nimage_pull_policy = \"never\"\nsandbox_label = {:?}\nsupervisor_network_mode = \"host\"\nenable_bind_mounts = false\nsandbox_runtime_image = {:?}\nsupervisor_image = {:?}\n",
+            self.config.gateway,
+            format!("127.0.0.1:{}", self.config.gateway_port),
+            self.config
+                .evidence_dir
+                .join("tls/ca.crt")
+                .to_string_lossy(),
+            self.config.gateway,
+            self.config.sandbox_runtime_image,
+            self.config.supervisor_image
+        );
+        let config_path = self.config.evidence_dir.join("gateway.toml");
+        private_write(&config_path, config.as_bytes())?;
+        self.execute(
+            "gateway-preflight",
+            &gateway,
+            &[
+                "config".into(),
+                "preflight".into(),
+                "--path".into(),
+                config_path.to_string_lossy().into_owned(),
+            ],
+            WAIT,
+        )?;
+        self.gateway_process = Some(self.start(
+            "gateway",
+            &gateway,
+            &[
+                "--config".into(),
+                config_path.to_string_lossy().into_owned(),
+            ],
+        )?);
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if std::net::TcpStream::connect(("127.0.0.1", self.config.gateway_port)).is_ok() {
+                break;
+            }
+            if deadline <= Instant::now() {
+                return Err(Error::Timeout("gateway readiness".into()));
+            }
+            if self
+                .gateway_process
+                .as_mut()
+                .is_some_and(|child| child.try_wait().ok().flatten().is_some())
+            {
+                return Err(Error::Assertion("gateway exited before readiness"));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        self.execute(
+            "gateway-add",
+            &self.config.openshell.clone(),
+            &[
+                "gateway".into(),
+                "add".into(),
+                format!("https://127.0.0.1:{}", self.config.gateway_port),
+                "--local".into(),
+                "--name".into(),
+                self.config.gateway.clone(),
+            ],
+            WAIT,
+        )?;
+        self.shell(
+            "gateway-info",
+            &["gateway".into(), "info".into(), "-o".into(), "json".into()],
+        )?;
+        Ok(())
+    }
+
+    fn provision_image(&mut self) -> Result<()> {
+        let context = self.config.evidence_dir.join("image");
+        fs::create_dir(&context)?;
+        for directory in ["sandbox/work", "sandbox/home", "sandbox/.aidlc/codex"] {
+            fs::create_dir_all(context.join(directory))?;
+            private_write(
+                &context.join(directory).join(".qualification-owned"),
+                self.config.run_id.as_bytes(),
+            )?;
+        }
+        for (source, name) in [
+            (std::env::current_exe()?, "relay-managed-qualification"),
+            (self.config.codex.clone(), "codex"),
+            (self.config.agent_msg.clone(), "agent-msg"),
+            (self.config.watcher.clone(), "relay-watcher"),
+            (self.config.herdr.clone(), "herdr"),
+            (self.config.launcher.clone(), "codex-herdr-launcher"),
+        ] {
+            fs::copy(source, context.join(name))?;
+        }
+        self.execute(
+            "model-cert",
+            &self.config.openssl.clone(),
+            &[
+                "req".into(),
+                "-x509".into(),
+                "-newkey".into(),
+                "rsa:2048".into(),
+                "-nodes".into(),
+                "-days".into(),
+                "1".into(),
+                "-subj".into(),
+                format!("/CN=relay-{}", self.config.run_id),
+                "-addext".into(),
+                "subjectAltName=IP:127.0.0.1,DNS:localhost".into(),
+                "-keyout".into(),
+                context.join("model.key").to_string_lossy().into_owned(),
+                "-out".into(),
+                context.join("model.crt").to_string_lossy().into_owned(),
+            ],
+            WAIT,
+        )?;
+        let uid = nix::unistd::geteuid().as_raw();
+        let gid = nix::unistd::getegid().as_raw();
+        let dockerfile = format!(
+            "FROM {}\nUSER 0\nRUN [\"apt-get\", \"update\"]\nRUN [\"apt-get\", \"install\", \"--yes\", \"--no-install-recommends\", \"bash\", \"ca-certificates\", \"git\", \"libgcc-s1\", \"libstdc++6\", \"libssl3t64\"]\nCOPY --chmod=0755 relay-managed-qualification /opt/relay-fixture/runner\nCOPY --chmod=0755 codex /usr/local/bin/codex\nCOPY --chmod=0755 agent-msg relay-watcher herdr codex-herdr-launcher /usr/local/bin/\nCOPY --chmod=0755 codex-herdr-launcher /opt/relay-launcher/codex\nCOPY --chmod=0644 model.crt /opt/relay-fixture/model.crt\nCOPY --chown={uid}:{gid} --chmod=0600 model.key /opt/relay-fixture/model.key\nCOPY --chown={uid}:{gid} sandbox /sandbox\nUSER {uid}:{gid}\nWORKDIR /sandbox/work\nENTRYPOINT [\"/opt/relay-fixture/runner\"]\n",
+            self.config.base_image
+        );
+        private_write(&context.join("Dockerfile"), dockerfile.as_bytes())?;
+        self.image_created = true;
+        self.docker(
+            "fixture-build",
+            &[
+                "build".into(),
+                "--network".into(),
+                "default".into(),
+                "--label".into(),
+                "aidlc.owner=FACTORY-RELAY".into(),
+                "--label".into(),
+                format!("aidlc.run={}", self.config.run_id),
+                "-t".into(),
+                self.image(),
+                context.to_string_lossy().into_owned(),
+            ],
+        )?;
+        self.docker(
+            "fixture-image",
+            &["image".into(), "inspect".into(), self.image()],
+        )?;
+        let policy = b"version: 1\nlandlock:\n  compatibility: hard_requirement\nfilesystem_policy:\n  include_workdir: true\n  read_only:\n    - /opt/relay-fixture\n    - /usr\n    - /bin\n    - /lib\n    - /etc\n    - /proc\n    - /dev/urandom\n  read_write:\n    - /sandbox\n    - /tmp\n    - /dev/null\nnetwork_policies: {}\n";
+        private_write(&self.config.evidence_dir.join("policy.yaml"), policy)?;
+        Ok(())
+    }
+
+    fn exec_codex(&mut self, name: &str, args: &[String]) -> Result<Vec<u8>> {
+        let mut command = vec![
+            "sandbox".into(),
+            "exec".into(),
+            self.sandbox(),
+            "--no-tty".into(),
+            "--no-login-shell".into(),
+            "--workdir".into(),
+            "/sandbox/work".into(),
+        ];
+        for (key, value) in [
+            ("CODEX_HOME", "/sandbox/.aidlc/codex".to_owned()),
+            ("SSL_CERT_FILE", format!("{FIXTURE_ROOT}/model.crt")),
+            (
+                "SWM1465_RELAY_FIXTURE_TOKEN",
+                format!("synthetic-relay-{}", self.config.run_id),
+            ),
+            ("NO_PROXY", "127.0.0.1,localhost".to_owned()),
+            ("no_proxy", "127.0.0.1,localhost".to_owned()),
+        ] {
+            command.extend(["--env".into(), format!("{key}={value}")]);
+        }
+        command.extend(["--".into(), "codex".into()]);
+        command.extend_from_slice(args);
+        self.shell(name, &command)
+    }
+
+    #[implements("FR-19430-AC-1", "FR-19430-AC-2", "FR-19430-AC-3")]
+    fn spawn_native(&mut self, relay: &mut Relay) -> Result<(OpenShellRecipient, AgentName)> {
+        self.sandbox_created = true;
+        self.shell(
+            "sandbox-create",
+            &[
+                "sandbox".into(),
+                "create".into(),
+                "--name".into(),
+                self.sandbox(),
+                "--from".into(),
+                self.image(),
+                "--policy".into(),
+                self.config
+                    .evidence_dir
+                    .join("policy.yaml")
+                    .to_string_lossy()
+                    .into_owned(),
+                "--no-auto-providers".into(),
+                "--no-tty".into(),
+                "--detach".into(),
+                "--label".into(),
+                "aidlc.owner=FACTORY-RELAY".into(),
+                "--label".into(),
+                format!("aidlc.run={}", self.config.run_id),
+                "--".into(),
+                format!("{FIXTURE_ROOT}/runner"),
+                "fixture".into(),
+                self.config.run_id.clone(),
+            ],
+        )?;
+        let state: Value = serde_json::from_slice(&self.shell(
+            "sandbox-get",
+            &[
+                "sandbox".into(),
+                "get".into(),
+                self.sandbox(),
+                "-o".into(),
+                "json".into(),
+            ],
+        )?)?;
+        if state["name"] != self.sandbox()
+            || state["workspace"] != "default"
+            || state["phase"] != "Ready"
+        {
+            return Err(Error::Assertion(
+                "fresh sandbox identity or Ready state mismatch",
+            ));
+        }
+        let initial = self.exec_codex(
+            "thread-create",
+            &[
+                "exec".into(),
+                "--json".into(),
+                "--skip-git-repo-check".into(),
+                "--sandbox".into(),
+                "workspace-write".into(),
+                format!("RELAY_INITIALIZE:{}", self.config.run_id),
+            ],
+        )?;
+        let thread = initial
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(serde_json::from_slice::<Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .find(|event| event["type"] == "thread.started")
+            .and_then(|event| event["thread_id"].as_str().map(str::to_owned))
+            .ok_or(Error::Assertion("native Codex emitted no thread.started"))?;
+        let recipient = OpenShellRecipient {
+            gateway: self.config.gateway.clone(),
+            workspace: "default".into(),
+            sandbox_name: self.sandbox(),
+            sandbox_id: state["id"]
+                .as_str()
+                .ok_or(Error::Assertion("sandbox omitted immutable ID"))?
+                .to_owned(),
+            thread_id: thread,
+            lane: self.lane(),
+        };
+        recipient.validate()?;
+        let handle = self.config.evidence_dir.join("recipient.handle.json");
+        save_json(&handle, &recipient)?;
+        let manifest = self.config.evidence_dir.join("launch.json");
+        save_json(
+            &manifest,
+            &json!({"gateway":recipient.gateway,"workspace":recipient.workspace,"sandbox_name":recipient.sandbox_name,"lane":recipient.lane,
+            "handle_file":handle,"model_endpoint":format!("https://127.0.0.1:{MODEL_PORT}/v1"),"providers":[],
+            "fixture":{"ca_file":format!("{FIXTURE_ROOT}/model.crt"),"token_env":"SWM1465_RELAY_FIXTURE_TOKEN","synthetic_token":format!("synthetic-relay-{}", self.config.run_id)}}),
+        )?;
+        save_json(
+            &self
+                .config
+                .evidence_dir
+                .join("native-exec-fixture-env.json"),
+            &json!({"SSL_CERT_FILE":format!("{FIXTURE_ROOT}/model.crt"),
+            "SWM1465_RELAY_FIXTURE_TOKEN":format!("synthetic-relay-{}", self.config.run_id),"NO_PROXY":"127.0.0.1,localhost","no_proxy":"127.0.0.1,localhost"}),
+        )?;
+        self.agent(
+            "recipient-register",
+            &[
+                "register".into(),
+                "--kind".into(),
+                "openshell-codex".into(),
+                "--openshell-handle".into(),
+                handle.to_string_lossy().into_owned(),
+                "--openshell-launch-manifest".into(),
+                manifest.to_string_lossy().into_owned(),
+            ],
+        )?;
+        let machine = recipient.validate()?.server().parse()?;
+        let session = recipient.thread_id.parse()?;
+        let name = AgentName::for_session(&machine, &session);
+        if relay.openshell_recipient(&name)?.as_ref() != Some(&recipient) {
+            return Err(Error::Assertion(
+                "CLI registration did not retain the exact native handle",
+            ));
+        }
+        Ok((recipient, name))
+    }
+
+    fn start_watcher(&mut self, suffix: &str) -> Result<()> {
+        self.watcher_process = Some(self.start(
+            &format!("watcher-{suffix}"),
+            &self.config.watcher.clone(),
+            &[
+                "--interval-secs".into(),
+                "1".into(),
+                "--sweep-secs".into(),
+                "1".into(),
+            ],
+        )?);
+        Ok(())
+    }
+
+    fn stop_watcher(&mut self) -> Result<()> {
+        if let Some(mut child) = self.watcher_process.take() {
+            if child.try_wait()?.is_none() {
+                child.kill()?;
+            }
+            child.wait()?;
+        }
+        Ok(())
+    }
+
+    fn control_prompt(&mut self, name: &str, prompt: &str) -> Result<()> {
+        self.docker(
+            name,
+            &[
+                "exec".into(),
+                self.control(),
+                format!("{FIXTURE_ROOT}/runner"),
+                "control-prompt".into(),
+                self.config.run_id.clone(),
+                prompt.to_owned(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    #[implements("FR-19430-AC-7")]
+    fn provision_control(&mut self, relay: &mut Relay) -> Result<Registration> {
+        self.control_created = true;
+        self.docker(
+            "control-create",
+            &[
+                "run".into(),
+                "--detach".into(),
+                "--name".into(),
+                self.control(),
+                "--network".into(),
+                self.config.network.clone(),
+                "--label".into(),
+                "aidlc.owner=FACTORY-RELAY".into(),
+                "--label".into(),
+                format!("aidlc.run={}", self.config.run_id),
+                "--env".into(),
+                "HOME=/sandbox/home".into(),
+                "--env".into(),
+                "PATH=/opt/relay-launcher:/usr/local/bin:/usr/bin:/bin".into(),
+                "--env".into(),
+                "SHELL=/bin/bash".into(),
+                "--env".into(),
+                "TERM=xterm-256color".into(),
+                "--env".into(),
+                "CODEX_HOME=/sandbox/.aidlc/codex".into(),
+                "--env".into(),
+                format!("SSL_CERT_FILE={FIXTURE_ROOT}/model.crt"),
+                "--env".into(),
+                format!(
+                    "SWM1465_RELAY_FIXTURE_TOKEN=synthetic-relay-{}",
+                    self.config.run_id
+                ),
+                "--env".into(),
+                "NO_PROXY=127.0.0.1,localhost".into(),
+                "--env".into(),
+                "no_proxy=127.0.0.1,localhost".into(),
+                "--env".into(),
+                format!("IX_RELAY_URL={}", self.config.redis_url),
+                "--env".into(),
+                format!("IX_RELAY_PREFIX={}", self.config.prefix),
+                "--env".into(),
+                format!("IX_RELAY_MACHINE=relay-control-{}", self.config.run_id),
+                "--env".into(),
+                "IX_RELAY_CONFIG=/sandbox/relay.toml".into(),
+                self.image(),
+                "control".into(),
+                self.config.run_id.clone(),
+            ],
+        )?;
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let registrations = relay.agents()?;
+            let machine = format!("relay-control-{}", self.config.run_id);
+            let candidates: Vec<_> = registrations
+                .registrations
+                .into_iter()
+                .filter(|registration| {
+                    registration.machine.as_str() == machine
+                        && registration.full_address().is_some()
+                        && registration.herdr_pane.is_some()
+                        && registration.session_id.is_some()
+                })
+                .collect();
+            if let [registration] = candidates.as_slice() {
+                save_json(
+                    &self.config.evidence_dir.join("origin-registration.json"),
+                    registration,
+                )?;
+                // Readiness includes the first settled native turn, not registration alone.
+                self.control_prompt(
+                    "control-initial-settle",
+                    &format!("RELAY_INITIALIZE:{}", self.config.run_id),
+                )?;
+                let live: Value = serde_json::from_slice(&self.docker(
+                    "genuine-source-agent",
+                    &[
+                        "exec".into(),
+                        self.control(),
+                        "/usr/local/bin/herdr".into(),
+                        "--session".into(),
+                        format!("relay-{}", self.config.run_id),
+                        "agent".into(),
+                        "get".into(),
+                        "relay-origin".into(),
+                    ],
+                )?)?;
+                let capture = self.docker(
+                    "genuine-source-session-start",
+                    &[
+                        "exec".into(),
+                        self.control(),
+                        "/bin/cat".into(),
+                        "/sandbox/control-evidence/session-start.jsonl".into(),
+                    ],
+                )?;
+                let session = registration
+                    .session_id
+                    .as_ref()
+                    .ok_or(Error::Assertion("source session missing"))?;
+                let pane = registration
+                    .herdr_pane
+                    .as_ref()
+                    .ok_or(Error::Assertion("source pane missing"))?;
+                let captured = capture
+                    .split(|byte| *byte == b'\n')
+                    .filter(|line| !line.is_empty())
+                    .map(serde_json::from_slice::<Value>)
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                if live
+                    .pointer("/result/agent/agent_session/value")
+                    .and_then(Value::as_str)
+                    != Some(session.as_str())
+                    || live
+                        .pointer("/result/agent/pane_id")
+                        .and_then(Value::as_str)
+                        != Some(pane.as_str())
+                    || !captured.iter().any(|event| {
+                        event["session_id"] == session.as_str()
+                            && event["context"]["HERDR_ENV"] == "1"
+                            && event["context"]["HERDR_PANE_ID"] == pane.as_str()
+                    })
+                {
+                    return Err(Error::Assertion(
+                        "real SessionStart, Herdr association and Relay source registration do not agree",
+                    ));
+                }
+                return Ok(registration.clone());
+            }
+            if candidates.len() > 1 {
+                return Err(Error::Assertion(
+                    "private Herdr source association is ambiguous",
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout(
+                    "genuine private Herdr SessionStart registration".into(),
+                ));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[implements("FR-19430-AC-4", "FR-19430-AC-5", "FR-19430-AC-7")]
+    fn qualify_native(
+        &mut self,
+        relay: &mut Relay,
+        recipient: &OpenShellRecipient,
+        target: &AgentName,
+        origin: &Registration,
+    ) -> Result<()> {
+        // Publish the exact native lane before the genuine caller's ordinary CLI send.
+        self.execute(
+            "publish-native-directory",
+            &self.config.watcher.clone(),
+            &["--once".into()],
+            WAIT,
+        )?;
+        self.control_prompt(
+            "ordinary-native-send",
+            &format!("RELAY_SEND:{}", recipient.lane),
+        )?;
+        let pending = relay.peek_inbox(
+            target,
+            NonZeroUsize::new(2).ok_or(Error::Input("nonzero read bound"))?,
+        )?;
+        if pending.messages.len() != 1 || !pending.rejected.is_empty() {
+            return Err(Error::Assertion(
+                "ordinary CLI send did not queue one exact original",
+            ));
+        }
+        let message = pending
+            .messages
+            .first()
+            .ok_or(Error::Assertion("ordinary original missing"))?
+            .message
+            .clone();
+        let origin_address = origin
+            .full_address()
+            .ok_or(Error::Assertion("origin lost genuine address"))?
+            .to_string();
+        if message.from.as_str() != origin_address
+            || message.text != format!("RELAY_PROBE:{}", self.config.run_id)
+        {
+            return Err(Error::Assertion(
+                "ordinary producer did not authenticate the genuine Herdr source",
+            ));
+        }
+        save_json(
+            &self
+                .config
+                .evidence_dir
+                .join("ordinary-producer-message.json"),
+            &message,
+        )?;
+        self.start_watcher("first")?;
+        let deadline = Instant::now() + WAIT;
+        let operation = loop {
+            let operations = relay.native_operations()?;
+            if let Some(operation) = operations
+                .into_iter()
+                .find(|op| op.recipient == *recipient && op.settled)
+            {
+                break operation;
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout("exact native reply settlement".into()));
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        self.stop_watcher()?;
+        verify_completed(&operation, recipient, &message)?;
+        save_json(
+            &self.config.evidence_dir.join("native-operation.json"),
+            &operation,
+        )?;
+        let before = reply_snapshot(relay, origin, recipient, &self.config.run_id)?;
+        save_json(
+            &self.config.evidence_dir.join("reply-before-restart.json"),
+            &before,
+        )?;
+        // Re-enter the production settlement API twice against its persisted original.
+        relay.settle_native_operation(&operation.key())?;
+        relay.settle_native_operation(&operation.key())?;
+        self.start_watcher("restart")?;
+        thread::sleep(Duration::from_secs(3));
+        self.stop_watcher()?;
+        let after = reply_snapshot(relay, origin, recipient, &self.config.run_id)?;
+        if before != after {
+            return Err(Error::Assertion(
+                "restart or repeated original settlement changed the sole reply",
+            ));
+        }
+        save_json(
+            &self.config.evidence_dir.join("reply-after-restart.json"),
+            &after,
+        )?;
+        let trace = self.shell(
+            "fixture-producer-trace",
+            &[
+                "sandbox".into(),
+                "exec".into(),
+                self.sandbox(),
+                "--no-tty".into(),
+                "--no-login-shell".into(),
+                "--".into(),
+                "/bin/cat".into(),
+                "/sandbox/fixture-requests.jsonl".into(),
+            ],
+        )?;
+        let requests = trace
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(serde_json::from_slice::<Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if requests.len() != 2
+            || !requests.iter().any(|request| {
+                request["request"]
+                    .to_string()
+                    .contains(&format!("RELAY_PROBE:{}", self.config.run_id))
+            })
+        {
+            return Err(Error::Assertion(
+                "native Responses producer trace does not contain exactly initial and original input",
+            ));
+        }
+        self.shell(
+            "sandbox-stop",
+            &["sandbox".into(), "stop".into(), self.sandbox()],
+        )?;
+        let stopped: Value = serde_json::from_slice(&self.shell(
+            "sandbox-stopped",
+            &[
+                "sandbox".into(),
+                "get".into(),
+                self.sandbox(),
+                "-o".into(),
+                "json".into(),
+            ],
+        )?)?;
+        if stopped["id"] != recipient.sandbox_id || stopped["phase"] != "Stopped" {
+            return Err(Error::Assertion(
+                "stop did not preserve exact stopped sandbox identity",
+            ));
+        }
+        // Keep the reply snapshot retained before the next real source turn may consume it.
+        let stopped_at = now_ms()?;
+        self.control_prompt(
+            "ordinary-stopped-send",
+            &format!("RELAY_SEND_STOPPED:{}", recipient.lane),
+        )?;
+        self.start_watcher("stopped")?;
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let now = now_ms()?;
+            let receipts = relay.receipt_export(&ReceiptRequest {
+                since_ms: stopped_at,
+                until_ms: now,
+                now_ms: now,
+                page_size: 1000,
+                after: None,
+            })?;
+            if receipts.has_more {
+                return Err(Error::Assertion(
+                    "receipt page truncated in fresh isolated run",
+                ));
+            }
+            if receipts.events.iter().any(|event| {
+                event.event.target == target.as_str()
+                    && event.event.outcome == ReceiptOutcome::DeadLettered
+                    && event.event.reason.as_deref() == Some("undeliverable")
+            }) {
+                save_json(
+                    &self.config.evidence_dir.join("stopped-receipts.json"),
+                    &receipts,
+                )?;
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout(
+                    "stopped recipient undeliverable receipt".into(),
+                ));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        self.stop_watcher()?;
+        let operations = relay.native_operations()?;
+        if operations.len() != 1 {
+            return Err(Error::Assertion(
+                "stopped recipient crossed possible-exec boundary",
+            ));
+        }
+        save_json(
+            &self
+                .config
+                .evidence_dir
+                .join("final-native-operations.json"),
+            &operations,
+        )?;
+        let control_at = now_ms()?;
+        self.control_prompt(
+            "ordinary-herdr-control-send",
+            &format!("RELAY_CONTROL:{origin_address}"),
+        )?;
+        self.control_prompt(
+            "ordinary-herdr-control-read",
+            &format!("RELAY_INITIALIZE:{}", self.config.run_id),
+        )?;
+        let now = now_ms()?;
+        let control = relay.receipt_export(&ReceiptRequest {
+            since_ms: control_at,
+            until_ms: now,
+            now_ms: now,
+            page_size: 1000,
+            after: None,
+        })?;
+        if control.has_more
+            || !control.events.iter().any(|entry| {
+                entry.event.target == origin.name.as_str()
+                    && matches!(
+                        entry.event.outcome,
+                        ReceiptOutcome::Acknowledged | ReceiptOutcome::Removed
+                    )
+            })
+        {
+            return Err(Error::Assertion(
+                "ordinary Herdr control has no observed consumer receipt",
+            ));
+        }
+        save_json(
+            &self.config.evidence_dir.join("herdr-control-receipts.json"),
+            &control,
+        )?;
+        Ok(())
+    }
+
+    fn cleanup(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if let Err(error) = self.stop_watcher() {
+            errors.push(error.to_string());
+        }
+        if self.control_created {
+            for (name, args) in [
+                ("control-final-logs", vec!["logs".into(), self.control()]),
+                (
+                    "control-final-evidence",
+                    vec![
+                        "cp".into(),
+                        format!("{}:/sandbox/control-evidence", self.control()),
+                        self.config
+                            .evidence_dir
+                            .join("herdr-control")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ],
+                ),
+                (
+                    "control-model-trace",
+                    vec![
+                        "cp".into(),
+                        format!("{}:/sandbox/fixture-requests.jsonl", self.control()),
+                        self.config
+                            .evidence_dir
+                            .join("herdr-fixture-requests.jsonl")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ],
+                ),
+                (
+                    "control-remove",
+                    vec!["rm".into(), "--force".into(), self.control()],
+                ),
+            ] {
+                if let Err(error) = self.docker(name, &args) {
+                    errors.push(error.to_string());
+                }
+            }
+        }
+        if self.sandbox_created {
+            if let Err(error) = self.shell(
+                "cleanup-sandbox",
+                &["sandbox".into(), "delete".into(), self.sandbox()],
+            ) {
+                errors.push(error.to_string());
+            }
+            match self.shell(
+                "cleanup-sandbox-list",
+                &["sandbox".into(), "list".into(), "-o".into(), "json".into()],
+            ) {
+                Ok(bytes) => {
+                    if String::from_utf8_lossy(&bytes).contains(&self.sandbox()) {
+                        errors.push("exact sandbox still present after cleanup".into());
+                    }
+                }
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        if let Some(mut child) = self.gateway_process.take() {
+            match child.try_wait() {
+                Ok(None) => {
+                    if let Err(error) = child.kill() {
+                        errors.push(error.to_string());
+                    }
+                }
+                Ok(Some(_)) => {}
+                Err(error) => errors.push(error.to_string()),
+            }
+            if let Err(error) = child.wait() {
+                errors.push(error.to_string());
+            }
+        }
+        if self.extraction_created {
+            if let Err(error) = self.docker("cleanup-extract", &["rm".into(), self.extraction()]) {
+                errors.push(error.to_string());
+            }
+        }
+        if self.image_created {
+            if let Err(error) = self.docker(
+                "cleanup-image",
+                &["image".into(), "rm".into(), self.image()],
+            ) {
+                errors.push(error.to_string());
+            }
+        }
+        for (name, args) in [
+            (
+                "cleanup-owned-containers",
+                vec![
+                    "ps".into(),
+                    "--all".into(),
+                    "--quiet".into(),
+                    "--filter".into(),
+                    format!("label=aidlc.run={}", self.config.run_id),
+                ],
+            ),
+            (
+                "cleanup-native-containers",
+                vec![
+                    "ps".into(),
+                    "--all".into(),
+                    "--quiet".into(),
+                    "--filter".into(),
+                    format!("label=openshell.sandbox_namespace={}", self.config.gateway),
+                ],
+            ),
+            (
+                "cleanup-native-volumes",
+                vec![
+                    "volume".into(),
+                    "ls".into(),
+                    "--quiet".into(),
+                    "--filter".into(),
+                    format!("label=openshell.sandbox_namespace={}", self.config.gateway),
+                ],
+            ),
+        ] {
+            match self.docker(name, &args) {
+                Ok(bytes) => {
+                    if !bytes.iter().all(u8::is_ascii_whitespace) {
+                        errors.push(format!(
+                            "{name}: run-owned resources remain; see retained output"
+                        ));
+                    }
+                }
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        if errors.is_empty() {
+            for directory in [
+                self.config.evidence_dir.join("tls"),
+                self.config.evidence_dir.join("config/openshell"),
+            ] {
+                if directory.exists() {
+                    if let Err(error) = fs::remove_dir_all(directory) {
+                        errors.push(error.to_string());
+                    }
+                }
+            }
+            let key = self.config.evidence_dir.join("image/model.key");
+            if key.exists() {
+                if let Err(error) = fs::remove_file(key) {
+                    errors.push(error.to_string());
+                }
+            }
+        }
+        // Redis/network predate this runner and remain for the owning lead's exact teardown.
+        errors
+    }
+}
+
+fn verify_completed(
+    operation: &NativeOperation,
+    recipient: &OpenShellRecipient,
+    message: &Message,
+) -> Result<()> {
+    if operation.recipient != *recipient
+        || operation.originals.len() != 1
+        || !operation.receipts_committed
+        || !operation.settled
+    {
+        return Err(Error::Assertion(
+            "settled operation lost exact handle/original identity",
+        ));
+    }
+    let original = operation
+        .originals
+        .first()
+        .ok_or(Error::Assertion("original missing"))?;
+    if original.message != *message
+        || original.original_id.is_empty()
+        || original.receipt_attempt.is_empty()
+        || original.row.is_empty()
+    {
+        return Err(Error::Assertion(
+            "operation did not retain exact producer original and receipts",
+        ));
+    }
+    let NativeOutcome::Completed { output, reply } = &operation.outcome else {
+        return Err(Error::Assertion("native operation is not Completed"));
+    };
+    if !reply.contains("RELAY_REPLY:") || output.is_empty() {
+        return Err(Error::Assertion(
+            "completed provider output lacks the synthetic reply",
+        ));
+    }
+    Ok(())
+}
+
+fn reply_snapshot(
+    relay: &mut Relay,
+    origin: &Registration,
+    recipient: &OpenShellRecipient,
+    run_id: &str,
+) -> Result<Value> {
+    let max = NonZeroUsize::new(100).ok_or(Error::Input("nonzero read limit"))?;
+    let snapshot = relay.peek_inbox(&origin.name, max)?;
+    if !snapshot.rejected.is_empty() || snapshot.messages.len() != 1 {
+        return Err(Error::Assertion(
+            "original sender does not hold exactly one decodable reply",
+        ));
+    }
+    let reply = snapshot
+        .messages
+        .first()
+        .ok_or(Error::Assertion("reply absent"))?;
+    let public_origin = origin
+        .full_address()
+        .ok_or(Error::Assertion("original source address missing"))?
+        .to_string()
+        .parse()?;
+    if reply.to != Target::Agent(public_origin)
+        || !reply.text.contains(&format!("RELAY_REPLY:{run_id}"))
+        || !reply.text.contains(&recipient.thread_id)
+    {
+        return Err(Error::Assertion(
+            "reply does not bind the original sender and exact native thread",
+        ));
+    }
+    Ok(serde_json::to_value(&snapshot.messages)?)
+}
+
+fn codex_config() -> String {
+    format!(
+        "model = \"relay-synthetic\"\nmodel_provider = \"relay_fixture\"\napproval_policy = \"never\"\nsandbox_mode = \"workspace-write\"\n[features]\nhooks = true\n[projects.\"/sandbox/work\"]\ntrust_level = \"trusted\"\n[model_providers.relay_fixture]\nname = \"Relay synthetic Responses fixture\"\nbase_url = \"https://127.0.0.1:{MODEL_PORT}/v1\"\nwire_api = \"responses\"\nenv_key = \"SWM1465_RELAY_FIXTURE_TOKEN\"\nrequires_openai_auth = false\nsupports_websockets = false\nrequest_max_retries = 0\nstream_max_retries = 0\n"
+    )
+}
+
+#[derive(Serialize)]
+struct FixtureTrace<'a> {
+    synthetic: bool,
+    run_id: &'a str,
+    request_number: u64,
+    request: &'a Value,
+    reply: &'a str,
+}
+
+fn fixture(run_id: &str) -> Result<()> {
+    if !safe_name(run_id, 12) {
+        return Err(Error::Input("invalid fixture run ID"));
+    }
+    fs::create_dir_all("/sandbox/.aidlc/codex")?;
+    let initialized = Command::new("/usr/bin/git")
+        .args(["init", "--quiet", "/sandbox/work"])
+        .stdin(Stdio::null())
+        .output()?;
+    if !initialized.status.success() {
+        return Err(Error::Assertion(
+            "fresh fixture repository could not be initialized",
+        ));
+    }
+    private_write(
+        Path::new("/sandbox/.aidlc/codex/config.toml"),
+        codex_config().as_bytes(),
+    )?;
+    let cert = File::open(format!("{FIXTURE_ROOT}/model.crt"))?;
+    let certs =
+        rustls_pemfile::certs(&mut BufReader::new(cert)).collect::<std::io::Result<Vec<_>>>()?;
+    let key = rustls_pemfile::private_key(&mut BufReader::new(File::open(format!(
+        "{FIXTURE_ROOT}/model.key"
+    ))?))?
+    .ok_or(Error::Input("fixture TLS key missing"))?;
+    let config =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)?;
+    let config = Arc::new(config);
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], MODEL_PORT)))?;
+    let mut trace = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open("/sandbox/fixture-requests.jsonl")?;
+    private_write(Path::new("/sandbox/fixture-ready"), run_id.as_bytes())?;
+    for (index, stream) in listener.incoming().enumerate() {
+        if index >= 64 {
+            return Err(Error::Assertion("fixture request bound exceeded"));
+        }
+        let stream = stream?;
+        stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+        let mut tls = StreamOwned::new(ServerConnection::new(Arc::clone(&config))?, stream);
+        let request = read_http(&mut tls, &format!("synthetic-relay-{run_id}"))?;
+        let number = u64::try_from(index).map_err(|_| Error::Input("request count overflow"))? + 1;
+        let reply = if request
+            .to_string()
+            .contains(&format!("RELAY_PROBE:{run_id}"))
+        {
+            format!("RELAY_REPLY:{run_id}")
+        } else {
+            format!("RELAY_READY:{run_id}")
+        };
+        serde_json::to_writer(
+            &mut trace,
+            &FixtureTrace {
+                synthetic: true,
+                run_id,
+                request_number: number,
+                request: &request,
+                reply: &reply,
+            },
+        )?;
+        trace.write_all(b"\n")?;
+        trace.flush()?;
+        if let Some(action) = fixture_action(&request, run_id)? {
+            write_tool_response(&mut tls, run_id, number, &request, &action)?;
+        } else {
+            write_response(&mut tls, run_id, number, &reply)?;
+        }
+    }
+    Ok(())
+}
+
+fn latest_user_text(request: &Value) -> Option<(usize, String)> {
+    let input = request.get("input")?.as_array()?;
+    input.iter().enumerate().rev().find_map(|(index, item)| {
+        if item["role"] != "user" {
+            return None;
+        }
+        let content = item.get("content")?;
+        let text = if let Some(text) = content.as_str() {
+            text.to_owned()
+        } else {
+            content
+                .as_array()?
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        Some((index, text))
+    })
+}
+
+struct FixtureAction {
+    command: String,
+    call_id: String,
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+fn fixture_action(request: &Value, run_id: &str) -> Result<Option<FixtureAction>> {
+    let Some((index, text)) = latest_user_text(request) else {
+        return Ok(None);
+    };
+    let (target, body, action_name) = if let Some(target) = text.strip_prefix("RELAY_SEND:") {
+        (target.trim(), format!("RELAY_PROBE:{run_id}"), "send")
+    } else if let Some(target) = text.strip_prefix("RELAY_SEND_STOPPED:") {
+        (target.trim(), format!("RELAY_STOPPED:{run_id}"), "stopped")
+    } else if let Some(target) = text.strip_prefix("RELAY_CONTROL:") {
+        (
+            target.trim(),
+            format!("RELAY_CONTROL_BODY:{run_id}"),
+            "control",
+        )
+    } else {
+        return Ok(None);
+    };
+    let address: relay_core::Address = target.parse()?;
+    if address.tab().is_none()
+        || (!target.starts_with(&format!("relay-{run_id}:"))
+            && !target.starts_with(&format!("relay-control-{run_id}:")))
+    {
+        return Err(Error::Input(
+            "fixture send target is outside the two run-private machines",
+        ));
+    }
+    let call_id = format!("call_relay_{run_id}_{action_name}");
+    let input = request["input"]
+        .as_array()
+        .ok_or(Error::Input("fixture input is not an array"))?;
+    if input
+        .iter()
+        .skip(index + 1)
+        .any(|item| item["type"] == "function_call_output" && item["call_id"] == call_id)
+    {
+        return Ok(None);
+    }
+    Ok(Some(FixtureAction {
+        call_id,
+        command: format!(
+            "/usr/local/bin/agent-msg send {} {}",
+            shell_quote(target),
+            shell_quote(&body)
+        ),
+    }))
+}
+
+fn write_tool_response(
+    stream: &mut impl Write,
+    run_id: &str,
+    number: u64,
+    request: &Value,
+    action: &FixtureAction,
+) -> Result<()> {
+    let tools = request["tools"]
+        .as_array()
+        .ok_or(Error::Input("source model has no declared tools"))?;
+    let tool = tools
+        .iter()
+        .find(|tool| {
+            matches!(
+                tool["name"].as_str(),
+                Some("exec_command" | "shell_command")
+            )
+        })
+        .ok_or(Error::Input(
+            "source model exposes neither exec_command nor shell_command",
+        ))?;
+    let name = tool["name"]
+        .as_str()
+        .ok_or(Error::Input("source tool has no name"))?;
+    let arguments = if name == "exec_command" {
+        json!({"cmd":action.command,"workdir":"/sandbox/work","max_output_tokens":2000})
+    } else {
+        json!({"command":action.command,"workdir":"/sandbox/work"})
+    };
+    let arguments = serde_json::to_string(&arguments)?;
+    let item_id = format!("fc_{run_id}_{number}");
+    let item = json!({"id":item_id,"type":"function_call","name":name,"call_id":action.call_id,
+        "arguments":arguments,"status":"completed"});
+    let response_id = format!("resp_{run_id}_{number}");
+    let events = [
+        json!({"type":"response.created","response":{"id":response_id,"object":"response","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"id":item_id,"type":"function_call","name":name,
+            "call_id":action.call_id,"arguments":"","status":"in_progress"}}),
+        json!({"type":"response.function_call_arguments.delta","item_id":item_id,"output_index":0,"delta":arguments}),
+        json!({"type":"response.function_call_arguments.done","item_id":item_id,"output_index":0,"arguments":arguments}),
+        json!({"type":"response.output_item.done","output_index":0,"item":item}),
+        json!({"type":"response.completed","response":{"id":response_id,"object":"response","status":"completed","output":[item],
+            "usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}),
+    ];
+    write_events(stream, &events)
+}
+
+fn control_command(run_id: &str, name: &str, args: &[&str]) -> Result<Vec<u8>> {
+    let stem = format!(
+        "{name}-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Input("invalid host clock"))?
+            .as_nanos()
+    );
+    let output = Path::new("/sandbox/control-evidence").join(format!("{stem}.stdout"));
+    let error = Path::new("/sandbox/control-evidence").join(format!("{stem}.stderr"));
+    let mut command = Command::new("/usr/local/bin/herdr");
+    command
+        .args(["--session", &format!("relay-{run_id}")])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&output)?,
+        )
+        .stderr(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(error)?,
+        );
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                return Err(Error::Command {
+                    name: name.into(),
+                    status: status.code(),
+                });
+            }
+            return Ok(fs::read(output)?);
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Err(Error::Timeout(name.into()));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn merge_control_hooks() -> Result<()> {
+    let path = Path::new("/sandbox/.aidlc/codex/hooks.json");
+    let mut hooks: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let groups = hooks
+        .get_mut("hooks")
+        .and_then(Value::as_object_mut)
+        .ok_or(Error::Input("Herdr installer omitted hooks object"))?;
+    let session = groups
+        .get_mut("SessionStart")
+        .and_then(Value::as_array_mut)
+        .ok_or(Error::Input(
+            "Herdr installer omitted genuine SessionStart association hook",
+        ))?;
+    if session.is_empty() || !serde_json::to_string(session)?.contains("herdr") {
+        return Err(Error::Input(
+            "installed startup hook is not Herdr's association producer",
+        ));
+    }
+    session.insert(0, json!({"matcher":"*","hooks":[{"type":"command","command":"/opt/relay-fixture/runner capture-session-start","timeout":5}]}));
+    session.push(json!({"matcher":"*","hooks":[{"type":"command","command":"/usr/local/bin/agent-msg hook codex","timeout":5}]}));
+    groups.entry("Stop").or_insert_with(|| json!([])).as_array_mut().ok_or(Error::Input("invalid Stop hooks"))?
+        .push(json!({"hooks":[{"type":"command","command":"/usr/local/bin/agent-msg hook codex","timeout":5}]}));
+    // Replace only the new container's just-installed hook file, after retaining it.
+    fs::copy(path, "/sandbox/control-evidence/installed-herdr-hooks.json")?;
+    fs::write(path, serde_json::to_vec_pretty(&hooks)?)?;
+    fs::copy(path, "/sandbox/control-evidence/qualified-hooks.json")?;
+    Ok(())
+}
+
+#[implements("FR-19430-AC-7")]
+fn control(run_id: &str) -> Result<()> {
+    if !safe_name(run_id, 12) || std::env::var("HOME").ok().as_deref() != Some("/sandbox/home") {
+        return Err(Error::Input(
+            "control is permitted only inside the newly owned fixture container",
+        ));
+    }
+    fs::create_dir_all("/sandbox/home")?;
+    fs::create_dir_all("/sandbox/control-evidence")?;
+    private_write(
+        Path::new("/sandbox/relay.toml"),
+        b"[watcher]\ndelivery = \"herdr\"\n",
+    )?;
+    // This bootstrap controls only its explicitly named, new container-private TEST session.
+    save_json(
+        Path::new("/sandbox/control-evidence/bootstrap-context.json"),
+        &json!({
+        "inherited_herdr":std::env::var("HERDR_ENV").ok().as_deref()==Some("1"),
+        "scope":"explicitly authorized fresh named headless TEST session", "run_id":run_id}),
+    )?;
+    let fixture_run = run_id.to_owned();
+    let fixture_task = thread::spawn(move || fixture(&fixture_run));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !Path::new("/sandbox/fixture-ready").is_file() {
+        if fixture_task.is_finished() {
+            return fixture_task
+                .join()
+                .map_err(|_| Error::Assertion("fixture thread panicked"))?;
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout("private source model readiness".into()));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    control_command(
+        run_id,
+        "install-herdr-codex",
+        &["integration", "install", "codex"],
+    )?;
+    merge_control_hooks()?;
+    let mut server = Command::new("/usr/local/bin/herdr")
+        .args(["--session", &format!("relay-{run_id}"), "server"])
+        .stdin(Stdio::null())
+        .stdout(File::create("/sandbox/control-evidence/server.stdout")?)
+        .stderr(File::create("/sandbox/control-evidence/server.stderr")?)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if control_command(run_id, "server-ready", &["status", "server"]).is_ok() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout("private Herdr server readiness".into()));
+        }
+        if server.try_wait()?.is_some() {
+            return Err(Error::Assertion(
+                "private Herdr server exited during startup",
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let workspace: Value = serde_json::from_slice(&control_command(
+        run_id,
+        "workspace-create",
+        &[
+            "workspace",
+            "create",
+            "--cwd",
+            "/sandbox/work",
+            "--label",
+            "relay-source",
+            "--no-focus",
+        ],
+    )?)?;
+    let pane = workspace
+        .pointer("/result/root_pane/pane_id")
+        .and_then(Value::as_str)
+        .ok_or(Error::Input(
+            "Herdr workspace create omitted returned pane ID",
+        ))?;
+    let tab = workspace
+        .pointer("/result/tab/tab_id")
+        .and_then(Value::as_str)
+        .ok_or(Error::Input(
+            "Herdr workspace create omitted returned tab ID",
+        ))?;
+    control_command(run_id, "tab-label", &["tab", "rename", tab, "origin"])?;
+    control_command(
+        run_id,
+        "agent-start",
+        &[
+            "agent",
+            "start",
+            "relay-origin",
+            "--kind",
+            "codex",
+            "--pane",
+            pane,
+            "--",
+            "--no-daemon",
+            "--dangerously-bypass-hook-trust",
+            "--no-alt-screen",
+            "-a",
+            "never",
+            "-s",
+            "workspace-write",
+        ],
+    )?;
+    // The first real prompt produces the real SessionStart payload and association.
+    control_command(
+        run_id,
+        "first-prompt",
+        &[
+            "agent",
+            "prompt",
+            "relay-origin",
+            &format!("RELAY_INITIALIZE:{run_id}"),
+            "--wait",
+            "--timeout",
+            "90000",
+        ],
+    )?;
+    control_command(
+        run_id,
+        "genuine-agent-get",
+        &["agent", "get", "relay-origin"],
+    )?;
+    private_write(Path::new("/sandbox/control-ready"), run_id.as_bytes())?;
+    loop {
+        if let Some(status) = server.try_wait()? {
+            return Err(Error::Command {
+                name: "private Herdr server".into(),
+                status: status.code(),
+            });
+        }
+        if fixture_task.is_finished() {
+            return fixture_task
+                .join()
+                .map_err(|_| Error::Assertion("fixture thread panicked"))?;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn control_prompt(run_id: &str, prompt: &str) -> Result<()> {
+    if !safe_name(run_id, 12) {
+        return Err(Error::Input("invalid private Herdr run"));
+    }
+    let deadline = Instant::now() + WAIT;
+    while !Path::new("/sandbox/control-ready").is_file() {
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout("private Herdr source readiness".into()));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    control_command(
+        run_id,
+        "prompt",
+        &[
+            "agent",
+            "prompt",
+            "relay-origin",
+            prompt,
+            "--wait",
+            "--timeout",
+            "90000",
+        ],
+    )?;
+    control_command(
+        run_id,
+        "read",
+        &[
+            "agent",
+            "read",
+            "relay-origin",
+            "--source",
+            "recent-unwrapped",
+            "--lines",
+            "120",
+        ],
+    )?;
+    Ok(())
+}
+
+fn capture_session_start() -> Result<()> {
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .take(64 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 64 * 1024 {
+        return Err(Error::Input("SessionStart input exceeds capture bound"));
+    }
+    let event: Value = serde_json::from_slice(&bytes)?;
+    if event["hook_event_name"] != "SessionStart"
+        || event.get("agent_id").is_some_and(|value| !value.is_null())
+    {
+        return Err(Error::Input("capture requires a genuine lead SessionStart"));
+    }
+    let mut context = BTreeMap::new();
+    for name in [
+        "HERDR_ENV",
+        "HERDR_SESSION",
+        "HERDR_SESSION_NAME",
+        "HERDR_WORKSPACE_ID",
+        "HERDR_TAB_ID",
+        "HERDR_PANE_ID",
+        "CODEX_THREAD_ID",
+        "CODEX_HOME",
+    ] {
+        if let Ok(value) = std::env::var(name) {
+            context.insert(name, value);
+        }
+    }
+    let mut output = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open("/sandbox/control-evidence/session-start.jsonl")?;
+    serde_json::to_writer(
+        &mut output,
+        &json!({"hook_event_name":event["hook_event_name"],"session_id":event["session_id"],"transcript_path":event["transcript_path"],"context":context}),
+    )?;
+    output.write_all(b"\n")?;
+    Ok(())
+}
+
+fn read_http(stream: &mut impl Read, token: &str) -> Result<Value> {
+    let mut bytes = Vec::new();
+    let header_end = loop {
+        let mut byte = [0];
+        stream.read_exact(&mut byte)?;
+        bytes.push(byte[0]);
+        if bytes.ends_with(b"\r\n\r\n") {
+            break bytes.len();
+        }
+        if bytes.len() >= 32 * 1024 {
+            return Err(Error::Input("fixture HTTP headers exceeded bound"));
+        }
+    };
+    let header = std::str::from_utf8(&bytes).map_err(|_| Error::Input("non UTF-8 HTTP header"))?;
+    if !header.starts_with("POST /v1/responses HTTP/1.1\r\n") {
+        return Err(Error::Input("fixture accepts only POST /v1/responses"));
+    }
+    let mut length = None;
+    let mut authorized = false;
+    for line in header.lines().skip(1) {
+        if let Some((key, value)) = line.split_once(':') {
+            match key.to_ascii_lowercase().as_str() {
+                "content-length" => {
+                    if length.is_some() {
+                        return Err(Error::Input("duplicate content-length"));
+                    }
+                    length = Some(
+                        value
+                            .trim()
+                            .parse::<usize>()
+                            .map_err(|_| Error::Input("invalid content-length"))?,
+                    );
+                }
+                "authorization" => authorized = value.trim() == format!("Bearer {token}"),
+                "transfer-encoding" => {
+                    return Err(Error::Input("chunked fixture requests unsupported"));
+                }
+                _ => {}
+            }
+        }
+    }
+    let length = length
+        .filter(|value| *value <= MAX_BODY)
+        .ok_or(Error::Input("missing or oversized content-length"))?;
+    if !authorized {
+        return Err(Error::Input("fixture synthetic token mismatch"));
+    }
+    bytes.resize(header_end + length, 0);
+    stream.read_exact(
+        bytes
+            .get_mut(header_end..)
+            .ok_or(Error::Input("HTTP body boundary"))?,
+    )?;
+    Ok(serde_json::from_slice(
+        bytes
+            .get(header_end..)
+            .ok_or(Error::Input("HTTP body missing"))?,
+    )?)
+}
+
+#[derive(Serialize)]
+struct Response {
+    id: String,
+    object: &'static str,
+    status: &'static str,
+    model: &'static str,
+    output: Vec<ResponseMessage>,
+    usage: Usage,
+}
+
+#[derive(Clone, Serialize)]
+struct ResponseMessage {
+    id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    role: &'static str,
+    status: &'static str,
+    content: Vec<ResponseText>,
+}
+
+#[derive(Clone, Serialize)]
+struct ResponseText {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: String,
+    annotations: Vec<Value>,
+}
+
+#[derive(Serialize)]
+struct Usage {
+    input_tokens: u64,
+    output_tokens: u64,
+    total_tokens: u64,
+}
+
+fn write_response(stream: &mut impl Write, run_id: &str, number: u64, reply: &str) -> Result<()> {
+    let message = ResponseMessage {
+        id: format!("msg_{run_id}_{number}"),
+        kind: "message",
+        role: "assistant",
+        status: "completed",
+        content: vec![ResponseText {
+            kind: "output_text",
+            text: reply.to_owned(),
+            annotations: Vec::new(),
+        }],
+    };
+    let response = Response {
+        id: format!("resp_{run_id}_{number}"),
+        object: "response",
+        status: "completed",
+        model: "relay-synthetic",
+        output: vec![message.clone()],
+        usage: Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            total_tokens: 2,
+        },
+    };
+    // A completed response carries the authoritative assistant item; no generated tools run.
+    let events = [
+        json!({"type":"response.created","response":{"id":response.id,"object":"response","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"id":message.id,"type":"message","role":"assistant","status":"in_progress","content":[]}}),
+        json!({"type":"response.content_part.added","item_id":message.id,"output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
+        json!({"type":"response.output_text.delta","item_id":message.id,"output_index":0,"content_index":0,"delta":reply}),
+        json!({"type":"response.output_text.done","item_id":message.id,"output_index":0,"content_index":0,"text":reply}),
+        json!({"type":"response.content_part.done","item_id":message.id,"output_index":0,"content_index":0,"part":{"type":"output_text","text":reply,"annotations":[]}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":message}),
+        json!({"type":"response.completed","response":response}),
+    ];
+    write_events(stream, &events)
+}
+
+fn write_events(stream: &mut impl Write, events: &[Value]) -> Result<()> {
+    let mut body = Vec::new();
+    for event in events {
+        body.extend_from_slice(b"data: ");
+        serde_json::to_writer(&mut body, event)?;
+        body.extend_from_slice(b"\n\n");
+    }
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(&body)?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn run(path: &Path) -> Result<bool> {
+    let metadata = fs::metadata(path)?;
+    if metadata.permissions().mode() & 0o077 != 0 || metadata.len() > 64 * 1024 {
+        return Err(Error::Input("config must be owner-private and bounded"));
+    }
+    let config = serde_json::from_slice(&fs::read(path)?)?;
+    let mut lab = Lab::new(config)?;
+    let result = (|| {
+        let mut relay = lab.preflight()?;
+        lab.provision_gateway()?;
+        lab.provision_image()?;
+        let (recipient, target) = lab.spawn_native(&mut relay)?;
+        let origin = lab.provision_control(&mut relay)?;
+        lab.qualify_native(&mut relay, &recipient, &target, &origin)?;
+        Ok::<(), Error>(())
+    })();
+    let cleanup_errors = lab.cleanup();
+    let passed = result.is_ok() && cleanup_errors.is_empty();
+    let native_result = match &result {
+        Ok(()) => "pass",
+        Err(_) => "failed_or_incomplete",
+    };
+    if let Err(error) = &result {
+        private_write(
+            &lab.config.evidence_dir.join("failure.txt"),
+            error.to_string().as_bytes(),
+        )?;
+    }
+    save_json(
+        &lab.config.evidence_dir.join("summary.json"),
+        &RunSummary {
+            schema: 1,
+            run_id: &lab.config.run_id,
+            source_revision: &lab.config.source_revision,
+            model: "synthetic HTTPS Responses only",
+            platform: "Linux Docker/OpenShell 0.1.9",
+            native_result,
+            herdr_control: if passed {
+                "observed ordinary CLI send and native hook consumption"
+            } else {
+                "failed_or_incomplete; inspect retained evidence"
+            },
+            macos: "not exercised",
+            cleanup_errors,
+        },
+    )?;
+    if let Err(error) = result {
+        return Err(error);
+    }
+    Ok(passed)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let report_run = args.first().is_some_and(|mode| mode == "run");
+    let result = match args.as_slice() {
+        [mode, config] if mode == "run" => run(Path::new(config)),
+        [mode, run_id] if mode == "fixture" => run_id
+            .to_str()
+            .ok_or(Error::Input("fixture run ID is not UTF-8"))
+            .and_then(|run_id| fixture(run_id).map(|()| true)),
+        [mode, run_id] if mode == "control" => run_id
+            .to_str()
+            .ok_or(Error::Input("control run ID is not UTF-8"))
+            .and_then(|run_id| control(run_id).map(|()| true)),
+        [mode, run_id, prompt] if mode == "control-prompt" => run_id
+            .to_str()
+            .zip(prompt.to_str())
+            .ok_or(Error::Input("control prompt is not UTF-8"))
+            .and_then(|(run_id, prompt)| control_prompt(run_id, prompt).map(|()| true)),
+        [mode] if mode == "capture-session-start" => capture_session_start().map(|()| true),
+        _ => Err(Error::Input(
+            "usage: relay-managed-qualification run CONFIG.json | fixture RUN_ID",
+        )),
+    };
+    match result {
+        Ok(true) if report_run => {
+            println!(
+                "native qualification passed; inspect summary.json for unqualified boundaries"
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, reason = "bounded fixture contract assertions")]
+
+    use std::io::Cursor;
+
+    use ix_trace_rs::trace;
+
+    use super::*;
+
+    fn request_bytes(route: &str, authorization: &str, body: &Value) -> Vec<u8> {
+        let body = serde_json::to_vec(body).expect("fixture request JSON");
+        let mut bytes = format!(
+            "POST {route} HTTP/1.1\r\nAuthorization: {authorization}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        bytes.extend(body);
+        bytes
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-3")]
+    fn responses_fixture_requires_the_run_token_and_exact_responses_route() {
+        let body = json!({"input":[]});
+        let valid = request_bytes("/v1/responses", "Bearer synthetic-relay-q1", &body);
+        assert_eq!(
+            read_http(&mut Cursor::new(valid), "synthetic-relay-q1").expect("authorized request"),
+            body
+        );
+        let foreign = request_bytes("/v1/responses", "Bearer synthetic-relay-q2", &body);
+        assert!(matches!(
+            read_http(&mut Cursor::new(foreign), "synthetic-relay-q1"),
+            Err(Error::Input(_))
+        ));
+        let route = request_bytes("/v1/chat/completions", "Bearer synthetic-relay-q1", &body);
+        assert!(matches!(
+            read_http(&mut Cursor::new(route), "synthetic-relay-q1"),
+            Err(Error::Input(_))
+        ));
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-3")]
+    fn responses_fixture_refuses_ambiguous_or_unbounded_http_framing() {
+        let duplicate = b"POST /v1/responses HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\nAuthorization: Bearer synthetic-relay-q1\r\n\r\n{}";
+        assert!(matches!(
+            read_http(&mut Cursor::new(duplicate), "synthetic-relay-q1"),
+            Err(Error::Input(_))
+        ));
+        let oversized = format!(
+            "POST /v1/responses HTTP/1.1\r\nContent-Length: {}\r\nAuthorization: Bearer synthetic-relay-q1\r\n\r\n",
+            MAX_BODY + 1
+        );
+        assert!(matches!(
+            read_http(&mut Cursor::new(oversized), "synthetic-relay-q1"),
+            Err(Error::Input(_))
+        ));
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn synthetic_source_issues_one_cli_call_for_the_current_original() {
+        let mut request = json!({"input":[{"role":"user","content":[{"type":"input_text","text":"RELAY_SEND:relay-q1:qualification:recipient"}]}]});
+        let action = fixture_action(&request, "q1")
+            .expect("valid action")
+            .expect("first send");
+        assert!(action.command.contains(
+            "/usr/local/bin/agent-msg send 'relay-q1:qualification:recipient' 'RELAY_PROBE:q1'"
+        ));
+        request["input"].as_array_mut().expect("input array").push(json!({"type":"function_call_output","call_id":action.call_id,"output":"queued for relay-q1:qualification:recipient"}));
+        assert!(
+            fixture_action(&request, "q1")
+                .expect("completed action")
+                .is_none()
+        );
+        let foreign =
+            json!({"input":[{"role":"user","content":"RELAY_SEND:titan:production:code"}]});
+        assert!(matches!(
+            fixture_action(&foreign, "q1"),
+            Err(Error::Input(_))
+        ));
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn synthetic_completed_response_has_one_final_attributed_assistant_item() {
+        let mut bytes = Vec::new();
+        write_response(&mut bytes, "q1", 2, "RELAY_REPLY:q1").expect("response stream");
+        let text = String::from_utf8(bytes).expect("UTF-8 response");
+        let events: Vec<Value> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|line| serde_json::from_str(line).expect("SSE event JSON"))
+            .collect();
+        let completed: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "response.completed")
+            .collect();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(
+            completed[0]["response"]["output"]
+                .as_array()
+                .expect("output array")
+                .len(),
+            1
+        );
+        assert_eq!(
+            completed[0]["response"]["output"][0]["content"][0]["text"],
+            "RELAY_REPLY:q1"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event["item"]["type"] == "function_call")
+        );
+    }
+}

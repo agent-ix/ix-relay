@@ -43,6 +43,12 @@ struct StoredMessage {
     assignment: Option<Box<crate::delivery::ManagedAssignmentStamp>>,
     #[serde(default, rename = "_validity", skip_serializing_if = "Option::is_none")]
     validity: Option<crate::validity::AdmittedValidity>,
+    #[serde(
+        default,
+        rename = "_sender_queue",
+        skip_serializing_if = "Option::is_none"
+    )]
+    sender_queue: Option<AgentName>,
     #[serde(default, rename = "_relay")]
     metadata: Option<StoredMetadata>,
 }
@@ -86,8 +92,7 @@ pub(super) fn admitted_entry(
     valid_for: crate::validity::ValidFor,
     sender_queue: Option<AgentName>,
 ) -> Result<String> {
-    let mut validity = crate::validity::AdmittedValidity::new(now, valid_for)?;
-    validity.sender_queue = sender_queue;
+    let validity = crate::validity::AdmittedValidity::new(now, valid_for)?;
     let stored = StoredMessage {
         from: message.from.clone(),
         to: message.to.clone(),
@@ -96,6 +101,7 @@ pub(super) fn admitted_entry(
         forwarded: message.forwarded,
         assignment: message.assignment.clone(),
         validity: message.assignment.is_none().then_some(validity),
+        sender_queue,
         metadata: None,
     };
     Ok(encode(&stored))
@@ -106,6 +112,13 @@ pub(super) fn entry_validity(bytes: &[u8]) -> Result<Option<crate::validity::Adm
     let stored: StoredMessage = serde_json::from_slice(bytes)
         .map_err(|_| crate::Error::DeliveryPreparation("ordinary validity entry is malformed"))?;
     Ok(stored.validity)
+}
+
+#[implements("FR-081-AC-6", "FR-19430-AC-4")]
+pub(super) fn entry_sender_queue(bytes: &[u8]) -> Result<Option<AgentName>> {
+    let stored: StoredMessage = serde_json::from_slice(bytes)
+        .map_err(|_| crate::Error::DeliveryPreparation("original sender admission is malformed"))?;
+    Ok(stored.sender_queue)
 }
 
 impl StoredMetadata {
@@ -180,9 +193,11 @@ pub(super) fn decode_delivery_entry(
 impl Relay {
     #[implements("FR-081-AC-6", "FR-081-AC-8")]
     pub(super) fn validate_restored_validity(&mut self, bytes: &[u8]) -> Result<()> {
-        let Some(validity) = entry_validity(bytes)? else {
+        let validity = entry_validity(bytes)?;
+        let sender_queue = entry_sender_queue(bytes)?;
+        if validity.is_none() && sender_queue.is_none() {
             return Ok(());
-        };
+        }
         let (message, metadata) = decode_delivery_entry(bytes)
             .map_err(|_| crate::Error::DeliveryPreparation("restored admission is malformed"))?;
         let original = metadata
@@ -206,7 +221,8 @@ impl Relay {
             ))?;
         let source_message = decode_message(source.as_bytes())
             .map_err(|_| crate::Error::DeliveryPreparation("original admission is malformed"))?;
-        if entry_validity(source.as_bytes())? != Some(validity)
+        if entry_validity(source.as_bytes())? != validity
+            || entry_sender_queue(source.as_bytes())? != sender_queue
             || source_message.from != message.from
             || source_message.text != message.text
             || source_message.sent_at_ms != message.sent_at_ms

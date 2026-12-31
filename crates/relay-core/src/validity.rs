@@ -67,8 +67,6 @@ pub(crate) struct AdmittedValidity {
     policy: ValidityPolicy,
     pub(crate) admitted_at_ms: i64,
     pub(crate) expires_at_ms: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) sender_queue: Option<crate::AgentName>,
 }
 
 impl AdmittedValidity {
@@ -80,7 +78,6 @@ impl AdmittedValidity {
             expires_at_ms: now
                 .checked_add(duration.0)
                 .ok_or(ValidityError::ClockOverflow)?,
-            sender_queue: None,
         })
     }
 

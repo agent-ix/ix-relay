@@ -102,15 +102,13 @@ impl Relay {
                 {
                     return Err(INVALID);
                 }
-                let sender_queue = super::receipts::entry_validity(body)?
-                    .and_then(|validity| validity.sender_queue)
-                    .or_else(|| {
-                        message
-                            .from
-                            .as_str()
-                            .starts_with("session/")
-                            .then(|| message.from.clone())
-                    });
+                let sender_queue = super::receipts::entry_sender_queue(body)?.or_else(|| {
+                    message
+                        .from
+                        .as_str()
+                        .starts_with("session/")
+                        .then(|| message.from.clone())
+                });
                 let metadata = metadata.ok_or(INVALID)?;
                 let receipt_attempt = metadata.attempt.ok_or(INVALID)?;
                 if metadata.original.is_empty() || receipt_attempt.is_empty() {
