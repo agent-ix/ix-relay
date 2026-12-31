@@ -1551,7 +1551,7 @@ fn withheld_assignments_keep_their_place_and_hold_no_other_mail_back() {
             .unwrap();
         waiting.messages.iter().map(|m| m.text.clone()).collect()
     };
-    let mut pop = |bus: &mut Bus, count: usize| {
+    let pop = |bus: &mut Bus, count: usize| {
         let taken = bus.relay.pop_inbox_budget(
             agent,
             NonZeroUsize::new(count).unwrap(),
