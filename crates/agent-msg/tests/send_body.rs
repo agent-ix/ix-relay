@@ -91,3 +91,27 @@ fn help_recommends_literal_sources() {
         assert!(result.stdout.contains(expected), "{}", result.stdout);
     }
 }
+
+#[trace("FR-081-AC-6")]
+#[test]
+fn invalid_validity_fails_before_identity_or_relay_access() {
+    for duration in ["0s", "-1h", "+1s", "1", "1.5h", "99999999999999999h"] {
+        let result = run(
+            base_cmd(
+                &[
+                    "send",
+                    "hub:EA:code",
+                    "valid body",
+                    &format!("--valid-for={duration}"),
+                ],
+                None,
+            ),
+            "",
+        );
+        assert_ne!(result.status, 0, "{duration}");
+        assert!(result.stderr.contains("invalid value"), "{}", result.stderr);
+        assert!(!result.stderr.contains("Connection refused"));
+        assert!(!result.stderr.contains("caller location"));
+        assert!(result.stdout.is_empty());
+    }
+}
