@@ -12,7 +12,9 @@ relationships:
 
 ## Description
 
-The relay SHALL move a message for a Codex lane only by the transitions listed here.
+This requirement is a route projection of M18 custody, M19 routes and M20 managed
+disposition; it grants no competing state or replay authority. The relay SHALL
+move a message for a Codex lane only under those owning contracts.
 [FR-075](./FR-075-native-app-server-delivery-for-codex.md) says how each route works,
 and this requirement says which state a message is in, which event moves it and what
 guards that event. The watcher SHALL choose the Codex home for a message by the
@@ -91,7 +93,7 @@ stateDiagram-v2
     Unconfirmed --> Unconfirmed: T15 no evidence
     Queued --> TakingBack: T19 unread too long
     TakingBack --> TakingBack: T23 no evidence
-    Queued --> Unconfirmed: T31 assignment left the queue
+    Queued --> Unconfirmed: T31 gone, not read
     Unconfirmed --> Queued: T32 late answer
     Unconfirmed --> Steered: T32 late answer
     Unconfirmed --> Typed: T32 late answer
@@ -120,43 +122,64 @@ stateDiagram-v2
 
 ## Events
 
-| ID | Event | From | To | Guard |
-|---|---|---|---|---|
-| T1 | A tick holds the mail. | Inbox, Redelivered | same | The home is not known, the daemon does not answer, the thread is in a turn, a relay item is unread in its queue, or an ordinary batch of the lane is unsettled. One notification says so when the oldest message is 5 minutes old. |
-| T2 | The hook wrote the message and flushed it. | Inbox, Redelivered | Read | [FR-018](./FR-018-hook-delivers-per-event.md). The hook does not pop for a prompt that the relay wrote. |
-| T3 | The watcher pops the oldest batch. | Inbox, Redelivered | Popped | The home is known, the thread is not in a turn, and no relay item is unread in its queue. |
-| T4 | The watcher pops the lane's newest order alone. | Inbox, Redelivered | Popped | The thread is in a turn, the message is a managed assignment order from the orchestrator of the lane's program, 10 minutes have passed since the last such order, and the lane's live process is verified. |
-| T5 | Preparation finds a later assignment. | Popped | Removed | FR-081 proves the replacement. |
-| T6 | The hand-over ends and nothing was sent. | Popped | Inbox | The home table gives no home, the home has no server, Codex or Herdr refused it before taking it, or the tick's time is spent. The batch returns in its order and without a mark. |
-| T7 | `thread/queue/add` answers. | Popped | Queued | The answer names the queued item. |
-| T8 | `turn/steer` answers. | Popped | Steered | The answer names the turn that was asked for. |
-| T9 | `herdr agent prompt` succeeds. | Popped | Typed | The registered session worked in the pane, and its input line, read last, was empty. |
-| T10 | The send gets no usable answer. | Popped | Unconfirmed | It timed out, the connection failed, it still runs when the tick ends, or Codex named another turn. |
-| T11 | The lease expires. | Popped | Redelivered | The watcher ended before it wrote an attempt record. |
-| T12 | A check finds the item in the queue. | Unconfirmed | Queued | The client id is equal. |
-| T13 | A check finds the message in a turn. | Unconfirmed | Read | The client id is equal. For a typed order the relay header is equal. For a managed assignment in the queue the input fingerprint is equal too. |
-| T14 | The send ends after its tick with a refusal. | Unconfirmed | Inbox | Codex or Herdr refused it before taking it. |
-| T15 | A check gives no evidence. | Unconfirmed | same | It failed, it was cut short, it found nothing for less than 45 seconds, or the turn an order was put into still runs. The lease is renewed. |
-| T16 | Complete checks find it nowhere for 45 seconds. | Unconfirmed | Redelivered | An order also needs its turn to be over. |
-| T17 | Complete checks find a queued managed assignment nowhere for 45 seconds. | Unconfirmed | Inbox | Its receipt records `codex_item_left_unread`. |
-| T18 | A check finds the item gone from the queue. | Queued | Read | The watcher did not ask for its removal. A managed assignment needs the evidence of T13 too, and T31 applies without it. |
-| T19 | The watcher asks for the item's removal. | Queued | TakingBack | It is unread for 10 seconds while the thread is in a turn, or for 60 seconds. A managed assignment stays Queued until the answer comes. |
-| T20 | The operator runs `codex-queue prune`. | Queued | Removed | The item matches a selector (FR-075-AC-12). |
-| T21 | `thread/queue/delete` confirms the removal. | TakingBack | Inbox | The receipt of a managed assignment records `codex_item_left_unread`. |
-| T22 | `thread/queue/delete` finds no item, or a check finds the message in a turn. | TakingBack | Read | The item was listed just before, so a turn took it. T18 holds for a managed assignment. |
-| T23 | The answer to the removal is lost, or a check gives no evidence. | TakingBack | same | An item that is still in the queue is removed again. |
-| T24 | The watcher sees the confirmed steer. | Steered | Read | In the same tick when it still waits for the answer. |
-| T25 | A check finds the typed order in a turn. | Typed | Read | The relay header is equal. When Codex keeps no history of the thread, Herdr's confirmation is enough. |
-| T26 | A check finds the typed order nowhere. | Typed | same | Its turn still runs, or it is missing for less than 45 seconds. |
-| T27 | Complete checks find the typed order nowhere for 45 seconds. | Typed | Redelivered | Its turn is over. |
-| T28 | The lease expires. | WithCodex | Redelivered | No watcher renewed it for 120 seconds. A message in Fleet custody stays. |
-| T29 | The lease expires. | Popped, WithCodex | DeadLettered | As T11 or T28, and the message was redelivered 3 times already. |
-| T30 | Complete checks find it nowhere for 45 seconds. | TakingBack | Redelivered | None. |
-| T31 | A check finds a managed assignment gone from the queue and in no turn. | Queued | Unconfirmed | None. |
-| T32 | The send ends after its tick with the answer of T7, T8 or T9. | Unconfirmed | Queued, Steered, Typed | The guard of that transition. |
+The following ordinary adapter rows are bounded by these managed rules. T4,
+T8/T9 and T24/T25 cannot submit or acknowledge a managed order absent qualified
+Runtime M34 R04 authority; this Block leaves R04 disabled. Managed R03 uses
+exact-process/home admission and exact attributed native input proof. Persist
+one original 45-second Relay P4 before possible entry; T7/T10/T12/T32, probes,
+delete and restart never restart it. At equality or later, or after terminal
+failure/stale scope, proof is historical only. Verified take-back commits one
+M20 `Failed`, with removal evidence, rather than T21 Inbox. No managed T16/T17,
+T27/T30 or lease recovery restores a possibly submitted original. Original P4
+expiry commits failure/recovery/notification once and retains the possible-effect
+fence. T2 requires the actual hook producer's flushed output and final shared
+preparation; it cannot consume Fleet originals by a test's direct pop/ack.
 
-A message leaves WithCodex by evidence. The only
-other way out is a lease that no watcher renews. An unsettled order holds no other mail.
+| ID | Event | From | To | Guard | Actor |
+|---|---|---|---|---|---|
+| T1 | A tick holds the mail. | Inbox, Redelivered | same | The home is not known, the daemon does not answer, the thread is in a turn, a relay item is unread in its queue, or an ordinary batch of the lane is unsettled. One notification says so when the oldest message is 5 minutes old. | watcher |
+| T2 | The hook wrote the message and flushed it. | Inbox, Redelivered | Read | [FR-018](./FR-018-hook-delivers-per-event.md). The hook does not pop for a prompt that the relay wrote. | hook |
+| T3 | The watcher pops the oldest batch. | Inbox, Redelivered | Popped | The home is known, the thread is not in a turn, and no relay item is unread in its queue. | watcher |
+| T4 | The watcher pops the lane's newest order alone. | Inbox, Redelivered | Popped | The thread is in a turn, the message is a managed assignment order from the orchestrator of the lane's program, 10 minutes have passed since the last such order, and the lane's live process is verified. | watcher |
+| T5 | Preparation finds a later assignment. | Popped | Removed | FR-081 proves the replacement. | watcher |
+| T6 | The hand-over ends and nothing was sent. | Popped | Inbox | The home table gives no home, the home has no server, Codex or Herdr refused it before taking it, preparation withheld it ([FR-081](./FR-081-delivery-age-and-managed-supersession.md)), or the tick's time is spent. The batch returns in its order and without a mark. | watcher |
+| T7 | `thread/queue/add` answers. | Popped | Queued | The answer names the queued item. | watcher |
+| T8 | `turn/steer` answers. | Popped | Steered | The answer names the turn that was asked for. | watcher |
+| T9 | `herdr agent prompt` succeeds. | Popped | Typed | The registered session worked in the pane, and its input line, read last, was empty. | watcher |
+| T10 | The send gets no usable answer. | Popped | Unconfirmed | It timed out, the connection failed, it still runs when the tick ends, or Codex named another turn. | watcher |
+| T11 | The lease expires. | Popped | Redelivered | The watcher ended before it wrote an attempt record. | relay store |
+| T12 | A check finds the item in the queue. | Unconfirmed | Queued | The client id is equal. | watcher |
+| T13 | A check finds the message in a turn. | Unconfirmed | Read | The client id is equal. For a typed order the relay header is equal. For a managed assignment in the queue the input fingerprint is equal too. | watcher |
+| T14 | The send ends after its tick with a refusal. | Unconfirmed | Inbox | Codex or Herdr refused it before taking it. | watcher |
+| T15 | A check gives no evidence. | Unconfirmed | same | It failed, it was cut short, it found nothing for less than 45 seconds, or the turn an order was put into still runs. The lease is renewed. | watcher |
+| T16 | Complete checks find it nowhere for 45 seconds. | Unconfirmed | Redelivered | An order also needs its turn to be over. | watcher |
+| T17 | Original managed P4 expires without qualified consumption. | Unconfirmed | Failed (M20); retained custody/evidence (M18) | Exact original deadline; append recovery/notification intent once, never restore Inbox. | store |
+| T18 | A check finds the item gone from the queue. | Queued | Read | The thread is still there. The watcher did not ask for its removal. A managed assignment needs the evidence of T13 too, and T31 applies without it. | watcher |
+| T19 | The watcher asks for the item's removal. | Queued | TakingBack | It is unread for 10 seconds while the thread is in a turn, or for 60 seconds. A managed assignment stays Queued until the answer comes. | watcher |
+| T20 | The operator runs `codex-queue prune`. | Queued | Removed | The item matches a selector (FR-075-AC-12). | operator |
+| T21 | Positive removal plus authoritative no-late-application readback. | TakingBack | Ordinary: Inbox; managed: Failed (M20) | Exact original proof; managed original is never restored. Delete alone remains uncertain. | store |
+| T22 | `thread/queue/delete` finds no item, or a check finds the message in a turn. | TakingBack | Read | The item was listed just before, so a turn took it. T18 holds for a managed assignment. | watcher |
+| T23 | The answer to the removal is lost, or a check gives no evidence. | TakingBack | same | An item that is still in the queue is removed again. | watcher |
+| T24 | The watcher sees the confirmed steer. | Steered | Read | In the same tick when it still waits for the answer. | watcher |
+| T25 | A check finds the typed order in a turn. | Typed | Read | The relay header is equal. When Codex keeps no history of the thread, Herdr's confirmation is enough. | watcher |
+| T26 | A check finds the typed order nowhere. | Typed | same | Its turn still runs, or it is missing for less than 45 seconds. | watcher |
+| T27 | Complete checks find the typed order nowhere for 45 seconds. | Typed | Redelivered | Its turn is over. | watcher |
+| T28 | The lease expires. | WithCodex | Redelivered | No watcher renewed it for 120 seconds. A message in Fleet custody stays. | relay store |
+| T29 | The lease expires. | Popped, WithCodex | DeadLettered | As T11 or T28, and the message was redelivered 3 times already. | relay store |
+| T30 | Complete checks find it nowhere for 45 seconds. | TakingBack | Redelivered | None. | watcher |
+| T31 | A check finds a managed assignment gone from the queue and in no turn, or finds the thread gone. | Queued | Unconfirmed | None. | watcher |
+| T32 | The send ends after its tick with the answer of T7, T8 or T9. | Unconfirmed | Queued, Steered, Typed | The guard of that transition. | watcher |
+
+A **complete check** read the whole queue and every attributable turn/item from
+the original attempt bound, with bounded pagination and original client ID plus
+digest. A rejected/missing thread, deleted home, unreadable/partial/oversized page
+or reset cursor is unknown, never completed absence or no-effect proof. Even
+complete absence for 45 seconds cannot prove the provider can no longer act.
+
+A message leaves WithCodex by evidence, or by a lease that no watcher renews. While the
+server of its home does not answer there is no evidence, and nothing else could be
+delivered to the lane either: the message stays, the other mail of the lane waits by T1,
+and the operator is told by the rule of T1. An unsettled order holds no other mail.
 
 ## Home Resolution
 
@@ -196,10 +219,11 @@ a search that is not finished is T15.
 
 | ID | Criteria | Verification |
 |----|----------|--------------|
-| FR-082-AC-1 | Each transition T1 to T32 has a test that starts in its first state, causes its event under its guard and ends in its last state. A test compares the transitions of this document with the tested ones and with the diagram, and fails when one is missing from either. | Test |
+| FR-082-AC-1 | Actual production producer/store boundaries emit an ordered complete trace, including intermediate Preparing, Submitted, Accepted, Unconfirmed and failure observations. Compare every expected transition/effect and fail on missing or extra observations; supplied test IDs are not evidence. T2 invokes the actual hook producer and consumes its real flushed output, never direct pop/ack or fake reads. | Test |
 | FR-082-AC-2 | Each row of the home tables gives its home, its server and its state change in a whole watcher tick against a Redis store and an app-server socket. No message is offered to a second home. | Test |
 | FR-082-AC-3 | Exact-process work reaches no queue, no running turn and no terminal unless the live process was verified in the same delivery attempt. This holds when the former home of the lane still shows a running turn. | Test |
-| FR-082-AC-4 | A removal whose answer was lost returns the message only after complete checks find it nowhere for 45 seconds. | Test |
+| FR-082-AC-4 | Lost delete answers, delete/dequeue races, complete absence and partial/rejected reads retain uncertainty, never restoration proof. Positive removal plus authoritative no-late-application readback yields managed Failed once with retained evidence and zero Inbox restore; ordinary affirmative take-back is the restoration control. | Test |
+| FR-082-AC-5 | Gone thread/home and late acceptance do not reset original P4 or restore managed mail. Original deadline equality fails once, retaining evidence/quarantine and possible-effect fence; later proof stays historical, no ack/resend. One durable original-sender notification intent survives restart and duplicate settlement; unrelated ordinary mail progresses while causal dependents wait. | Test |
 
 ## Dependencies
 

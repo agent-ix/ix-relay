@@ -62,4 +62,15 @@ function checkCustody using v(): Boolean pure {
   and held = Holder::Quarantine
   and advance(held, Signal::ClaimWatcher, unresolved) = Holder::Quarantine
   and advance(advance(held, Signal::FenceAndRecover, good), Signal::ClaimWatcher, good) = Holder::Watcher
+  and managedCustody(true, false, false) = Holder::Quarantine
+  and managedCustody(false, true, false) = Holder::Quarantine
+  and managedCustody(false, false, true) = Holder::Quarantine
+}
+
+// Terminal logical failure and verified managed take-back retain the original
+// custody/evidence fence. Neither absence nor removal restores managed Inbox.
+function managedCustody using v(deadlineElapsed: Boolean, takebackProven: Boolean,
+                               absenceOnly: Boolean): Holder pure {
+  if deadlineElapsed or takebackProven or absenceOnly then Holder::Quarantine
+  else Holder::Watcher
 }

@@ -467,8 +467,15 @@ This draft binds catalogue events through the merged SWM-1545 operating contract
 
 ## Properties
 
+E139 retains its existing authorized-operator issuer. A sender invocation is a
+request, not this event. Replay evidence is true only for authenticated eligible
+ordinary mail with resolved original custody/no competing effect. Managed replay
+remains held under FR-1585 G6/invariant 3 pending issuer/eligibility reconciliation;
+operator-looking input, logical Failed and late proof grant no replay authority.
+
 | Field | Type | Multiplicity | Constraints |
 |---|---|---|---|
+| ordinary_replay_eligible | Boolean | 0..1 | |
 | evidence_001 | Boolean | 0..1 | |
 | evidence_002 | Boolean | 0..1 | |
 | evidence_003 | Boolean | 0..1 | |
@@ -552,7 +559,7 @@ self.evidence_008 = true
 ### m22_guard_009
 
 ```filament
-self.evidence_009 = true
+self.evidence_009 = true and self.ordinary_replay_eligible = true
 ```
 
 ### m22_guard_010

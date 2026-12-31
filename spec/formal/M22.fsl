@@ -12,7 +12,7 @@ function decideRecovery using v(action: Action, actor: Owner, custody: Prior, su
                           ordinary: Boolean, currentAuthority: Boolean, retentionEligible: Boolean): Disposition pure {
   if custody != Prior::Settled or not currentAuthority then Disposition::Retain
   else if action = Action::Forward and successor = Successor::Unique then Disposition::ForwardOriginal
-  else if action = Action::Replay and (actor = Owner::Operator or (actor = Owner::OriginalSender and ordinary)) then Disposition::NewReplay
+  else if action = Action::Replay and ordinary and (actor = Owner::Operator or actor = Owner::OriginalSender) then Disposition::NewReplay
   else if action = Action::Purge and actor = Owner::Operator and retentionEligible then Disposition::Remove
   else Disposition::Retain
 }
@@ -27,10 +27,11 @@ function checkRecovery using v(): Boolean pure {
       let outcome: Disposition = decideRecovery(action, actor, custody, recipient, ordinary, authority, eligible) in
       (outcome = Disposition::Retain or (custody = Prior::Settled and authority))
       and (outcome != Disposition::ForwardOriginal or (action = Action::Forward and recipient = Successor::Unique))
-      and (outcome != Disposition::NewReplay or (action = Action::Replay and
+      and (outcome != Disposition::NewReplay or (ordinary and action = Action::Replay and
            (actor = Owner::Operator or (actor = Owner::OriginalSender and ordinary))))
       and (outcome != Disposition::Remove or (action = Action::Purge and actor = Owner::Operator and eligible))
   ))))))))
   and decideRecovery(Action::Forward, Owner::Operator, Prior::Settled, Successor::Unique, true, true, false) = Disposition::ForwardOriginal
   and decideRecovery(Action::Replay, Owner::OriginalSender, Prior::Settled, Successor::Missing, true, true, false) = Disposition::NewReplay
+  and decideRecovery(Action::Replay, Owner::Operator, Prior::Settled, Successor::Unique, false, true, true) = Disposition::Retain
 }

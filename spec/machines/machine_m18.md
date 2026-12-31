@@ -1172,8 +1172,15 @@ This draft binds catalogue events through the merged SWM-1545 operating contract
 
 ## Properties
 
+The SWM-1469/SWM-1465 binding uses the original pre-entry P4 instance from
+FR-1581/FR-1583. Evidence booleans attest the full owning guard, never a delete
+response or absence alone. T27 reuses the clock; managed T25/T29/T30 failure
+retains the original possible-effect fence. No binding here grants replay.
+
 | Field | Type | Multiplicity | Constraints |
 |---|---|---|---|
+| ordinary_retry_eligible | Boolean | 0..1 | |
+| managed_failure_due | Boolean | 0..1 | |
 | evidence_001 | Boolean | 0..1 | |
 | evidence_002 | Boolean | 0..1 | |
 | evidence_003 | Boolean | 0..1 | |
@@ -1398,13 +1405,13 @@ self.evidence_023 = true
 ### m18_guard_024
 
 ```filament
-self.evidence_024 = true
+self.evidence_024 = true and self.ordinary_retry_eligible = true
 ```
 
 ### m18_guard_025
 
 ```filament
-self.evidence_025 = true
+self.evidence_025 = true or self.managed_failure_due = true
 ```
 
 ### m18_guard_026
@@ -1879,13 +1886,13 @@ Pre: m18_guard_023
 
 ### m18_step_024
 
-Source `M18-T29`. Actor Relay clock, Route adapter. Trigger E138 `route.deadline_elapsed`. The applied evidence is **G13**. Source effects: Remove the unread item from the native queue. The owning requirements specify the permitted effect and its proof obligations.
+Source `M18-T29` ordinary arm only. Actor Relay clock, Route adapter. Trigger E138 `route.deadline_elapsed`. G13 requires positive removal AND authoritative no-late-application readback, plus affirmative ordinary retry eligibility. Managed take-back uses m18_step_025 and records Failed/removal proof; never Requeued.
 
 Pre: m18_guard_024
 
 ### m18_step_025
 
-Source `M18-T30`. Actor Relay clock. Trigger E138 `route.deadline_elapsed`. The applied evidence is **not G13**. Source effects: Keep evidence. The owning requirements specify the permitted effect and its proof obligations.
+Source `M18-T30` and managed `M18-T29`. Actor Relay clock/native adapter. Trigger E138 `route.deadline_elapsed`. Exact original managed P4 expiry or verified take-back commits M20 Failed once and retains original evidence/quarantine, possible-effect fence, M22 projection and notification intent. Ordinary T30 retains its owning proof rules.
 
 Pre: m18_guard_025
 

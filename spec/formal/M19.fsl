@@ -4,7 +4,7 @@ language "ix:native" edition "1-draft";
 profile v = "filament.value.complete/v1";
 enum Route { R01, R02, R03, R04, R05, R06, R07, R08, R09, R10, R11, R12, R13, R14, R15, R16 }
 enum Proof { None, AcceptedOnly, NativeConsumption, NoSubmission, FinalNoEffect }
-enum Result { Hold, Dispatch, Consumed, Fallback }
+enum Result { Hold, Dispatch, Consumed, Fallback, Failed }
 
 function managedRoute using v(route: Route, steeringEnabled: Boolean): Boolean pure {
   route = Route::R01 or route = Route::R03 or route = Route::R11 or (route = Route::R04 and steeringEnabled)
@@ -14,6 +14,7 @@ function routeDisposition using v(route: Route, proof: Proof, managed: Boolean, 
   if not boundRecipient then Result::Hold
   else if route = Route::R04 and (not managed or not steeringEnabled or not readyRoute) then Result::Hold
   else if route = Route::R04 and (proof = Proof::FinalNoEffect or (mayHaveSubmitted and proof != Proof::NativeConsumption)) then Result::Hold
+  else if managed and mayHaveSubmitted and proof = Proof::FinalNoEffect then Result::Failed
   else if proof = Proof::NoSubmission or proof = Proof::FinalNoEffect then Result::Fallback
   else if proof = Proof::NativeConsumption and readyRoute and (not managed or managedRoute(route, steeringEnabled))
     then Result::Consumed
@@ -38,6 +39,7 @@ function checkCommonRoutes using v(): Boolean pure {
   ))))))))
   and routeDisposition(Route::R03, Proof::None, true, false, true, true, false) = Result::Dispatch
   and routeDisposition(Route::R04, Proof::None, true, false, true, true, false) = Result::Hold
+  and routeDisposition(Route::R03, Proof::FinalNoEffect, true, false, true, true, true) = Result::Failed
   and routeDisposition(Route::R01, Proof::AcceptedOnly, true, false, true, true, true) = Result::Hold
 }
 
@@ -80,4 +82,14 @@ function checkSteeringJoin using v(): Boolean pure {
 
 function checkRoutes using v(): Boolean pure {
   checkCommonRoutes() and checkSteeringJoin()
+    and retiredOperation(false, true) = Result::Fallback
+    and retiredOperation(true, true) = Result::Hold
+    and retiredOperation(true, false) = Result::Hold
+}
+
+// Availability is independent from original operation outcome after possible exec.
+function retiredOperation using v(possibleExec: Boolean, exactUnavailable: Boolean): Result pure {
+  if possibleExec then Result::Hold
+  else if exactUnavailable then Result::Fallback
+  else Result::Hold
 }
