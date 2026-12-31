@@ -204,6 +204,7 @@ impl ErrorKind {
             | E::MoveUnreadable { .. } => Self::Corrupt,
             E::InvalidName { .. } => Self::InvalidName,
             E::Work(_)
+            | E::Validity(_)
             | E::Assign(_)
             | E::Scope(_)
             | E::ProgramDoc(_)

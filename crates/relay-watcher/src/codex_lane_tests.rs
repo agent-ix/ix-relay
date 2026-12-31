@@ -356,8 +356,6 @@ enum Typed {
     Slow,
     /// Herdr says that it submitted the prompt, and nothing reached Codex.
     SubmittedAndLost,
-    /// It reached Codex, and Herdr did not say so in time.
-    LateButSubmitted,
     /// Herdr did not answer, and nothing reached Codex.
     LateAndLost,
     /// The call does not return for a long time.
@@ -426,10 +424,7 @@ impl OrderPane for Terminal {
         if answer == Typed::Slow {
             thread::sleep(SLOW);
         }
-        if matches!(
-            answer,
-            Typed::Submitted | Typed::Slow | Typed::LateButSubmitted
-        ) {
+        if matches!(answer, Typed::Submitted | Typed::Slow) {
             let mut daemon = self.daemon.lock().unwrap();
             let thread = daemon.threads.get_mut(self.session.as_str()).unwrap();
             thread.reads.push((Read::MidTurn, text.to_owned()));

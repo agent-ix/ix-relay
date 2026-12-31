@@ -111,7 +111,13 @@ impl Relay {
         Ok(())
     }
 
-    #[implements("FR-081-AC-3", "FR-081-AC-4", "FR-081-AC-5")]
+    #[implements(
+        "FR-081-AC-3",
+        "FR-081-AC-4",
+        "FR-081-AC-5",
+        "FR-081-AC-7",
+        "FR-081-AC-8"
+    )]
     fn prepare_delivery_until(
         &mut self,
         agent: &AgentName,
