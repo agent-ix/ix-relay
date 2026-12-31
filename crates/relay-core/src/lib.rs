@@ -13,6 +13,7 @@ pub mod assignment;
 pub mod codex_resume;
 pub mod config;
 pub mod delivery;
+pub mod delivery_observation;
 pub mod directory;
 mod env;
 mod error;
@@ -26,6 +27,7 @@ pub mod lane_registry;
 mod message;
 pub mod moves;
 mod name;
+pub mod native_operation;
 pub mod native_start;
 mod openshell;
 pub mod program;
@@ -40,6 +42,7 @@ mod test_env;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod text;
+pub mod validity;
 pub mod work;
 pub mod work_history;
 

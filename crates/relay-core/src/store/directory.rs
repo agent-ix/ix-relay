@@ -313,6 +313,16 @@ impl Relay {
     /// the sender. All snapshot fences are checked before any queue is written.
     #[implements("FR-081-AC-2")]
     pub fn send_directory_broadcast(&mut self, msg: &Message) -> Result<Vec<AgentName>> {
+        self.send_directory_broadcast_with_validity(msg, Default::default())
+    }
+
+    /// Broadcast with an ordinary validity measured by the Relay admission clock.
+    #[implements("FR-081-AC-6")]
+    pub fn send_directory_broadcast_with_validity(
+        &mut self,
+        msg: &Message,
+        valid_for: crate::validity::ValidFor,
+    ) -> Result<Vec<AgentName>> {
         Self::validate_external_message(msg)?;
         if msg.to != Target::All {
             return Err(Error::UnverifiedEnrollment {
@@ -384,7 +394,8 @@ impl Relay {
                 )
             })
             .collect();
-        let accepted = self.enqueue_receipted(msg, &recipients, &publications, None)?;
+        let accepted =
+            self.enqueue_receipted_with_validity(msg, &recipients, &publications, None, valid_for)?;
         if !accepted {
             return Err(Error::DirectoryChanged);
         }
@@ -398,6 +409,17 @@ impl Relay {
         &mut self,
         msg: &Message,
         recipient: &DirectoryRecipient,
+    ) -> Result<Vec<AgentName>> {
+        self.send_directory_with_validity(msg, recipient, Default::default())
+    }
+
+    /// Send to the verified directory recipient with immutable ordinary validity.
+    #[implements("FR-081-AC-6")]
+    pub fn send_directory_with_validity(
+        &mut self,
+        msg: &Message,
+        recipient: &DirectoryRecipient,
+        valid_for: crate::validity::ValidFor,
     ) -> Result<Vec<AgentName>> {
         Self::validate_external_message(msg)?;
         if msg.to != Target::Agent(recipient.registration.name.clone()) {
@@ -426,7 +448,7 @@ impl Relay {
                 })?;
         let mut stored = msg.clone();
         stored.to = Target::Agent(address.to_string().parse()?);
-        let accepted = self.enqueue_receipted(
+        let accepted = self.enqueue_receipted_with_validity(
             &stored,
             std::slice::from_ref(&recipient.registration.name),
             &[(
@@ -434,6 +456,7 @@ impl Relay {
                 PublicationFence::StringEquals(recipient.publication.clone()),
             )],
             None,
+            valid_for,
         )?;
         if !accepted {
             return Err(Error::DirectoryChanged);

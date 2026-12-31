@@ -123,7 +123,13 @@ impl Relay {
         let inflight = self.keys.inflight_key(agent);
         let inbox = self.keys.inbox_key(agent);
         let fleet = self.keys.codex_fleet_key(agent);
-        let mut keys = vec![inflight.clone(), inbox.clone(), fleet.clone()];
+        let notices = self.keys.validity_notices_key();
+        let mut keys = vec![
+            inflight.clone(),
+            inbox.clone(),
+            fleet.clone(),
+            notices.clone(),
+        ];
         if native.is_some() {
             keys.extend([
                 self.keys.agents_key(),
@@ -159,6 +165,7 @@ impl Relay {
             txn.atomic();
             let mut events = Vec::new();
             let mut owned = 0;
+            let mut withheld = Vec::new();
             for row in &rows {
                 let Some(body) = claimed_body(row, batch, popper) else {
                     continue;
@@ -176,6 +183,63 @@ impl Relay {
                     Ok(entry) => entry,
                     Err(_) => continue,
                 };
+                if message.assignment.is_none()
+                    && metadata
+                        .as_ref()
+                        .is_some_and(|metadata| !metadata.was_delivered())
+                    && let Some(validity) = super::receipts::entry_validity(body)?
+                    && validity.expired(now)
+                {
+                    let metadata = metadata.ok_or(Error::DeliveryPreparation(
+                        "expired ordinary entry has no original identity",
+                    ))?;
+                    if metadata.recipient != agent.as_str() {
+                        return Err(Error::DeliveryPreparation(
+                            "expiry recipient differs from claim",
+                        ));
+                    }
+                    let attempt = metadata.attempt.ok_or(Error::DeliveryPreparation(
+                        "expired ordinary entry has no attempt identity",
+                    ))?;
+                    relay.key_type(&notices, "hash")?;
+                    let pending: usize = relay.conn.hlen(&notices)?;
+                    if pending >= crate::receipts::RECEIPT_EVENT_CAP {
+                        return Err(Error::DeliveryPreparation(
+                            "expiry notification outbox is full",
+                        ));
+                    }
+                    let notice = crate::validity::ExpiryNotice {
+                        original_id: metadata.original.clone(),
+                        sender: message.from.clone(),
+                        sender_queue: validity.sender_queue,
+                        target: agent.clone(),
+                        expires_at_ms: validity.expires_at_ms,
+                    };
+                    txn.lrem(&inflight, 1, row)
+                        .ignore()
+                        .hdel(
+                            relay.keys.receipt_meta_key(),
+                            format!("pending:{}/{}", metadata.original, attempt),
+                        )
+                        .ignore()
+                        .hset(&notices, &metadata.original, super::encode(&notice))
+                        .ignore();
+                    events.push(ReceiptEvent {
+                        event_id: format!("{}/{}/validity_expired", metadata.original, attempt),
+                        original_id: metadata.original,
+                        attempt_id: Some(attempt),
+                        outcome: ReceiptOutcome::Removed,
+                        sender: message.from.to_string(),
+                        target: agent.to_string(),
+                        event_time_ms: Some(now),
+                        observed_at_ms: now,
+                        evidence: None,
+                        reason: Some("validity_expired".into()),
+                        handoff: None,
+                    });
+                    snapshot.expired += 1;
+                    continue;
+                }
                 if native.is_some()
                     && metadata
                         .as_ref()
@@ -220,7 +284,7 @@ impl Relay {
                     if codex {
                         let unresolved =
                             relay.keys.codex_fleet_unresolved_key(agent, &stamp.session);
-                        if popper == Popper::Hook || relay.conn.exists::<_, bool>(&unresolved)? {
+                        if popper != Popper::Watcher || relay.conn.exists::<_, bool>(&unresolved)? {
                             state = AssignmentState::RecipientUncertain;
                             withheld_reason = if popper == Popper::Hook {
                                 "codex_fleet_native_delivery_required"
@@ -249,8 +313,7 @@ impl Relay {
                         } else {
                             snapshot.withheld += 1;
                             // Requeue original content without copying an attempt into the inbox.
-                            let pending = super::receipts::pending_delivery_entry(body)?;
-                            txn.rpush(&inbox, pending).ignore();
+                            withheld.push(super::receipts::pending_delivery_entry(body)?);
                             (ReceiptOutcome::Requeued, withheld_reason)
                         };
                         txn.lrem(&inflight, 1, row)
@@ -293,6 +356,17 @@ impl Relay {
             if owned == 0 {
                 return Err(Error::DeliveryPreparation("claimed batch no longer exists"));
             }
+            if !withheld.is_empty() {
+                relay.preparation_timeout(deadline, 1)?;
+                let others: usize = relay.conn.llen(&inbox)?;
+                if snapshot.messages.is_empty() && others > 0 {
+                    // Popped again first, they could fill every batch and hold the rest back.
+                    txn.rpush(&inbox, withheld).ignore();
+                } else {
+                    withheld.reverse();
+                    txn.lpush(&inbox, withheld).ignore();
+                }
+            }
             if !events.is_empty() {
                 // Only a removal/requeue reads or mutates receipts. Ordinary preparations
                 // must not conflict with every other lane's receipt traffic.
@@ -309,6 +383,26 @@ impl Relay {
             relay.preparation_timeout(deadline, 3)?;
             snapshot.checked_at_ms = Some(relay.relay_now_ms()?);
             relay.execute_handoff(&txn)?;
+            relay.observe_delivery_phase(
+                batch,
+                crate::delivery_observation::DeliveryPhase::Preparing,
+                snapshot.claims.iter().flatten().cloned().collect(),
+            );
+            if snapshot.suppressed + snapshot.expired > 0 {
+                relay.observe_delivery_phase(
+                    batch,
+                    crate::delivery_observation::DeliveryPhase::Suppressed,
+                    events
+                        .iter()
+                        .filter_map(|event| {
+                            Some(DeliveryClaim {
+                                original_id: event.original_id.clone(),
+                                attempt_id: event.attempt_id.clone()?,
+                            })
+                        })
+                        .collect(),
+                );
+            }
             Ok(snapshot)
         })
     }

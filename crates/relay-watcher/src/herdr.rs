@@ -480,6 +480,26 @@ pub(super) fn deliver_openshell_prepared_with_runner(
     exec_env: &[relay_core::OpenShellExecEnv],
     prepare: &mut crate::deliver::Preparation<'_>,
 ) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
+    deliver_openshell_recorded_with_runner(
+        runner,
+        recipient,
+        exec_env,
+        prepare,
+        &mut |_| Ok(()),
+        &mut |_| Ok(()),
+    )
+}
+
+/// Record attributable completed output before querying recipient availability.
+#[implements("FR-19430-AC-2", "FR-19430-AC-4", "FR-19430-AC-5", "FR-19430-AC-7")]
+pub(super) fn deliver_openshell_recorded_with_runner(
+    runner: &impl herdr_cli::ProcessRunner,
+    recipient: &relay_core::OpenShellRecipient,
+    exec_env: &[relay_core::OpenShellExecEnv],
+    prepare: &mut crate::deliver::Preparation<'_>,
+    record: &mut dyn FnMut(&crate::deliver::OpenShellDelivery) -> Result<(), DeliverError>,
+    availability: &mut dyn FnMut(&str) -> Result<(), DeliverError>,
+) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
     recipient
         .validate()
         .map_err(|error| DeliverError::Undeliverable(error.to_string()))?;
@@ -615,26 +635,40 @@ pub(super) fn deliver_openshell_prepared_with_runner(
                 DeliverError::Ambiguous(error.to_string())
             }
         })?;
-    if let Err(error) = require_identity(true) {
-        return Err(match error {
-            DeliverError::Undeliverable(detail) => DeliverError::Undeliverable(detail),
-            other => DeliverError::Ambiguous(format!(
-                "OpenShell post-exec identity check is uncertain: {other:?}"
-            )),
-        });
-    }
-    if !output.success {
+    // The output belongs to the original operation even if its recipient retires
+    // between completion and this separate availability read.
+    let completed = parse_completed_codex_turn(&output.stdout, &recipient.thread_id);
+    if !output.success && completed.is_err() {
+        if let Err(error) = require_identity(true) {
+            availability(&error.to_string())?;
+        }
         let detail = String::from_utf8_lossy(&output.stderr).into_owned();
         return Err(DeliverError::Ambiguous(format!(
             "OpenShell Codex resume exited {}: {detail}",
             output.status_code
         )));
     }
-    let reply = parse_completed_codex_turn(&output.stdout, &recipient.thread_id)?;
-    Ok(crate::deliver::OpenShellDelivery {
+    let reply = match completed {
+        Ok(reply) => reply,
+        Err(error) => {
+            if let Err(identity) = require_identity(true) {
+                availability(&identity.to_string())?;
+            }
+            return Err(error);
+        }
+    };
+    let mut delivery = crate::deliver::OpenShellDelivery {
         evidence: relay_core::receipts::DeliveryEvidence::CodexQueued,
         reply,
-    })
+        output: output.stdout,
+        recipient_unavailable: None,
+    };
+    record(&delivery)?;
+    delivery.recipient_unavailable = require_identity(true).err().map(|error| error.to_string());
+    if let Some(detail) = &delivery.recipient_unavailable {
+        availability(detail)?;
+    }
+    Ok(delivery)
 }
 
 #[implements("FR-19430-AC-4")]
@@ -869,6 +903,62 @@ mod tests {
         }
         assert!(calls[0].iter().any(|arg| arg == "get"));
         assert!(calls[2].iter().any(|arg| arg == "get"));
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-2", "FR-19430-AC-4", "FR-19430-AC-7")]
+    fn openshell_completed_original_is_recorded_before_retired_identity_read() {
+        let recipient = openshell_recipient();
+        let runner = runner(
+            r#"{"id":"sandbox-123","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#,
+        );
+        runner.outputs.borrow_mut()[2].stdout = br#"{"id":"replacement","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#.to_vec();
+        let mut recorded = None;
+        let mut record = |delivery: &crate::deliver::OpenShellDelivery| {
+            assert_eq!(
+                runner.calls.borrow().len(),
+                2,
+                "completed output must be durable before post-exec get"
+            );
+            recorded = Some(delivery.clone());
+            Ok(())
+        };
+        let result = deliver_openshell_recorded_with_runner(
+            &runner,
+            &recipient,
+            &[],
+            &mut || Ok(Some("original message".to_owned().into())),
+            &mut record,
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+        let recorded = recorded.unwrap();
+        assert_eq!(recorded.reply, "acknowledged");
+        assert!(!recorded.output.is_empty());
+        assert!(recorded.recipient_unavailable.is_none());
+        assert_eq!(result.reply, recorded.reply);
+        assert_eq!(result.output, recorded.output);
+        assert!(result.recipient_unavailable.is_some());
+        assert_eq!(runner.calls.borrow().len(), 3);
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-2", "FR-19430-AC-5", "FR-19430-AC-7")]
+    fn openshell_incomplete_original_after_exec_never_becomes_undeliverable() {
+        let recipient = openshell_recipient();
+        let runner = runner(
+            r#"{"id":"sandbox-123","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#,
+        );
+        runner.outputs.borrow_mut()[1].stdout =
+            br#"{"thread_id":"01a2c006-b93d-7671-b427-f0970a5fc1c3","type":"thread.started"}"#
+                .to_vec();
+        runner.outputs.borrow_mut()[2].stdout = br#"{"id":"replacement","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#.to_vec();
+        let result = deliver_openshell_with_runner(&runner, &recipient, &[], "original message");
+        assert!(
+            matches!(result, Err(DeliverError::Ambiguous(_))),
+            "post-exec identity replacement cannot prove no execution: {result:?}"
+        );
+        assert_eq!(runner.calls.borrow().len(), 3);
     }
 
     #[test]

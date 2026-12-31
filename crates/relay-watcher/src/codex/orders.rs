@@ -284,6 +284,7 @@ impl CodexDeliverer {
             // There is no history to look in, so Herdr's word that it submitted the
             // prompt is all the evidence there will be.
             Err(RpcError::Rejected(_)) if note.prompted => return Ok(Fate::Read),
+            Err(RpcError::Rejected(_)) => note.gone(crate::now_ms()),
             Err(error) => return Err(error.reason()),
             Ok(Search::Unfinished(_)) => Err(CodexReason::SearchUnfinished),
             Ok(Search::Absent) if over => note.gone(crate::now_ms()),

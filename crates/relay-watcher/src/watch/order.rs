@@ -17,7 +17,9 @@ use crate::{
 };
 
 /// The event kinds that may enter a running turn. Every other kind waits for its end.
-const INTO_RUNNING_TURN: &[EventKind] = &[EventKind::AssignmentOrder];
+// Managed R04 requires an operation-scoped qualified Runtime capability. This
+// adapter has no such capability and cannot obtain it from a typed envelope.
+const INTO_RUNNING_TURN: &[EventKind] = &[];
 
 /// Asks whether a Codex lead would read new mail next. `None`: it would, hand it over.
 /// Otherwise what was done instead; ordinary mail then stays in the inbox.

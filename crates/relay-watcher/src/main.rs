@@ -320,7 +320,61 @@ fn prepare_native_task(
             "native final preparation withheld every entry".into(),
         ));
     }
+    if !relay
+        .reserve_native_operation(&task.lead, task.batch, task.attempt_id, &task.recipient)
+        .map_err(|error| DeliverError::Deferred(error.to_string()))?
+    {
+        return Err(DeliverError::Deferred(
+            "original native operation is already reserved; execution held".into(),
+        ));
+    }
     Ok(Some(snapshot.render(&task.book).into()))
+}
+
+#[implements("FR-19430-AC-4", "FR-19430-AC-5", "FR-19430-AC-7")]
+fn persist_native_result(
+    relay: &mut Relay,
+    task: &NativeTask,
+    result: &Result<deliver::OpenShellDelivery, DeliverError>,
+) -> relay_core::Result<()> {
+    use relay_core::native_operation::{NativeOperation, NativeOutcome};
+    let key = NativeOperation::binding_key(&task.lead, task.batch.get(), task.attempt_id);
+    // A rejected preflight has no possible execution and needs no operation record.
+    if !relay
+        .native_operations()?
+        .iter()
+        .any(|operation| operation.key() == key)
+    {
+        if result.is_ok() {
+            return Err(relay_core::Error::DeliveryPreparation(
+                "completed native output lacks original operation custody",
+            ));
+        }
+        return Ok(());
+    }
+    let (outcome, unavailable) = match result {
+        Ok(delivery) => (
+            NativeOutcome::Completed {
+                output: delivery.output.clone(),
+                reply: delivery.reply.clone(),
+            },
+            delivery.recipient_unavailable.as_deref(),
+        ),
+        Err(DeliverError::NotSent(_)) => (
+            NativeOutcome::NotSent {
+                undeliverable: false,
+            },
+            None,
+        ),
+        Err(DeliverError::Undeliverable(_)) => (
+            NativeOutcome::NotSent {
+                undeliverable: true,
+            },
+            None,
+        ),
+        Err(_) => (NativeOutcome::Ambiguous, None),
+    };
+    relay.complete_native_operation(&key, &outcome, unavailable)
 }
 
 struct NativePending {
@@ -348,6 +402,11 @@ fn queue_native_task(tx: &SyncSender<NativeTask>, task: NativeTask) -> bool {
 
 #[implements("FR-19430-AC-7")]
 fn settle_one_retired_native(relay: &mut Relay, name: &AgentName) -> relay_core::Result<bool> {
+    // Legacy leases have no durable possible-exec correlation. Retirement cannot
+    // turn their unknown original effect into an undeliverable/no-exec result.
+    if relay.inflight_len(name)? > 0 {
+        return Ok(false);
+    }
     if relay.inbox_len(name)? == 0 {
         return Ok(false);
     }
@@ -389,6 +448,39 @@ fn settle_native_pending(
     let Some(mut pending) = state.native_pending.take() else {
         return;
     };
+    let key = relay_core::native_operation::NativeOperation::binding_key(
+        &pending.lead,
+        pending.batch.batch.get(),
+        pending.attempt_id,
+    );
+    match relay.native_operations() {
+        Ok(operations) if operations.iter().any(|operation| operation.key() == key) => {
+            match relay.settle_native_operation(&key) {
+                Ok(true) => {
+                    state.waits.delivered(&pending.lead);
+                    state.last_len.remove(&pending.lead);
+                }
+                Ok(false) => state.native_pending = Some(pending),
+                Err(error) => {
+                    log(format!(
+                        "{}: original native settlement retained: {error}",
+                        pending.lead
+                    ));
+                    state.native_pending = Some(pending);
+                }
+            }
+            return;
+        }
+        Ok(_) => {}
+        Err(error) => {
+            log(format!(
+                "{}: original native journal unreadable; settlement held: {error}",
+                pending.lead
+            ));
+            state.native_pending = Some(pending);
+            return;
+        }
+    }
     let mut retain = false;
     let completion = pending.completion.clone();
     match completion.as_ref() {
@@ -649,7 +741,6 @@ impl WatcherState {
             let thread = std::thread::Builder::new()
                 .name("ix-relay-openshell".into())
                 .spawn(move || {
-                    let herdr = RealHerdr::default();
                     while let Ok(task) = tasks.recv() {
                         let mut prepare = || {
                             let Some((url, prefix)) = &connection else {
@@ -662,11 +753,56 @@ impl WatcherState {
                                 .with_prefix(prefix.clone());
                             prepare_native_task(&mut relay, &task)
                         };
-                        let result = herdr.deliver_openshell_prepared(
+                        let mut record = |delivery: &deliver::OpenShellDelivery| {
+                            let Some((url, prefix)) = &connection else {
+                                return Err(DeliverError::Ambiguous(
+                                    "native result persistence connection unavailable".into(),
+                                ));
+                            };
+                            let mut relay = Relay::connect(url, REDIS_TIMEOUT)
+                                .map_err(|error| DeliverError::Ambiguous(error.to_string()))?
+                                .with_prefix(prefix.clone());
+                            persist_native_result(&mut relay, &task, &Ok(delivery.clone()))
+                                .map_err(|error| DeliverError::Ambiguous(error.to_string()))
+                        };
+                        let mut result = herdr::deliver_openshell_recorded_with_runner(
+                            &herdr_cli::RealProcessRunner,
                             &task.recipient,
                             &task.exec_env,
                             &mut prepare,
+                            &mut record,
+                            &mut |detail| {
+                                let Some((url, prefix)) = &connection else {
+                                    return Err(DeliverError::Ambiguous(
+                                        "native availability persistence unavailable".into(),
+                                    ));
+                                };
+                                let mut relay = Relay::connect(url, REDIS_TIMEOUT)
+                                    .map_err(|error| DeliverError::Ambiguous(error.to_string()))?
+                                    .with_prefix(prefix.clone());
+                                let key =
+                                    relay_core::native_operation::NativeOperation::binding_key(
+                                        &task.lead,
+                                        task.batch.get(),
+                                        task.attempt_id,
+                                    );
+                                relay
+                                    .observe_native_recipient_unavailable(&key, detail)
+                                    .map_err(|error| DeliverError::Ambiguous(error.to_string()))
+                            },
                         );
+                        if let Some((url, prefix)) = &connection {
+                            let persisted = Relay::connect(url, REDIS_TIMEOUT)
+                                .map(|relay| relay.with_prefix(prefix.clone()))
+                                .and_then(|mut relay| {
+                                    persist_native_result(&mut relay, &task, &result)
+                                });
+                            if let Err(error) = persisted {
+                                result = Err(DeliverError::Ambiguous(format!(
+                                    "native result persistence incomplete; original held: {error}"
+                                )));
+                            }
+                        }
                         if results
                             .send(NativeResult {
                                 lead: task.lead,
@@ -1755,6 +1891,35 @@ fn tick<H: Herdr + Deliverer>(
     log: &mut impl FnMut(String),
 ) -> relay_core::Result<()> {
     let started = Instant::now();
+    // Read durable original custody before any native admission. Missing worker
+    // output is a reconciliation hold, never a new resume on restart.
+    if state.native_pending.is_none() {
+        let operations = relay.native_operations()?;
+        for operation in operations
+            .into_iter()
+            .filter(|operation| !operation.settled)
+        {
+            let address = operation.recipient.validate()?;
+            if address.server() != machine.as_str() {
+                continue;
+            }
+            if relay.settle_native_operation(&operation.key())? {
+                continue;
+            }
+            state.native_pending = Some(NativePending {
+                lead: operation.lead.clone(),
+                batch: PoppedBatch { batch: relay_core::BatchId::new(operation.batch),
+                    messages: operation.originals.iter().map(|original| original.message.clone()).collect(),
+                    rendered: String::new(), senders: String::new() },
+                thread_id: operation.recipient.thread_id,
+                original_ids: operation.originals.iter().map(|original| Some(original.original_id.clone())).collect(),
+                completion: Some(Err(DeliverError::Ambiguous("original native operation awaits reconciliation; no replacement execution permitted".into()))),
+                timed_out: false, worker_finished: true, attempt_id: operation.attempt_id,
+                started_at: Instant::now(), reply_sent: HashSet::new(),
+            });
+            break;
+        }
+    }
     if let Some(pending) = state.native_pending.as_mut()
         && expire_native_pending(pending, Instant::now())
     {
@@ -1778,16 +1943,18 @@ fn tick<H: Herdr + Deliverer>(
                 && pending.attempt_id == result.attempt_id
         }) {
             pending.worker_finished = true;
-            if deadline.is_some_and(|deadline| result.completed_at <= deadline) {
+            if deadline.is_some_and(|deadline| result.completed_at <= deadline)
+                || result.result.is_ok()
+            {
                 pending.completion = Some(result.result);
                 pending.timed_out = false;
             } else {
                 pending.completion = Some(Err(DeliverError::Ambiguous(
-                    "OpenShell delivery completed after its 60s budget; result discarded".into(),
+                    "OpenShell delivery completed after its 60s budget without a qualified result; original held".into(),
                 )));
                 pending.timed_out = true;
                 log(format!(
-                    "{}: late native attempt {} completion discarded; batch remains in flight",
+                    "{}: late native attempt {} outcome uncertain; original custody retained",
                     pending.lead, pending.attempt_id
                 ));
             }
@@ -1902,8 +2069,8 @@ fn tick<H: Herdr + Deliverer>(
         // the lengths, so the lengths include what came back.
         let everyone_owned = regs
             .iter()
+            .filter(|registration| registration.kind != relay_core::OPENSHELL_KIND)
             .map(|registration| registration.name.clone())
-            .chain(retired_native.iter().cloned())
             .collect::<Vec<_>>();
         let everyone: Vec<&AgentName> = everyone_owned.iter().collect();
         let sweep = relay.reap_and_inbox_lens(&everyone, &names, Now::Server)?;
@@ -2149,6 +2316,12 @@ fn tick<H: Herdr + Deliverer>(
         }
         let name = &reg.name;
         seen.insert(name.clone());
+        if relay.inflight_len(name)? > 0 {
+            let why = "legacy native in-flight original lacks durable operation correlation; quarantined without reap or replacement execution";
+            state.waits.undelivered(name, why, now);
+            log(format!("{name}: {why}"));
+            continue;
+        }
         let len = relay.inbox_len(name)?;
         if len == 0 {
             state.waits.delivered(name);
@@ -2322,6 +2495,7 @@ fn apply_settlements<H: Herdr + Deliverer>(
 ) -> relay_core::Result<()> {
     use deliver::SettleAction;
     use relay_core::Popper;
+    relay.publish_validity_notices()?;
     for s in herdr.settle() {
         let Ok(lead) = s.lead.parse::<AgentName>() else {
             continue;
@@ -2387,7 +2561,7 @@ fn apply_settlements<H: Herdr + Deliverer>(
                         &proof.claims,
                         why,
                     )?;
-                    if restored == 0 {
+                    if restored == 0 && why == relay_core::receipts::FleetRelease::Unsent {
                         relay.requeue_batch(&lead, s.batch, Popper::Watcher)
                     } else {
                         Ok(restored)
@@ -2403,13 +2577,19 @@ fn apply_settlements<H: Herdr + Deliverer>(
                 s.dead_letter_reason
                     .unwrap_or(relay_core::receipts::DeadLetterReason::Unknown),
             ),
-            SettleAction::Renew(lease) => relay.renew_batch(
-                &lead,
-                s.batch,
-                lease,
-                relay_core::Now::Server,
-                Popper::Watcher,
-            ),
+            SettleAction::Renew(lease) => {
+                if let Some(proof) = herdr.fleet_settlement(&s) {
+                    relay.expire_codex_fleet(&lead, s.batch, &proof.session, &proof.claims)
+                } else {
+                    relay.renew_batch(
+                        &lead,
+                        s.batch,
+                        lease,
+                        relay_core::Now::Server,
+                        Popper::Watcher,
+                    )
+                }
+            }
         };
         // The transport forgets a decision only on a confirmed write, and returns it again
         // on the next tick otherwise; so a failure here loses nothing, and a connection
@@ -5190,6 +5370,8 @@ mod tests {
             completion: Some(Ok(deliver::OpenShellDelivery {
                 evidence: relay_core::receipts::DeliveryEvidence::CodexQueued,
                 reply: "late result".into(),
+                output: Vec::new(),
+                recipient_unavailable: None,
             })),
             timed_out: false,
             worker_finished: true,
@@ -5463,6 +5645,8 @@ mod tests {
             completion: Some(Ok(deliver::OpenShellDelivery {
                 evidence: relay_core::receipts::DeliveryEvidence::CodexQueued,
                 reply: "reply".into(),
+                output: Vec::new(),
+                recipient_unavailable: None,
             })),
             timed_out: false,
             worker_finished: true,
@@ -5547,6 +5731,8 @@ mod tests {
             completion: Some(Ok(deliver::OpenShellDelivery {
                 evidence: relay_core::receipts::DeliveryEvidence::CodexQueued,
                 reply: "reply".into(),
+                output: Vec::new(),
+                recipient_unavailable: None,
             })),
             timed_out: false,
             worker_finished: true,

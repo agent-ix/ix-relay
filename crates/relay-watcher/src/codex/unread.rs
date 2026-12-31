@@ -22,9 +22,7 @@ use tungstenite::WebSocket;
 
 use super::{
     CodexAttempt, CodexDeliverer, CodexReason, MAX_FRAME_BYTES, Opened, PENDING_RENEW_LEASE, Panes,
-    PoisonError, RpcError, Scan, Search, find_queued,
-    fleet::GONE_AFTER_MS,
-    has_client_message_id, queue_delete,
+    PoisonError, RpcError, Scan, Search, find_queued, has_client_message_id, queue_delete,
     readiness::{Turn, newest_turn},
     recorded_ms, search_history,
 };
@@ -50,6 +48,9 @@ pub(super) struct Note {
     /// The item's removal was requested.
     #[serde(default)]
     withdrawing: bool,
+    /// The provider positively confirmed removal; absence alone never sets this.
+    #[serde(default)]
+    takeback_confirmed: bool,
     /// The batch certainly was not sent.
     #[serde(default)]
     unsent: bool,
@@ -100,12 +101,25 @@ impl Note {
     /// history can show an item later than the queue loses it.
     #[implements("FR-075-AC-3")]
     pub(super) fn gone(&mut self, now_ms: i64) -> Result<Fate, CodexReason> {
-        let since = *self.absent_since_ms.get_or_insert(now_ms);
-        if now_ms.saturating_sub(since) >= GONE_AFTER_MS {
-            Ok(Fate::Lost)
-        } else {
-            Err(CodexReason::NotFound)
+        self.absent_since_ms.get_or_insert(now_ms);
+        Err(CodexReason::NotFound)
+    }
+
+    /// As [`Note::gone`], and keeps in the note of `attempt` since when it lasts.
+    fn missing(mut self, attempt: &Path) -> Result<Fate, CodexReason> {
+        let known = self.clone();
+        let fate = self.gone(crate::now_ms());
+        if self != known {
+            self.write(attempt)
+                .map_err(|_| CodexReason::AttemptRecord)?;
         }
+        fate
+    }
+
+    /// The home has no such thread any more. Its queue is no evidence then: an item that
+    /// was in it may never have been read.
+    fn without_thread(self, attempt: &Path) -> Result<Fate, CodexReason> {
+        self.missing(attempt)
     }
 
     pub(super) fn path(attempt: &Path) -> PathBuf {
@@ -144,8 +158,6 @@ pub(super) enum Fate {
     Unread,
     /// It was taken back unread.
     Withdrawn,
-    /// It is nowhere it could be: it was not read, and cannot be read later.
-    Lost,
     /// Not established yet.
     Unresolved(CodexReason),
 }
@@ -193,6 +205,7 @@ impl CodexDeliverer {
             .order
             .as_ref()
             .is_some_and(|order| order.header.is_some());
+        let unqualified_order = attempt.order.is_some();
         let pane = attempt.order.as_ref().and_then(|order| panes(&order.pane));
         let fate = if noted.taken {
             Some(Fate::Read)
@@ -205,6 +218,10 @@ impl CodexDeliverer {
                 .unwrap_or_else(Fate::Unresolved)
             })
         };
+        if unqualified_order {
+            settlement.why = "legacy managed running-turn attempt is unqualified; original custody and historical proof remain held".into();
+            return settlement;
+        }
         let (code, reason) = match fate {
             None => return settlement,
             Some(Fate::Unread) => (CodexCode::Queued, None),
@@ -223,11 +240,6 @@ impl CodexDeliverer {
                     "Codex had not read the batch; took it back until the thread can read it"
                         .into();
                 (CodexCode::Queued, None)
-            }
-            Some(Fate::Lost) => {
-                settlement.action = SettleAction::Redeliver;
-                settlement.why = "Codex neither read the batch nor holds it".into();
-                (CodexCode::AcceptanceUnknown, Some(CodexReason::NotFound))
             }
             Some(Fate::Unresolved(reason)) => {
                 settlement.why = format!(
@@ -248,16 +260,22 @@ impl CodexDeliverer {
         attempt: &CodexAttempt,
         session: &SessionId,
     ) -> Result<Fate, CodexReason> {
+        let mut note = Note::read(path);
+        if attempt.home_is_gone() {
+            return note.without_thread(path);
+        }
         let mut opened = self.attempt_link(attempt)?;
         let socket = &mut opened.socket;
         let failed = |error: RpcError| error.reason();
-        let mut note = Note::read(path);
         let deadline = Instant::now() + self.search_budget;
         let client_id = attempt.client_message_id.as_str();
-        let scan = find_queued(socket, session, client_id, deadline).map_err(failed)?;
+        let scan = match find_queued(socket, session, client_id, deadline) {
+            Err(RpcError::Rejected(_)) => return note.without_thread(path),
+            scan => scan.map_err(failed)?,
+        };
         match scan {
             Scan::Found(item) => {
-                if !note.queued {
+                if !note.queued || note.absent_since_ms.is_some() {
                     note = Note::queued();
                     note.write(path).map_err(|_| CodexReason::AttemptRecord)?;
                 }
@@ -267,7 +285,29 @@ impl CodexDeliverer {
                 note.withdrawing = true;
                 note.write(path).map_err(|_| CodexReason::AttemptRecord)?;
                 if queue_delete(socket, session.as_str(), &item.id).map_err(failed)? {
-                    return Ok(Fate::Withdrawn);
+                    note.takeback_confirmed = true;
+                    note.write(path).map_err(|_| CodexReason::AttemptRecord)?;
+                    if find_queued(socket, session, client_id, deadline).map_err(failed)?
+                        == Scan::Absent
+                    {
+                        return match self
+                            .history(
+                                socket,
+                                session,
+                                client_id,
+                                recorded_ms(path),
+                                true,
+                                deadline,
+                                &|item| has_client_message_id(item, client_id),
+                            )
+                            .map_err(failed)?
+                        {
+                            Search::Absent => Ok(Fate::Withdrawn),
+                            Search::Found(_) => Ok(Fate::Read),
+                            Search::Unfinished(_) => Err(CodexReason::SearchUnfinished),
+                        };
+                    }
+                    return Err(CodexReason::NotFound);
                 }
                 // It left for a turn after the listing.
                 note.queued = true;
@@ -277,28 +317,24 @@ impl CodexDeliverer {
             }
             Scan::Absent if note.queued && !note.withdrawing => Ok(Fate::Read),
             Scan::Absent | Scan::Cut => {
-                let found = self
-                    .history(
-                        socket,
-                        session,
-                        client_id,
-                        recorded_ms(path),
-                        scan == Scan::Absent,
-                        deadline,
-                        &|item| has_client_message_id(item, client_id),
-                    )
-                    .map_err(failed)?;
+                let found = self.history(
+                    socket,
+                    session,
+                    client_id,
+                    recorded_ms(path),
+                    scan == Scan::Absent,
+                    deadline,
+                    &|item| has_client_message_id(item, client_id),
+                );
                 match found {
-                    Search::Found(_) => Ok(Fate::Read),
-                    Search::Unfinished(_) => Err(CodexReason::SearchUnfinished),
-                    Search::Absent => {
-                        let known = note.clone();
-                        let fate = note.gone(crate::now_ms());
-                        if note != known {
-                            note.write(path).map_err(|_| CodexReason::AttemptRecord)?;
-                        }
-                        fate
+                    Ok(Search::Found(_)) => Ok(Fate::Read),
+                    Ok(Search::Unfinished(_)) => Err(CodexReason::SearchUnfinished),
+                    Ok(Search::Absent) if note.takeback_confirmed && scan == Scan::Absent => {
+                        Ok(Fate::Withdrawn)
                     }
+                    Ok(Search::Absent) => note.missing(path),
+                    Err(RpcError::Rejected(_)) => note.without_thread(path),
+                    Err(error) => Err(failed(error)),
                 }
             }
         }

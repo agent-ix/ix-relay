@@ -28,6 +28,7 @@ use super::{
 
 /// How long an item must stay out of both queue and history before it counts as removed
 /// unread. History can show a turn later than the queue loses its item.
+#[cfg(test)]
 pub(super) const GONE_AFTER_MS: i64 = 45_000;
 
 impl CodexDeliverer {
@@ -100,13 +101,9 @@ impl CodexDeliverer {
                     ),
                 ))
             }
-            FleetOutcome::Unread => {
-                self.report(CodexCode::Queued, None, Some(session));
-                Some(attempt.settlement(
-                    SettleAction::ReleaseFleet(FleetRelease::Unread),
-                    "the Fleet assignment left the Codex queue unread; it waits until the thread can read it",
-                ))
-            }
+            // Legacy "unread" records contain no authoritative no-late-effect proof.
+            // Keep their original custody and continue the exact operation lookup.
+            FleetOutcome::Unread => None,
         }
     }
 
@@ -126,10 +123,25 @@ impl CodexDeliverer {
         };
         let client_id = attempt.client_message_id.as_str();
         let failed = |error: RpcError| error.reason();
+        // It is nowhere. That may still change, so it counts only once it has lasted.
+        let missing = |mut fleet: FleetAttempt| {
+            let now = crate::now_ms();
+            let since = *fleet.absent_since_ms.get_or_insert(now);
+            if since != now {
+                return Err(CodexReason::NotFound);
+            }
+            save(&fleet)
+        };
+        if attempt.home_is_gone() {
+            return missing(fleet);
+        }
         let mut opened = self.attempt_link(&attempt)?;
         let socket = &mut opened.socket;
         let deadline = Instant::now() + self.search_budget;
-        let scan = find_queued(socket, session, client_id, deadline).map_err(failed)?;
+        let scan = match find_queued(socket, session, client_id, deadline) {
+            Err(RpcError::Rejected(_)) => return missing(fleet),
+            scan => scan.map_err(failed)?,
+        };
         if let Scan::Found(item) = &scan {
             if item.id.parse::<Uuid>().is_err() {
                 return Err(CodexReason::ResponseMalformed);
@@ -152,28 +164,25 @@ impl CodexDeliverer {
                 save(&fleet)?;
             }
             // An item that a turn took meanwhile shows in history at the next check.
-            if overdue(socket, session, Some(fleet.since_ms())).map_err(failed)?
-                && queue_delete(socket, session.as_str(), &item.id).map_err(failed)?
-            {
-                fleet.outcome = Some(FleetOutcome::Unread);
-                save(&fleet)?;
+            // Queue removal is only an observation. The store's one original P4
+            // clock decides managed failure; a delete reply cannot restore custody.
+            if overdue(socket, session, Some(fleet.started_at_ms)).map_err(failed)? {
+                let _ = queue_delete(socket, session.as_str(), &item.id).map_err(failed)?;
             }
             return Ok(());
         }
-        let found = self
-            .history(
-                socket,
-                session,
-                client_id,
-                Some(fleet.started_at_ms),
-                scan == Scan::Absent,
-                deadline,
-                &|item| native_user_message(item, client_id, &fleet.input_sha256),
-            )
-            .map_err(failed)?;
+        let found = self.history(
+            socket,
+            session,
+            client_id,
+            Some(fleet.started_at_ms),
+            scan == Scan::Absent,
+            deadline,
+            &|item| native_user_message(item, client_id, &fleet.input_sha256),
+        );
         match found {
-            Search::Unfinished(_) => return Err(CodexReason::SearchUnfinished),
-            Search::Found(turn) => {
+            Ok(Search::Unfinished(_)) => Err(CodexReason::SearchUnfinished),
+            Ok(Search::Found(turn)) => {
                 let malformed = CodexReason::ResponseMalformed;
                 fleet.outcome = Some(FleetOutcome::Consumed(CodexTurn {
                     session: session.as_str().parse().map_err(|_| malformed)?,
@@ -181,18 +190,11 @@ impl CodexDeliverer {
                     client_message: client_id.parse().map_err(|_| unusable)?,
                     first_observed_at_ms: crate::now_ms(),
                 }));
+                save(&fleet)
             }
-            Search::Absent => {
-                let now = crate::now_ms();
-                let since = *fleet.absent_since_ms.get_or_insert(now);
-                if now.saturating_sub(since) >= GONE_AFTER_MS {
-                    fleet.outcome = Some(FleetOutcome::Unread);
-                } else if since != now {
-                    return Err(CodexReason::NotFound);
-                }
-            }
+            Ok(Search::Absent) | Err(RpcError::Rejected(_)) => missing(fleet),
+            Err(error) => Err(failed(error)),
         }
-        save(&fleet)
     }
 
     pub(crate) fn fleet_settlement(&self, settlement: &Settlement) -> Option<FleetSettlement> {

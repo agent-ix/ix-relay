@@ -96,6 +96,10 @@ pub struct OpenShellDelivery {
     pub evidence: relay_core::receipts::DeliveryEvidence,
     /// The final assistant message from that same completed turn.
     pub reply: String,
+    /// Exact attributable completed JSONL, retained before any reply settlement.
+    pub output: Vec<u8>,
+    /// Post-execution availability is separate from this original completed result.
+    pub recipient_unavailable: Option<String>,
 }
 
 /// Why a delivery failed, in the only terms the caller acts on.

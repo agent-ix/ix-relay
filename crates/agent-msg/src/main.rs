@@ -105,6 +105,9 @@ enum Cmd {
         /// For stdin use a quoted heredoc delimiter to prevent shell expansion.
         #[arg(long, value_name = "PATH", conflicts_with = "text")]
         file: Option<PathBuf>,
+        /// Ordinary-mail validity from Relay admission (positive ms, s, m or h).
+        #[arg(long, default_value = "12h", conflicts_with = "expect_ticket")]
+        valid_for: relay_core::validity::ValidFor,
         /// Bind this handoff to an exact ticket in the verified sender's scope.
         #[arg(long, value_name = "TICKET", requires = "handoff_socket")]
         expect_ticket: Option<String>,
@@ -697,6 +700,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             to,
             text: _,
             file: _,
+            valid_for,
             expect_ticket,
             managed_handoff_socket,
             managed_handoff_grant_socket,
@@ -769,8 +773,11 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 forwarded: false,
                 assignment: None,
             };
-            let recipients = enqueue_resolved(&mut relay, &mut resolved, &mut msg)
-                .map_err(|error| send_result::failure(send_result::Stage::Enqueue, error.into()))?;
+            let recipients =
+                enqueue_resolved_with_validity(&mut relay, &mut resolved, &mut msg, valid_for)
+                    .map_err(|error| {
+                        send_result::failure(send_result::Stage::Enqueue, error.into())
+                    })?;
             let recipient = recipient_registration(
                 resolved.recipient,
                 resolved.registry.as_deref(),
@@ -1603,20 +1610,22 @@ struct SendTarget {
 
 /// Retry only an atomic directory rejection, which proves nothing was queued.
 /// Transport timeouts remain uncertain and are never automatically retried.
-fn enqueue_resolved(
+#[implements("FR-081-AC-6")]
+fn enqueue_resolved_with_validity(
     relay: &mut Relay,
     resolved: &mut SendTarget,
     msg: &mut Message,
+    valid_for: relay_core::validity::ValidFor,
 ) -> relay_core::Result<Vec<AgentName>> {
     if matches!(msg.to, relay_core::Target::All) {
-        return relay.send_directory_broadcast(msg);
+        return relay.send_directory_broadcast_with_validity(msg, valid_for);
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         let Some(proof) = &resolved.directory else {
-            return relay.send(msg);
+            return relay.send_with_validity(msg, valid_for);
         };
-        match relay.send_directory(msg, proof) {
+        match relay.send_directory_with_validity(msg, proof, valid_for) {
             Err(relay_core::Error::DirectoryChanged) if std::time::Instant::now() < deadline => {
                 let address = proof
                     .registration

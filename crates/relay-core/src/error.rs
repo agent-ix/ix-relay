@@ -11,6 +11,9 @@ use crate::{
 /// Everything that can go wrong talking to the bus.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// Sender validity or Relay admission arithmetic was refused before enqueue.
+    #[error(transparent)]
+    Validity(#[from] crate::validity::ValidityError),
     /// Only the atomic FR-072 writer may supply managed assignment metadata.
     #[error("externally supplied managed assignment stamp refused; nothing queued")]
     ExternalAssignmentStamp,

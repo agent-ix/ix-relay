@@ -40,6 +40,8 @@ struct StoredMessage {
     forwarded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assignment: Option<Box<crate::delivery::ManagedAssignmentStamp>>,
+    #[serde(default, rename = "_validity", skip_serializing_if = "Option::is_none")]
+    validity: Option<crate::validity::AdmittedValidity>,
     #[serde(default, rename = "_relay")]
     metadata: Option<StoredMetadata>,
 }
@@ -75,7 +77,40 @@ pub(super) struct StoredMetadata {
     _handoff_scope_attempt: Option<String>,
 }
 
+/// Serialize ordinary admission with its Relay clock before any enqueue side effect.
+#[implements("FR-081-AC-6")]
+pub(super) fn admitted_entry(
+    message: &Message,
+    now: i64,
+    valid_for: crate::validity::ValidFor,
+    sender_queue: Option<AgentName>,
+) -> Result<String> {
+    let mut validity = crate::validity::AdmittedValidity::new(now, valid_for)?;
+    validity.sender_queue = sender_queue;
+    let stored = StoredMessage {
+        from: message.from.clone(),
+        to: message.to.clone(),
+        text: message.text.clone(),
+        sent_at_ms: message.sent_at_ms,
+        forwarded: message.forwarded,
+        assignment: message.assignment.clone(),
+        validity: message.assignment.is_none().then_some(validity),
+        metadata: None,
+    };
+    Ok(encode(&stored))
+}
+
+#[implements("FR-081-AC-7")]
+pub(super) fn entry_validity(bytes: &[u8]) -> Result<Option<crate::validity::AdmittedValidity>> {
+    let stored: StoredMessage = serde_json::from_slice(bytes)
+        .map_err(|_| crate::Error::DeliveryPreparation("ordinary validity entry is malformed"))?;
+    Ok(stored.validity)
+}
+
 impl StoredMetadata {
+    pub(super) fn was_delivered(&self) -> bool {
+        self.delivered.is_some()
+    }
     #[implements("FR-081-AC-5")]
     pub(super) fn authority_fenced(&self) -> bool {
         self._recovery.is_some()
@@ -142,6 +177,42 @@ pub(super) fn decode_delivery_entry(
 }
 
 impl Relay {
+    #[implements("FR-081-AC-6", "FR-081-AC-8")]
+    pub(super) fn validate_restored_validity(&mut self, bytes: &[u8]) -> Result<()> {
+        let Some(validity) = entry_validity(bytes)? else {
+            return Ok(());
+        };
+        let (message, metadata) = decode_delivery_entry(bytes)
+            .map_err(|_| crate::Error::DeliveryPreparation("restored admission is malformed"))?;
+        let original = metadata
+            .ok_or(crate::Error::DeliveryPreparation(
+                "restored validity has no original identity",
+            ))?
+            .original;
+        let (cursor, _) = original
+            .split_once('/')
+            .ok_or(crate::Error::DeliveryPreparation(
+                "restored validity has no original enqueue",
+            ))?;
+        let log = self.keys.log_key();
+        let rows: StreamRangeReply = self.conn.xrange_count(&log, cursor, cursor, 1)?;
+        let source = rows
+            .ids
+            .first()
+            .and_then(|row| row.get::<String>("msg"))
+            .ok_or(crate::Error::DeliveryPreparation(
+                "original validity admission is unavailable",
+            ))?;
+        if entry_validity(source.as_bytes())? != Some(validity)
+            || decode_message(source.as_bytes()).ok().as_ref() != Some(&message)
+        {
+            return Err(crate::Error::DeliveryPreparation(
+                "supplied validity differs from original admission",
+            ));
+        }
+        Ok(())
+    }
+
     #[implements("FR-081-AC-2")]
     pub(super) fn enqueue_receipted(
         &mut self,
@@ -149,6 +220,40 @@ impl Relay {
         recipients: &[AgentName],
         publications: &[(String, PublicationFence)],
         idempotency_key: Option<&str>,
+    ) -> Result<bool> {
+        self.enqueue_receipted_with_validity(
+            message,
+            recipients,
+            publications,
+            idempotency_key,
+            Default::default(),
+        )
+    }
+
+    #[implements("FR-081-AC-6")]
+    pub(super) fn enqueue_receipted_with_validity(
+        &mut self,
+        message: &Message,
+        recipients: &[AgentName],
+        publications: &[(String, PublicationFence)],
+        idempotency_key: Option<&str>,
+        valid_for: crate::validity::ValidFor,
+    ) -> Result<bool> {
+        Self::validate_external_message(message)?;
+        let now = self.relay_now_ms()?;
+        let sender_queue = self.original_sender_queue(&message.from)?;
+        let entry = admitted_entry(message, now, valid_for, sender_queue)?;
+        self.enqueue_receipted_entry(message, recipients, publications, idempotency_key, entry)
+    }
+
+    #[implements("FR-081-AC-6", "FR-081-AC-7")]
+    pub(super) fn enqueue_receipted_entry(
+        &mut self,
+        message: &Message,
+        recipients: &[AgentName],
+        publications: &[(String, PublicationFence)],
+        idempotency_key: Option<&str>,
+        entry: String,
     ) -> Result<bool> {
         Self::validate_external_message(message)?;
         let mut command = redis::cmd("EVAL");
@@ -181,7 +286,7 @@ impl Relay {
                 }
             }
         }
-        command.arg(encode(message)).arg(LOG_CAP).arg("");
+        command.arg(entry).arg(LOG_CAP).arg("");
         for recipient in recipients {
             command.arg(recipient.as_str());
         }

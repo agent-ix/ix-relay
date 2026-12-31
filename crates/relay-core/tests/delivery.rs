@@ -476,7 +476,7 @@ fn codex_fleet_custody_survives_reaping_and_old_readers() {
         .codex_fleet_receipt(agent, &claims[0])
         .unwrap()
         .unwrap();
-    assert_eq!(status.schema, 1);
+    assert_eq!(status.schema, 2);
     assert_eq!(status.acceptance, Some(acceptance));
     assert_eq!(status.consumed, Some(turn));
     assert_eq!(bus.raw.llen::<_, usize>(&inbox).unwrap(), 4097);
@@ -484,7 +484,7 @@ fn codex_fleet_custody_survives_reaping_and_old_readers() {
 
 #[test]
 #[trace("FR-075-AC-11", "FR-075-AC-14")]
-fn codex_fleet_item_taken_back_unread_returns_and_frees_later_orders() {
+fn codex_fleet_possible_submission_is_never_restored_from_unread_observations() {
     let Some((mut bus, receiver, _)) = setup_session(
         "fleet-unresolved-guard",
         "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -597,11 +597,10 @@ fn codex_fleet_item_taken_back_unread_returns_and_frees_later_orders() {
         "an accepted item was sent"
     );
     for _ in 0..2 {
-        assert_eq!(
+        assert!(
             bus.relay
                 .release_codex_fleet(agent, batch, session, &claims, FleetRelease::Unread)
-                .unwrap(),
-            1
+                .is_err()
         );
     }
     let record = bus
@@ -611,15 +610,57 @@ fn codex_fleet_item_taken_back_unread_returns_and_frees_later_orders() {
         .unwrap();
     assert_eq!(record.acceptance, Some(acceptance));
     assert_eq!(record.consumed, None);
-    assert_eq!(record.failure.as_deref(), Some("codex_item_left_unread"));
+    assert_eq!(record.failure, None);
+    let original_deadline = record.managed.as_ref().unwrap().deadline_ms;
+    assert_eq!(
+        bus.relay
+            .expire_codex_fleet(agent, batch, session, &claims)
+            .unwrap(),
+        0
+    );
+    let mut expired = record.clone();
+    expired.managed.as_mut().unwrap().deadline_ms = bus.relay.relay_now_ms().unwrap();
+    let key = bus.key(&format!(
+        "codex-fleet-receipt:v1:{agent}:{}/{}",
+        claims[0].original_id, claims[0].attempt_id
+    ));
+    let _: () = bus
+        .raw
+        .set(&key, serde_json::to_string(&expired).unwrap())
+        .unwrap();
+    assert_eq!(
+        bus.relay
+            .expire_codex_fleet(agent, batch, session, &claims)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        bus.relay
+            .expire_codex_fleet(agent, batch, session, &claims)
+            .unwrap(),
+        0
+    );
+    let failed = bus
+        .relay
+        .codex_fleet_receipt(agent, &claims[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        failed.managed.as_ref().unwrap().disposition,
+        relay_core::receipts::ManagedDisposition::Failed
+    );
+    assert!(failed.managed.as_ref().unwrap().may_still_execute);
+    assert!(original_deadline > expired.managed.as_ref().unwrap().deadline_ms);
     let resumed = claim(&mut bus, &receiver).batch.unwrap();
     let prepared = bus
         .relay
         .prepare_delivery(agent, resumed, Popper::Watcher)
         .unwrap();
-    assert_eq!((prepared.withheld, prepared.suppressed), (0, 1));
-    assert_eq!(prepared.messages.len(), 1);
-    assert_eq!(prepared.messages[0].text, "second Fleet order");
+    assert_eq!((prepared.withheld, prepared.suppressed), (1, 0));
+    assert!(
+        prepared.messages.is_empty(),
+        "a possible original effect still fences later managed work"
+    );
 }
 
 #[test]
@@ -1482,4 +1523,136 @@ fn an_order_counts_only_from_the_orchestrator_of_a_program_that_holds_the_lane()
     let mut plain = order;
     plain.assignment = None;
     assert!(!bus.relay.order_from_orchestrator(&plain).unwrap());
+}
+
+/// Assignments that may not be delivered now go back before the mail that came after them,
+/// and never keep a pop from reaching that mail.
+#[test]
+#[trace("FR-081-AC-4", "FR-081-AC-5")]
+fn withheld_assignments_keep_their_place_and_hold_no_other_mail_back() {
+    let Some((mut bus, receiver, _)) = setup("managed-withheld-order") else {
+        return;
+    };
+    let agent = &receiver.name;
+    for (version, text) in ["first order", "second order"].into_iter().enumerate() {
+        let scope = scope(AUTHOR, &format!("A-{version}"));
+        bus.relay
+            .assign(LANE, &scope, &message(agent, text), version as u64)
+            .unwrap();
+    }
+    bus.relay.send(&message(agent, "mail")).unwrap();
+    let _: usize = bus.raw.del(bus.key("directory:fixture")).unwrap();
+    let waiting = |bus: &mut Bus| -> Vec<String> {
+        let waiting = bus.relay.peek_inbox(agent).unwrap();
+        waiting.messages.iter().map(|m| m.text.clone()).collect()
+    };
+    let mut pop = |bus: &mut Bus, count: usize| {
+        let taken = bus.relay.pop_inbox_budget(
+            agent,
+            NonZeroUsize::new(count).unwrap(),
+            16 * 1024,
+            Claim::new(Popper::Watcher),
+        );
+        let batch = taken.unwrap().batch.unwrap();
+        let prepared = bus
+            .relay
+            .prepare_delivery(agent, batch, Popper::Watcher)
+            .unwrap();
+        bus.relay.ack(agent, batch, Popper::Watcher).unwrap();
+        prepared
+    };
+
+    // The pop has room for the assignments only.
+    let prepared = pop(&mut bus, 2);
+    assert_eq!((prepared.withheld, prepared.messages.len()), (2, 0));
+    assert_eq!(waiting(&mut bus), ["mail", "first order", "second order"]);
+    // Everything was popped: nothing else waits.
+    bus.relay.send(&message(agent, "later mail")).unwrap();
+    let prepared = pop(&mut bus, 3);
+    assert_eq!((prepared.withheld, prepared.messages.len()), (2, 1));
+    assert_eq!(
+        waiting(&mut bus),
+        ["first order", "second order", "later mail"]
+    );
+}
+
+#[test]
+#[trace("FR-081-AC-6", "FR-081-AC-7", "FR-081-AC-8")]
+fn ordinary_validity_preserves_valid_mixed_survivors_and_expires_without_ack() {
+    let Some((mut bus, receiver, sender)) = setup("ordinary-validity-mixed") else {
+        return;
+    };
+    let agent = &receiver.name;
+    let now = bus.relay.relay_now_ms().unwrap();
+    let mut old_sender_clock = message(agent, "valid mail with old sender clock");
+    old_sender_clock.sent_at_ms = now - 25 * 3_600_000;
+    bus.relay.send(&old_sender_clock).unwrap();
+    bus.relay
+        .send_with_validity(&message(agent, "expired mail"), "1ms".parse().unwrap())
+        .unwrap();
+    bus.relay.send(&message(agent, "valid later mail")).unwrap();
+    let inbox = bus.key(&format!("inbox:{agent}"));
+    let rows: Vec<String> = bus.raw.lrange(&inbox, 0, -1).unwrap();
+    let first: serde_json::Value = serde_json::from_str(&rows[0]).unwrap();
+    assert_eq!(
+        first["_validity"]["expires_at_ms"].as_i64().unwrap()
+            - first["_validity"]["admitted_at_ms"].as_i64().unwrap(),
+        relay_core::validity::DEFAULT_VALIDITY_MS
+    );
+    let mut expires: serde_json::Value = serde_json::from_str(&rows[1]).unwrap();
+    expires["_validity"]["expires_at_ms"] = serde_json::json!(now);
+    let original = expires["_relay"]["original"].as_str().unwrap().to_owned();
+    let _: () = bus
+        .raw
+        .lset(&inbox, 1, serde_json::to_string(&expires).unwrap())
+        .unwrap();
+    let batch = claim(&mut bus, &receiver).batch.unwrap();
+    let prepared = bus
+        .relay
+        .prepare_delivery(agent, batch, Popper::Watcher)
+        .unwrap();
+    assert_eq!(prepared.expired, 1);
+    assert_eq!(
+        prepared
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        ["valid mail with old sender clock", "valid later mail"]
+    );
+    assert!(prepared.render(&AddressBook::default()).contains("STALE"));
+    assert!(bus.relay.ack(agent, batch, Popper::Watcher).unwrap());
+    let checked_at = bus.relay.relay_now_ms().unwrap();
+    let exported = bus
+        .relay
+        .receipt_export(&ReceiptRequest {
+            since_ms: 0,
+            until_ms: checked_at,
+            now_ms: checked_at,
+            page_size: 1000,
+            after: None,
+        })
+        .unwrap();
+    let events: Vec<_> = exported
+        .events
+        .iter()
+        .filter(|row| row.event.original_id == original)
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|row| row.event.outcome == ReceiptOutcome::Removed
+                && row.event.reason.as_deref() == Some("validity_expired"))
+    );
+    assert!(!events.iter().any(|row| matches!(
+        row.event.outcome,
+        ReceiptOutcome::Delivered | ReceiptOutcome::Acknowledged
+    )));
+    let notices: usize = bus.raw.hlen(bus.key("validity-notices")).unwrap();
+    assert_eq!(notices, 1);
+    assert_eq!(bus.relay.publish_validity_notices().unwrap(), 1);
+    assert_eq!(bus.relay.publish_validity_notices().unwrap(), 0);
+    let notices = bus.relay.peek_inbox(&sender.name).unwrap();
+    assert_eq!(notices.messages.len(), 1);
+    assert!(notices.messages[0].text.contains(&original));
 }

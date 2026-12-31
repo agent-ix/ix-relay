@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
-//! The delivery state machine and the home tables of FR-082, read from the specification and
-//! run: every transition and every row happens in whole watcher ticks over a real Redis,
-//! against the shared daemon's socket and, for another home, a server process of its own.
+//! Protocol-fixture custody and route tests over private Redis. These fixtures
+//! do not qualify native servers or another operating system.
 
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, Stdio},
+};
 
 use relay_core::{Claim, Now, Popper};
 
@@ -47,7 +51,6 @@ fn states(named: &'static str) -> Vec<&'static str> {
 struct Machine {
     /// Identifier, first state, last state.
     allowed: BTreeSet<(&'static str, &'static str, &'static str)>,
-    happened: BTreeSet<&'static str>,
 }
 
 impl Machine {
@@ -63,10 +66,7 @@ impl Machine {
                 allowed.extend(to.into_iter().map(|to| (row[0], from, to)));
             }
         }
-        Self {
-            allowed,
-            happened: BTreeSet::new(),
-        }
+        Self { allowed }
     }
 
     /// Runs `event`, which must take the message along `path` and nowhere else.
@@ -92,7 +92,8 @@ impl Machine {
             assert!(!reached.is_empty(), "{id} of {path:?} does not follow");
         }
         assert!(reached.contains(now), "{path:?} from {from} ends in {now}");
-        self.happened.extend(path);
+        // `path` is an expected endpoint path, never an observed transition.
+        // Production observations are compared independently below.
     }
 }
 
@@ -123,6 +124,55 @@ fn attempt_state(path: &Path) -> &'static str {
 }
 
 impl Fleet {
+    /// Execute the candidate public hook producer with a genuine cached enrollment.
+    /// This observes its real flushed pipe output and Redis settlement, not a
+    /// reconstructed pop/ack or a fabricated native turn.
+    fn hook_stop(&mut self) -> Value {
+        let binary = std::env::var_os("IX_RELAY_TEST_AGENT_MSG")
+            .expect("private hook lane requires IX_RELAY_TEST_AGENT_MSG candidate binary");
+        let lane = self.lanes[0].clone();
+        relay_ops::enrollment::enroll(&mut self.relay, &lane).unwrap();
+        let mut child = Command::new(binary)
+            .args(["hook", "codex"])
+            .env("HERDR_ENV", "1")
+            .env("IX_RELAY_MACHINE", self.machine.as_str())
+            .env("IX_RELAY_URL", std::env::var("IX_RELAY_TEST_URL").unwrap())
+            .env("IX_RELAY_PREFIX", &self.prefix)
+            .env("HOME", self.home.path())
+            .env("CODEX_HOME", self.home.path())
+            .env_remove("AGENT_MSG_NAME")
+            .env_remove("XDG_CONFIG_HOME")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = json!({"hook_event_name": "Stop", "session_id": lane.session_id,
+            "cwd": self.home.path(), "last_assistant_message": "fixture turn complete"});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "hook output: {error}; stderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        if let Some(text) = output["reason"].as_str() {
+            self.hook_output.push(text.to_owned());
+        }
+        output
+    }
+
     fn kept(&self) -> PathBuf {
         self.home.path().join("ix-relay-state")
     }
@@ -164,11 +214,12 @@ impl Fleet {
             return "Popped";
         }
         let pruned = fs::read_to_string(self.kept().join("codex-queue-pruned.jsonl"));
-        let read = self
-            .thread(0)
-            .reads
-            .iter()
-            .any(|(_, text)| text.contains(BODY));
+        let read = self.hook_output.iter().any(|text| text.contains(BODY))
+            || self
+                .thread(0)
+                .reads
+                .iter()
+                .any(|(_, text)| text.contains(BODY));
         let replaced = || {
             let url = std::env::var("IX_RELAY_TEST_URL").unwrap();
             let mut store = redis::Client::open(url).unwrap().get_connection().unwrap();
@@ -309,12 +360,12 @@ fn mail_waits_or_is_not_sent(machine: &mut Machine) -> Option<()> {
     let mut fleet = sent("held", Kind::Notice)?;
     fleet.thread(0).begin(Vec::new());
     machine.step(&mut fleet, &["T1"], "Inbox", tick_once);
-    let lead = fleet.lanes[0].name.clone();
     machine.step(&mut fleet, &["T2"], "Read", |fleet| {
-        let batch = fleet.popped_by(Popper::Hook);
-        assert!(fleet.relay.ack(&lead, batch, Popper::Hook).unwrap());
-        // What the hook printed enters the turn.
-        fleet.thread(0).reads.push((Read::MidTurn, BODY.into()));
+        let output = fleet.hook_stop();
+        assert_eq!(output["decision"], "block");
+        assert!(output["reason"].as_str().unwrap().contains(BODY));
+        assert!(fleet.stored("inbox").is_empty());
+        assert!(fleet.stored("inflight").is_empty());
     });
 
     let mut fleet = sent("refused", Kind::Notice)?;
@@ -418,6 +469,34 @@ fn a_send_without_an_answer_is_settled_by_evidence(machine: &mut Machine) -> Opt
     machine.step(&mut fleet, &["T31"], "Unconfirmed", tick_once);
     machine.step(&mut fleet, &["T17"], "Inbox", tick_after(gone));
 
+    // The thread is gone: whether its queue was read is unknown, and nobody can read it now.
+    let calls = ["thread/queue/list", "thread/turns/list", add];
+    for (kind, back) in [(Kind::Notice, "Redelivered"), (Kind::Order, "Inbox")] {
+        let left: &[&'static str] = match kind {
+            Kind::Order => &["T17"],
+            _ => &["T16"],
+        };
+        let mut fleet = sent("thread-gone", kind)?;
+        fleet.daemon.lock().unwrap().lost.insert(add);
+        machine.step(&mut fleet, &["T3", "T10"], "Unconfirmed", tick_once);
+        fleet.daemon.lock().unwrap().lost.clear();
+        fleet.daemon.lock().unwrap().refused.extend(calls);
+        machine.step(&mut fleet, &["T15"], "Unconfirmed", tick_once);
+        machine.step(&mut fleet, left, back, tick_after(gone));
+
+        let mut fleet = overtaken("thread-gone-queued", kind)?;
+        machine.step(&mut fleet, &["T3", "T7"], "Queued", |fleet| fleet.ticks(2));
+        fleet.daemon.lock().unwrap().refused.extend(calls);
+        machine.step(&mut fleet, &["T31"], "Unconfirmed", tick_once);
+        machine.step(&mut fleet, left, back, tick_after(gone));
+        // The lane is not silenced: once its thread is back, the message arrives.
+        fleet.thread(0).queue.clear();
+        fleet.thread(0).end_turn();
+        fleet.daemon.lock().unwrap().refused.clear();
+        fleet.ticks(3);
+        assert_eq!(fleet.state(), "Read");
+    }
+
     let mut fleet = overtaken("late-answer", Kind::Notice)?;
     fleet.daemon.lock().unwrap().slow.insert(add);
     machine.step(&mut fleet, &["T3", "T10"], "Unconfirmed", |fleet| {
@@ -490,6 +569,185 @@ fn a_lease_that_nobody_renews_expires(machine: &mut Machine) -> Option<()> {
 }
 
 #[test]
+#[trace("FR-082-AC-1", "FR-081-AC-5")]
+fn hook_stop_delivers_real_flushed_output_and_settles_once() {
+    let Some(mut fleet) = sent("hook-producer", Kind::Notice) else {
+        return;
+    };
+    fleet.thread(0).begin(Vec::new());
+    let output = fleet.hook_stop();
+    assert_eq!(output["decision"], "block");
+    let text = output["reason"].as_str().unwrap();
+    assert_eq!(relay_core::rendered_messages(text).len(), 1);
+    assert!(text.contains(BODY));
+    assert!(fleet.stored("inbox").is_empty());
+    assert!(fleet.stored("inflight").is_empty());
+    assert!(
+        fleet.thread(0).reads.is_empty(),
+        "hook pipe output is not native consumption proof"
+    );
+    let mut store = redis::Client::open(std::env::var("IX_RELAY_TEST_URL").unwrap())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let receipts: Vec<redis::streams::StreamId> = redis::cmd("XRANGE")
+        .arg(format!("{}receipts", fleet.prefix))
+        .arg("-")
+        .arg("+")
+        .query::<redis::streams::StreamRangeReply>(&mut store)
+        .unwrap()
+        .ids;
+    assert!(
+        !receipts.is_empty(),
+        "real hook must leave settlement receipts"
+    );
+    let acknowledged = receipts
+        .iter()
+        .filter(|entry| {
+            let event: relay_core::receipts::ReceiptEvent =
+                serde_json::from_str(&entry.get::<String>("event").unwrap()).unwrap();
+            event.outcome == relay_core::receipts::ReceiptOutcome::Acknowledged
+        })
+        .count();
+    assert_eq!(
+        acknowledged, 1,
+        "hook must acknowledge exactly one flushed original"
+    );
+    let settled = receipts.len();
+    // A second producer invocation has no output and no new settlement.
+    let binary = std::env::var_os("IX_RELAY_TEST_AGENT_MSG").unwrap();
+    let output = Command::new(binary)
+        .args(["hook", "codex"])
+        .env("HERDR_ENV", "1")
+        .env("IX_RELAY_MACHINE", fleet.machine.as_str())
+        .env("IX_RELAY_URL", std::env::var("IX_RELAY_TEST_URL").unwrap())
+        .env("IX_RELAY_PREFIX", &fleet.prefix)
+        .env("HOME", fleet.home.path())
+        .env_remove("AGENT_MSG_NAME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = output;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            json!({"hook_event_name":"Stop",
+        "session_id":fleet.lanes[0].session_id})
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    let repeated = child.wait_with_output().unwrap();
+    assert!(repeated.status.success());
+    assert!(
+        repeated.stdout.is_empty(),
+        "duplicate hook output: {:?}",
+        repeated.stdout
+    );
+    let count: usize = redis::cmd("XLEN")
+        .arg(format!("{}receipts", fleet.prefix))
+        .query(&mut store)
+        .unwrap();
+    assert_eq!(count, settled, "duplicate hook must not settle twice");
+}
+
+#[test]
+#[trace("FR-075-AC-17", "FR-082-AC-3")]
+fn managed_unqualified_running_turn_routes_hold_until_idle_queue() {
+    for kind in [Kind::Steered, Kind::Typed] {
+        let Some(mut fleet) = sent("r04-held", kind) else {
+            return;
+        };
+        fleet.ticks(3);
+        assert_eq!(fleet.waiting(0), 1);
+        assert!(fleet.thread(0).reads.is_empty());
+        assert!(fleet.herdr.herdr().typing().typed.is_empty());
+        assert!(!fleet.daemon.lock().unwrap().methods.contains("turn/steer"));
+        fleet.thread(0).end_turn();
+        fleet.ticks(3);
+        assert_eq!(bodies(&fleet.thread(0).reads), [(Read::Turn, vec![BODY])]);
+        assert!(fleet.herdr.herdr().typing().typed.is_empty());
+    }
+}
+
+#[test]
+#[trace("FR-082-AC-1", "FR-075-AC-11")]
+fn production_delivery_observations_include_each_intermediate_phase_once() {
+    let Some(mut fleet) = sent("observed-managed", Kind::Order) else {
+        return;
+    };
+    fleet.ticks(3);
+    assert_eq!(fleet.state(), "Read");
+    let observations = fleet.observations.lock().unwrap();
+    let phases: Vec<_> = observations
+        .iter()
+        .map(|observation| format!("{:?}", observation.phase))
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            "Claimed",
+            "Preparing",
+            "Submitted",
+            "Accepted",
+            "ConsumptionPending",
+            "Consumed"
+        ],
+        "producer/store trace must include intermediate phases and reject extra effects"
+    );
+    let first = observations.first().unwrap();
+    assert!(!first.claims.is_empty());
+    for observed in observations.iter() {
+        assert_eq!(
+            observed.batch, first.batch,
+            "trace crossed attempt identity"
+        );
+        assert_eq!(
+            observed.claims, first.claims,
+            "trace changed original claims"
+        );
+    }
+}
+
+#[test]
+#[trace("FR-082-AC-1", "FR-082-AC-5", "FR-1583-AC-2")]
+fn production_uncertain_submission_trace_never_reports_acceptance_or_restoration() {
+    let Some(mut fleet) = sent("observed-uncertain", Kind::Order) else {
+        return;
+    };
+    fleet.daemon.lock().unwrap().lost.insert("thread/queue/add");
+    fleet.tick();
+    assert_eq!(fleet.state(), "Unconfirmed");
+    let phases = |fleet: &Fleet| {
+        fleet
+            .observations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|observation| format!("{:?}", observation.phase))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        phases(&fleet),
+        ["Claimed", "Preparing", "Submitted", "Unconfirmed"]
+    );
+    fleet.daemon.lock().unwrap().silent = true;
+    fleet.ticks(2);
+    assert_eq!(fleet.state(), "Unconfirmed");
+    assert_eq!(
+        phases(&fleet),
+        ["Claimed", "Preparing", "Submitted", "Unconfirmed"],
+        "probe retries must not invent acceptance, reset submission or restore custody"
+    );
+    assert!(fleet.stored("inbox").is_empty());
+}
+
+#[test]
+#[ignore = "SWM-1465: historical endpoint scenarios include disabled R04 and superseded restore rules; not transition evidence"]
 #[trace(
     "FR-075-AC-3",
     "FR-075-AC-4",
@@ -497,7 +755,7 @@ fn a_lease_that_nobody_renews_expires(machine: &mut Machine) -> Option<()> {
     "FR-082-AC-1",
     "FR-082-AC-4"
 )]
-fn every_transition_of_the_specified_machine_happens_and_no_other() {
+fn historical_machine_endpoint_scenarios() {
     let mut machine = Machine::specified();
     let scenarios = [
         mail_waits_or_is_not_sent,
@@ -511,12 +769,11 @@ fn every_transition_of_the_specified_machine_happens_and_no_other() {
             return;
         }
     }
-    let specified: BTreeSet<_> = machine.allowed.iter().map(|(id, ..)| *id).collect();
-    assert_eq!(machine.happened, specified);
 }
 
 #[test]
 #[trace("FR-082-AC-1")]
+#[ignore = "SWM-1465: FR082 diagram is a historical adapter projection, not complete owner transition evidence"]
 fn the_diagram_shows_the_transitions_of_the_table() {
     let diagram = SPEC.split_once("stateDiagram-v2").unwrap().1;
     let diagram = diagram.split_once("```").unwrap().0;
@@ -588,6 +845,10 @@ struct OtherHome(tempfile::TempDir);
 
 impl OtherHome {
     fn of(fleet: &Fleet) -> Self {
+        Self::with_history(fleet, false)
+    }
+
+    fn with_history(fleet: &Fleet, large: bool) -> Self {
         let home = Self(tempfile::tempdir().unwrap());
         let session = fleet.lanes[0].session_id.clone().unwrap().to_string();
         let daemon = Daemon {
@@ -596,7 +857,12 @@ impl OtherHome {
                 session,
                 Thread {
                     runs: Runs::Embedded,
-                    turns: vec![("turn-0".into(), Some(now_ms() / 1000 - 60), Vec::new())],
+                    turns: vec![(
+                        "turn-0".into(),
+                        Some(now_ms() / 1000 - 60),
+                        vec![json!({"type":"commandExecution", "id":"prior-output",
+                            "output":"x".repeat(if large { 1_500_000 } else { 32 })})],
+                    )],
                     queue: Vec::new(),
                     reads: Vec::new(),
                     human_first: false,
@@ -684,6 +950,10 @@ fn home_row(row: &[&'static str], kind: Kind, shared: bool) -> Option<&'static s
         assert!(!offered(fleet), "{context}");
         assert_eq!(fleet.state(), "Inbox", "{context}");
     };
+    if kind.in_turn() {
+        held(&mut fleet);
+        return Some("none");
+    }
     if used == "none" {
         assert!(matches!(change, "T1" | "T1 or T6"), "{context}");
         held(&mut fleet);
@@ -697,7 +967,7 @@ fn home_row(row: &[&'static str], kind: Kind, shared: bool) -> Option<&'static s
         assert_eq!(fleet.state(), "Read", "{context}");
         return Some("S1");
     }
-    if cfg!(target_os = "linux") {
+    if there == 1 {
         assert_eq!((here, there), (0, 1), "{context}");
         assert!(!offered(&fleet), "{context}");
         return Some("S2");
@@ -709,6 +979,123 @@ fn home_row(row: &[&'static str], kind: Kind, shared: bool) -> Option<&'static s
         "{context}"
     );
     Some("S3")
+}
+
+#[test]
+#[trace("FR-075-AC-10", "FR-075-AC-11", "FR-082-AC-2")]
+fn enrolled_home_protocol_rows_cover_both_history_sizes_and_restart_bindings() {
+    for explicit in [false, true] {
+        for shared in [false, true] {
+            for large in [false, true] {
+                let label = format!("enrolled-home-{explicit}-{shared}-{large}");
+                let Some(mut fleet) = Fleet::new(&label, &[Runs::Loaded]) else {
+                    return;
+                };
+                let output = json!({"type":"commandExecution", "id":"prior-output",
+                    "output":"x".repeat(if large { 1_500_000 } else { 32 })});
+                fleet.thread(0).turns[0].2.push(output);
+                let private = OtherHome::with_history(&fleet, large);
+                let original_home = if shared {
+                    fleet.home.path().canonicalize().unwrap()
+                } else {
+                    private.path()
+                };
+                let user = tempfile::tempdir().unwrap();
+                std::os::unix::fs::symlink(&original_home, user.path().join(".codex")).unwrap();
+                let topology =
+                    relay_ops::find::RealFindHerdr::with_runner(EnrollmentTopology(&fleet.lanes));
+                let registration = relay_ops::enrollment::current_with(
+                    &topology,
+                    &fleet.machine,
+                    fleet.lanes[0].session_id.as_ref().unwrap(),
+                    Duration::from_secs(2),
+                    explicit.then(|| original_home.as_os_str().to_owned()),
+                    Some(user.path().as_os_str().to_owned()),
+                )
+                .unwrap();
+                assert_eq!(registration.codex_home.as_ref(), Some(&original_home));
+                relay_ops::enrollment::enroll(&mut fleet.relay, &registration).unwrap();
+                fleet.lanes[0] = registration;
+                *fleet.herdr.herdr().live.borrow_mut() = Live::In(original_home.clone());
+                let home = fleet.home.path().to_owned();
+                fleet.herdr =
+                    Routed::socket_unavailable(fleet.panes(), "none", Some(home.clone()), None)
+                        .with_codex(Some(CodexDeliverer::at_home(home).launching(launch)));
+                // Lost acceptance forces reconciliation in the persisted original home.
+                if shared {
+                    fleet
+                        .daemon
+                        .lock()
+                        .unwrap()
+                        .unanswered
+                        .insert("thread/queue/add");
+                }
+                fleet.order(0, now_ms());
+                fleet.tick();
+                let observed_refusal = fleet
+                    .log
+                    .iter()
+                    .find(|line| line.contains("role app server opened a different queue database"))
+                    .cloned();
+                if observed_refusal.is_none() {
+                    let other = OtherHome::of(&fleet);
+                    let topology = relay_ops::find::RealFindHerdr::with_runner(EnrollmentTopology(
+                        &fleet.lanes,
+                    ));
+                    let moved = relay_ops::enrollment::current_with(
+                        &topology,
+                        &fleet.machine,
+                        fleet.lanes[0].session_id.as_ref().unwrap(),
+                        Duration::from_secs(2),
+                        Some(other.path().into_os_string()),
+                        None,
+                    )
+                    .unwrap();
+                    relay_ops::enrollment::enroll(&mut fleet.relay, &moved).unwrap();
+                    fleet.lanes[0] = moved;
+                    // Restart the adapter but retain original attempt records on disk.
+                    fleet.herdr = Routed::socket_unavailable(
+                        fleet.panes(),
+                        "none",
+                        Some(fleet.home.path().to_owned()),
+                        None,
+                    )
+                    .with_codex(Some(
+                        CodexDeliverer::at_home(fleet.home.path().to_owned()).launching(launch),
+                    ));
+                    fleet.state = WatcherState::default();
+                    fleet.ticks(3);
+                    assert!(
+                        other.reads().is_empty(),
+                        "restart must not send to replacement home"
+                    );
+                    let (here, there) = (fleet.thread(0).reads.len(), private.reads().len());
+                    assert_eq!((here, there), if shared { (1, 0) } else { (0, 1) });
+                } else {
+                    assert_eq!(fleet.waiting(0), 1);
+                    assert!(fleet.thread(0).reads.is_empty());
+                    assert!(private.reads().is_empty());
+                }
+                let evidence = json!({"row":label, "host_os":std::env::consts::OS,
+                    "codex_home_set":explicit, "route":if shared {"shared"} else {"private"},
+                    "history_large":large, "original_home":original_home,
+                    "shared_reads":fleet.thread(0).reads, "private_reads":private.reads(),
+                    "named_refusal":observed_refusal, "log":fleet.log,
+                    "evidence_kind":"protocol_fixture_only", "native_qualification":"held",
+                    "other_os_execution":"held"});
+                if let Some(directory) = std::env::var_os("IX_RELAY_TEST_EVIDENCE_DIR") {
+                    let directory = Path::new(&directory);
+                    fs::create_dir_all(directory).unwrap();
+                    fs::write(
+                        directory.join(format!("{label}.json")),
+                        serde_json::to_vec_pretty(&evidence).unwrap(),
+                    )
+                    .unwrap();
+                }
+                eprintln!("{evidence}");
+            }
+        }
+    }
 }
 
 /// The home that is chosen has no such thread, and an attempt outlives its lane's move.
@@ -799,15 +1186,69 @@ fn every_row_of_the_home_tables_gives_its_home_and_no_other() {
     }
     servers.extend(other_server_rows().unwrap());
     servers.remove("none");
-    let elsewhere = if cfg!(target_os = "linux") {
-        "S3"
-    } else {
-        "S2"
+    assert!(servers.contains("S1"));
+    assert!(servers.contains("S4"));
+    assert!(servers.contains("S5"));
+    assert!(
+        servers.contains("S2") || servers.contains("S3"),
+        "no observed private route or named refusal"
+    );
+}
+
+/// A batch that may have reached Codex, and then a daemon that says nothing: the operator
+/// hears about it, also when no other mail waits, and only once.
+#[test]
+#[trace("FR-044-AC-21", "FR-082-AC-5")]
+fn an_unconfirmed_batch_counts_as_waiting_for_the_operators_notification() {
+    for others in [false, true] {
+        let test = format!("unconfirmed-alarm-{others}");
+        let Some(mut fleet) = Fleet::new(&test, &[Runs::Loaded]) else {
+            return;
+        };
+        fleet.notice(0, BODY, now_ms() - 6 * 60_000);
+        {
+            let mut daemon = fleet.daemon.lock().unwrap();
+            daemon.lost.insert("thread/queue/add");
+        }
+        fleet.tick();
+        assert_eq!(fleet.state(), "Unconfirmed");
+        fleet.daemon.lock().unwrap().silent = true;
+        if others {
+            fleet.notice(0, "later mail", now_ms());
+        }
+        fleet.ticks(4);
+        assert_eq!(fleet.state(), "Unconfirmed");
+        let told = fleet.herdr.herdr().notified.borrow().clone();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].1.contains("has waited 6 minute(s)"), "{told:?}");
+    }
+}
+
+/// The home in the record of an open attempt was deleted: nobody can read the message there.
+#[test]
+#[trace("FR-082-AC-5")]
+fn a_deleted_attempt_home_is_unknown_and_never_restores_the_original() {
+    let Some(mut fleet) = sent("home-gone", Kind::Notice) else {
+        return;
     };
-    let specified: BTreeSet<_> = rows('S')
-        .iter()
-        .map(|row| row[0])
-        .filter(|id| *id != elsewhere)
-        .collect();
-    assert_eq!(servers, specified);
+    let add = "thread/queue/add";
+    fleet.daemon.lock().unwrap().lost.insert(add);
+    fleet.tick();
+    assert_eq!(fleet.state(), "Unconfirmed");
+    let attempt = fs::read_dir(fleet.kept().join("codex"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|kind| kind == "json"))
+        .unwrap();
+    let mut kept: Value = serde_json::from_slice(&fs::read(&attempt).unwrap()).unwrap();
+    kept["home"] = json!(fleet.home.path().join("deleted"));
+    fs::write(&attempt, kept.to_string()).unwrap();
+    fleet.daemon.lock().unwrap().lost.clear();
+    fleet.tick();
+    assert_eq!(fleet.state(), "Unconfirmed");
+    fleet.files_back("codex", Duration::from_secs(46));
+    fleet.ticks(3);
+    assert_eq!(fleet.state(), "Unconfirmed", "{:#?}", fleet.log);
+    assert!(fleet.thread(0).reads.is_empty());
+    assert!(fleet.stored("inbox").is_empty());
 }

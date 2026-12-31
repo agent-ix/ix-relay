@@ -112,7 +112,29 @@ pub fn current(
     session: &SessionId,
     timeout: Duration,
 ) -> Result<Registration, EnrollmentError> {
-    let view = find::gather_machine_view(&RealFindHerdr::new(), None, machine, timeout)?;
+    current_with(
+        &RealFindHerdr::new(),
+        machine,
+        session,
+        timeout,
+        std::env::var_os("CODEX_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// Resolve the same current-session enrollment with an explicit topology port
+/// and the registering process's declared environment. This does not accept a
+/// caller-created registration or infer another process's home.
+#[implements("FR-075-AC-10")]
+pub fn current_with(
+    herdr: &impl find::FindHerdr,
+    machine: &MachineName,
+    session: &SessionId,
+    timeout: Duration,
+    codex_home: Option<std::ffi::OsString>,
+    process_home: Option<std::ffi::OsString>,
+) -> Result<Registration, EnrollmentError> {
+    let view = find::gather_machine_view(herdr, None, machine, timeout)?;
     if view
         .agents
         .iter()
@@ -149,7 +171,7 @@ pub fn current(
     let mut registration = found.clone();
     registration.codex_home = verified_codex_home(
         (&registration.kind == "codex")
-            .then(|| declared_codex_home(std::env::var_os("CODEX_HOME"), std::env::var_os("HOME")))
+            .then(|| declared_codex_home(codex_home, process_home))
             .flatten(),
     );
     Ok(registration)
@@ -318,6 +340,129 @@ mod tests {
     use ix_trace_rs::trace;
 
     use super::*;
+
+    struct EnrollmentRunner {
+        session: SessionId,
+        fail: bool,
+    }
+
+    impl herdr_cli::ProcessRunner for EnrollmentRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            _: Duration,
+        ) -> Result<herdr_cli::Output, herdr_cli::ProcessError> {
+            assert_eq!(program, "herdr");
+            if self.fail {
+                return Err(herdr_cli::ProcessError::Spawn {
+                    program: program.into(),
+                    reason: "fixture unavailable".into(),
+                });
+            }
+            let result = match args {
+                ["agent", "list"] => serde_json::json!({"agents":[{
+                    "agent":"codex", "pane_id":"w1:p1", "tab_id":"w1:t1", "workspace_id":"w1",
+                    "agent_status":"idle", "agent_session":{"kind":"id", "value":self.session}}]}),
+                ["workspace", "list"] => serde_json::json!({"workspaces":[{
+                    "workspace_id":"w1", "label":"work", "tab_count":1}]}),
+                ["tab", "list"] => {
+                    serde_json::json!({"tabs":[{"tab_id":"w1:t1", "label":"code"}]})
+                }
+                other => panic!("unexpected enrollment producer call: {other:?}"),
+            };
+            Ok(herdr_cli::Output {
+                status_code: 0,
+                success: true,
+                stdout: serde_json::to_vec(&serde_json::json!({"result":result})).unwrap(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    #[trace("FR-075-AC-10")]
+    fn current_producer_enrolls_declared_and_standard_home_and_preserves_it_on_refresh() {
+        let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
+            eprintln!("skipping: IX_RELAY_TEST_URL unset");
+            return;
+        };
+        for explicit in [false, true] {
+            let process_home = tempfile::tempdir().unwrap();
+            let standard = process_home.path().join(".codex");
+            std::fs::create_dir(&standard).unwrap();
+            let private = tempfile::tempdir().unwrap();
+            let session: SessionId = format!("enrollment-{}-{explicit}", std::process::id())
+                .parse()
+                .unwrap();
+            let machine: MachineName = "fixture".parse().unwrap();
+            let herdr = RealFindHerdr::with_runner(EnrollmentRunner {
+                session: session.clone(),
+                fail: false,
+            });
+            let registration = current_with(
+                &herdr,
+                &machine,
+                &session,
+                Duration::from_secs(2),
+                explicit.then(|| private.path().as_os_str().to_owned()),
+                Some(process_home.path().as_os_str().to_owned()),
+            )
+            .unwrap();
+            let expected = if explicit { private.path() } else { &standard }
+                .canonicalize()
+                .unwrap();
+            assert_eq!(registration.codex_home.as_ref(), Some(&expected));
+            let prefix = format!(
+                "test:{}:producer-enrollment-{explicit}:",
+                std::process::id()
+            );
+            let mut relay = Relay::connect(&url, Duration::from_secs(2))
+                .unwrap()
+                .with_prefix(prefix);
+            enroll(&mut relay, &registration).unwrap();
+            let persisted = relay.agent(&registration.name).unwrap().unwrap();
+            assert_eq!(persisted.codex_home.as_ref(), Some(&expected));
+            let view =
+                find::gather_machine_view(&herdr, None, &machine, Duration::from_secs(2)).unwrap();
+            let refresh = registrations(&view).unwrap().remove(0);
+            assert!(refresh.codex_home.is_none());
+            enroll(&mut relay, &refresh).unwrap();
+            assert_eq!(
+                relay
+                    .agent(&registration.name)
+                    .unwrap()
+                    .unwrap()
+                    .codex_home
+                    .as_ref(),
+                Some(&expected)
+            );
+            let failed = RealFindHerdr::with_runner(EnrollmentRunner {
+                session: session.clone(),
+                fail: true,
+            });
+            assert!(
+                current_with(
+                    &failed,
+                    &machine,
+                    &session,
+                    Duration::from_secs(2),
+                    None,
+                    None
+                )
+                .is_err()
+            );
+            assert_eq!(
+                relay
+                    .agent(&registration.name)
+                    .unwrap()
+                    .unwrap()
+                    .codex_home
+                    .as_ref(),
+                Some(&expected)
+            );
+        }
+    }
 
     #[test]
     fn verified_codex_home_requires_an_existing_directory_and_canonicalizes_it() {

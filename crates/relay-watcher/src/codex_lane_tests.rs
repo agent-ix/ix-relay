@@ -15,6 +15,7 @@ use std::{
 };
 
 use ix_trace_rs::trace;
+use relay_core::delivery_observation::{DeliveryObservation, DeliveryObserver};
 use relay_core::{
     AgentName, BatchId, HerdrPlaceIds, LaneScope, MachineName, Message, PaneId, Place,
     Registration, Relay, ScopeRef, ScopeRefKind, SessionId, Target,
@@ -554,6 +555,43 @@ struct Fleet {
     log: Vec<String>,
     home: tempfile::TempDir,
     prefix: String,
+    observations: Arc<Mutex<Vec<DeliveryObservation>>>,
+    hook_output: Vec<String>,
+}
+
+struct EnrollmentTopology<'a>(&'a [Registration]);
+
+impl herdr_cli::ProcessRunner for EnrollmentTopology<'_> {
+    fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        _: Duration,
+    ) -> Result<herdr_cli::Output, ProcessError> {
+        assert_eq!(program, "herdr");
+        let result = match args {
+            ["agent", "list"] => json!({"agents":self.0.iter().map(|lane| {
+                let place = lane.verified_place().unwrap();
+                let ids = place.herdr_ids.as_ref().unwrap();
+                json!({"agent":"codex", "pane_id":ids.pane, "tab_id":ids.tab,
+                    "workspace_id":ids.workspace, "agent_status":"idle",
+                    "agent_session":{"kind":"id", "value":lane.session_id}})
+            }).collect::<Vec<_>>()}),
+            ["workspace", "list"] => json!({"workspaces":[{
+                "workspace_id":"w1", "label":"work", "tab_count":self.0.len()}]}),
+            ["tab", "list"] => json!({"tabs":self.0.iter().map(|lane| {
+                let place = lane.verified_place().unwrap();
+                json!({"tab_id":place.herdr_ids.as_ref().unwrap().tab, "label":place.tab})
+            }).collect::<Vec<_>>()}),
+            other => panic!("unexpected enrollment call {other:?}"),
+        };
+        Ok(herdr_cli::Output {
+            status_code: 0,
+            success: true,
+            stdout: serde_json::to_vec(&json!({"result":result})).unwrap(),
+            stderr: Vec::new(),
+        })
+    }
 }
 
 impl Fleet {
@@ -587,7 +625,7 @@ impl Fleet {
                 kind: "codex".into(),
                 session_id: Some(session.clone()),
                 cwd: None,
-                codex_home: homes.then(|| home.path().canonicalize().unwrap()),
+                codex_home: None,
                 herdr_pane: Some(pane.clone()),
                 place: Some(Place {
                     workspace: "work".into(),
@@ -603,11 +641,28 @@ impl Fleet {
                 last_seen_ms: now,
             }
         };
-        let lanes: Vec<Registration> = (0..runs.len())
+        let mut lanes: Vec<Registration> = (0..runs.len())
             .map(|at| register(&format!("code-{at}"), at))
             .collect();
+        if homes {
+            let topology = relay_ops::find::RealFindHerdr::with_runner(EnrollmentTopology(&lanes));
+            lanes = lanes
+                .iter()
+                .map(|lane| {
+                    relay_ops::enrollment::current_with(
+                        &topology,
+                        &machine,
+                        lane.session_id.as_ref().unwrap(),
+                        Duration::from_secs(2),
+                        Some(home.path().as_os_str().to_owned()),
+                        None,
+                    )
+                    .unwrap()
+                })
+                .collect();
+        }
         for lane in &lanes {
-            relay.register(lane).unwrap();
+            relay_ops::enrollment::enroll(&mut relay, lane).unwrap();
         }
         let revision = relay.begin_directory_observation(&machine).unwrap();
         assert!(relay.publish_directory(&machine, revision, &lanes).unwrap());
@@ -624,8 +679,17 @@ impl Fleet {
                 },
             );
         }
+        let observations = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&observations);
+        let observer = DeliveryObserver::new(move |observation| {
+            recorded.lock().unwrap().push(observation);
+        });
+        let relay = relay.with_delivery_observer(observer.clone());
         let panes = Panes::new(&daemon, &lanes);
-        let herdr = routed(panes, home.path());
+        let herdr = Routed::socket_unavailable(panes, "none", Some(home.path().to_owned()), None)
+            .with_codex(Some(
+                CodexDeliverer::at_home(home.path().to_owned()).with_delivery_observer(observer),
+            ));
         Some(Self {
             relay,
             herdr,
@@ -636,6 +700,8 @@ impl Fleet {
             log: Vec::new(),
             home,
             prefix,
+            observations,
+            hook_output: Vec::new(),
         })
     }
 
@@ -865,13 +931,12 @@ fn an_order_outlives_a_turn_that_is_longer_than_every_wait() {
         // The terminal takes no input during this turn, so the order must wait for its end.
         fleet.herdr.herdr().typing().working = AgentStatus::Blocked;
         fleet.daemon.lock().unwrap().without_steer = true;
-        fleet.thread(0).human_first = true;
+        fleet.thread(0).begin(Vec::new());
         fleet.order(0, now_ms());
         fleet.tick();
-        assert_eq!(fleet.thread(0).queue.len(), 1, "it was handed over");
-        fleet.files_back("codex", Duration::from_secs(2 * 60 * 60));
+        assert_eq!(fleet.thread(0).queue.len(), 0, "managed R04 stays held");
         fleet.ticks(4);
-        assert_eq!(fleet.thread(0).queue.len(), 0, "taken back");
+        assert_eq!(fleet.thread(0).queue.len(), 0);
         assert_eq!(fleet.waiting(0), 1, "it waits in the inbox");
         for _ in 0..2 {
             fleet.thread(0).end_turn();
@@ -926,7 +991,7 @@ fn mail_for_a_busy_lane_waits_in_the_inbox_and_states_its_true_age_when_read() {
 
 #[test]
 #[trace("FR-075-AC-16", "FR-075-AC-17")]
-fn a_busy_lane_reads_only_the_newest_order_in_its_turn_and_one_per_floor() {
+fn a_busy_lane_holds_orders_until_idle_then_reads_only_the_newest() {
     for runs in [Runs::Loaded, Runs::Embedded] {
         let Some(mut fleet) = Fleet::new(&format!("burst-{runs:?}"), &[runs]) else {
             return;
@@ -943,45 +1008,49 @@ fn a_busy_lane_reads_only_the_newest_order_in_its_turn_and_one_per_floor() {
         fleet.ticks(5);
         {
             let thread = fleet.thread(0);
-            assert_eq!(
-                bodies(&thread.reads),
-                [(Read::MidTurn, vec!["take T-4"])],
-                "{runs:?}"
+            assert!(
+                thread.reads.is_empty(),
+                "unqualified R04 must hold: {runs:?}"
             );
             assert_eq!(thread.queue.len(), 0, "no notice was handed over");
-            let age = stated_age(&thread.reads[0].1);
-            assert!((90..120).contains(&age), "{}", thread.reads[0].1);
         }
 
         fleet.order(5, now_ms());
-        fleet.files_back("codex-orders", Duration::from_secs(2 * 60));
         fleet.ticks(3);
-        assert_eq!(fleet.thread(0).reads.len(), 1, "inside the floor");
         fleet.order(6, now_ms());
-        fleet.files_back("codex-orders", Duration::from_secs(8 * 60));
         fleet.ticks(3);
-        assert_eq!(
-            bodies(&fleet.thread(0).reads)[1..],
-            [(Read::MidTurn, vec!["take T-6"])],
-            "the newest order once the floor passed"
-        );
+        assert!(fleet.thread(0).reads.is_empty());
 
         for _ in 0..3 {
             fleet.thread(0).end_turn();
             fleet.ticks(3);
         }
         let thread = fleet.thread(0);
-        let later: Vec<&str> = bodies(&thread.reads[2..])
+        let later: Vec<&str> = bodies(&thread.reads)
             .into_iter()
             .flat_map(|(_, bodies)| bodies)
             .collect();
-        assert_eq!(later.len(), 20, "{later:?}");
-        assert!(later.iter().all(|body| body.starts_with("notice ")));
+        assert_eq!(
+            later
+                .iter()
+                .filter(|body| body.starts_with("notice "))
+                .count(),
+            20,
+            "{later:?}"
+        );
+        assert_eq!(
+            later
+                .iter()
+                .filter(|body| body.starts_with("take "))
+                .copied()
+                .collect::<Vec<_>>(),
+            ["take T-6"]
+        );
         drop(thread);
         assert_eq!(
             fleet.herdr.herdr().typing().typed.len(),
-            if runs == Runs::Embedded { 2 } else { 0 },
-            "only orders to an embedded lane are typed"
+            0,
+            "managed terminal routing is unqualified"
         );
     }
 }
@@ -1013,7 +1082,7 @@ fn what_is_not_the_coordinators_typed_order_never_enters_a_turn() {
 
 #[test]
 #[trace("FR-075-AC-17")]
-fn an_order_is_typed_only_into_an_empty_input_line_of_the_working_session() {
+fn an_empty_input_line_does_not_qualify_managed_terminal_delivery() {
     let Some(mut fleet) = Fleet::new("typing", &[Runs::Embedded]) else {
         return;
     };
@@ -1036,11 +1105,9 @@ fn an_order_is_typed_only_into_an_empty_input_line_of_the_working_session() {
     assert!(fleet.thread(0).reads.is_empty());
     restart(&mut fleet);
     fleet.ticks(2);
-    assert_eq!(
-        bodies(&fleet.thread(0).reads),
-        [(Read::MidTurn, vec!["take T-0"])]
-    );
-    assert_eq!(fleet.waiting(0), 0);
+    assert!(fleet.thread(0).reads.is_empty());
+    assert!(fleet.herdr.herdr().typing().typed.is_empty());
+    assert_eq!(fleet.waiting(0), 1);
 }
 
 #[test]
@@ -1243,16 +1310,23 @@ fn read_midturn(fleet: &Fleet) -> Vec<String> {
         .collect()
 }
 
-/// An order that reached the running turn, and whose answer nobody heard.
+/// An idle queue submission whose answer nobody heard; protocol fixture only.
 fn unanswered_order(test: &str, runs: Runs) -> Option<Fleet> {
     let mut fleet = Fleet::new(&format!("{test}-{runs:?}"), &[runs])?;
     fleet.orchestrated_by(COORDINATOR);
-    fleet.thread(0).begin(Vec::new());
-    fleet.daemon.lock().unwrap().unanswered.insert("turn/steer");
-    fleet.herdr.herdr().typing().answer = Typed::LateButSubmitted;
+    fleet
+        .daemon
+        .lock()
+        .unwrap()
+        .unanswered
+        .insert("thread/queue/add");
     fleet.order(0, now_ms());
     fleet.tick();
-    assert_eq!(read_midturn(&fleet), ["take T-0"], "{runs:?}");
+    assert_eq!(
+        bodies(&fleet.thread(0).reads),
+        [(Read::Turn, vec!["take T-0"])],
+        "{runs:?}"
+    );
     assert!(fleet.open(0), "nobody confirmed it: {runs:?}");
     Some(fleet)
 }
@@ -1268,12 +1342,10 @@ fn an_order_whose_answer_was_lost_is_confirmed_by_the_running_turn_that_shows_it
         assert!(!fleet.open(0), "the running turn shows it: {runs:?}");
         assert!(fleet.thread(0).running().is_some());
         fleet.thread(0).end_turn();
-        fleet.files_back("codex-orders", Duration::from_secs(60 * 60));
         fleet.ticks(3);
         assert_eq!(fleet.thread(0).reads.len(), 1, "read once: {runs:?}");
         assert_eq!(fleet.waiting(0), 0);
-        let expected = usize::from(runs == Runs::Embedded);
-        assert_eq!(fleet.herdr.herdr().typing().typed.len(), expected);
+        assert!(fleet.herdr.herdr().typing().typed.is_empty());
         assert!(fleet.herdr.herdr().notified.borrow().is_empty());
     }
 }
@@ -1292,7 +1364,6 @@ fn an_order_whose_answer_was_lost_is_confirmed_after_its_turn_and_a_restart() {
         }
         fleet.thread(0).end_turn();
         fleet.restart();
-        fleet.files_back("codex", Duration::from_secs(60 * 60));
         fleet.ticks(3);
         assert!(!fleet.open(0), "{runs:?}");
         assert_eq!(fleet.thread(0).reads.len(), 1, "read once: {runs:?}");
@@ -1303,6 +1374,7 @@ fn an_order_whose_answer_was_lost_is_confirmed_after_its_turn_and_a_restart() {
 /// While nobody can say what became of an order, the one that replaces it still arrives.
 #[test]
 #[trace("FR-075-AC-17")]
+#[ignore = "SWM-1465: original-effect fence replaces historical competing R04 submissions; native route held"]
 fn an_unresolved_order_never_holds_the_mail_after_it() {
     for runs in [Runs::Loaded, Runs::Embedded] {
         let Some(mut fleet) = unanswered_order("newer-waits", runs) else {
@@ -1342,6 +1414,7 @@ fn an_unresolved_order_never_holds_the_mail_after_it() {
 /// An order that never reached Codex is handed over again, once that is certain.
 #[test]
 #[trace("FR-075-AC-4", "FR-075-AC-17")]
+#[ignore = "SWM-1465: disabled R04 cannot create this historical ambiguous steer attempt"]
 fn an_order_that_never_arrived_is_delivered_again_only_after_its_turn() {
     for runs in [Runs::Loaded, Runs::Embedded] {
         let Some(mut fleet) = Fleet::new(&format!("never-arrived-{runs:?}"), &[runs]) else {
@@ -1382,7 +1455,7 @@ fn an_order_that_never_arrived_is_delivered_again_only_after_its_turn() {
 
 #[test]
 #[trace("FR-075-AC-17")]
-fn the_input_line_is_read_last_before_an_order_is_typed() {
+fn an_empty_terminal_input_does_not_grant_managed_route_authority() {
     let Some(mut fleet) = Fleet::new("read-last", &[Runs::Embedded]) else {
         return;
     };
@@ -1391,8 +1464,8 @@ fn the_input_line_is_read_last_before_an_order_is_typed() {
     fleet.order(0, now_ms());
     fleet.tick();
     let calls = fleet.herdr.herdr().typing().calls.clone();
-    let typed = calls.iter().position(|call| *call == "type").unwrap();
-    assert_eq!(calls[typed - 2..typed], ["state", "composer"], "{calls:?}");
+    assert!(!calls.contains(&"type"), "{calls:?}");
+    assert_eq!(fleet.waiting(0), 1);
 }
 
 /// The daemon answers every question, but never a submission.
@@ -1416,8 +1489,13 @@ fn submissions_that_get_no_answer_do_not_hold_the_tick() {
     fleet.ticks_until(Duration::from_secs(30), |fleet| {
         let took = fleet.tick();
         assert!(took < Duration::from_secs(3), "{took:?}");
-        (0..12).all(|lane| fleet.open(lane))
+        (1..12).all(|lane| fleet.open(lane))
     });
+    assert_eq!(
+        fleet.waiting(0),
+        1,
+        "unqualified managed route remains held"
+    );
     assert!((0..12).all(|lane| fleet.thread(lane).reads.is_empty()));
 }
 
@@ -1436,9 +1514,14 @@ fn a_herdr_that_does_not_return_does_not_hold_the_tick() {
     fleet.ticks_until(Duration::from_secs(15), |fleet| {
         let took = fleet.tick();
         assert!(took < Duration::from_secs(3), "{took:?}");
-        fleet.open(0) && !fleet.thread(1).reads.is_empty()
+        !fleet.thread(1).reads.is_empty()
     });
-    assert_eq!(fleet.herdr.herdr().typing().typed.len(), 1);
+    assert!(fleet.herdr.herdr().typing().typed.is_empty());
+    assert_eq!(
+        fleet.waiting(0),
+        1,
+        "unqualified terminal route remains held"
+    );
 }
 
 #[test]

@@ -1141,6 +1141,8 @@ mod tests {
                 None => Ok(crate::deliver::OpenShellDelivery {
                     evidence: relay_core::receipts::DeliveryEvidence::CodexQueued,
                     reply: "acknowledged".into(),
+                    output: Vec::new(),
+                    recipient_unavailable: None,
                 }),
             }
         }

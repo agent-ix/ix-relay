@@ -96,6 +96,7 @@ const CLIENT_NAMESPACE: Uuid = Uuid::from_u128(0x66d7_0f4d_a9d4_4d34_9dce_2d7f_1
 /// `CODEX_HOME`, or the standard `~/.codex` directory.
 #[derive(Debug, Clone)]
 pub(crate) struct CodexDeliverer {
+    delivery_observer: Option<relay_core::delivery_observation::DeliveryObserver>,
     /// The home the shared daemon serves.
     home: PathBuf,
     /// How a server for any other home is started.
@@ -208,6 +209,31 @@ enum Search {
 }
 
 impl CodexDeliverer {
+    #[cfg(test)]
+    pub(crate) fn with_delivery_observer(
+        mut self,
+        observer: relay_core::delivery_observation::DeliveryObserver,
+    ) -> Self {
+        self.delivery_observer = Some(observer);
+        self
+    }
+
+    fn observe_delivery_phase(
+        &self,
+        attempt: &CodexAttempt,
+        phase: relay_core::delivery_observation::DeliveryPhase,
+    ) {
+        if let Some(observer) = &self.delivery_observer {
+            observer.observe(relay_core::delivery_observation::DeliveryObservation {
+                batch: BatchId::new(attempt.batch),
+                phase,
+                claims: attempt
+                    .fleet
+                    .as_ref()
+                    .map_or_else(Vec::new, |fleet| fleet.claims.clone()),
+            });
+        }
+    }
     /// Resolves the local app-server socket path from `CODEX_HOME`.
     pub(crate) fn from_env() -> Result<Self, String> {
         let home = codex_home()?;
@@ -218,6 +244,7 @@ impl CodexDeliverer {
 
     fn with_dirs(home: &Path, state_dir: PathBuf, tick_wait: TickWait) -> Self {
         Self {
+            delivery_observer: None,
             home: home.to_owned(),
             launch: queue_server::stock,
             socket_path: control_socket(home),
@@ -701,7 +728,7 @@ impl CodexDeliverer {
     pub(crate) fn holds(&self, lead: &str) -> bool {
         self.pending_attempts()
             .iter()
-            .any(|(_, attempt)| attempt.lead == lead && attempt.order.is_none())
+            .any(|(_, attempt)| attempt.lead == lead)
     }
 
     /// Whether anything sent to the lead is not settled yet.
@@ -951,6 +978,10 @@ impl Submission {
     /// waiting finds it in the settlement.
     #[implements("FR-075-AC-3", "FR-075-AC-4", "FR-075-AC-15")]
     fn send(mut self) -> Result<(), Refusal> {
+        self.asked.observe_delivery_phase(
+            &self.attempt,
+            relay_core::delivery_observation::DeliveryPhase::Submitted,
+        );
         let queued_id = match queue_add(
             &mut self.opened.socket,
             &self.session,
@@ -969,8 +1000,18 @@ impl Submission {
                 })?;
                 return Err(refusal);
             }
-            Err(refusal) => return Err(refusal),
+            Err(refusal) => {
+                self.asked.observe_delivery_phase(
+                    &self.attempt,
+                    relay_core::delivery_observation::DeliveryPhase::Unconfirmed,
+                );
+                return Err(refusal);
+            }
         };
+        self.asked.observe_delivery_phase(
+            &self.attempt,
+            relay_core::delivery_observation::DeliveryPhase::Accepted,
+        );
         if let Some(fleet) = &mut self.attempt.fleet {
             if queued_id.parse::<Uuid>().is_err() {
                 return Err(Refusal::ambiguous(
@@ -1108,6 +1149,12 @@ struct CodexAttempt {
 }
 
 impl CodexAttempt {
+    /// The home that held the batch does not exist any more, and nobody can read it there.
+    fn home_is_gone(&self) -> bool {
+        let gone = |home: &PathBuf| matches!(home.try_exists(), Ok(false));
+        self.home.as_ref().is_some_and(gone)
+    }
+
     fn new(
         target: &BatchTarget<'_>,
         session: &SessionId,
@@ -1171,13 +1218,6 @@ impl FleetAttempt {
             absent_since_ms: None,
             outcome: None,
         }
-    }
-
-    /// When the item was accepted, or else submitted.
-    fn since_ms(&self) -> i64 {
-        self.accepted
-            .as_ref()
-            .map_or(self.started_at_ms, |accepted| accepted.at_ms)
     }
 }
 

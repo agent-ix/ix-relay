@@ -96,6 +96,74 @@ pub struct CodexFleetReceipt {
     pub consumed: Option<CodexTurn>,
     /// Why this attempt ended without a native turn, when it did.
     pub failure: Option<String>,
+    /// Authoritative original proof clock and managed disposition.
+    /// Legacy records without this evidence remain quarantined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed: Option<ManagedDelivery>,
+}
+
+/// One managed result, retained with the original custody record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedDisposition {
+    /// An affirmative pre-submission refusal released this exact reservation.
+    NotSubmitted,
+    /// The original submission still awaits current native consumption proof.
+    ConsumptionPending,
+    /// Exact, timely and current native consumption was committed.
+    Consumed,
+    /// No current consumption authority remains; possible original effects stay fenced.
+    Failed,
+}
+
+/// Stable reason for terminal managed failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedFailure {
+    /// The original P4 deadline elapsed without current consumption proof.
+    ProofDeadlineElapsed,
+    /// The adapter positively removed the original and proved no late application.
+    VerifiedTakeBack,
+}
+
+/// Shared M20 projection stored once alongside the original Fleet receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedDelivery {
+    /// Relay time persisted before possible original submission.
+    pub submitted_at_ms: i64,
+    /// One immutable P4 deadline; acceptance and probes never replace it.
+    pub deadline_ms: i64,
+    /// The current logical result.
+    pub disposition: ManagedDisposition,
+    /// Typed failure, independent of rendered diagnostics.
+    pub reason: Option<ManagedFailure>,
+    /// A failed original can still act until authoritative no-effect proof exists.
+    pub may_still_execute: bool,
+    /// Bounded exact native proof observed after failure or scope loss.
+    pub historical_turn: Option<CodexTurn>,
+}
+
+impl ManagedDelivery {
+    /// Create the original conservative 45-second proof clock.
+    #[implements("FR-1583-AC-2")]
+    pub fn submitted(now_ms: i64) -> Option<Self> {
+        Some(Self {
+            submitted_at_ms: now_ms,
+            deadline_ms: now_ms.checked_add(45_000)?,
+            disposition: ManagedDisposition::ConsumptionPending,
+            reason: None,
+            may_still_execute: true,
+            historical_turn: None,
+        })
+    }
+
+    /// Whether current proof can still commit at this Relay cut.
+    #[must_use]
+    #[implements("FR-1583-AC-2")]
+    pub fn proof_live(&self, now_ms: i64) -> bool {
+        self.disposition == ManagedDisposition::ConsumptionPending && now_ms < self.deadline_ms
+    }
 }
 
 /// Why a Fleet submission returns to the inbox.

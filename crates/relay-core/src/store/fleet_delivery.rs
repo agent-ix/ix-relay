@@ -17,7 +17,8 @@ use crate::{
     delivery::{AssignmentState, DeliveryClaim},
     receipts::{
         CodexFleetReceipt, CodexQueueAcceptance, CodexTurn, DeliveryEvidence, FleetRelease,
-        RECEIPT_WINDOW_MS, ReceiptEvent, ReceiptOutcome,
+        ManagedDelivery, ManagedDisposition, ManagedFailure, RECEIPT_WINDOW_MS, ReceiptEvent,
+        ReceiptOutcome,
     },
 };
 
@@ -106,7 +107,7 @@ impl Relay {
                         .to_owned(),
                 };
                 let receipt = CodexFleetReceipt {
-                    schema: 1,
+                    schema: 2,
                     recipient: agent.clone(),
                     session: session.clone(),
                     batch: batch.get(),
@@ -114,6 +115,7 @@ impl Relay {
                     acceptance: None,
                     consumed: None,
                     failure: None,
+                    managed: Some(ManagedDelivery::submitted(now).ok_or(INVALID_CLAIM)?),
                 };
                 txn.hset(&holding, &claim.original_id, encode(&held))
                     .ignore()
@@ -139,6 +141,11 @@ impl Relay {
         claims: &[DeliveryClaim],
         why: FleetRelease,
     ) -> Result<usize> {
+        // A legacy "unread" observation does not prove no late application and cannot
+        // grant restoration of a possibly submitted managed original.
+        if why == FleetRelease::Unread {
+            return Err(INVALID_CLAIM);
+        }
         validate_claims(claims)?;
         let inbox = self.keys.inbox_key(agent);
         let holding = self.keys.codex_fleet_key(agent);
@@ -165,7 +172,11 @@ impl Relay {
                     continue;
                 };
                 require_receipt(&record, batch, session)?;
-                if record.failure.as_deref() == Some(why.code()) {
+                if record
+                    .managed
+                    .as_ref()
+                    .is_some_and(|managed| managed.disposition == ManagedDisposition::NotSubmitted)
+                {
                     restored += 1;
                     continue;
                 }
@@ -190,6 +201,10 @@ impl Relay {
                     Some(why.code()),
                 )?);
                 record.failure = Some(why.code().into());
+                if let Some(managed) = record.managed.as_mut() {
+                    managed.disposition = ManagedDisposition::NotSubmitted;
+                    managed.may_still_execute = false;
+                }
                 relay.write_fleet_receipt(&mut txn, &record);
                 relay.release_fleet_row(&mut txn, agent, claim);
                 restored += 1;
@@ -245,20 +260,23 @@ impl Relay {
                     }
                     continue;
                 }
-                if record.failure.is_some() {
-                    return Err(INVALID_CLAIM);
-                }
+                let current = record
+                    .managed
+                    .as_ref()
+                    .is_some_and(|managed| managed.proof_live(now));
                 if let Some(held) = relay.held_fleet_row(agent, batch, session, claim)? {
                     let body = held_body(&held, agent, batch, claim)?;
-                    events.push(legacy_event(
-                        &record,
-                        body,
-                        now,
-                        "delivered",
-                        ReceiptOutcome::Delivered,
-                        Some(DeliveryEvidence::CodexQueued),
-                        None,
-                    )?);
+                    if current {
+                        events.push(legacy_event(
+                            &record,
+                            body,
+                            now,
+                            "delivered",
+                            ReceiptOutcome::Delivered,
+                            Some(DeliveryEvidence::CodexQueued),
+                            None,
+                        )?);
+                    }
                 } else if record.consumed.is_none() {
                     return Err(INVALID_CLAIM);
                 }
@@ -268,6 +286,13 @@ impl Relay {
             relay.append_handoff_receipts(&mut txn, &events)?;
             txn.cmd("PING").ignore();
             relay.execute_handoff(&txn)?;
+            if !events.is_empty() {
+                relay.observe_delivery_phase(
+                    batch,
+                    crate::delivery_observation::DeliveryPhase::ConsumptionPending,
+                    claims.to_vec(),
+                );
+            }
             Ok(claims.len())
         })
     }
@@ -299,16 +324,18 @@ impl Relay {
             let mut txn = redis::pipe();
             txn.atomic();
             let current: Option<String> = relay.conn.get(&unresolved)?;
+            let mut settled = 0;
             for claim in claims {
                 let mut record = relay
                     .codex_fleet_receipt(agent, claim)?
                     .ok_or(INVALID_CLAIM)?;
                 require_receipt(&record, batch, session)?;
                 let held = relay.held_fleet_row(agent, batch, session, claim)?;
-                if record.consumed.is_some() || record.failure.is_some() {
+                if record.consumed.is_some() {
                     if record.consumed != Some(turn) || held.is_some() {
                         return Err(INVALID_CLAIM);
                     }
+                    settled += 1;
                     continue;
                 }
                 if current.as_ref() != Some(&owner) {
@@ -316,7 +343,39 @@ impl Relay {
                 }
                 let held = held.ok_or(INVALID_CLAIM)?;
                 let body = held_body(&held, agent, batch, claim)?;
+                relay.watch_assignment_proofs([body])?;
+                let current_scope = relay
+                    .check_fleet_body(agent, session, body)
+                    .unwrap_or(false);
+                let managed = record.managed.as_mut().ok_or(INVALID_CLAIM)?;
+                if !managed.proof_live(now) || !current_scope {
+                    if managed.historical_turn.is_some_and(|prior| prior != turn) {
+                        return Err(INVALID_CLAIM);
+                    }
+                    managed.historical_turn = Some(turn);
+                    if now >= managed.deadline_ms
+                        && managed.disposition == ManagedDisposition::ConsumptionPending
+                    {
+                        managed.disposition = ManagedDisposition::Failed;
+                        managed.reason = Some(ManagedFailure::ProofDeadlineElapsed);
+                        record.failure = Some("managed_not_consumed".into());
+                        events.push(legacy_event(
+                            &record,
+                            body,
+                            now,
+                            "managed_failed",
+                            ReceiptOutcome::DeadLettered,
+                            None,
+                            Some("managed_not_consumed"),
+                        )?);
+                    }
+                    relay.write_fleet_receipt(&mut txn, &record);
+                    continue;
+                }
+                managed.disposition = ManagedDisposition::Consumed;
+                managed.may_still_execute = false;
                 record.consumed = Some(turn);
+                settled += 1;
                 events.push(legacy_event(
                     &record,
                     body,
@@ -329,13 +388,21 @@ impl Relay {
                 relay.write_fleet_receipt(&mut txn, &record);
                 relay.release_fleet_row(&mut txn, agent, claim);
             }
-            if !events.is_empty() {
+            let all_consumed = settled == claims.len();
+            if all_consumed {
                 txn.del(&unresolved).ignore();
             }
             relay.append_handoff_receipts(&mut txn, &events)?;
             txn.cmd("PING").ignore();
             relay.execute_handoff(&txn)?;
-            Ok(claims.len())
+            if all_consumed && !events.is_empty() {
+                relay.observe_delivery_phase(
+                    batch,
+                    crate::delivery_observation::DeliveryPhase::Consumed,
+                    claims.to_vec(),
+                );
+            }
+            Ok(settled)
         })
     }
 
@@ -354,11 +421,86 @@ impl Relay {
             .map(|contents| decode(&key, contents))
             .transpose()?;
         if record.as_ref().is_some_and(|record| {
-            record.schema != 1 || record.recipient != *agent || record.claim != *claim
+            !matches!(record.schema, 1 | 2) || record.recipient != *agent || record.claim != *claim
         }) {
             return Err(INVALID_CLAIM);
         }
         Ok(record)
+    }
+
+    /// Apply the original P4 deadline without releasing possible original native effects.
+    /// A missing legacy clock is retained as uncertainty, never reset at recovery.
+    #[implements("FR-1581-AC-2", "FR-1583-AC-2", "FR-1583-AC-4")]
+    pub fn expire_codex_fleet(
+        &mut self,
+        agent: &AgentName,
+        batch: BatchId,
+        session: &SessionId,
+        claims: &[DeliveryClaim],
+    ) -> Result<usize> {
+        validate_claims(claims)?;
+        let mut keys = self.fleet_receipt_keys(agent, claims);
+        keys.extend([
+            self.keys.codex_fleet_key(agent),
+            self.keys.receipt_stream_key(),
+            self.keys.receipt_meta_key(),
+        ]);
+        self.watched_handoff(&keys, |relay| {
+            let now = relay.relay_now_ms()?;
+            let mut txn = redis::pipe();
+            txn.atomic();
+            let mut events = Vec::new();
+            for claim in claims {
+                let mut record = relay
+                    .codex_fleet_receipt(agent, claim)?
+                    .ok_or(INVALID_CLAIM)?;
+                require_receipt(&record, batch, session)?;
+                let Some(managed) = record.managed.as_mut() else {
+                    continue;
+                };
+                if managed.disposition != ManagedDisposition::ConsumptionPending
+                    || now < managed.deadline_ms
+                {
+                    continue;
+                }
+                managed.disposition = ManagedDisposition::Failed;
+                managed.reason = Some(ManagedFailure::ProofDeadlineElapsed);
+                record.failure = Some("managed_not_consumed".into());
+                let held = relay
+                    .held_fleet_row(agent, batch, session, claim)?
+                    .ok_or(INVALID_CLAIM)?;
+                let body = held_body(&held, agent, batch, claim)?;
+                events.push(legacy_event(
+                    &record,
+                    body,
+                    now,
+                    "managed_failed",
+                    ReceiptOutcome::DeadLettered,
+                    None,
+                    Some("managed_not_consumed"),
+                )?);
+                // This recovery projection and pending notice use the same original and
+                // transaction as the terminal result; native custody stays fenced.
+                txn.hset(
+                    relay.keys.receipt_meta_key(),
+                    format!("managed-recovery:{}", claim.original_id),
+                    encode(&record),
+                )
+                .ignore();
+                relay.write_fleet_receipt(&mut txn, &record);
+            }
+            relay.append_handoff_receipts(&mut txn, &events)?;
+            txn.cmd("PING").ignore();
+            relay.execute_handoff(&txn)?;
+            if !events.is_empty() {
+                relay.observe_delivery_phase(
+                    batch,
+                    crate::delivery_observation::DeliveryPhase::Failed,
+                    claims.to_vec(),
+                );
+            }
+            Ok(events.len())
+        })
     }
 
     fn fleet_receipt_keys(&self, agent: &AgentName, claims: &[DeliveryClaim]) -> Vec<String> {
