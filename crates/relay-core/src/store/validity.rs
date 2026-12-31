@@ -104,7 +104,7 @@ impl Relay {
     ) -> Result<bool> {
         self.enqueue_receipted_entry(
             message,
-            &[sender.clone()],
+            std::slice::from_ref(sender),
             &[(self.keys.validity_notices_key(), fence)],
             Some(idempotency),
             encode(message),
