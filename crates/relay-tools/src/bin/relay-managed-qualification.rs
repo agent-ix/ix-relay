@@ -1565,23 +1565,23 @@ impl Lab {
                 Err(error) => errors.push(error.to_string()),
             }
         }
-        if let Some(mut child) = self.gateway_process.take() {
-            if let Err(error) = stop_owned_group(&mut child) {
-                errors.push(error.to_string());
-            }
+        if let Some(mut child) = self.gateway_process.take()
+            && let Err(error) = stop_owned_group(&mut child)
+        {
+            errors.push(error.to_string());
         }
-        if self.extraction_created {
-            if let Err(error) = self.docker("cleanup-extract", &["rm".into(), self.extraction()]) {
-                errors.push(error.to_string());
-            }
+        if self.extraction_created
+            && let Err(error) = self.docker("cleanup-extract", &["rm".into(), self.extraction()])
+        {
+            errors.push(error.to_string());
         }
-        if self.image_created {
-            if let Err(error) = self.docker(
+        if self.image_created
+            && let Err(error) = self.docker(
                 "cleanup-image",
                 &["image".into(), "rm".into(), self.image()],
-            ) {
-                errors.push(error.to_string());
-            }
+            )
+        {
+            errors.push(error.to_string());
         }
         for (name, args) in [
             (
@@ -1631,10 +1631,10 @@ impl Lab {
                 self.config.evidence_dir.join("tls"),
                 self.config.evidence_dir.join("config/openshell"),
             ] {
-                if directory.exists() {
-                    if let Err(error) = fs::remove_dir_all(directory) {
-                        errors.push(error.to_string());
-                    }
+                if directory.exists()
+                    && let Err(error) = fs::remove_dir_all(directory)
+                {
+                    errors.push(error.to_string());
                 }
             }
         }
@@ -2555,9 +2555,7 @@ fn run(path: &Path) -> Result<bool> {
             cleanup_errors,
         },
     )?;
-    if let Err(error) = result {
-        return Err(error);
-    }
+    result?;
     Ok(passed)
 }
 

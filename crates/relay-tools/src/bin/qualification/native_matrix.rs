@@ -26,7 +26,7 @@ use relay_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Config, Error, FIXTURE_ROOT, Lab, Result, WAIT, now_ms, private_write, save_json};
+use super::{Config, Error, Lab, Result, WAIT, now_ms, private_write, save_json};
 
 const ROW_SECONDS: u64 = 240;
 const PROBE_SECONDS: u64 = 30;
@@ -383,10 +383,10 @@ impl Processes {
             errors.push(error.to_string());
         }
         if let Some(mut child) = self.herdr.take() {
-            if self.herdr_stopped {
-                if let Err(error) = signal(&child, Signal::SIGCONT) {
-                    errors.push(error.to_string());
-                }
+            if self.herdr_stopped
+                && let Err(error) = signal(&child, Signal::SIGCONT)
+            {
+                errors.push(error.to_string());
             }
             if let Err(error) = stop_child(&mut child) {
                 errors.push(error.to_string());
@@ -1531,10 +1531,10 @@ fn stop_native_home(home: &Path) -> Result<()> {
     )?;
     for pid in &matching {
         let pid = i32::try_from(*pid).map_err(|_| Error::Input("native source PID overflow"))?;
-        if let Err(error) = kill(Pid::from_raw(pid), Signal::SIGTERM) {
-            if error != nix::errno::Errno::ESRCH {
-                return Err(std::io::Error::from(error).into());
-            }
+        if let Err(error) = kill(Pid::from_raw(pid), Signal::SIGTERM)
+            && error != nix::errno::Errno::ESRCH
+        {
+            return Err(std::io::Error::from(error).into());
         }
     }
     let deadline = Instant::now() + Duration::from_secs(5);
