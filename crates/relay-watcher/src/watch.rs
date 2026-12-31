@@ -61,6 +61,7 @@ pub trait Inbox {
         _batch: BatchId,
         _session: &SessionId,
         _claims: &[relay_core::delivery::DeliveryClaim],
+        _submission: &relay_core::receipts::CodexSubmission,
     ) -> Result<(), DeliverError> {
         Err(DeliverError::NotSent(
             "Fleet reservation is unavailable".into(),
@@ -522,12 +523,13 @@ pub fn try_deliver<H: Herdr + Deliverer>(
     let mut prepared = None;
     let mut preparation_failed = None;
     let inbox = RefCell::new(inbox);
-    let mut reserve = |claims: &[relay_core::delivery::DeliveryClaim]| {
+    let mut reserve = |claims: &[relay_core::delivery::DeliveryClaim],
+                       submission: &relay_core::receipts::CodexSubmission| {
         let session = registered_session_id
             .ok_or_else(|| DeliverError::NotSent("Fleet native session is unavailable".into()))?;
         inbox
             .borrow_mut()
-            .reserve_fleet(batch.batch, session, claims)
+            .reserve_fleet(batch.batch, session, claims, submission)
     };
     let mut prepare = || {
         let mut inbox = inbox.borrow_mut();
@@ -1489,6 +1491,7 @@ mod tests {
             batch: relay_core::BatchId,
             session: &SessionId,
             claims: &[relay_core::delivery::DeliveryClaim],
+            _submission: &relay_core::receipts::CodexSubmission,
         ) -> Result<(), DeliverError> {
             self.reservations
                 .push((batch, session.to_string(), claims.len()));

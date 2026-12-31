@@ -60,6 +60,21 @@ pub struct CodexTurn {
     pub client_message: uuid::Uuid,
     /// Watcher observation time. The time the turn started can differ.
     pub first_observed_at_ms: i64,
+    /// Verified original native input digest; absent legacy evidence is historical only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_sha256: Option<[u8; 32]>,
+}
+
+/// Original native submission identity bound by the store before provider entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexSubmission {
+    /// Stable original client reference, never replaced after an uncertain answer.
+    pub client_message: uuid::Uuid,
+    /// Fingerprint of the exact prepared native input.
+    pub input_sha256: [u8; 32],
+    /// Original verified native home used for submission and every readback.
+    pub home: std::path::PathBuf,
 }
 
 /// Exact native queue evidence independent of turn consumption.
@@ -74,6 +89,22 @@ pub struct CodexQueueAcceptance {
     pub client_message: uuid::Uuid,
     /// Watcher observation time. The provider acceptance time is unknown.
     pub first_observed_at_ms: i64,
+}
+
+/// Owning adapter proof that the exact original queue item was removed and cannot act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexQueueTakeBack {
+    /// Original native thread, never a replacement.
+    pub session: uuid::Uuid,
+    /// Exact positively deleted queue operation.
+    pub queued_submission: uuid::Uuid,
+    /// Original stable Relay submission reference.
+    pub client_message: uuid::Uuid,
+    /// Positive deletion observation before authoritative absence readback.
+    pub removed_at_ms: i64,
+    /// Complete queue and relevant native-history readback after deletion.
+    pub readback_at_ms: i64,
 }
 
 /// Versioned Fleet readback carried separately from legacy Relay receipts.
@@ -103,6 +134,12 @@ pub struct CodexFleetReceipt {
     /// Exact affirmative pre-submission restoration already committed.
     #[serde(default)]
     pub restored_unsent: bool,
+    /// Verified no-late-application take-back, independent of managed disposition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeback: Option<CodexQueueTakeBack>,
+    /// Immutable native input binding captured before possible submission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<CodexSubmission>,
 }
 
 /// One managed result, retained with the original custody record.
@@ -176,6 +213,8 @@ pub enum FleetRelease {
     Unsent,
     /// Its item left the Codex queue and no turn holds it.
     Unread,
+    /// Positive deletion plus owning-adapter authoritative no-late-application proof.
+    VerifiedTakeBack(CodexQueueTakeBack),
 }
 
 impl FleetRelease {
@@ -184,6 +223,7 @@ impl FleetRelease {
         match self {
             Self::Unsent => "codex_submission_not_sent",
             Self::Unread => "codex_item_left_unread",
+            Self::VerifiedTakeBack(_) => "codex_item_taken_back_verified",
         }
     }
 }

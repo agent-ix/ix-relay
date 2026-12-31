@@ -287,6 +287,18 @@ impl Relay {
                     managed.disposition = ManagedDisposition::Failed;
                     managed.reason = Some(ManagedFailure::ProofDeadlineElapsed);
                     for original in &operation.originals {
+                        let body = claimed_body(
+                            &original.row,
+                            BatchId::new(operation.batch),
+                            Popper::Watcher,
+                        )
+                        .ok_or(INVALID)?;
+                        relay.queue_managed_notice(
+                            &mut txn,
+                            body,
+                            &operation.lead,
+                            operation.managed.as_ref().ok_or(INVALID)?.deadline_ms,
+                        )?;
                         let mut event = native_event(
                             &operation,
                             original,
@@ -337,6 +349,10 @@ impl Relay {
                     }
                 }
                 NativeOutcome::NotSent { undeliverable } => {
+                    if let Some(managed) = operation.managed.as_mut() {
+                        managed.disposition = ManagedDisposition::NotSubmitted;
+                        managed.may_still_execute = false;
+                    }
                     let inbox = relay.keys.inbox_key(&operation.lead);
                     let dead = relay.keys.dead_letter_key(&operation.lead);
                     redis::cmd("WATCH")

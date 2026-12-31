@@ -557,7 +557,17 @@ impl CodexDeliverer {
             });
         }
         if let Some(fleet) = &mut attempt.fleet {
-            if reserve.is_none_or(|reserve| reserve(&fleet.claims).is_err()) {
+            let submission = relay_core::receipts::CodexSubmission {
+                client_message: client_id.parse().map_err(|_| {
+                    Refusal::refused(
+                        "native client reference is malformed",
+                        CodexReason::ResponseMalformed,
+                    )
+                })?,
+                input_sha256: fleet.input_sha256,
+                home: home.clone(),
+            };
+            if reserve.is_none_or(|reserve| reserve(&fleet.claims, &submission).is_err()) {
                 return Err(Refusal::pending_turn());
             }
             fleet.started_at_ms = crate::now_ms();
@@ -721,14 +731,14 @@ impl CodexDeliverer {
         }
     }
 
-    /// Whether an earlier batch must be settled before the lead gets another. An order put
-    /// into a running turn never holds the mail after it: that may be the order that
-    /// replaces it.
+    /// A live submission call remains serialized. Legacy unqualified managed attempts
+    /// stay quarantined; other originals retain their own custody and do not silence mail.
     #[implements("FR-075-AC-3", "FR-075-AC-17")]
     pub(crate) fn holds(&self, lead: &str) -> bool {
-        self.pending_attempts()
-            .iter()
-            .any(|(_, attempt)| attempt.lead == lead)
+        self.pending_attempts().iter().any(|(_, attempt)| {
+            attempt.lead == lead
+                && (attempt.order.is_some() || self.sends.running(&attempt.client_message_id))
+        })
     }
 
     /// Whether anything sent to the lead is not settled yet.
@@ -1205,6 +1215,9 @@ struct FleetAttempt {
     absent_since_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     outcome: Option<FleetOutcome>,
+    /// Positive removal observation; it supplies no take-back proof until readback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    takeback_removed_at_ms: Option<i64>,
 }
 
 impl FleetAttempt {
@@ -1217,6 +1230,7 @@ impl FleetAttempt {
             armed: false,
             absent_since_ms: None,
             outcome: None,
+            takeback_removed_at_ms: None,
         }
     }
 }
@@ -1248,6 +1262,8 @@ enum FleetOutcome {
     Consumed(CodexTurn),
     /// The item left the queue and no turn holds it.
     Unread,
+    /// Exact positive removal and authoritative no-late-application readback.
+    TakenBack(relay_core::receipts::CodexQueueTakeBack),
 }
 
 fn read_attempt(
@@ -2179,7 +2195,7 @@ mod tests {
                     text: text.into(),
                     fleet_claims: Some(vec![claim.clone()])
                 })),
-                &mut |claims| {
+                &mut |claims, _submission| {
                     assert_eq!(claims, std::slice::from_ref(&claim));
                     assert!(
                         !delivery

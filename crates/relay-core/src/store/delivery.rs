@@ -215,6 +215,7 @@ impl Relay {
                         ));
                     }
                     let notice = crate::validity::ExpiryNotice {
+                        reason: crate::validity::ExpiryNoticeReason::OrdinaryValidity,
                         original_id: metadata.original.clone(),
                         sender: message.from.clone(),
                         sender_queue: super::receipts::entry_sender_queue(body)?,

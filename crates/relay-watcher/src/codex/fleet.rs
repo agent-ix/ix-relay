@@ -15,7 +15,7 @@ use ix_trace_rs::implements;
 use relay_core::{
     BatchId, SessionId,
     codex_status::CodexCode,
-    receipts::{CodexTurn, FleetRelease},
+    receipts::{CodexQueueTakeBack, CodexTurn, FleetRelease},
 };
 use uuid::Uuid;
 
@@ -104,6 +104,10 @@ impl CodexDeliverer {
             // Legacy "unread" records contain no authoritative no-late-effect proof.
             // Keep their original custody and continue the exact operation lookup.
             FleetOutcome::Unread => None,
+            FleetOutcome::TakenBack(proof) => Some(attempt.settlement(
+                SettleAction::ReleaseFleet(FleetRelease::VerifiedTakeBack(*proof)),
+                "the original native queue item was positively removed and its no-late-application readback was verified",
+            )),
         }
     }
 
@@ -167,7 +171,10 @@ impl CodexDeliverer {
             // Queue removal is only an observation. The store's one original P4
             // clock decides managed failure; a delete reply cannot restore custody.
             if overdue(socket, session, Some(fleet.started_at_ms)).map_err(failed)? {
-                let _ = queue_delete(socket, session.as_str(), &item.id).map_err(failed)?;
+                if queue_delete(socket, session.as_str(), &item.id).map_err(failed)? {
+                    fleet.takeback_removed_at_ms = Some(crate::now_ms());
+                    save(&fleet)?;
+                }
             }
             return Ok(());
         }
@@ -189,6 +196,21 @@ impl CodexDeliverer {
                     turn: turn.and_then(|id| id.parse().ok()).ok_or(malformed)?,
                     client_message: client_id.parse().map_err(|_| unusable)?,
                     first_observed_at_ms: crate::now_ms(),
+                    input_sha256: Some(fleet.input_sha256),
+                }));
+                save(&fleet)
+            }
+            Ok(Search::Absent)
+                if scan == Scan::Absent && fleet.takeback_removed_at_ms.is_some() =>
+            {
+                let accepted = fleet.accepted.as_ref().ok_or(unusable)?;
+                let malformed = CodexReason::ResponseMalformed;
+                fleet.outcome = Some(FleetOutcome::TakenBack(CodexQueueTakeBack {
+                    session: session.as_str().parse().map_err(|_| malformed)?,
+                    queued_submission: accepted.queued_id.parse().map_err(|_| malformed)?,
+                    client_message: client_id.parse().map_err(|_| malformed)?,
+                    removed_at_ms: fleet.takeback_removed_at_ms.ok_or(unusable)?,
+                    readback_at_ms: crate::now_ms(),
                 }));
                 save(&fleet)
             }

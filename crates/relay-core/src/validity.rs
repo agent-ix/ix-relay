@@ -97,11 +97,19 @@ enum ValidityPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExpiryNotice {
+    pub(crate) reason: ExpiryNoticeReason,
     pub(crate) original_id: String,
     pub(crate) sender: crate::AgentName,
     pub(crate) sender_queue: Option<crate::AgentName>,
     pub(crate) target: crate::AgentName,
     pub(crate) expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExpiryNoticeReason {
+    OrdinaryValidity,
+    ManagedNotConsumed,
 }
 
 #[cfg(test)]

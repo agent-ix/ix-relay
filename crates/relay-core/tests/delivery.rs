@@ -336,6 +336,7 @@ fn codex_fleet_custody_survives_reaping_and_old_readers() {
         turn: uuid::Uuid::from_u128(91),
         client_message: uuid::Uuid::from_u128(92),
         first_observed_at_ms: observed,
+        input_sha256: Some([7; 32]),
     };
     let acceptance = CodexQueueAcceptance {
         session: turn.session,
@@ -344,8 +345,35 @@ fn codex_fleet_custody_survives_reaping_and_old_readers() {
         first_observed_at_ms: observed,
     };
     bus.relay
+        .bind_codex_fleet_submission(
+            agent,
+            batch,
+            session,
+            &claims,
+            &relay_core::receipts::CodexSubmission {
+                client_message: acceptance.client_message,
+                input_sha256: [7; 32],
+                home: "/fixture/original-home".into(),
+            },
+        )
+        .unwrap();
+    bus.relay
         .record_codex_fleet_acceptance(agent, batch, session, &claims, acceptance)
         .unwrap();
+    let mut wrong_turn = turn;
+    wrong_turn.client_message = uuid::Uuid::from_u128(99);
+    assert!(
+        bus.relay
+            .settle_codex_fleet(agent, batch, session, &claims, wrong_turn)
+            .is_err()
+    );
+    wrong_turn = turn;
+    wrong_turn.input_sha256 = Some([8; 32]);
+    assert!(
+        bus.relay
+            .settle_codex_fleet(agent, batch, session, &claims, wrong_turn)
+            .is_err()
+    );
     bus.relay
         .send(&message(agent, "old Hook sees this unrelated mail"))
         .unwrap();
@@ -553,6 +581,19 @@ fn codex_fleet_possible_submission_is_never_restored_from_unread_observations() 
     );
     let (batch, claims) = (successor, successor_claims);
     bus.relay
+        .bind_codex_fleet_submission(
+            agent,
+            batch,
+            session,
+            &claims,
+            &relay_core::receipts::CodexSubmission {
+                client_message: uuid::Uuid::from_u128(95),
+                input_sha256: [7; 32],
+                home: "/fixture/original-home".into(),
+            },
+        )
+        .unwrap();
+    bus.relay
         .assign(
             LANE,
             &scope(AUTHOR, "A-2"),
@@ -652,6 +693,11 @@ fn codex_fleet_possible_submission_is_never_restored_from_unread_observations() 
         relay_core::receipts::ManagedDisposition::Failed
     );
     assert!(failed.managed.as_ref().unwrap().may_still_execute);
+    let ttl: i64 = bus.raw.pttl(&key).unwrap();
+    assert_eq!(
+        ttl, -1,
+        "a possible original effect must not lose its clock/history to retention expiry"
+    );
     assert!(original_deadline > expired.managed.as_ref().unwrap().deadline_ms);
     let resumed = claim(&mut bus, &receiver).batch.unwrap();
     let prepared = bus
@@ -1663,4 +1709,126 @@ fn ordinary_validity_preserves_valid_mixed_survivors_and_expires_without_ack() {
         .unwrap();
     assert_eq!(notices.messages.len(), 1);
     assert!(notices.messages[0].text.contains(&original));
+}
+
+#[test]
+#[trace("FR-1581-AC-4", "FR-1583-AC-4", "FR-081-AC-4")]
+fn verified_takeback_fails_managed_original_and_requeues_only_ordinary_survivors() {
+    use relay_core::receipts::{CodexQueueTakeBack, ManagedDisposition, ManagedFailure};
+    let Some((mut bus, receiver, sender)) = setup_session(
+        "fleet-verified-takeback",
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    ) else {
+        return;
+    };
+    let session = receiver.session_id.as_ref().unwrap();
+    let agent = &receiver.name;
+    bus.relay
+        .assign(
+            LANE,
+            &scope(AUTHOR, "A-1"),
+            &message(agent, "managed original"),
+            0,
+        )
+        .unwrap();
+    bus.relay
+        .send(&message(agent, "ordinary survivor"))
+        .unwrap();
+    let batch = claim(&mut bus, &receiver).batch.unwrap();
+    let prepared = bus
+        .relay
+        .prepare_delivery(agent, batch, Popper::Watcher)
+        .unwrap();
+    let claims: Vec<_> = prepared.claims.into_iter().collect::<Option<_>>().unwrap();
+    assert_eq!(claims.len(), 2);
+    bus.relay
+        .reserve_codex_fleet(agent, batch, session, &claims)
+        .unwrap();
+    let now = bus.relay.relay_now_ms().unwrap();
+    let acceptance = CodexQueueAcceptance {
+        session: session.as_str().parse().unwrap(),
+        queued_submission: uuid::Uuid::from_u128(180),
+        client_message: uuid::Uuid::from_u128(181),
+        first_observed_at_ms: now,
+    };
+    bus.relay
+        .bind_codex_fleet_submission(
+            agent,
+            batch,
+            session,
+            &claims,
+            &relay_core::receipts::CodexSubmission {
+                client_message: acceptance.client_message,
+                input_sha256: [7; 32],
+                home: "/fixture/original-home".into(),
+            },
+        )
+        .unwrap();
+    bus.relay
+        .record_codex_fleet_acceptance(agent, batch, session, &claims, acceptance)
+        .unwrap();
+    let proof = CodexQueueTakeBack {
+        session: acceptance.session,
+        queued_submission: acceptance.queued_submission,
+        client_message: acceptance.client_message,
+        removed_at_ms: now,
+        readback_at_ms: now,
+    };
+    let mut wrong = proof;
+    wrong.queued_submission = uuid::Uuid::from_u128(182);
+    assert!(
+        bus.relay
+            .release_codex_fleet(
+                agent,
+                batch,
+                session,
+                &claims,
+                FleetRelease::VerifiedTakeBack(wrong)
+            )
+            .is_err()
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            bus.relay
+                .release_codex_fleet(
+                    agent,
+                    batch,
+                    session,
+                    &claims,
+                    FleetRelease::VerifiedTakeBack(proof)
+                )
+                .unwrap(),
+            2
+        );
+    }
+    let failed = bus
+        .relay
+        .codex_fleet_receipt(agent, &claims[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.takeback, Some(proof));
+    let managed = failed.managed.unwrap();
+    assert_eq!(managed.disposition, ManagedDisposition::Failed);
+    assert_eq!(managed.reason, Some(ManagedFailure::VerifiedTakeBack));
+    assert!(!managed.may_still_execute);
+    assert!(failed.consumed.is_none());
+    let ordinary = bus
+        .relay
+        .codex_fleet_receipt(agent, &claims[1])
+        .unwrap()
+        .unwrap();
+    assert!(
+        ordinary.managed.is_none(),
+        "ordinary mail must not inherit the managed clock"
+    );
+    let inbox = bus
+        .relay
+        .peek_inbox(agent, NonZeroUsize::new(20).unwrap())
+        .unwrap();
+    assert_eq!(inbox.messages.len(), 1);
+    assert_eq!(inbox.messages[0].text, "ordinary survivor");
+    assert!(!inbox.messages[0].text.contains("managed original"));
+    assert_eq!(bus.relay.publish_validity_notices().unwrap(), 1);
+    assert_eq!(bus.relay.publish_validity_notices().unwrap(), 0);
+    assert_eq!(bus.relay.inbox_len(&sender.name).unwrap(), 1);
 }

@@ -1252,3 +1252,100 @@ fn a_deleted_attempt_home_is_unknown_and_never_restores_the_original() {
     assert!(fleet.thread(0).reads.is_empty());
     assert!(fleet.stored("inbox").is_empty());
 }
+
+#[test]
+#[trace("FR-082-AC-1", "FR-082-AC-5", "FR-1583-AC-2", "FR-1583-AC-4")]
+fn production_original_deadline_trace_fails_once_without_restoration_or_second_submission() {
+    let Some(mut fleet) = sent("observed-original-deadline", Kind::Order) else {
+        return;
+    };
+    fleet.daemon.lock().unwrap().lost.insert("thread/queue/add");
+    fleet.tick();
+    let first = fleet.observations.lock().unwrap().first().unwrap().clone();
+    let claim = first.claims.first().unwrap().clone();
+    let lead = fleet.lanes[0].name.clone();
+    let mut receipt = fleet
+        .relay
+        .codex_fleet_receipt(&lead, &claim)
+        .unwrap()
+        .unwrap();
+    let now = fleet.relay.relay_now_ms().unwrap();
+    receipt.managed.as_mut().unwrap().submitted_at_ms = now - 45_000;
+    receipt.managed.as_mut().unwrap().deadline_ms = now;
+    let url = std::env::var("IX_RELAY_TEST_URL").unwrap();
+    let mut store = redis::Client::open(url).unwrap().get_connection().unwrap();
+    let key = format!(
+        "{}codex-fleet-receipt:v1:{lead}:{}/{}",
+        fleet.prefix, claim.original_id, claim.attempt_id
+    );
+    redis::cmd("SET")
+        .arg(key)
+        .arg(serde_json::to_string(&receipt).unwrap())
+        .exec(&mut store)
+        .unwrap();
+    fleet.daemon.lock().unwrap().silent = true;
+    fleet.ticks(3);
+    let observations = fleet.observations.lock().unwrap();
+    let phases: Vec<_> = observations
+        .iter()
+        .map(|observation| format!("{:?}", observation.phase))
+        .collect();
+    assert_eq!(
+        phases,
+        ["Claimed", "Preparing", "Submitted", "Unconfirmed", "Failed"]
+    );
+    assert!(
+        observations
+            .iter()
+            .all(|observation| observation.batch == first.batch
+                && observation.claims == first.claims)
+    );
+    drop(observations);
+    let failed = fleet
+        .relay
+        .codex_fleet_receipt(&lead, &claim)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        failed.managed.as_ref().unwrap().disposition,
+        relay_core::receipts::ManagedDisposition::Failed
+    );
+    assert!(failed.managed.as_ref().unwrap().may_still_execute);
+    assert!(failed.consumed.is_none());
+    assert!(fleet.stored("inbox").is_empty());
+}
+
+#[test]
+#[trace("FR-082-AC-1", "FR-075-AC-4")]
+fn production_definite_refusal_trace_restores_only_the_unsent_attempt() {
+    let Some(mut fleet) = sent("observed-no-entry", Kind::Order) else {
+        return;
+    };
+    fleet
+        .daemon
+        .lock()
+        .unwrap()
+        .refused
+        .insert("thread/queue/add");
+    fleet.tick();
+    let first = fleet.observations.lock().unwrap().first().unwrap().clone();
+    fleet.daemon.lock().unwrap().silent = true;
+    fleet.ticks(3);
+    let observations = fleet.observations.lock().unwrap();
+    let phases: Vec<_> = observations
+        .iter()
+        .filter(|observation| observation.batch == first.batch)
+        .map(|observation| format!("{:?}", observation.phase))
+        .collect();
+    assert_eq!(phases, ["Claimed", "Preparing", "Submitted", "Requeued"]);
+    assert!(
+        !observations
+            .iter()
+            .any(|observation| observation.batch == first.batch
+                && matches!(
+                    observation.phase,
+                    relay_core::delivery_observation::DeliveryPhase::Accepted
+                        | relay_core::delivery_observation::DeliveryPhase::Consumed
+                ))
+    );
+}

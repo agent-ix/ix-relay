@@ -2970,9 +2970,14 @@ impl Inbox for RelayInbox<'_> {
         batch: relay_core::BatchId,
         session: &relay_core::SessionId,
         claims: &[relay_core::delivery::DeliveryClaim],
+        submission: &relay_core::receipts::CodexSubmission,
     ) -> Result<(), DeliverError> {
         self.relay
             .reserve_codex_fleet(self.lead, batch, session, claims)
+            .and_then(|()| {
+                self.relay
+                    .bind_codex_fleet_submission(self.lead, batch, session, claims, submission)
+            })
             .map_err(|error| {
                 DeliverError::Ambiguous(format!("Fleet reservation could not be verified: {error}"))
             })

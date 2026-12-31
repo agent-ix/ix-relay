@@ -323,6 +323,15 @@ fn native_managed_original_deadline_fails_once_and_keeps_late_output_historical(
     );
     assert!(!late.receipts_committed);
     assert_eq!(bus.relay.inbox_len(&sender.name).unwrap(), 0);
+    assert_eq!(bus.relay.publish_validity_notices().unwrap(), 1);
+    assert_eq!(bus.relay.publish_validity_notices().unwrap(), 0);
+    let notices = bus
+        .relay
+        .peek_inbox(&sender.name, NonZeroUsize::new(2).unwrap())
+        .unwrap();
+    assert_eq!(notices.messages.len(), 1);
+    assert!(notices.messages[0].text.contains("managed failure receipt"));
+    assert!(!notices.messages[0].text.contains("late historical reply"));
     assert_eq!(
         bus.relay
             .reap_expired(&receiver.name, Now::AtMs(i64::MAX))

@@ -34,7 +34,8 @@ impl From<String> for PreparedDelivery {
     }
 }
 
-pub type FleetReserve<'a> = dyn FnMut(&[DeliveryClaim]) -> Result<(), DeliverError> + 'a;
+pub type FleetReserve<'a> = dyn FnMut(&[DeliveryClaim], &relay_core::receipts::CodexSubmission) -> Result<(), DeliverError>
+    + 'a;
 
 /// Identity needed by the Relay transaction for a native Fleet disposition.
 pub struct FleetSettlement {
