@@ -1,0 +1,166 @@
+// Bounded witness for the process joins, under authenticated owner inputs.
+language "ix:native" edition "1-draft";
+profile v = "filament.value.complete/v1";
+
+enum Outcome { Done, Partial, Failed, Skipped }
+enum SendProof { NoSubmissionProved, PossibleSubmission, AcceptedTransport, VerifiedOriginalResult }
+enum SendDisposition { KeepCustody, NewOwnerAttempt, ReadOriginal }
+enum HealthSignal { HoldEvidence, DegradationEvidence, FailureCandidate }
+
+record StepReceipt { ordinal: Integer; outcome: Outcome; elapsed: Integer; reasonKnown: Boolean; }
+record BudgetShare { ordinal: Integer; share: Integer; cap: Integer; }
+
+function admitRun using v(allotment: Integer, ownerPolicy: Boolean, exclusiveClaim: Boolean): Boolean pure {
+  allotment > 2000 and ownerPolicy and exclusiveClaim
+}
+
+function shareFits using v(allotment: Integer, share: Integer, cap: Integer,
+                            quantum: Integer, capQuanta: Integer): Boolean pure {
+  let pool: Integer = allotment - 2000 in
+  allotment > 2000 and quantum > 0 and capQuanta > 0 and cap = capQuanta * quantum
+    and cap * 100 <= pool * share and (cap + quantum) * 100 > pool * share
+}
+
+function canRunStep using v(ordinal: Integer, connectDone: Boolean, exactSnapshot: Boolean,
+                             independentInputs: Boolean, originalBudgetAvailable: Boolean): Boolean pure {
+  let deliveryDependent: Boolean = ordinal = 4 or ordinal = 8 or ordinal = 9 in
+  ordinal >= 1 and ordinal <= 14 and originalBudgetAvailable
+    and (ordinal = 1 or (connectDone and independentInputs and (not deliveryDependent or exactSnapshot)))
+}
+
+function receiptAllowed using v(receipt: StepReceipt, eligible: Boolean, cap: Integer): Boolean pure {
+  receipt.elapsed >= 0 and receipt.elapsed <= cap
+    and (if receipt.outcome = Outcome::Skipped then receipt.elapsed = 0 and receipt.reasonKnown
+         else eligible and (receipt.outcome = Outcome::Done or receipt.reasonKnown))
+}
+
+function sealRun using v(items: Sequence<StepReceipt>[14, 14], durableJournal: Boolean): Boolean pure {
+  durableJournal
+    and items[0].ordinal = 1 and items[1].ordinal = 2 and items[2].ordinal = 3 and items[3].ordinal = 4
+    and items[4].ordinal = 5 and items[5].ordinal = 6 and items[6].ordinal = 7 and items[7].ordinal = 8
+    and items[8].ordinal = 9 and items[9].ordinal = 10 and items[10].ordinal = 11 and items[11].ordinal = 12
+    and items[12].ordinal = 13 and items[13].ordinal = 14
+    and (forall(item in items: item.elapsed >= 0
+      and (item.outcome = Outcome::Done or item.reasonKnown)
+      and (item.outcome != Outcome::Skipped or item.elapsed = 0)))
+}
+
+function nextSend using v(proof: SendProof, exactOriginal: Boolean, liveOwnerAdmission: Boolean,
+                          wakeAttempt: Boolean, unusedRuntimeGrant: Boolean): SendDisposition pure {
+  if not exactOriginal then SendDisposition::KeepCustody
+  else if proof = SendProof::VerifiedOriginalResult then SendDisposition::ReadOriginal
+  else if proof = SendProof::NoSubmissionProved and liveOwnerAdmission and (not wakeAttempt or unusedRuntimeGrant)
+  then SendDisposition::NewOwnerAttempt else SendDisposition::KeepCustody
+}
+
+function failureSignal using v(ordinal: Integer, outcome: Outcome, exactCurrentSample: Boolean,
+                               activatedPolicy: Boolean, verifiedConsecutiveFailures: Integer): HealthSignal pure {
+  if not exactCurrentSample or outcome != Outcome::Failed then HealthSignal::HoldEvidence
+  else if activatedPolicy and (ordinal = 1 or ordinal = 3 or verifiedConsecutiveFailures >= 3)
+  then HealthSignal::FailureCandidate else HealthSignal::DegradationEvidence
+}
+
+function continueStreak using v(previous: Integer, contiguousVerifiedPrior: Boolean, outcome: Outcome,
+                                exactCurrentSample: Boolean): Integer pure {
+  if exactCurrentSample and outcome = Outcome::Failed then (if contiguousVerifiedPrior then previous + 1 else 1)
+  else 0
+}
+
+function recoveryQualified using v(ownerRecoveryStarted: Boolean, independentObserver: Boolean, freshExactE131: Boolean,
+                                  servingContract: Boolean): Boolean pure {
+  ownerRecoveryStarted and independentObserver and freshExactE131 and servingContract
+}
+
+function zeroWorkQualified using v(denominatorKnown: Boolean, completeCoverage: Boolean,
+                                   outcome: Outcome, observations: Integer): Boolean pure {
+  denominatorKnown and completeCoverage and outcome = Outcome::Done and observations = 0
+}
+
+function step using v(ordinal: Integer, outcome: Outcome, elapsed: Integer): StepReceipt pure {
+  StepReceipt {ordinal: ordinal, outcome: outcome, elapsed: elapsed, reasonKnown: true}
+}
+
+function budgetChecks using v(): Boolean pure {
+  let rows: Sequence<BudgetShare>[13, 13] = sequence[
+    BudgetShare {ordinal: 2, share: 15, cap: 1500}, BudgetShare {ordinal: 3, share: 10, cap: 1000},
+    BudgetShare {ordinal: 4, share: 10, cap: 1000}, BudgetShare {ordinal: 5, share: 5, cap: 500},
+    BudgetShare {ordinal: 6, share: 10, cap: 1000}, BudgetShare {ordinal: 7, share: 5, cap: 500},
+    BudgetShare {ordinal: 8, share: 25, cap: 2500}, BudgetShare {ordinal: 9, share: 5, cap: 500},
+    BudgetShare {ordinal: 10, share: 5, cap: 500}, BudgetShare {ordinal: 11, share: 3, cap: 300},
+    BudgetShare {ordinal: 12, share: 3, cap: 300}, BudgetShare {ordinal: 13, share: 2, cap: 200},
+    BudgetShare {ordinal: 14, share: 2, cap: 200}
+  ] in
+  admitRun(12000, true, true) and not admitRun(2000, true, true)
+    and not admitRun(12000, false, true) and not admitRun(12000, true, false)
+    and (forall(row in rows: shareFits(12000, row.share, row.cap, 1, row.cap)))
+    and shareFits(12003, 25, 2500, 1, 2500) and not shareFits(12003, 25, 2501, 1, 2501)
+    and shareFits(12003, 25, 2499, 3, 833) and not shareFits(12003, 25, 2500, 3, 833)
+    and not shareFits(2001, 2, 0, 1, 0)
+    and not canRunStep(14, true, true, true, false)
+}
+
+function outcomeChecks using v(): Boolean pure {
+  let complete: Sequence<StepReceipt>[14, 14] = sequence[step(1, Outcome::Done, 50),
+    step(2, Outcome::Done, 7), step(3, Outcome::Done, 80), step(4, Outcome::Done, 41),
+    step(5, Outcome::Done, 20), step(6, Outcome::Done, 17), step(7, Outcome::Done, 25),
+    step(8, Outcome::Done, 91), step(9, Outcome::Done, 37), step(10, Outcome::Done, 31),
+    step(11, Outcome::Done, 20), step(12, Outcome::Done, 11), step(13, Outcome::Done, 33), step(14, Outcome::Done, 22)] in
+  let duplicate: Sequence<StepReceipt>[14, 14] = sequence[step(1, Outcome::Done, 50),
+    step(2, Outcome::Done, 7), step(3, Outcome::Done, 80), step(4, Outcome::Done, 41),
+    step(5, Outcome::Done, 20), step(6, Outcome::Done, 17), step(7, Outcome::Done, 25),
+    step(8, Outcome::Done, 91), step(9, Outcome::Done, 37), step(10, Outcome::Done, 31),
+    step(11, Outcome::Done, 20), step(12, Outcome::Done, 11), step(13, Outcome::Done, 33), step(13, Outcome::Done, 22)] in
+  let misordered: Sequence<StepReceipt>[14, 14] = sequence[step(1, Outcome::Done, 50),
+    step(2, Outcome::Done, 7), step(3, Outcome::Done, 80), step(4, Outcome::Done, 41),
+    step(5, Outcome::Done, 20), step(6, Outcome::Done, 17), step(7, Outcome::Done, 25),
+    step(8, Outcome::Done, 91), step(9, Outcome::Done, 37), step(10, Outcome::Done, 31),
+    step(11, Outcome::Done, 20), step(12, Outcome::Done, 11), step(14, Outcome::Done, 22), step(13, Outcome::Done, 33)] in
+  let outage: Sequence<StepReceipt>[14, 14] = sequence[step(1, Outcome::Failed, 1800),
+    step(2, Outcome::Skipped, 0), step(3, Outcome::Skipped, 0), step(4, Outcome::Skipped, 0),
+    step(5, Outcome::Skipped, 0), step(6, Outcome::Skipped, 0), step(7, Outcome::Skipped, 0),
+    step(8, Outcome::Skipped, 0), step(9, Outcome::Skipped, 0), step(10, Outcome::Skipped, 0),
+    step(11, Outcome::Skipped, 0), step(12, Outcome::Skipped, 0), step(13, Outcome::Skipped, 0), step(14, Outcome::Skipped, 0)] in
+  let badSnapshot: Sequence<StepReceipt>[14, 14] = sequence[step(1, Outcome::Done, 50),
+    step(2, Outcome::Done, 7), step(3, Outcome::Failed, 80), step(4, Outcome::Skipped, 0),
+    step(5, Outcome::Done, 20), step(6, Outcome::Partial, 17), step(7, Outcome::Done, 25),
+    step(8, Outcome::Skipped, 0), step(9, Outcome::Skipped, 0), step(10, Outcome::Done, 31),
+    step(11, Outcome::Done, 20), step(12, Outcome::Done, 11), step(13, Outcome::Done, 33), step(14, Outcome::Done, 22)] in
+  sealRun(complete, true) and not sealRun(duplicate, true) and not sealRun(misordered, true)
+    and (forall(item in complete: receiptAllowed(item, canRunStep(item.ordinal, true, true, true, true), 2000)))
+    and sealRun(outage, true) and not sealRun(outage, false) and sealRun(badSnapshot, true)
+    and (forall(item in outage: receiptAllowed(item, canRunStep(item.ordinal, false, false, true, true), 2000)))
+    and (forall(item in badSnapshot: receiptAllowed(item, canRunStep(item.ordinal, true, false, true, true), 2000)))
+    and not canRunStep(5, true, false, false, true) and not canRunStep(6, true, false, false, true)
+    and not canRunStep(7, true, false, false, true) and canRunStep(8, true, true, true, true)
+    and not receiptAllowed(step(8, Outcome::Done, 10), canRunStep(8, true, false, true, true), 2500)
+    and not receiptAllowed(step(2, Outcome::Done, 10), canRunStep(2, false, true, true, true), 1500)
+    and not receiptAllowed(step(4, Outcome::Skipped, 1), false, 1000)
+}
+
+function custodyAndHealthChecks using v(): Boolean pure {
+  nextSend(SendProof::PossibleSubmission, true, true, false, false) = SendDisposition::KeepCustody
+    and nextSend(SendProof::AcceptedTransport, true, true, true, true) = SendDisposition::KeepCustody
+    and nextSend(SendProof::VerifiedOriginalResult, true, true, true, true) = SendDisposition::ReadOriginal
+    and nextSend(SendProof::NoSubmissionProved, false, true, true, true) = SendDisposition::KeepCustody
+    and nextSend(SendProof::NoSubmissionProved, true, false, false, false) = SendDisposition::KeepCustody
+    and nextSend(SendProof::NoSubmissionProved, true, true, true, false) = SendDisposition::KeepCustody
+    and nextSend(SendProof::NoSubmissionProved, true, true, true, true) = SendDisposition::NewOwnerAttempt
+    and failureSignal(1, Outcome::Failed, true, false, 1) = HealthSignal::DegradationEvidence
+    and failureSignal(1, Outcome::Failed, true, true, 1) = HealthSignal::FailureCandidate
+    and failureSignal(3, Outcome::Failed, true, true, 1) = HealthSignal::FailureCandidate
+    and failureSignal(8, Outcome::Failed, true, true, 2) = HealthSignal::DegradationEvidence
+    and failureSignal(8, Outcome::Failed, true, true, 3) = HealthSignal::FailureCandidate
+    and failureSignal(8, Outcome::Failed, false, true, 3) = HealthSignal::HoldEvidence
+    and failureSignal(3, Outcome::Partial, true, true, 3) = HealthSignal::HoldEvidence
+    and continueStreak(2, true, Outcome::Failed, true) = 3 and continueStreak(2, false, Outcome::Failed, true) = 1
+    and continueStreak(2, true, Outcome::Skipped, true) = 0 and continueStreak(2, true, Outcome::Done, true) = 0
+    and recoveryQualified(true, true, true, true) and not recoveryQualified(true, false, true, true)
+    and not recoveryQualified(true, true, false, true) and not recoveryQualified(true, true, true, false)
+    and zeroWorkQualified(true, true, Outcome::Done, 0)
+    and not zeroWorkQualified(true, false, Outcome::Partial, 0) and not zeroWorkQualified(false, true, Outcome::Done, 0)
+    and not zeroWorkQualified(true, true, Outcome::Skipped, 0)
+}
+
+function checkCycle using v(): Boolean pure {
+  budgetChecks() and outcomeChecks() and custodyAndHealthChecks()
+}
