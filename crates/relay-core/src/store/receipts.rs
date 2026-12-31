@@ -3,6 +3,7 @@
 use std::{collections::BTreeMap, sync::LazyLock};
 
 use ix_trace_rs::implements;
+use redis::Commands;
 use redis::streams::StreamRangeReply;
 use serde::{Deserialize, Serialize};
 
@@ -203,8 +204,12 @@ impl Relay {
             .ok_or(crate::Error::DeliveryPreparation(
                 "original validity admission is unavailable",
             ))?;
+        let source_message = decode_message(source.as_bytes())
+            .map_err(|_| crate::Error::DeliveryPreparation("original admission is malformed"))?;
         if entry_validity(source.as_bytes())? != Some(validity)
-            || decode_message(source.as_bytes()).ok().as_ref() != Some(&message)
+            || source_message.from != message.from
+            || source_message.text != message.text
+            || source_message.sent_at_ms != message.sent_at_ms
         {
             return Err(crate::Error::DeliveryPreparation(
                 "supplied validity differs from original admission",

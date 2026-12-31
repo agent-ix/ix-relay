@@ -64,6 +64,7 @@ impl FromStr for ValidFor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AdmittedValidity {
+    policy: ValidityPolicy,
     pub(crate) admitted_at_ms: i64,
     pub(crate) expires_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,6 +75,7 @@ impl AdmittedValidity {
     #[implements("FR-081-AC-6")]
     pub(crate) fn new(now: i64, duration: ValidFor) -> Result<Self, ValidityError> {
         Ok(Self {
+            policy: ValidityPolicy::RelayAdmissionV1,
             admitted_at_ms: now,
             expires_at_ms: now
                 .checked_add(duration.0)
@@ -86,6 +88,12 @@ impl AdmittedValidity {
     pub(crate) fn expired(&self, now: i64) -> bool {
         now >= self.expires_at_ms
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum ValidityPolicy {
+    #[serde(rename = "relay_admission_v1")]
+    RelayAdmissionV1,
 }
 
 /// Durable notification intent for one original that expired before submission.

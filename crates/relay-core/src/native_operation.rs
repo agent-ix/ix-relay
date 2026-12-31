@@ -23,6 +23,9 @@ pub struct NativeOriginal {
     pub original_id: String,
     /// Original receipt attempt, never replaced on restart.
     pub receipt_attempt: String,
+    /// Immutable original sender queue captured at admission, never a replacement lane.
+    #[serde(default)]
+    pub sender_queue: Option<AgentName>,
 }
 
 /// Provider outcome, independent of whether the recipient is still registered.
@@ -65,6 +68,9 @@ pub struct NativeOperation {
     pub originals: Vec<NativeOriginal>,
     /// Relay-clock observation persisted before possible execution.
     pub prepared_at_ms: i64,
+    /// The same original managed deadline/disposition used by the custody owner.
+    #[serde(default)]
+    pub managed: Option<crate::receipts::ManagedDelivery>,
     /// Original operation result and reply intent.
     pub outcome: NativeOutcome,
     /// Availability observation is never an original-operation outcome.

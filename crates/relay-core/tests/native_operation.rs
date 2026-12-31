@@ -179,3 +179,152 @@ fn native_completed_original_reply_survives_retirement_before_commit_and_restart
     assert!(reply.messages[0].text.ends_with("original answer"));
     assert_eq!(restarted.inbox_len(&receiver.name).unwrap(), 0);
 }
+
+#[test]
+#[trace("FR-19430-AC-9")]
+fn oversized_native_output_retains_possible_original_custody() {
+    let Some((mut bus, receiver, recipient, _)) = setup("native-output-bound") else {
+        return;
+    };
+    let batch = bus
+        .relay
+        .pop_inbox_budget(
+            &receiver.name,
+            NonZeroUsize::new(1).unwrap(),
+            32768,
+            Claim::new(Popper::Watcher),
+        )
+        .unwrap()
+        .batch
+        .unwrap();
+    bus.relay
+        .reserve_native_operation(&receiver.name, batch, 31, &recipient)
+        .unwrap();
+    let original = bus.relay.native_operations().unwrap().remove(0);
+    assert!(
+        bus.relay
+            .complete_native_operation(
+                &original.key(),
+                &NativeOutcome::Completed {
+                    output: vec![b'x'; relay_core::native_operation::MAX_NATIVE_OUTPUT_BYTES + 1],
+                    reply: "oversized output must not settle".into(),
+                },
+                None
+            )
+            .is_err()
+    );
+    assert_eq!(bus.relay.native_operations().unwrap()[0], original);
+    assert!(!bus.relay.settle_native_operation(&original.key()).unwrap());
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 0);
+}
+
+#[test]
+#[trace("FR-1583-AC-2", "FR-1583-AC-4", "FR-19430-AC-4", "FR-19430-AC-5")]
+fn native_managed_original_deadline_fails_once_and_keeps_late_output_historical() {
+    use redis::Commands;
+    use relay_core::receipts::ManagedDisposition;
+    use relay_core::{LaneScope, ScopeRef, ScopeRefKind};
+    let Some((mut bus, receiver, recipient, sender)) = setup("native-managed-p4") else {
+        return;
+    };
+    bus.relay
+        .pop_inbox(&receiver.name, NonZeroUsize::new(1).unwrap())
+        .unwrap();
+    let author = "fixture:work:plan";
+    let scope = LaneScope {
+        refs: vec![ScopeRef {
+            kind: ScopeRefKind::Ticket,
+            id: "SWM-1469".into(),
+            label: None,
+        }],
+        description: None,
+        set_by: author.into(),
+        set_at_ms: 0,
+    };
+    let message = Message {
+        from: author.parse().unwrap(),
+        to: Target::Agent(receiver.name.clone()),
+        text: "exact managed native original".into(),
+        sent_at_ms: bus.relay.relay_now_ms().unwrap(),
+        forwarded: false,
+        assignment: None,
+    };
+    bus.relay
+        .assign(&recipient.lane, &scope, &message, 0)
+        .unwrap();
+    let batch = bus
+        .relay
+        .pop_inbox_budget(
+            &receiver.name,
+            NonZeroUsize::new(1).unwrap(),
+            32768,
+            Claim::new(Popper::Watcher),
+        )
+        .unwrap()
+        .batch
+        .unwrap();
+    assert_eq!(
+        bus.relay
+            .prepare_openshell_delivery(&receiver.name, batch, &recipient)
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
+    bus.relay
+        .reserve_native_operation(&receiver.name, batch, 32, &recipient)
+        .unwrap();
+    let mut original = bus.relay.native_operations().unwrap().remove(0);
+    let deadline = original.managed.as_ref().unwrap().deadline_ms;
+    bus.relay
+        .complete_native_operation(&original.key(), &NativeOutcome::Ambiguous, None)
+        .unwrap();
+    let retained = bus.relay.native_operations().unwrap().remove(0);
+    assert_eq!(retained.managed.as_ref().unwrap().deadline_ms, deadline);
+    let now = bus.relay.relay_now_ms().unwrap();
+    original.managed.as_mut().unwrap().deadline_ms = now;
+    original.managed.as_mut().unwrap().submitted_at_ms = now - 45_000;
+    let journal = bus.key("native-operations");
+    let _: usize = bus
+        .raw
+        .hset(
+            journal,
+            original.key(),
+            serde_json::to_string(&original).unwrap(),
+        )
+        .unwrap();
+    assert!(!bus.relay.settle_native_operation(&original.key()).unwrap());
+    assert!(!bus.relay.settle_native_operation(&original.key()).unwrap());
+    let failed = bus.relay.native_operations().unwrap().remove(0);
+    assert_eq!(
+        failed.managed.as_ref().unwrap().disposition,
+        ManagedDisposition::Failed
+    );
+    assert!(failed.managed.as_ref().unwrap().may_still_execute);
+    bus.relay
+        .complete_native_operation(
+            &original.key(),
+            &NativeOutcome::Completed {
+                output: b"late attributable original output".to_vec(),
+                reply: "late historical reply".into(),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(!bus.relay.settle_native_operation(&original.key()).unwrap());
+    let late = bus.relay.native_operations().unwrap().remove(0);
+    assert!(matches!(late.outcome, NativeOutcome::Completed { .. }));
+    assert_eq!(
+        late.managed.as_ref().unwrap().disposition,
+        ManagedDisposition::Failed
+    );
+    assert!(!late.receipts_committed);
+    assert_eq!(bus.relay.inbox_len(&sender.name).unwrap(), 0);
+    assert_eq!(
+        bus.relay
+            .reap_expired(&receiver.name, Now::AtMs(i64::MAX))
+            .unwrap()
+            .requeued,
+        0
+    );
+}

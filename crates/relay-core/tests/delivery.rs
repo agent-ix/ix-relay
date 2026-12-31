@@ -620,6 +620,8 @@ fn codex_fleet_possible_submission_is_never_restored_from_unread_observations() 
     );
     let mut expired = record.clone();
     expired.managed.as_mut().unwrap().deadline_ms = bus.relay.relay_now_ms().unwrap();
+    expired.managed.as_mut().unwrap().submitted_at_ms =
+        expired.managed.as_ref().unwrap().deadline_ms - 45_000;
     let key = bus.key(&format!(
         "codex-fleet-receipt:v1:{agent}:{}/{}",
         claims[0].original_id, claims[0].attempt_id

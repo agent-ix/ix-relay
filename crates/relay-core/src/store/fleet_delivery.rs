@@ -99,7 +99,8 @@ impl Relay {
                 {
                     return Err(INVALID_CLAIM);
                 }
-                managed |= relay.check_fleet_body(agent, session, body)?;
+                let row_managed = relay.check_fleet_body(agent, session, body)?;
+                managed |= row_managed;
                 let held = HeldFleetRow {
                     binding: binding(batch, session, claim),
                     row: std::str::from_utf8(row)
@@ -115,7 +116,10 @@ impl Relay {
                     acceptance: None,
                     consumed: None,
                     failure: None,
-                    managed: Some(ManagedDelivery::submitted(now).ok_or(INVALID_CLAIM)?),
+                    managed: row_managed
+                        .then(|| ManagedDelivery::submitted(now).ok_or(INVALID_CLAIM))
+                        .transpose()?,
+                    restored_unsent: false,
                 };
                 txn.hset(&holding, &claim.original_id, encode(&held))
                     .ignore()
@@ -172,10 +176,10 @@ impl Relay {
                     continue;
                 };
                 require_receipt(&record, batch, session)?;
-                if record
-                    .managed
-                    .as_ref()
-                    .is_some_and(|managed| managed.disposition == ManagedDisposition::NotSubmitted)
+                if record.restored_unsent
+                    || record.managed.as_ref().is_some_and(|managed| {
+                        managed.disposition == ManagedDisposition::NotSubmitted
+                    })
                 {
                     restored += 1;
                     continue;
@@ -201,6 +205,7 @@ impl Relay {
                     Some(why.code()),
                 )?);
                 record.failure = Some(why.code().into());
+                record.restored_unsent = true;
                 if let Some(managed) = record.managed.as_mut() {
                     managed.disposition = ManagedDisposition::NotSubmitted;
                     managed.may_still_execute = false;
@@ -260,12 +265,17 @@ impl Relay {
                     }
                     continue;
                 }
-                let current = record
-                    .managed
-                    .as_ref()
-                    .is_some_and(|managed| managed.proof_live(now));
                 if let Some(held) = relay.held_fleet_row(agent, batch, session, claim)? {
                     let body = held_body(&held, agent, batch, claim)?;
+                    let ordinary = decode_delivery_entry(body)
+                        .map_err(|_| INVALID_CLAIM)?
+                        .0
+                        .assignment
+                        .is_none();
+                    let current = record
+                        .managed
+                        .as_ref()
+                        .map_or(ordinary, |managed| managed.proof_live(now));
                     if current {
                         events.push(legacy_event(
                             &record,
@@ -344,36 +354,45 @@ impl Relay {
                 let held = held.ok_or(INVALID_CLAIM)?;
                 let body = held_body(&held, agent, batch, claim)?;
                 relay.watch_assignment_proofs([body])?;
-                let current_scope = relay
-                    .check_fleet_body(agent, session, body)
-                    .unwrap_or(false);
-                let managed = record.managed.as_mut().ok_or(INVALID_CLAIM)?;
-                if !managed.proof_live(now) || !current_scope {
-                    if managed.historical_turn.is_some_and(|prior| prior != turn) {
-                        return Err(INVALID_CLAIM);
+                let ordinary = decode_delivery_entry(body)
+                    .map_err(|_| INVALID_CLAIM)?
+                    .0
+                    .assignment
+                    .is_none();
+                if !ordinary {
+                    let current_scope = match relay.check_fleet_body(agent, session, body) {
+                        Ok(current) => current,
+                        Err(Error::DeliveryPreparation(_)) => false,
+                        Err(error) => return Err(error),
+                    };
+                    let managed = record.managed.as_mut().ok_or(INVALID_CLAIM)?;
+                    if !managed.proof_live(now) || !current_scope {
+                        if managed.historical_turn.is_some_and(|prior| prior != turn) {
+                            return Err(INVALID_CLAIM);
+                        }
+                        managed.historical_turn = Some(turn);
+                        if now >= managed.deadline_ms
+                            && managed.disposition == ManagedDisposition::ConsumptionPending
+                        {
+                            managed.disposition = ManagedDisposition::Failed;
+                            managed.reason = Some(ManagedFailure::ProofDeadlineElapsed);
+                            record.failure = Some("managed_not_consumed".into());
+                            events.push(legacy_event(
+                                &record,
+                                body,
+                                now,
+                                "managed_failed",
+                                ReceiptOutcome::DeadLettered,
+                                None,
+                                Some("managed_not_consumed"),
+                            )?);
+                        }
+                        relay.write_fleet_receipt(&mut txn, &record);
+                        continue;
                     }
-                    managed.historical_turn = Some(turn);
-                    if now >= managed.deadline_ms
-                        && managed.disposition == ManagedDisposition::ConsumptionPending
-                    {
-                        managed.disposition = ManagedDisposition::Failed;
-                        managed.reason = Some(ManagedFailure::ProofDeadlineElapsed);
-                        record.failure = Some("managed_not_consumed".into());
-                        events.push(legacy_event(
-                            &record,
-                            body,
-                            now,
-                            "managed_failed",
-                            ReceiptOutcome::DeadLettered,
-                            None,
-                            Some("managed_not_consumed"),
-                        )?);
-                    }
-                    relay.write_fleet_receipt(&mut txn, &record);
-                    continue;
+                    managed.disposition = ManagedDisposition::Consumed;
+                    managed.may_still_execute = false;
                 }
-                managed.disposition = ManagedDisposition::Consumed;
-                managed.may_still_execute = false;
                 record.consumed = Some(turn);
                 settled += 1;
                 events.push(legacy_event(
@@ -421,7 +440,13 @@ impl Relay {
             .map(|contents| decode(&key, contents))
             .transpose()?;
         if record.as_ref().is_some_and(|record| {
-            !matches!(record.schema, 1 | 2) || record.recipient != *agent || record.claim != *claim
+            !matches!(record.schema, 1 | 2)
+                || record.recipient != *agent
+                || record.claim != *claim
+                || record.managed.as_ref().is_some_and(|managed| {
+                    managed.submitted_at_ms <= 0
+                        || managed.submitted_at_ms.checked_add(45_000) != Some(managed.deadline_ms)
+                })
         }) {
             return Err(INVALID_CLAIM);
         }

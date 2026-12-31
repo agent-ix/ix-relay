@@ -100,6 +100,9 @@ pub struct CodexFleetReceipt {
     /// Legacy records without this evidence remain quarantined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed: Option<ManagedDelivery>,
+    /// Exact affirmative pre-submission restoration already committed.
+    #[serde(default)]
+    pub restored_unsent: bool,
 }
 
 /// One managed result, retained with the original custody record.

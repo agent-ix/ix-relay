@@ -37,9 +37,23 @@ impl Relay {
     #[implements("FR-081-AC-7", "FR-081-AC-8")]
     pub fn publish_validity_notices(&mut self) -> Result<usize> {
         let outbox = self.keys.validity_notices_key();
-        let pending: Vec<(String, String)> = self.conn.hgetall(&outbox)?;
+        let count: usize = self.conn.hlen(&outbox)?;
+        if count > crate::receipts::RECEIPT_EVENT_CAP {
+            return Err(crate::Error::DeliveryPreparation(
+                "expiry notification capacity exceeded",
+            ));
+        }
+        let metadata = self.keys.receipt_meta_key();
+        let cursor: Option<u64> = self.conn.hget(&metadata, "validity-notice-cursor")?;
+        let (next, pending): (u64, Vec<(String, String)>) = redis::cmd("HSCAN")
+            .arg(&outbox)
+            .arg(cursor.unwrap_or(0))
+            .arg("COUNT")
+            .arg(50)
+            .query(&mut self.conn)?;
+        let _: usize = self.conn.hset(&metadata, "validity-notice-cursor", next)?;
         let mut published = 0;
-        for (id, raw) in pending.into_iter().take(50) {
+        for (id, raw) in pending {
             let notice: ExpiryNotice = decode(&outbox, &raw)?;
             let Some(sender) = &notice.sender_queue else {
                 continue;

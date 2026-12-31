@@ -15,7 +15,10 @@ use crate::{
         MAX_NATIVE_OPERATIONS, MAX_NATIVE_OUTPUT_BYTES, NativeOperation, NativeOriginal,
         NativeOutcome,
     },
-    receipts::{DeliveryEvidence, ReceiptEvent, ReceiptOutcome},
+    receipts::{
+        DeliveryEvidence, ManagedDelivery, ManagedDisposition, ManagedFailure, ReceiptEvent,
+        ReceiptOutcome,
+    },
 };
 
 const INVALID: Error =
@@ -82,12 +85,32 @@ impl Relay {
                 }
             }
             let rows: Vec<Vec<u8>> = relay.conn.lrange(&inflight, 0, -1)?;
+            relay.watch_assignment_proofs(
+                rows.iter()
+                    .filter_map(|row| claimed_body(row, batch, Popper::Watcher)),
+            )?;
             let mut originals = Vec::new();
             for row in rows {
                 let Some(body) = claimed_body(&row, batch, Popper::Watcher) else {
                     continue;
                 };
                 let (message, metadata) = decode_delivery_entry(body).map_err(|_| INVALID)?;
+                if let Some(stamp) = &message.assignment
+                    && (stamp.session.as_str() != recipient.thread_id
+                        || relay.check_assignment(lead, stamp)?
+                            != crate::delivery::AssignmentState::Current)
+                {
+                    return Err(INVALID);
+                }
+                let sender_queue = super::receipts::entry_validity(body)?
+                    .and_then(|validity| validity.sender_queue)
+                    .or_else(|| {
+                        message
+                            .from
+                            .as_str()
+                            .starts_with("session/")
+                            .then(|| message.from.clone())
+                    });
                 let metadata = metadata.ok_or(INVALID)?;
                 let receipt_attempt = metadata.attempt.ok_or(INVALID)?;
                 if metadata.original.is_empty() || receipt_attempt.is_empty() {
@@ -98,12 +121,19 @@ impl Relay {
                     message,
                     original_id: metadata.original,
                     receipt_attempt,
+                    sender_queue,
                 });
             }
             // The public native route promises one original per completed turn.
             if originals.len() != 1 {
                 return Err(INVALID);
             }
+            let now = relay.relay_now_ms()?;
+            let managed = originals
+                .iter()
+                .any(|original| original.message.assignment.is_some())
+                .then(|| ManagedDelivery::submitted(now).ok_or(INVALID))
+                .transpose()?;
             let operation = NativeOperation {
                 schema: 1,
                 lead: lead.clone(),
@@ -111,7 +141,8 @@ impl Relay {
                 attempt_id,
                 recipient: recipient.clone(),
                 originals,
-                prepared_at_ms: relay.relay_now_ms()?,
+                prepared_at_ms: now,
+                managed,
                 outcome: NativeOutcome::PossibleExec,
                 recipient_unavailable: None,
                 receipts_committed: false,
@@ -213,13 +244,83 @@ impl Relay {
             if operation.receipts_committed || operation.settled {
                 return Ok(());
             }
+            if operation.managed.is_none()
+                && operation
+                    .originals
+                    .iter()
+                    .any(|original| original.message.assignment.is_some())
+            {
+                return Ok(());
+            }
             let now = relay.relay_now_ms()?;
             let mut events = Vec::new();
             let mut txn = redis::pipe();
             txn.atomic();
+            let managed_expired = operation
+                .managed
+                .as_ref()
+                .is_some_and(|managed| now >= managed.deadline_ms);
+            let managed_proof_current = if operation.managed.is_some() && !managed_expired {
+                relay.watch_assignment_proofs(operation.originals.iter().filter_map(
+                    |original| {
+                        claimed_body(
+                            &original.row,
+                            BatchId::new(operation.batch),
+                            Popper::Watcher,
+                        )
+                    },
+                ))?;
+                let mut current = true;
+                for original in &operation.originals {
+                    if let Some(stamp) = &original.message.assignment {
+                        current &= relay.check_assignment(&operation.lead, stamp)?
+                            == crate::delivery::AssignmentState::Current;
+                    }
+                }
+                current
+            } else {
+                true
+            };
+            if let Some(managed) = operation.managed.as_mut() {
+                if managed.disposition == ManagedDisposition::Failed {
+                    return Ok(());
+                }
+                if now >= managed.deadline_ms {
+                    managed.disposition = ManagedDisposition::Failed;
+                    managed.reason = Some(ManagedFailure::ProofDeadlineElapsed);
+                    for original in &operation.originals {
+                        let mut event = native_event(
+                            &operation,
+                            original,
+                            now,
+                            ReceiptOutcome::DeadLettered,
+                            None,
+                        );
+                        event.reason = Some("managed_not_consumed".into());
+                        events.push(event);
+                    }
+                    relay.append_handoff_receipts(&mut txn, &events)?;
+                    txn.hset(&journal, key, encode(&operation))
+                        .ignore()
+                        .hset(
+                            relay.keys.receipt_meta_key(),
+                            format!("managed-recovery:{key}"),
+                            encode(&operation),
+                        )
+                        .ignore();
+                    return relay.execute_handoff(&txn);
+                }
+                if !managed_proof_current {
+                    return Ok(());
+                }
+            }
             match &operation.outcome {
                 NativeOutcome::PossibleExec | NativeOutcome::Ambiguous => return Ok(()),
                 NativeOutcome::Completed { .. } => {
+                    if let Some(managed) = operation.managed.as_mut() {
+                        managed.disposition = ManagedDisposition::Consumed;
+                        managed.may_still_execute = false;
+                    }
                     for original in &operation.originals {
                         events.push(native_event(
                             &operation,
@@ -241,7 +342,7 @@ impl Relay {
                     let inbox = relay.keys.inbox_key(&operation.lead);
                     let dead = relay.keys.dead_letter_key(&operation.lead);
                     redis::cmd("WATCH")
-                        .arg([inbox.as_str(), dead.as_str()])
+                        .arg(&[inbox.as_str(), dead.as_str()])
                         .exec(&mut relay.conn)?;
                     relay.key_type(if *undeliverable { &dead } else { &inbox }, "list")?;
                     for original in operation.originals.iter().rev() {
@@ -293,19 +394,19 @@ impl Relay {
                 operation.recipient.thread_id, original.original_id
             );
             let message = Message {
-                from: operation.lead.clone(),
+                from: operation.recipient.lane.parse()?,
                 to: Target::Agent(original.message.from.clone()),
                 text: format!(
                     "[reply batch={} thread={}] {}",
                     operation.batch, operation.recipient.thread_id, reply
                 ),
-                sent_at_ms: operation.prepared_at_ms,
+                sent_at_ms: self.relay_now_ms()?,
                 forwarded: false,
                 assignment: None,
             };
             Self::validate_external_message(&message)?;
             Self::validate_message(&message)?;
-            let sender = &original.message.from;
+            let sender = original.sender_queue.as_ref().ok_or(INVALID)?;
             if !self
                 .conn
                 .hexists::<_, _, bool>(self.keys.agents_key(), sender.as_str())?
