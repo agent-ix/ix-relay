@@ -1534,6 +1534,7 @@ impl Lab {
         Ok(())
     }
 
+    #[implements("FR-19430-AC-3")]
     fn provision_image(&mut self) -> Result<()> {
         let context = self.config.evidence_dir.join("image");
         fs::create_dir(&context)?;
