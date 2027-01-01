@@ -68,7 +68,11 @@ fn same_metadata(source: &Registration, observed: &Registration) -> bool {
         }
         registration
     };
-    without_diagnostic_times(source) == without_diagnostic_times(observed)
+    let mut observed = without_diagnostic_times(observed);
+    if observed.kind == "codex" && observed.codex_home.is_none() {
+        observed.codex_home = source.codex_home.clone();
+    }
+    without_diagnostic_times(source) == observed
 }
 fn duration(name: &str) -> DurationPolicy {
     DurationPolicy {

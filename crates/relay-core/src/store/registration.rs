@@ -354,7 +354,7 @@ fn move_diagnostic_visible(history: &MoveHistory, diagnostic: &crate::moves::Mov
             .is_none_or(|(_, entry)| diagnostic.at_ms.saturating_sub(entry.at_ms) >= 5 * 60 * 1000)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt<E, R> {
     context: machine::ReceiptContext,
@@ -364,6 +364,44 @@ struct Receipt<E, R> {
     committed: R,
     registration: Option<registration::RecordedEvent>,
     directory: Option<crate::directory_observation::DirectoryObservation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncodedReceipt {
+    context: machine::ReceiptContext,
+    source: Option<IdentityRef>,
+    envelope: Box<serde_json::value::RawValue>,
+    committed: Box<serde_json::value::RawValue>,
+    registration: Option<Box<serde_json::value::RawValue>>,
+    directory: Option<Box<serde_json::value::RawValue>>,
+}
+
+impl<'de, E: DeserializeOwned, R: DeserializeOwned> Deserialize<'de> for Receipt<E, R> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let raw = EncodedReceipt::deserialize(deserializer)?;
+        // Decode the same exact fields one at a time; the bounded JSON stays
+        // heap-backed instead of nesting large generated receipt visitors.
+        Ok(Self {
+            context: raw.context,
+            source: raw.source,
+            envelope: serde_json::from_str(raw.envelope.get()).map_err(serde::de::Error::custom)?,
+            committed: serde_json::from_str(raw.committed.get())
+                .map_err(serde::de::Error::custom)?,
+            registration: raw
+                .registration
+                .map(|value| serde_json::from_str(value.get()))
+                .transpose()
+                .map_err(serde::de::Error::custom)?,
+            directory: raw
+                .directory
+                .map(|value| serde_json::from_str(value.get()))
+                .transpose()
+                .map_err(serde::de::Error::custom)?,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -3033,10 +3071,16 @@ impl Relay {
             )
             .into());
         }
-        if !registration::same_location_projection(&current.metadata, metadata)?
-            || current.metadata.kind != metadata.kind
-            || current.metadata.cwd != metadata.cwd
-            || current.metadata.codex_home != metadata.codex_home
+        let retained = snapshot.metadata_for(&state.binding)?.ok_or_else(|| {
+            Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "current raw metadata projection unavailable",
+            )
+        })?;
+        if !registration::same_location_projection(&retained, metadata)?
+            || retained.kind != metadata.kind
+            || retained.cwd != metadata.cwd
+            || retained.codex_home != metadata.codex_home
         {
             return Err(Rejection::new(
                 RejectionCode::StaleRevision,

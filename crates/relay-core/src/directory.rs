@@ -865,20 +865,31 @@ fn refresh_current(record: &Record, event: &Event, evidence: &Evidence, policy: 
             }))
         }
         Input::DirectoryRefreshFailed(failure) => {
-            let scope_current = Truth::known(
-                failure.publication_generation == scope
-                    && record
-                        .publication
-                        .as_ref()
-                        .is_none_or(|publication| publication.host == failure.host)
-                    && match (&record.refresh, &failure.refresh) {
-                        (Some(refresh), Some(identity)) => {
-                            refresh.identity == *identity && refresh.host == failure.host
-                        }
-                        (None, None) => record.state == State::Fresh,
-                        _ => false,
-                    },
-            );
+            let scope_current = if event.actor == Actor::Resolver && failure.deadline.is_none() {
+                Truth::known(record.refresh.as_ref().is_some_and(|refresh| {
+                    refresh.publication_generation == failure.publication_generation
+                        && failure.refresh.as_ref() == Some(&refresh.identity)
+                        && failure.host == refresh.host
+                        && record.lookup.as_ref().is_some_and(|lookup| {
+                            lookup.host == failure.host && lookup.refresh == failure.refresh
+                        })
+                }))
+            } else {
+                Truth::known(
+                    failure.publication_generation == scope
+                        && record
+                            .publication
+                            .as_ref()
+                            .is_none_or(|publication| publication.host == failure.host)
+                        && match (&record.refresh, &failure.refresh) {
+                            (Some(refresh), Some(identity)) => {
+                                refresh.identity == *identity && refresh.host == failure.host
+                            }
+                            (None, None) => record.state == State::Fresh,
+                            _ => false,
+                        },
+                )
+            };
             let timeout = if failure.deadline.is_some() {
                 match (
                     deadline_for(record, event),

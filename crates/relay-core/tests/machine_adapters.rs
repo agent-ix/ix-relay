@@ -1543,10 +1543,11 @@ fn assert_stale_send(bus: &mut Bus, record: &NativeRecord, proof: &DirectoryReci
         .inbox_len(&record.registration.name)
         .expect("queue before");
     let message = message(record, bus.relay.relay_now_ms().expect("server clock"));
-    assert!(matches!(
-        bus.relay.send_directory(&message, proof),
-        Err(Error::DirectoryChanged)
-    ));
+    let result = bus.relay.send_directory(&message, proof);
+    assert!(
+        matches!(result, Err(Error::DirectoryChanged)),
+        "stale protected enqueue result: {result:?}"
+    );
     assert_eq!(
         bus.relay
             .inbox_len(&record.registration.name)
