@@ -7,6 +7,8 @@
     reason = "fixture assertions fail the contract test"
 )]
 
+use std::{cell::RefCell, collections::BTreeMap};
+
 use ix_trace_rs::trace;
 use relay_core::{
     Address,
@@ -16,13 +18,14 @@ use relay_core::{
         SPEC_REVISION,
     },
     registration::{
-        self, AddressIndexEvidence, AuthorityEvidence, BusinessRequest, ClaimEvidence, Coverage,
-        CustodyEvidence, DisplacedWaitEvidence, EffectKind as F, EmissionKind as O, Event,
-        Evidence, FenceEvidence, HeartbeatEvidence, Holder, HomeEvidence, Kind, NativeEvidence,
-        PaneLocationEvidence, PaneLocator, Policy, ReplacementAdmissionHold,
+        self, AddressIndexEvidence, AuthorityEvidence, BusinessRequest, BusinessRequestRecord,
+        ClaimEvidence, Coverage, CustodyEvidence, DisplacedWaitEvidence, EffectKind as F,
+        EmissionKind as O, Event, Evidence, FenceEvidence, HeartbeatEvidence, Holder, HomeEvidence,
+        Kind, NativeEvidence, OriginalLookup, PaneLocationEvidence, PaneLocator, Policy,
+        RecordedEvent, RegistrationClocks, ReplacementAdmissionHold,
         ReplacementCancellationEvidence, ReplacementIntent, ReplacementObservationEvidence,
-        ReplacementPhase, ReplacementReadback, ReplacementRequest, ResolutionEvidence,
-        RetirementEvidence, RetirementReason, RoleOwner, StartEvidence, State,
+        ReplacementOriginalLookup, ReplacementPhase, ReplacementReadback, ReplacementRequest,
+        ResolutionEvidence, RetirementEvidence, RetirementReason, RoleOwner, StartEvidence, State,
         SuccessorAbsenceEvidence, SuccessorEvidence, TopologyEvidence, TopologyLossEvidence,
         Transition,
     },
@@ -108,8 +111,168 @@ fn policy() -> Policy {
     }
 }
 
+/// Canonical originals from actual reducer outputs, scoped to a controlled cut.
+/// This journal supplies no native, topology, policy or custody facts.
+#[derive(Clone, Default)]
+struct CanonicalJournal {
+    originals: BTreeMap<IdentityRef, RecordedEvent>,
+    admission: Option<BusinessRequestRecord>,
+    clocks: BTreeMap<IdentityRef, relay_core::machine::Deadline>,
+    transitions: BTreeMap<IdentityRef, Transition>,
+}
+
+thread_local! {
+    static JOURNALS: RefCell<BTreeMap<String, CanonicalJournal>> = RefCell::default();
+}
+
+fn snapshot_key(state: &State) -> String {
+    serde_json::to_string(state).expect("exact controlled state cut")
+}
+
+fn journal(state: &State) -> CanonicalJournal {
+    JOURNALS.with(|journals| {
+        let journals = journals.borrow();
+        journals
+            .get(&snapshot_key(state))
+            .cloned()
+            .unwrap_or_else(|| {
+                journals
+                    .values()
+                    .filter(|journal| {
+                        state.admission.as_ref().is_some_and(|reference| {
+                            journal
+                                .admission
+                                .as_ref()
+                                .map(BusinessRequestRecord::reference)
+                                .as_ref()
+                                == Some(reference)
+                        })
+                    })
+                    .max_by_key(|journal| journal.originals.len())
+                    .cloned()
+                    .expect("controlled cut or exact canonical admission must already exist")
+            })
+    })
+}
+
+fn admission(state: &State) -> Option<BusinessRequestRecord> {
+    journal(state).admission
+}
+
+fn hold_admission(state: &State, original: BusinessRequestRecord) {
+    let mut cut = journal(state);
+    cut.admission = Some(original);
+    JOURNALS.with(|journals| journals.borrow_mut().insert(snapshot_key(state), cut));
+}
+
+fn clock_history(state: &State) -> Vec<relay_core::machine::Deadline> {
+    journal(state).clocks.into_values().collect()
+}
+
+fn recorded(state: &State, event: &IdentityRef) -> RecordedEvent {
+    journal(state)
+        .originals
+        .get(event)
+        .expect("canonical accepted original")
+        .clone()
+}
+
+fn original_transition(state: &State, event: &IdentityRef) -> Transition {
+    journal(state)
+        .transitions
+        .get(event)
+        .expect("canonical original outcome")
+        .clone()
+}
+
+fn bind_journal_cut(state: &State, event: &Event, evidence: &mut Evidence) {
+    let cut = journal(state);
+    evidence.original = cut.originals.get(&event.identity).cloned().map_or_else(
+        || OriginalLookup::Absent {
+            event: event.identity.clone(),
+            subject: state.binding.identity.clone(),
+        },
+        |record| OriginalLookup::Present(Box::new(record)),
+    );
+    evidence.admission = cut.admission;
+    evidence.producers = state
+        .deadlines()
+        .filter_map(|clock| cut.originals.get(&clock.start_event).cloned())
+        .collect();
+    evidence.replacement_original =
+        event
+            .replacement
+            .as_ref()
+            .map_or(ReplacementOriginalLookup::Unknown, |intent| {
+                cut.originals
+                    .values()
+                    .find(|original| {
+                        original.event.subject == event.subject
+                            && original.event.kind == event.kind
+                            && original.event.actor == event.actor
+                            && original
+                                .event
+                                .replacement
+                                .as_ref()
+                                .is_some_and(|request| request.identity == intent.identity)
+                    })
+                    .cloned()
+                    .map_or_else(
+                        || ReplacementOriginalLookup::Absent {
+                            intent: intent.identity.clone(),
+                            kind: event.kind,
+                            actor: event.actor,
+                        },
+                        |original| ReplacementOriginalLookup::Present(Box::new(original)),
+                    )
+            });
+}
+
+fn reduce(
+    state: &State,
+    event: &Event,
+    evidence: &Evidence,
+    policy: &Policy,
+) -> Result<Transition, relay_core::machine::Rejection> {
+    let mut cut = journal(state);
+    let mut qualified = evidence.clone();
+    let mut lookup = Evidence::default();
+    bind_journal_cut(state, event, &mut lookup);
+    qualified.original = lookup.original;
+    qualified.replacement_original = lookup.replacement_original;
+    let result = registration::transition(state, event, &qualified, policy)?;
+    if !result.replay {
+        cut.originals.insert(
+            event.identity.clone(),
+            RecordedEvent {
+                event: Box::new(event.clone()),
+                disposition: result.disposition.clone(),
+            },
+        );
+        if let Some(admission) = &result.original {
+            cut.admission = Some(admission.clone());
+        }
+        for clock in result.next.deadlines().chain(result.clock_changes.iter()) {
+            cut.clocks.insert(clock.identity.clone(), clock.clone());
+        }
+        cut.transitions
+            .insert(event.identity.clone(), result.clone());
+        JOURNALS.with(|journals| {
+            journals
+                .borrow_mut()
+                .insert(snapshot_key(&result.next), cut)
+        });
+    }
+    Ok(result)
+}
+
 fn absent() -> State {
-    State {
+    JOURNALS.with(|journals| journals.borrow_mut().clear());
+    bare_absent()
+}
+
+fn bare_absent() -> State {
+    let state = State {
         binding: RegistrationBindingRef {
             identity: identity("registration", "relay-owner", "registration-1"),
             revision: 0,
@@ -119,21 +282,31 @@ fn absent() -> State {
             status: Status::Absent,
             lease: None,
         },
-        request: None,
-        deadlines: Vec::new(),
+        admission: None,
+        clocks: RegistrationClocks::default(),
         fence: None,
-        processed: Vec::new(),
         home: None,
         replacement: None,
         pane: None,
-    }
+    };
+    seed_empty_journal(&state);
+    state
+}
+
+fn seed_empty_journal(state: &State) {
+    assert_eq!(state.binding.status, Status::Absent);
+    assert!(state.admission.is_none());
+    JOURNALS.with(|journals| {
+        journals
+            .borrow_mut()
+            .entry(snapshot_key(state))
+            .or_default();
+    });
 }
 
 fn request(state: &State, policy: &Policy) -> BusinessRequest {
-    state
-        .request
-        .as_ref()
-        .map(|record| record.request.clone())
+    admission(state)
+        .map(|record| record.request)
         .unwrap_or_else(|| BusinessRequest {
             original: identity(
                 "original_request",
@@ -201,7 +374,11 @@ fn inputs(state: &State, kind: Kind, actor: Actor, id: &str) -> (Event, Evidence
         domain: "test-durable-clock".into(),
         now_ms: 1000,
     };
-    let evidence = Evidence {
+    let mut evidence = Evidence {
+        original: OriginalLookup::Unknown,
+        admission: None,
+        producers: Vec::new(),
+        replacement_original: ReplacementOriginalLookup::Unknown,
         authority: Some(AuthorityEvidence {
             reference: reference(state, &authority_owner, "actor-proof"),
             actor: actor_identity.clone(),
@@ -339,12 +516,13 @@ fn inputs(state: &State, kind: Kind, actor: Actor, id: &str) -> (Event, Evidence
         replacement_cancellation: None,
         pane: None,
     };
+    bind_journal_cut(state, &event, &mut evidence);
     (event, evidence, policy)
 }
 
 fn step(state: &State, kind: Kind, actor: Actor, label: &str) -> State {
     let (event, evidence, policy) = inputs(state, kind, actor, label);
-    registration::transition(state, &event, &evidence, &policy)
+    reduce(state, &event, &evidence, &policy)
         .expect("fixture's genuine transition")
         .next
 }
@@ -424,7 +602,7 @@ fn pane_bound() -> (State, State, PaneLocator) {
         "qualified-initial-pane",
     );
     qualify_pane(&pending, &mut evidence, &initial);
-    let verified = registration::transition(&pending, &event, &evidence, &policy)
+    let verified = reduce(&pending, &event, &evidence, &policy)
         .expect("T03 binds independently qualified first pane");
     assert_move(
         &verified,
@@ -440,8 +618,8 @@ fn pane_bound() -> (State, State, PaneLocator) {
         "qualified-initial-presence",
     );
     qualify_pane(&verified.next, &mut evidence, &initial);
-    let live = registration::transition(&verified.next, &event, &evidence, &policy)
-        .expect("T05 retains exact initial pane");
+    let live =
+        reduce(&verified.next, &event, &evidence, &policy).expect("T05 retains exact initial pane");
     assert_move(
         &live,
         Status::Live,
@@ -471,7 +649,7 @@ fn same_address_different_source_locator_uses_original_t11_t12_and_exact_replay(
             "same-label-current-source-moved",
         );
         qualify_pane(&live, &mut evidence, &destination);
-        let moving = registration::transition(&live, &event, &evidence, &policy)
+        let moving = reduce(&live, &event, &evidence, &policy)
             .expect("distinct source coordinates move without changing labels");
         assert_move(
             &moving,
@@ -485,8 +663,7 @@ fn same_address_different_source_locator_uses_original_t11_t12_and_exact_replay(
         assert_eq!(moving.next.binding.queue, live.binding.queue);
         let deadline = moving
             .next
-            .deadlines
-            .last()
+            .deadline(ClockPurpose::Relink)
             .expect("original approved P17")
             .clone();
         assert_eq!(deadline.start_event, event.identity);
@@ -498,7 +675,7 @@ fn same_address_different_source_locator_uses_original_t11_t12_and_exact_replay(
             "same-label-final-current-pane",
         );
         qualify_pane(&moving.next, &mut evidence, &destination);
-        let moved = registration::transition(&moving.next, &finished, &evidence, &policy)
+        let moved = reduce(&moving.next, &finished, &evidence, &policy)
             .expect("T12 commits current qualified destination");
         assert_move(
             &moved,
@@ -517,9 +694,10 @@ fn same_address_different_source_locator_uses_original_t11_t12_and_exact_replay(
         assert_eq!(moved.next.binding.address, live.binding.address);
         let mut cancelled = deadline;
         cancelled.ended_by = Some(finished.identity.clone());
-        assert!(moved.next.deadlines.contains(&cancelled));
+        assert!(moved.clock_changes.contains(&cancelled));
+        assert!(moved.next.clocks.relink.is_none());
         assert_eq!(moved.evidence, references(&evidence));
-        let replay = registration::transition(&moved.next, &finished, &evidence, &policy)
+        let replay = reduce(&moved.next, &finished, &evidence, &policy)
             .expect("exact original final replay");
         assert!(replay.replay);
         assert_eq!(replay.next, moved.next);
@@ -539,7 +717,7 @@ fn pane_movement_refuses_equal_missing_foreign_stale_and_partial_source_records(
         "pane-negative-source",
     );
     qualify_pane(&live, &mut source, &target);
-    let moving = registration::transition(&live, &event, &source, &policy)
+    let moving = reduce(&live, &event, &source, &policy)
         .expect("actual T11 for T12 refusal oracles")
         .next;
     for (base, kind) in [
@@ -654,7 +832,7 @@ fn pane_movement_refuses_equal_missing_foreign_stale_and_partial_source_records(
                 _ => unreachable!("closed oracle cases"),
             };
             assert_eq!(
-                registration::transition(&state, &event, &evidence, &policy)
+                reduce(&state, &event, &evidence, &policy)
                     .expect_err(case)
                     .code,
                 expected,
@@ -677,7 +855,7 @@ fn native_start_and_heartbeat_never_relocate_an_already_bound_pane() {
         "separately-qualified-first-pane-at-T05",
     );
     qualify_pane(&native_only, &mut evidence, &original);
-    let first = registration::transition(&native_only, &event, &evidence, &policy)
+    let first = reduce(&native_only, &event, &evidence, &policy)
         .expect("T05 may establish an independently qualified initial pane");
     assert_move(
         &first,
@@ -699,13 +877,13 @@ fn native_start_and_heartbeat_never_relocate_an_already_bound_pane() {
         let (event, mut evidence, policy) = inputs(state, kind, actor, "non-moving-native-input");
         qualify_pane(state, &mut evidence, &changed);
         assert_eq!(
-            registration::transition(state, &event, &evidence, &policy)
+            reduce(state, &event, &evidence, &policy)
                 .expect_err("only admitted location transitions may move the bound locator")
                 .code,
             RejectionCode::Blocked
         );
         qualify_pane(state, &mut evidence, &original);
-        let unchanged = registration::transition(state, &event, &evidence, &policy)
+        let unchanged = reduce(state, &event, &evidence, &policy)
             .expect("independent same-pane current presence");
         assert_eq!(unchanged.next.pane.as_ref(), Some(&original));
     }
@@ -733,12 +911,12 @@ fn held_reverification_and_cancelled_claim_bind_only_the_qualified_current_pane(
     let mut missing = evidence.clone();
     missing.pane = None;
     assert_eq!(
-        registration::transition(&unverified, &event, &missing, &policy)
+        reduce(&unverified, &event, &missing, &policy)
             .expect_err("T08 cannot call a bound pane absent")
             .code,
         RejectionCode::EvidenceUnknown
     );
-    let admitted = registration::transition(&unverified, &event, &evidence, &policy)
+    let admitted = reduce(&unverified, &event, &evidence, &policy)
         .expect("T08 qualified new same-native pane");
     assert_move(
         &admitted,
@@ -756,7 +934,7 @@ fn held_reverification_and_cancelled_claim_bind_only_the_qualified_current_pane(
     let lease = live.binding.lease.as_ref().expect("actual original P15");
     expiry.deadline = Some(lease.identity.clone());
     evidence.clock.as_mut().expect("actual clock").now_ms = lease.ends_at_ms;
-    let stale = registration::transition(&live, &expiry, &evidence, &policy)
+    let stale = reduce(&live, &expiry, &evidence, &policy)
         .expect("T09 preserves committed pane")
         .next;
     assert_eq!(stale.pane.as_ref(), Some(&original));
@@ -771,13 +949,13 @@ fn held_reverification_and_cancelled_claim_bind_only_the_qualified_current_pane(
     let mut missing = evidence.clone();
     missing.pane = None;
     assert_eq!(
-        registration::transition(&stale, &event, &missing, &policy)
+        reduce(&stale, &event, &missing, &policy)
             .expect_err("T10 requires actual current pane evidence")
             .code,
         RejectionCode::EvidenceUnknown
     );
-    let admitted = registration::transition(&stale, &event, &evidence, &policy)
-        .expect("T10 binds only qualified current pane");
+    let admitted =
+        reduce(&stale, &event, &evidence, &policy).expect("T10 binds only qualified current pane");
     assert_move(
         &admitted,
         Status::Live,
@@ -799,12 +977,12 @@ fn held_reverification_and_cancelled_claim_bind_only_the_qualified_current_pane(
     let mut missing = evidence.clone();
     missing.pane = None;
     assert_eq!(
-        registration::transition(&world.old, &event, &missing, &policy)
+        reduce(&world.old, &event, &missing, &policy)
             .expect_err("T16 cancellation does not supply current pane authority")
             .code,
         RejectionCode::EvidenceUnknown
     );
-    let restored = registration::transition(&world.old, &event, &evidence, &policy)
+    let restored = reduce(&world.old, &event, &evidence, &policy)
         .expect("T16 needs actual cancellation plus qualified current original pane");
     assert_move(
         &restored,
@@ -837,15 +1015,15 @@ struct ReplacementWorld {
 impl ReplacementWorld {
     fn new(old: State) -> Self {
         let now = old
-            .deadlines
-            .iter()
+            .deadlines()
             .map(|deadline| deadline.started.now_ms)
             .max()
             .unwrap_or(1000);
-        let mut candidate = absent();
+        let mut candidate = bare_absent();
         candidate.binding.identity.id = "successor-registration".into();
         candidate.binding.native = native("successor");
         candidate.binding.queue = "session/test/successor".parse().expect("candidate queue");
+        seed_empty_journal(&candidate);
         for (kind, actor, expected, effects, emitted) in [
             (
                 Kind::RegistrationRequested,
@@ -874,8 +1052,8 @@ impl ReplacementWorld {
             } else {
                 Vec::new()
             };
-            let result = registration::transition(&candidate, &event, &evidence, &policy)
-                .expect("genuine candidate producer");
+            let result =
+                reduce(&candidate, &event, &evidence, &policy).expect("genuine candidate producer");
             assert_move(&result, expected, effects, emitted);
             candidate = result.next;
         }
@@ -978,7 +1156,13 @@ impl ReplacementWorld {
         // The old record projects the same M16-owned intent ledger updated by
         // the candidate's explicit AdmitLive effect; no lifecycle is inferred.
         if let Some(intent) = &self.intent {
+            let old_cut = journal(&self.old);
             self.old.replacement = Some(intent.clone());
+            JOURNALS.with(|journals| {
+                journals
+                    .borrow_mut()
+                    .insert(snapshot_key(&self.old), old_cut)
+            });
         }
         self.hold = self
             .intent
@@ -1059,8 +1243,8 @@ impl ReplacementWorld {
 
     fn observe(&mut self, operator: bool) {
         let (event, evidence, policy) = self.observation(operator);
-        let result = registration::transition(&self.old, &event, &evidence, &policy)
-            .expect("actual fence/hold producer");
+        let result =
+            reduce(&self.old, &event, &evidence, &policy).expect("actual fence/hold producer");
         if operator {
             assert_move(
                 &result,
@@ -1104,7 +1288,7 @@ impl ReplacementWorld {
             Actor::Watcher,
             "exact-candidate-first-heartbeat",
         );
-        let result = registration::transition(&self.candidate, &event, &evidence, &policy)
+        let result = reduce(&self.candidate, &event, &evidence, &policy)
             .expect("only original held candidate admits Live");
         assert_move(
             &result,
@@ -1141,8 +1325,8 @@ impl ReplacementWorld {
 
     fn cancel(&mut self) {
         let (event, evidence, policy) = self.cancel_input();
-        let result = registration::transition(&self.old, &event, &evidence, &policy)
-            .expect("real token revocation producer");
+        let result =
+            reduce(&self.old, &event, &evidence, &policy).expect("real token revocation producer");
         assert_move(
             &result,
             self.old.binding.status,
@@ -1173,7 +1357,7 @@ impl ReplacementWorld {
             "held-old-original-lease-expiry",
         );
         event.deadline = Some(original.identity);
-        let result = registration::transition(&self.old, &event, &evidence, &policy)
+        let result = reduce(&self.old, &event, &evidence, &policy)
             .expect("existing original P15 expiry preserves hold");
         assert_move(
             &result,
@@ -1199,7 +1383,7 @@ impl ReplacementWorld {
 
     fn finish(&mut self) {
         let (event, evidence, policy) = self.final_input();
-        let result = registration::transition(&self.old, &event, &evidence, &policy)
+        let result = reduce(&self.old, &event, &evidence, &policy)
             .expect("actual successor Live permits final replacement");
         assert_move(
             &result,
@@ -1242,9 +1426,22 @@ fn at(status: Status) -> State {
             Actor::Clock,
             "initial-expiry",
         );
-        event.deadline = Some(pending.deadlines[0].identity.clone());
-        evidence.clock.as_mut().expect("clock").now_ms = pending.deadlines[0].ends_at_ms;
-        return registration::transition(&pending, &event, &evidence, &policy)
+        event.deadline = Some(
+            pending
+                .clocks
+                .verification
+                .as_ref()
+                .expect("current original P17")
+                .identity
+                .clone(),
+        );
+        evidence.clock.as_mut().expect("clock").now_ms = pending
+            .clocks
+            .verification
+            .as_ref()
+            .expect("current original P17")
+            .ends_at_ms;
+        return reduce(&pending, &event, &evidence, &policy)
             .expect("pending expiry")
             .next;
     }
@@ -1281,7 +1478,7 @@ fn at(status: Status) -> State {
             let lease = live.binding.lease.as_ref().expect("produced lease");
             event.deadline = Some(lease.identity.clone());
             evidence.clock.as_mut().expect("clock").now_ms = lease.ends_at_ms;
-            registration::transition(&live, &event, &evidence, &policy)
+            reduce(&live, &event, &evidence, &policy)
                 .expect("lease expiry")
                 .next
         }
@@ -1293,7 +1490,7 @@ fn at(status: Status) -> State {
                 "initial-move",
             );
             evidence.topology.as_mut().expect("topology").holders[0].address = moved_address();
-            registration::transition(&live, &event, &evidence, &policy)
+            reduce(&live, &event, &evidence, &policy)
                 .expect("move observation")
                 .next
         }
@@ -1346,7 +1543,7 @@ fn case(row: u8, status: Status, kind: Kind, actor: Actor) -> (State, Event, Evi
             world.inputs(false, kind, actor, &format!("row-{row}-current-cut"));
         return (world.old, event, evidence, policy);
     }
-    let mut state = at(status);
+    let state = at(status);
     let (mut event, mut evidence, policy) = inputs(
         &state,
         kind,
@@ -1371,8 +1568,7 @@ fn case(row: u8, status: Status, kind: Kind, actor: Actor) -> (State, Event, Evi
                 _ => unreachable!(),
             };
             let deadline = state
-                .deadlines
-                .iter()
+                .deadlines()
                 .find(|clock| clock.purpose == purpose && clock.ended_by.is_none())
                 .expect("produced original clock");
             event.deadline = Some(deadline.identity.clone());
@@ -1419,8 +1615,7 @@ fn case(row: u8, status: Status, kind: Kind, actor: Actor) -> (State, Event, Evi
         }
         21 | 22 => {
             evidence.clock.as_mut().expect("clock").now_ms = state
-                .deadlines
-                .iter()
+                .deadlines()
                 .find(|clock| clock.purpose == ClockPurpose::Stale && clock.ended_by.is_none())
                 .expect("T09 stale start")
                 .ends_at_ms;
@@ -1439,10 +1634,10 @@ fn case(row: u8, status: Status, kind: Kind, actor: Actor) -> (State, Event, Evi
                 "unresolved-original",
             );
             original_policy.verification = None;
-            let refusal =
-                registration::transition(&state, &original, &original_evidence, &original_policy)
-                    .expect_err("missing P17");
-            state.request = Some(
+            let refusal = reduce(&state, &original, &original_evidence, &original_policy)
+                .expect_err("missing P17");
+            hold_admission(
+                &state,
                 registration::unresolved_admission(
                     &state,
                     &original,
@@ -1465,6 +1660,7 @@ fn case(row: u8, status: Status, kind: Kind, actor: Actor) -> (State, Event, Evi
         }
         _ => {}
     }
+    bind_journal_cut(&state, &event, &mut evidence);
     (state, event, evidence, policy)
 }
 
@@ -1882,8 +2078,8 @@ fn every_runtime_row_variant_matches_independent_state_effect_and_emission_oracl
                 for actor in &row.actors {
                     let (state, event, evidence, policy) =
                         variant_case(&oracle, variant, *status, *kind, *actor);
-                    let result = registration::transition(&state, &event, &evidence, &policy)
-                        .unwrap_or_else(|error| {
+                    let result =
+                        reduce(&state, &event, &evidence, &policy).unwrap_or_else(|error| {
                             panic!("{source}/{status:?}/{kind:?}/{actor:?}: {error:?}")
                         });
                     assert_eq!(
@@ -1952,14 +2148,14 @@ fn every_runtime_row_variant_matches_independent_state_effect_and_emission_oracl
                         .id = "another-producer".into();
                     unknown_evidence.authority = None;
                     assert_eq!(
-                        registration::transition(&state, &event, &false_evidence, &policy)
+                        reduce(&state, &event, &false_evidence, &policy)
                             .expect_err("false actor cannot authorize effects")
                             .code,
                         RejectionCode::Blocked,
                         "{source}"
                     );
                     assert_eq!(
-                        registration::transition(&state, &event, &unknown_evidence, &policy)
+                        reduce(&state, &event, &unknown_evidence, &policy)
                             .expect_err("unknown actor cannot authorize effects")
                             .code,
                         RejectionCode::EvidenceUnknown,
@@ -1984,17 +2180,19 @@ fn different_event_ids_for_one_business_request_preserve_all_seven_current_nonte
         Status::Stale,
     ] {
         let state = at(status);
-        let original = state.request.clone().expect("original admission");
+        let original = admission(&state).expect("canonical original admission");
         let (first, evidence, policy) = inputs(
             &state,
             Kind::RegistrationRequested,
             Actor::NativeHook,
             "retry-one",
         );
-        let result = registration::transition(&state, &first, &evidence, &policy)
-            .expect("same business request");
+        let result = reduce(&state, &first, &evidence, &policy).expect("same business request");
         assert_eq!(result.next.binding, state.binding);
-        assert_eq!(result.next.deadlines, state.deadlines);
+        assert_eq!(
+            result.next.deadlines().collect::<Vec<_>>(),
+            state.deadlines().collect::<Vec<_>>()
+        );
         assert_eq!(result.next.fence, state.fence);
         assert_eq!(result.original, Some(original.clone()));
         assert_eq!(
@@ -2026,10 +2224,13 @@ fn different_event_ids_for_one_business_request_preserve_all_seven_current_nonte
             "retry-two",
         );
         assert_ne!(first.identity, second.identity);
-        let again = registration::transition(&result.next, &second, &evidence, &policy)
-            .expect("second distinct delivery");
+        let again =
+            reduce(&result.next, &second, &evidence, &policy).expect("second distinct delivery");
         assert_eq!(again.next.binding, state.binding);
-        assert_eq!(again.next.deadlines, state.deadlines);
+        assert_eq!(
+            again.next.deadlines().collect::<Vec<_>>(),
+            state.deadlines().collect::<Vec<_>>()
+        );
         assert_eq!(again.original, Some(original));
         assert_eq!(again.disposition, result.disposition);
         assert!(again.emissions.is_empty());
@@ -2046,7 +2247,7 @@ fn different_event_ids_for_one_business_request_preserve_all_seven_current_nonte
                 _ => unreachable!(),
             }
             assert_eq!(
-                registration::transition(&result.next, &changed, &evidence, &policy)
+                reduce(&result.next, &changed, &evidence, &policy)
                     .expect_err("immutable business payload conflict")
                     .code,
                 RejectionCode::IdentityConflict
@@ -2065,8 +2266,14 @@ fn t01_clock_survives_replay_restart_and_lost_ack_then_exact_t04_consumes_it() {
         Actor::NativeHook,
         "original-clock-request",
     );
-    let accepted = registration::transition(&state, &event, &evidence, &policy).expect("T01");
-    let original = accepted.next.deadlines[0].clone();
+    let accepted = reduce(&state, &event, &evidence, &policy).expect("T01");
+    let original = accepted
+        .next
+        .clocks
+        .verification
+        .as_ref()
+        .expect("current original P17")
+        .clone();
     assert_eq!(original.purpose, ClockPurpose::Verification);
     assert_eq!(original.start_event, event.identity);
     assert_eq!(original.start_revision, accepted.next.binding.revision);
@@ -2079,8 +2286,8 @@ fn t01_clock_survives_replay_restart_and_lost_ack_then_exact_t04_consumes_it() {
     .expect("restart readback");
     let mut later = evidence.clone();
     later.clock.as_mut().expect("clock").now_ms = 1099;
-    let replay = registration::transition(&recovered, &event, &later, &policy)
-        .expect("lost-ack exact original readback");
+    let replay =
+        reduce(&recovered, &event, &later, &policy).expect("lost-ack exact original readback");
     assert!(replay.replay);
     assert_eq!(replay.next, recovered);
     assert!(replay.effects.is_empty());
@@ -2094,17 +2301,22 @@ fn t01_clock_survives_replay_restart_and_lost_ack_then_exact_t04_consumes_it() {
     expiry.deadline = Some(original.identity.clone());
     expiry_evidence.clock.as_mut().expect("clock").now_ms = 1099;
     assert_eq!(
-        registration::transition(&recovered, &expiry, &expiry_evidence, &policy)
+        reduce(&recovered, &expiry, &expiry_evidence, &policy)
             .expect_err("premature clock")
             .code,
         RejectionCode::Blocked
     );
     expiry_evidence.clock.as_mut().expect("clock").now_ms = 1100;
-    let expired = registration::transition(&recovered, &expiry, &expiry_evidence, &policy)
-        .expect("T04 exact persisted clock");
+    let expired =
+        reduce(&recovered, &expiry, &expiry_evidence, &policy).expect("T04 exact persisted clock");
     assert_eq!(expired.next.binding.status, Status::Pruned);
     assert_eq!(expired.emissions[0].kind, O::RegistrationPruned);
-    let consumed = &expired.next.deadlines[0];
+    let consumed = expired
+        .clock_changes
+        .iter()
+        .find(|clock| clock.identity == original.identity)
+        .expect("canonical exact consumed P17");
+    assert!(expired.next.clocks.verification.is_none());
     assert_eq!(consumed.identity, original.identity);
     assert_eq!(consumed.started, original.started);
     assert_eq!(consumed.ends_at_ms, original.ends_at_ms);
@@ -2131,19 +2343,16 @@ fn cancelled_verification_and_relink_expiry_cannot_prune_or_move_current_binding
         let state = at(start);
         let row = if start == Status::Pending { 3 } else { 12 };
         let (_, event, evidence, policy) = case(row, start, verify, Actor::Watcher);
-        let accepted = registration::transition(&state, &event, &evidence, &policy)
-            .expect("verified cancellation");
+        let accepted = reduce(&state, &event, &evidence, &policy).expect("verified cancellation");
         let original = state
-            .deadlines
-            .iter()
+            .deadlines()
             .find(|clock| clock.purpose == purpose && clock.ended_by.is_none())
             .expect("produced clock");
         let cancelled = accepted
-            .next
-            .deadlines
+            .clock_changes
             .iter()
             .find(|clock| clock.identity == original.identity)
-            .expect("retained clock history");
+            .expect("canonical closure retains original clock");
         assert_eq!(cancelled.ended_by, Some(event.identity));
         assert_eq!(cancelled.started, original.started);
         let (mut late, mut evidence, _) = inputs(
@@ -2155,7 +2364,7 @@ fn cancelled_verification_and_relink_expiry_cannot_prune_or_move_current_binding
         late.deadline = Some(original.identity.clone());
         evidence.clock.as_mut().expect("clock").now_ms = original.ends_at_ms + 1;
         assert_eq!(
-            registration::transition(&accepted.next, &late, &evidence, &policy)
+            reduce(&accepted.next, &late, &evidence, &policy)
                 .expect_err("cancelled expiry has no current lifecycle edge")
                 .code,
             RejectionCode::NoApplicableTransition
@@ -2166,7 +2375,7 @@ fn cancelled_verification_and_relink_expiry_cannot_prune_or_move_current_binding
 #[test]
 #[trace("FR-1576-AC-2", "FR-1576-AC-4")]
 fn missing_policy_holds_original_admission_and_only_separate_resolution_starts_pending() {
-    let mut state = absent();
+    let state = absent();
     let (original, evidence, mut policy) = inputs(
         &state,
         Kind::RegistrationRequested,
@@ -2174,12 +2383,13 @@ fn missing_policy_holds_original_admission_and_only_separate_resolution_starts_p
         "unapproved-request",
     );
     policy.verification = None;
-    let diagnostic = registration::transition(&state, &original, &evidence, &policy)
-        .expect_err("P17 remains unknown");
+    let diagnostic =
+        reduce(&state, &original, &evidence, &policy).expect_err("P17 remains unknown");
     assert_eq!(diagnostic.code, RejectionCode::EvidenceUnknown);
-    assert!(state.deadlines.is_empty());
+    assert!(state.deadlines().next().is_none());
     assert_eq!(state.binding.status, Status::Absent);
-    state.request = Some(
+    hold_admission(
+        &state,
         registration::unresolved_admission(&state, &original, &evidence, &policy, &diagnostic)
             .expect("verified original can reserve held admission"),
     );
@@ -2190,7 +2400,7 @@ fn missing_policy_holds_original_admission_and_only_separate_resolution_starts_p
         "new-delivery-after-policy-arrived",
     );
     assert_eq!(
-        registration::transition(&state, &retry, &retry_evidence, &approved)
+        reduce(&state, &retry, &retry_evidence, &approved)
             .expect_err("ordinary retry cannot resume admission"),
         diagnostic
     );
@@ -2204,21 +2414,56 @@ fn missing_policy_holds_original_admission_and_only_separate_resolution_starts_p
     resolution.resolution = Some(reference.identity.clone());
     proof.resolution = Some(ResolutionEvidence {
         reference,
-        original: state
-            .request
-            .as_ref()
+        original: admission(&state)
             .expect("held original")
             .request
             .original
             .clone(),
     });
     proof.clock.as_mut().expect("clock").now_ms = 5000;
-    let accepted = registration::transition(&state, &resolution, &proof, &approved)
+    let accepted = reduce(&state, &resolution, &proof, &approved)
         .expect("separately authorized original resolution");
     assert_eq!(accepted.next.binding.status, Status::Pending);
-    assert_eq!(accepted.next.deadlines[0].started.now_ms, 5000);
-    assert_eq!(accepted.next.deadlines[0].ends_at_ms, 5100);
-    assert_eq!(accepted.next.deadlines[0].start_event, original.identity);
+    assert_eq!(
+        accepted
+            .next
+            .clocks
+            .verification
+            .as_ref()
+            .expect("current original P17")
+            .started
+            .now_ms,
+        5000
+    );
+    assert_eq!(
+        accepted
+            .next
+            .clocks
+            .verification
+            .as_ref()
+            .expect("current original P17")
+            .ends_at_ms,
+        5100
+    );
+    assert_eq!(
+        accepted
+            .next
+            .clocks
+            .verification
+            .as_ref()
+            .expect("current original P17")
+            .start_event,
+        resolution.identity
+    );
+    assert_eq!(
+        accepted
+            .original
+            .as_ref()
+            .expect("retained refused original")
+            .original_event
+            .identity,
+        original.identity
+    );
     let mut untrusted = evidence.clone();
     untrusted.authority = None;
     assert_eq!(
@@ -2233,7 +2478,9 @@ fn missing_policy_holds_original_admission_and_only_separate_resolution_starts_p
 #[trace("FR-1576-AC-4")]
 fn replay_conflict_stale_revision_and_terminal_states_never_resurrect() {
     let pending = at(Status::Pending);
-    let original = pending.processed[0].event.clone();
+    let original = admission(&pending)
+        .expect("canonical admission")
+        .original_event;
     let (_, evidence, policy) = inputs(
         &pending,
         Kind::RegistrationRequested,
@@ -2243,7 +2490,7 @@ fn replay_conflict_stale_revision_and_terminal_states_never_resurrect() {
     let mut changed = original.clone();
     changed.request.as_mut().expect("request").declared_home = "/changed".into();
     assert_eq!(
-        registration::transition(&pending, &changed, &evidence, &policy)
+        reduce(&pending, &changed, &evidence, &policy)
             .expect_err("same event changed bytes")
             .code,
         RejectionCode::IdentityConflict
@@ -2256,7 +2503,7 @@ fn replay_conflict_stale_revision_and_terminal_states_never_resurrect() {
     );
     stale.expected_revision = 0;
     assert_eq!(
-        registration::transition(&pending, &stale, &evidence, &policy)
+        reduce(&pending, &stale, &evidence, &policy)
             .expect_err("CAS stale revision")
             .code,
         RejectionCode::StaleRevision
@@ -2275,7 +2522,7 @@ fn replay_conflict_stale_revision_and_terminal_states_never_resurrect() {
                 Actor::Watcher
             };
             let (event, proof, policy) = inputs(&terminal, kind, actor, "terminal-new-input");
-            let refusal = registration::transition(&terminal, &event, &proof, &policy)
+            let refusal = reduce(&terminal, &event, &proof, &policy)
                 .expect_err("terminal current evidence cannot resurrect");
             assert!(matches!(
                 refusal.code,
@@ -2289,8 +2536,8 @@ fn replay_conflict_stale_revision_and_terminal_states_never_resurrect() {
             "known-old-terminal-input",
         );
         event.native = native("old-session");
-        let ignored = registration::transition(&terminal, &event, &evidence, &policy)
-            .expect("T24 terminal stale evidence");
+        let ignored =
+            reduce(&terminal, &event, &evidence, &policy).expect("T24 terminal stale evidence");
         assert_eq!(ignored.next.binding, terminal.binding);
         assert!(ignored.effects.is_empty());
         assert!(ignored.emissions.is_empty());
@@ -2309,14 +2556,14 @@ fn missing_or_foreign_clock_generation_home_and_custody_never_authorize_effects(
     evidence.home.as_mut().expect("home").process =
         identity("process", "native-owner", "foreign-process");
     assert_eq!(
-        registration::transition(&state, &event, &evidence, &policy)
+        reduce(&state, &event, &evidence, &policy)
             .expect_err("foreign native home")
             .code,
         RejectionCode::Blocked
     );
     evidence.home = None;
     assert_eq!(
-        registration::transition(&state, &event, &evidence, &policy)
+        reduce(&state, &event, &evidence, &policy)
             .expect_err("unqualified home")
             .code,
         RejectionCode::EvidenceUnknown
@@ -2329,25 +2576,26 @@ fn missing_or_foreign_clock_generation_home_and_custody_never_authorize_effects(
     );
     evidence.clock.as_mut().expect("clock").domain = "another-clock-domain".into();
     assert_eq!(
-        registration::transition(&state, &event, &evidence, &policy)
+        reduce(&state, &event, &evidence, &policy)
             .expect_err("original durable clock domain required")
             .code,
         RejectionCode::EvidenceUnknown
     );
-    let mut no_producer = state.clone();
-    no_producer.request = None;
+    let no_producer = state.clone();
+    evidence.admission = None;
+    evidence.producers.clear();
     evidence.clock.as_mut().expect("clock").domain = "test-durable-clock".into();
     assert_eq!(
-        registration::transition(&no_producer, &event, &evidence, &policy)
-            .expect_err("injected expiry lacks T01 producer")
+        reduce(&no_producer, &event, &evidence, &policy)
+            .expect_err("injected expiry lacks canonical T01 producer")
             .code,
-        RejectionCode::Blocked
+        RejectionCode::EvidenceUnknown
     );
     let (state, event, mut evidence, policy) =
         case(21, Status::Stale, Kind::PruneRequested, Actor::Retention);
     evidence.custody = None;
     assert_eq!(
-        registration::transition(&state, &event, &evidence, &policy)
+        reduce(&state, &event, &evidence, &policy)
             .expect_err("unknown custody is not empty")
             .code,
         RejectionCode::EvidenceUnknown
@@ -2358,8 +2606,8 @@ fn missing_or_foreign_clock_generation_home_and_custody_never_authorize_effects(
         .as_mut()
         .expect("custody")
         .native_operations = 1;
-    let refusal = registration::transition(&state, &event, &evidence, &policy)
-        .expect("known outstanding custody T22");
+    let refusal =
+        reduce(&state, &event, &evidence, &policy).expect("known outstanding custody T22");
     assert_eq!(refusal.next.binding, state.binding);
     assert_eq!(refusal.effects[0].kind, F::RefuseCustody);
     assert!(refusal.emissions.is_empty());
@@ -2385,7 +2633,7 @@ fn live_admission_race_and_generation_authority_are_independently_checked() {
         .live
         .push(competitor);
     assert_eq!(
-        registration::transition(&state, &event, &evidence, &policy)
+        reduce(&state, &event, &evidence, &policy)
             .expect_err("two Live address contenders")
             .code,
         RejectionCode::Blocked
@@ -2394,7 +2642,7 @@ fn live_admission_race_and_generation_authority_are_independently_checked() {
         case(24, Status::Live, Kind::RegistrationRenewed, Actor::Watcher);
     evidence.native = None;
     assert_eq!(
-        registration::transition(&state, &event, &evidence, &policy)
+        reduce(&state, &event, &evidence, &policy)
             .expect_err("unknown generation is not stale")
             .code,
         RejectionCode::EvidenceUnknown
@@ -2403,7 +2651,7 @@ fn live_admission_race_and_generation_authority_are_independently_checked() {
     evidence = qualified;
     event.native = native("caller-invented-generation");
     assert_eq!(
-        registration::transition(&state, &event, &evidence, &policy)
+        reduce(&state, &event, &evidence, &policy)
             .expect_err("unissued generation grants no renewal")
             .code,
         RejectionCode::Blocked
@@ -2417,20 +2665,21 @@ fn live_admission_race_and_generation_authority_are_independently_checked() {
     );
     policy.native_owner = None;
     assert_eq!(
-        registration::transition(&new_state, &new_event, &new_proof, &policy)
+        reduce(&new_state, &new_event, &new_proof, &policy)
             .expect_err("missing external M26 binding")
             .code,
         RejectionCode::EvidenceUnknown
     );
     let mut genuine_new_state = absent();
     genuine_new_state.binding.native = native("genuinely-new-session");
+    seed_empty_journal(&genuine_new_state);
     let (new_event, new_proof, policy) = inputs(
         &genuine_new_state,
         Kind::RegistrationRequested,
         Actor::NativeHook,
         "separate-genuine-request",
     );
-    let admitted = registration::transition(&genuine_new_state, &new_event, &new_proof, &policy)
+    let admitted = reduce(&genuine_new_state, &new_event, &new_proof, &policy)
         .expect("independent proven subject can have its own T01");
     assert_eq!(admitted.next.binding.status, Status::Pending);
     assert_eq!(
@@ -2475,8 +2724,7 @@ fn displaced_wait_readback_preserves_original_clock_and_requires_separate_policy
     assert_eq!(state.binding.status, Status::Displaced);
     assert!(
         state
-            .deadlines
-            .iter()
+            .deadlines()
             .all(|clock| clock.purpose != ClockPurpose::Displaced)
     );
 }
@@ -2497,7 +2745,7 @@ fn closed_payloads_refuse_unknown_fields_and_wrong_kind_payloads() {
     let mut wrong_kind = event;
     wrong_kind.kind = Kind::RegistrationVerified;
     assert_eq!(
-        registration::transition(&state, &wrong_kind, &evidence, &policy)
+        reduce(&state, &wrong_kind, &evidence, &policy)
             .expect_err("typed kind owns payload presence")
             .code,
         RejectionCode::InvalidInput
@@ -2510,16 +2758,17 @@ fn actual_old_fence_candidate_admission_and_final_replacement_preserve_one_origi
     for operator in [false, true] {
         let mut world = ReplacementWorld::new(at(Status::Live));
         let old_binding = world.old.binding.clone();
-        let old_deadlines = world.old.deadlines.clone();
-        let old_business = world.old.request.clone();
+        let old_deadlines = clock_history(&world.old);
+        let old_business = admission(&world.old);
         let (original_event, original_evidence, policy) = world.observation(operator);
         world.observe(operator);
         let original_intent = world.intent.clone().expect("actual original intent");
         assert_eq!(world.old.binding.queue, old_binding.queue);
         assert_eq!(world.old.binding.native, old_binding.native);
-        assert_eq!(world.old.request, old_business);
+        assert_eq!(admission(&world.old), old_business);
         assert_eq!(
-            world.old.deadlines, old_deadlines,
+            clock_history(&world.old),
+            old_deadlines,
             "held admission cannot renew or consume an original attempt/registration clock"
         );
         assert_eq!(world.old.fence, Some(original_intent.fence.clone()));
@@ -2537,9 +2786,8 @@ fn actual_old_fence_candidate_admission_and_final_replacement_preserve_one_origi
             &serde_json::to_string(&world.old).expect("persisted fence result"),
         )
         .expect("restart old record");
-        let replay =
-            registration::transition(&recovered, &original_event, &original_evidence, &policy)
-                .expect("lost fence acknowledgement returns original disposition");
+        let replay = reduce(&recovered, &original_event, &original_evidence, &policy)
+            .expect("lost fence acknowledgement returns original disposition");
         assert!(replay.replay);
         assert_eq!(replay.next, recovered);
         assert!(replay.effects.is_empty());
@@ -2554,7 +2802,7 @@ fn actual_old_fence_candidate_admission_and_final_replacement_preserve_one_origi
                 Actor::Watcher,
                 "retry-readback",
             );
-            let duplicate = registration::transition(&world.old, &copy, &evidence, &policy)
+            let duplicate = reduce(&world.old, &copy, &evidence, &policy)
                 .expect("same replacement business intent returns original outcome");
             assert_eq!(duplicate.next.binding, world.old.binding);
             assert_eq!(duplicate.next.replacement, world.old.replacement);
@@ -2566,7 +2814,7 @@ fn actual_old_fence_candidate_admission_and_final_replacement_preserve_one_origi
                 .successor
                 .native = native("changed-candidate");
             assert_eq!(
-                registration::transition(&world.old, &copy, &evidence, &policy)
+                reduce(&world.old, &copy, &evidence, &policy)
                     .expect_err("same intent cannot swap candidate")
                     .code,
                 RejectionCode::IdentityConflict
@@ -2574,7 +2822,7 @@ fn actual_old_fence_candidate_admission_and_final_replacement_preserve_one_origi
         }
         let (early, evidence, policy) = world.final_input();
         assert!(
-            registration::transition(&world.old, &early, &evidence, &policy).is_err(),
+            reduce(&world.old, &early, &evidence, &policy).is_err(),
             "held candidate is not an actual Live successor"
         );
         for changed in [
@@ -2636,7 +2884,7 @@ fn actual_old_fence_candidate_admission_and_final_replacement_preserve_one_origi
                 _ => unreachable!(),
             }
             assert!(
-                registration::transition(&world.candidate, &event, &evidence, &policy).is_err(),
+                reduce(&world.candidate, &event, &evidence, &policy).is_err(),
                 "{changed} cannot consume held admission"
             );
         }
@@ -2662,7 +2910,7 @@ fn actual_old_fence_candidate_admission_and_final_replacement_preserve_one_origi
             .reference
             .revision -= 1;
         assert_eq!(
-            registration::transition(&world.old, &final_event, &stale, &policy)
+            reduce(&world.old, &final_event, &stale, &policy)
                 .expect_err("stale finality cut")
                 .code,
             RejectionCode::EvidenceUnknown
@@ -2678,24 +2926,18 @@ fn actual_old_fence_candidate_admission_and_final_replacement_preserve_one_origi
         assert_eq!(finality.token, original_intent.token);
         assert_eq!(finality.fence, original_intent.fence);
         assert_eq!(finality.finality, Some(final_event.identity.clone()));
-        let replay = registration::transition(&world.old, &final_event, &final_proof, &policy)
+        let replay = reduce(&world.old, &final_event, &final_proof, &policy)
             .expect("lost final/outbox acknowledgement reads exact original");
         assert!(replay.replay);
         assert!(replay.effects.is_empty());
         assert!(replay.emissions.is_empty());
         assert_eq!(
             replay.disposition,
-            world
-                .old
-                .processed
-                .last()
-                .expect("committed final result")
-                .disposition
+            recorded(&world.old, &final_event.identity).disposition
         );
         for original in &old_deadlines {
-            let retained = world
-                .old
-                .deadlines
+            let retained_history = clock_history(&world.old);
+            let retained = retained_history
                 .iter()
                 .find(|deadline| deadline.identity == original.identity)
                 .expect("retained original history");
@@ -2722,18 +2964,18 @@ fn produced_cancellation_fences_late_candidate_before_qualified_original_reclaim
             .expect("operator cancellation")
             .token
             .id = "wrong-token".into();
-        assert!(registration::transition(&world.old, &event, &evidence, &policy).is_err());
+        assert!(reduce(&world.old, &event, &evidence, &policy).is_err());
         let (_, mut evidence, _) = world.cancel_input();
         evidence.authority = None;
         assert_eq!(
-            registration::transition(&world.old, &event, &evidence, &policy)
+            reduce(&world.old, &event, &evidence, &policy)
                 .expect_err("no operator authority")
                 .code,
             RejectionCode::EvidenceUnknown
         );
         event.expected_revision = world.old.binding.revision.saturating_sub(1);
         assert_eq!(
-            registration::transition(&world.old, &event, &evidence, &policy)
+            reduce(&world.old, &event, &evidence, &policy)
                 .expect_err("stale cancellation CAS")
                 .code,
             RejectionCode::StaleRevision
@@ -2757,7 +2999,7 @@ fn produced_cancellation_fences_late_candidate_before_qualified_original_reclaim
             "late-candidate-after-cancellation",
         );
         assert_eq!(
-            registration::transition(&world.candidate, &late, &late_evidence, &policy)
+            reduce(&world.candidate, &late, &late_evidence, &policy)
                 .expect_err("revoked candidate cannot admit before old reclaim")
                 .code,
             RejectionCode::Blocked
@@ -2796,11 +3038,11 @@ fn produced_cancellation_fences_late_candidate_before_qualified_original_reclaim
                 _ => unreachable!(),
             }
             assert!(
-                registration::transition(&world.old, &event, &proof, &policy).is_err(),
+                reduce(&world.old, &event, &proof, &policy).is_err(),
                 "missing {absent} cannot reclaim Live"
             );
         }
-        let result = registration::transition(&world.old, &event, &evidence, &policy)
+        let result = reduce(&world.old, &event, &evidence, &policy)
             .expect("actual cancellation + current native/home/presence/P15 admits original");
         assert_move(
             &result,
@@ -2835,7 +3077,7 @@ fn produced_cancellation_fences_late_candidate_before_qualified_original_reclaim
             "late-candidate-new-event-after-release",
         );
         evidence.address_index.as_mut().expect("index").live.clear();
-        assert_eq!(registration::transition(&world.candidate, &late, &evidence, &policy).expect_err("durable revoked generation remains blocked even with apparently empty released index").code, RejectionCode::Blocked);
+        assert_eq!(reduce(&world.candidate, &late, &evidence, &policy).expect_err("durable revoked generation remains blocked even with apparently empty released index").code, RejectionCode::Blocked);
     }
 }
 
@@ -2857,8 +3099,7 @@ fn relink_with_elapsed_p15_requires_fresh_presence_and_renews_before_live() {
         .expect("unique moved holder")
         .holders[0]
         .address = moved_address();
-    let moving = registration::transition(&live, &observed, &topology, &policy)
-        .expect("T11 produces separate P17");
+    let moving = reduce(&live, &observed, &topology, &policy).expect("T11 produces separate P17");
     assert_move(
         &moving,
         Status::Relinking,
@@ -2881,7 +3122,7 @@ fn relink_with_elapsed_p15_requires_fresh_presence_and_renews_before_live() {
     let mut no_presence = evidence.clone();
     no_presence.heartbeat = None;
     assert_eq!(
-        registration::transition(&moving.next, &event, &no_presence, &policy)
+        reduce(&moving.next, &event, &no_presence, &policy)
             .expect_err("topology alone cannot re-enable expired lease")
             .code,
         RejectionCode::EvidenceUnknown
@@ -2889,12 +3130,12 @@ fn relink_with_elapsed_p15_requires_fresh_presence_and_renews_before_live() {
     let mut no_policy = policy.clone();
     no_policy.heartbeat = None;
     assert_eq!(
-        registration::transition(&moving.next, &event, &evidence, &no_policy)
+        reduce(&moving.next, &event, &evidence, &no_policy)
             .expect_err("no inferred P15")
             .code,
         RejectionCode::EvidenceUnknown
     );
-    let result = registration::transition(&moving.next, &event, &evidence, &policy)
+    let result = reduce(&moving.next, &event, &evidence, &policy)
         .expect("current presence + approved P15 completes relink");
     assert_move(
         &result,
@@ -2928,7 +3169,7 @@ fn relink_with_elapsed_p15_requires_fresh_presence_and_renews_before_live() {
     late.deadline = Some(old_lease.identity);
     proof.clock.as_mut().expect("clock").now_ms = old_lease.ends_at_ms + 2;
     assert_eq!(
-        registration::transition(&result.next, &late, &proof, &policy)
+        reduce(&result.next, &late, &proof, &policy)
             .expect_err("superseded lease cannot expire renewed binding")
             .code,
         RejectionCode::Blocked
@@ -2950,7 +3191,7 @@ fn active_holds_block_retirement_and_prune_until_actual_finality_producers_settl
             );
             final_custody(&mut evidence);
             assert_eq!(
-                registration::transition(&world.old, &event, &evidence, &policy)
+                reduce(&world.old, &event, &evidence, &policy)
                     .expect_err("empty mail does not settle held admission")
                     .code,
                 RejectionCode::Blocked
@@ -2959,8 +3200,7 @@ fn active_holds_block_retirement_and_prune_until_actual_finality_producers_settl
                 world.expire_old();
                 world.now = world
                     .old
-                    .deadlines
-                    .iter()
+                    .deadlines()
                     .find(|clock| clock.purpose == ClockPurpose::Stale && clock.ended_by.is_none())
                     .expect("actual stale clock")
                     .ends_at_ms;
@@ -2972,7 +3212,7 @@ fn active_holds_block_retirement_and_prune_until_actual_finality_producers_settl
                 );
                 final_custody(&mut evidence);
                 assert_eq!(
-                    registration::transition(&world.old, &event, &evidence, &policy)
+                    reduce(&world.old, &event, &evidence, &policy)
                         .expect_err("T21 cannot manufacture replacement finality")
                         .code,
                     RejectionCode::Blocked
@@ -2996,12 +3236,12 @@ fn active_holds_block_retirement_and_prune_until_actual_finality_producers_settl
             let mut unknown = evidence.clone();
             unknown.replacement = None;
             assert_eq!(
-                registration::transition(&world.old, &event, &unknown, &policy)
+                reduce(&world.old, &event, &unknown, &policy)
                     .expect_err("finality owner unreadable")
                     .code,
                 RejectionCode::EvidenceUnknown
             );
-            let result = registration::transition(&world.old, &event, &evidence, &policy)
+            let result = reduce(&world.old, &event, &evidence, &policy)
                 .expect("actual admitted successor or produced revocation permits T19 finality");
             assert_move(
                 &result,
@@ -3043,13 +3283,13 @@ fn active_holds_block_retirement_and_prune_until_actual_finality_producers_settl
                     "late-candidate-after-retirement-finality",
                 );
                 assert_eq!(
-                    registration::transition(&world.candidate, &late, &evidence, &policy)
+                    reduce(&world.candidate, &late, &evidence, &policy)
                         .expect_err("T19 retains revocation tombstone after release")
                         .code,
                     RejectionCode::Blocked
                 );
             }
-            let replay = registration::transition(&world.old, &event, &evidence, &policy)
+            let replay = reduce(&world.old, &event, &evidence, &policy)
                 .expect("lost finality response readback");
             assert!(replay.replay);
             assert!(replay.effects.is_empty());
@@ -3071,8 +3311,8 @@ fn completed_cancellation_then_actual_stale_age_and_custody_gate_t21_t22_without
         Actor::Watcher,
         "original-revalidated-before-prune",
     );
-    let result = registration::transition(&world.old, &event, &evidence, &policy)
-        .expect("real cancellation completion");
+    let result =
+        reduce(&world.old, &event, &evidence, &policy).expect("real cancellation completion");
     assert_move(
         &result,
         Status::Live,
@@ -3088,8 +3328,7 @@ fn completed_cancellation_then_actual_stale_age_and_custody_gate_t21_t22_without
     world.expire_old();
     world.now = world
         .old
-        .deadlines
-        .iter()
+        .deadlines()
         .find(|clock| clock.purpose == ClockPurpose::Stale && clock.ended_by.is_none())
         .expect("produced stale age")
         .ends_at_ms;
@@ -3105,8 +3344,8 @@ fn completed_cancellation_then_actual_stale_age_and_custody_gate_t21_t22_without
         .as_mut()
         .expect("complete M22 cut")
         .in_flight = 1;
-    let held = registration::transition(&world.old, &event, &evidence, &policy)
-        .expect("known in-flight obligation T22");
+    let held =
+        reduce(&world.old, &event, &evidence, &policy).expect("known in-flight obligation T22");
     assert_move(&held, Status::Stale, &[F::RefuseCustody], &[]);
     assert_eq!(held.next.binding, world.old.binding);
     let mut unknown = evidence.clone();
@@ -3117,7 +3356,7 @@ fn completed_cancellation_then_actual_stale_age_and_custody_gate_t21_t22_without
         .reference
         .generation = Some(native("foreign-native-generation"));
     assert_eq!(
-        registration::transition(&world.old, &event, &unknown, &policy)
+        reduce(&world.old, &event, &unknown, &policy)
             .expect_err("wrong-generation finality cannot prune")
             .code,
         RejectionCode::EvidenceUnknown
@@ -3127,7 +3366,7 @@ fn completed_cancellation_then_actual_stale_age_and_custody_gate_t21_t22_without
         .as_mut()
         .expect("final M22 acknowledgement")
         .in_flight = 0;
-    let pruned = registration::transition(&world.old, &event, &evidence, &policy)
+    let pruned = reduce(&world.old, &event, &evidence, &policy)
         .expect("actual finality + stale age + complete final custody T21");
     assert_move(
         &pruned,
@@ -3147,7 +3386,7 @@ fn completed_cancellation_then_actual_stale_age_and_custody_gate_t21_t22_without
         "late-after-binding-removal",
     );
     assert_eq!(
-        registration::transition(&world.candidate, &late, &proof, &policy)
+        reduce(&world.candidate, &late, &proof, &policy)
             .expect_err("binding removal cannot erase generation-scoped revocation")
             .code,
         RejectionCode::Blocked
@@ -3194,7 +3433,7 @@ fn independently_current_unique_candidate_owner_is_required_for_the_fence_produc
             _ => unreachable!(),
         }
         assert!(
-            registration::transition(&world.old, &event, &evidence, &policy).is_err(),
+            reduce(&world.old, &event, &evidence, &policy).is_err(),
             "{corrupt} cannot create a fence/token/hold"
         );
         assert!(world.old.fence.is_none());
@@ -3213,7 +3452,7 @@ fn admitted_candidate_must_leave_live_before_qualified_cancellation_and_cannot_r
         let original = world.intent.clone().expect("admitted original");
         let (cancel, proof, policy) = world.cancel_input();
         assert_eq!(
-            registration::transition(&world.old, &cancel, &proof, &policy)
+            reduce(&world.old, &cancel, &proof, &policy)
                 .expect_err("a Live candidate cannot be cancelled")
                 .code,
             RejectionCode::Blocked
@@ -3232,7 +3471,7 @@ fn admitted_candidate_must_leave_live_before_qualified_cancellation_and_cannot_r
             "admitted-candidate-original-P15-expiry",
         );
         expiry.deadline = Some(lease.identity.clone());
-        let expired = registration::transition(&world.candidate, &expiry, &evidence, &policy)
+        let expired = reduce(&world.candidate, &expiry, &evidence, &policy)
             .expect("actual T09 removes candidate Live authority");
         assert_eq!(expired.next.binding.status, Status::Stale);
         world.apply(true, expired);
@@ -3255,7 +3494,7 @@ fn admitted_candidate_must_leave_live_before_qualified_cancellation_and_cannot_r
             },
             "old-original-qualified-reclaim-after-admitted-failure",
         );
-        let reclaimed = registration::transition(&world.old, &reclaim, &evidence, &policy)
+        let reclaimed = reduce(&world.old, &reclaim, &evidence, &policy)
             .expect("only qualified old revalidation clears its fence");
         assert_eq!(reclaimed.next.binding.status, Status::Live);
         world.apply(false, reclaimed);
@@ -3276,7 +3515,7 @@ fn admitted_candidate_must_leave_live_before_qualified_cancellation_and_cannot_r
             .expect("same immutable proposal");
         if !operator {
             assert_eq!(
-                registration::transition(&world.old, &replacement, &evidence, &policy)
+                reduce(&world.old, &replacement, &evidence, &policy)
                     .expect_err(
                         "reusing the original transport ID with a changed intent is a conflict"
                     )
@@ -3286,11 +3525,210 @@ fn admitted_candidate_must_leave_live_before_qualified_cancellation_and_cannot_r
         }
         replacement.identity.id = "fresh-envelope-cannot-regrant-revoked-generation".into();
         assert_eq!(
-            registration::transition(&world.old, &replacement, &evidence, &policy)
+            reduce(&world.old, &replacement, &evidence, &policy)
                 .expect_err("a new intent cannot reserve a revoked native generation")
                 .code,
             RejectionCode::Blocked
         );
         assert_eq!(world.old.binding.status, Status::Live);
+    }
+}
+
+#[test]
+#[trace("NFR-002", "FR-1576-AC-2", "FR-1576-AC-4")]
+fn repeated_renewals_bound_current_state_and_replay_every_retained_original_without_regression() {
+    const CAP: usize = 1024 * 1024;
+    let mut state = at(Status::Live);
+    let admitted = admission(&state).expect("canonical business admission");
+    let first_lease = state.binding.lease.clone().expect("initial original P15");
+    let mut old_events = Vec::new();
+    let mut old_clocks = vec![first_lease.clone()];
+    let mut replay_cases = Vec::new();
+    for index in 0..1024 {
+        let (event, mut evidence, policy) = inputs(
+            &state,
+            Kind::RegistrationRenewed,
+            Actor::Watcher,
+            &format!("bounded-renewal-{index:04}"),
+        );
+        evidence
+            .clock
+            .as_mut()
+            .expect("qualified fixture clock")
+            .now_ms = 1001 + index;
+        assert_eq!(evidence.producers.len(), 1);
+        let original_producer = &evidence.producers[0];
+        let prior = state
+            .binding
+            .lease
+            .as_ref()
+            .expect("current original lease");
+        assert_eq!(original_producer.event.identity, prior.start_event);
+        assert_eq!(original_producer.disposition.revision, prior.start_revision);
+        let result = reduce(&state, &event, &evidence, &policy)
+            .expect("valid qualified T06 past the old count-dependent limit");
+        assert_move(&result, Status::Live, &[F::RenewRegistrationLease], &[]);
+        assert_eq!(result.clock_changes.len(), 1);
+        let mut ended = prior.clone();
+        ended.ended_by = Some(event.identity.clone());
+        assert_eq!(result.clock_changes, [ended.clone()]);
+        assert_eq!(result.next.admission, Some(admitted.reference()));
+        assert_eq!(result.original.as_ref(), Some(&admitted));
+        assert!(result.next.clocks.verification.is_none());
+        assert!(result.next.clocks.relink.is_none());
+        assert!(result.next.clocks.stale.is_none());
+        assert_eq!(result.next.deadlines().count(), 1);
+        assert!(
+            serde_json::to_vec(&result.next)
+                .expect("current codec")
+                .len()
+                < CAP
+        );
+        assert!(
+            serde_json::to_vec(&result)
+                .expect("bounded original codec")
+                .len()
+                < CAP
+        );
+        *old_clocks.last_mut().expect("previous original") = ended;
+        old_clocks.push(result.next.binding.lease.clone().expect("new actual lease"));
+        old_events.push(recorded(&result.next, &event.identity));
+        if [0, 511, 1023].contains(&index) {
+            replay_cases.push((event.clone(), result.clone()));
+        }
+        let previous_key = snapshot_key(&state);
+        state = result.next;
+        // This linear test advances one cut; every canonical original remains.
+        JOURNALS.with(|journals| journals.borrow_mut().remove(&previous_key));
+    }
+    assert!(
+        serde_json::to_vec(&(old_events, old_clocks))
+            .expect("actual former history members")
+            .len()
+            > CAP,
+        "the same genuine records would exceed the unchanged old per-object bound"
+    );
+    let current = state.clone();
+    let current_clock = current.binding.lease.clone();
+    for (event, original) in replay_cases {
+        let (_, mut evidence, policy) =
+            inputs(&current, event.kind, event.actor, "unused-replay-candidate");
+        bind_journal_cut(&current, &event, &mut evidence);
+        assert!(matches!(evidence.original, OriginalLookup::Present(_)));
+        let replay = registration::transition(&current, &event, &evidence, &policy)
+            .expect("canonical early/middle/latest replay");
+        assert!(replay.replay);
+        assert_eq!(replay.next, current);
+        assert_eq!(replay.disposition, original.disposition);
+        assert_eq!(original_transition(&current, &event.identity), original);
+        assert!(
+            replay.effects.is_empty()
+                && replay.emissions.is_empty()
+                && replay.clock_changes.is_empty()
+        );
+        let mut collision = event.clone();
+        collision.actor_identity.id = "changed-original-producer".into();
+        assert_eq!(
+            registration::transition(&current, &collision, &evidence, &policy)
+                .expect_err("immutable envelope collision")
+                .code,
+            RejectionCode::IdentityConflict
+        );
+    }
+    let (mut expiry, mut evidence, policy) = inputs(
+        &current,
+        Kind::RegistrationDeadlineElapsed,
+        Actor::Clock,
+        "superseded-original-expiry",
+    );
+    expiry.deadline = Some(first_lease.identity);
+    evidence
+        .clock
+        .as_mut()
+        .expect("actual fixture clock")
+        .now_ms = 10_000;
+    assert_eq!(
+        registration::transition(&current, &expiry, &evidence, &policy)
+            .expect_err("superseded clock never expires the current lease")
+            .code,
+        RejectionCode::Blocked
+    );
+    assert_eq!(current.binding.lease, current_clock);
+    let lease = current.binding.lease.as_ref().expect("latest original");
+    expiry.deadline = Some(lease.identity.clone());
+    evidence.clock.as_mut().expect("clock").now_ms = lease.ends_at_ms;
+    let ended = registration::transition(&current, &expiry, &evidence, &policy)
+        .expect("latest original still governs T09");
+    assert_move(
+        &ended,
+        Status::Stale,
+        &[
+            F::HoldNewAttempts,
+            F::RequestOpenCustodyRecovery,
+            F::StartStaleAge,
+        ],
+        &[O::RegistrationExpired],
+    );
+    assert_eq!(ended.clock_changes.len(), 1);
+    assert_eq!(ended.clock_changes[0].identity, lease.identity);
+    assert_eq!(
+        ended.clock_changes[0].ended_by.as_ref(),
+        Some(&expiry.identity)
+    );
+}
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4")]
+fn original_admission_and_clock_producer_reads_require_exact_canonical_scope() {
+    let state = at(Status::Live);
+    let (mut event, mut evidence, policy) = inputs(
+        &state,
+        Kind::RegistrationDeadlineElapsed,
+        Actor::Clock,
+        "exact-canonical-expiry",
+    );
+    let lease = state.binding.lease.as_ref().expect("actual current lease");
+    event.deadline = Some(lease.identity.clone());
+    evidence.clock.as_mut().expect("clock").now_ms = lease.ends_at_ms;
+    let accepted = registration::transition(&state, &event, &evidence, &policy)
+        .expect("exact canonical producer permits real expiry");
+    assert_eq!(accepted.next.binding.status, Status::Stale);
+    for changed in [
+        "original-unknown",
+        "absence-event",
+        "absence-subject",
+        "admission",
+        "producer-missing",
+        "producer-subject",
+        "producer-native",
+    ] {
+        let mut source = evidence.clone();
+        match changed {
+            "original-unknown" => source.original = OriginalLookup::Unknown,
+            "absence-event" => {
+                source.original = OriginalLookup::Absent {
+                    event: identity("event", "other", "other"),
+                    subject: state.binding.identity.clone(),
+                }
+            }
+            "absence-subject" => {
+                source.original = OriginalLookup::Absent {
+                    event: event.identity.clone(),
+                    subject: identity("registration", "other", "other"),
+                }
+            }
+            "admission" => source.admission = None,
+            "producer-missing" => source.producers.clear(),
+            "producer-subject" => source.producers[0].event.subject.id = "foreign-subject".into(),
+            "producer-native" => source.producers[0].event.native = native("foreign-native"),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            registration::transition(&state, &event, &source, &policy)
+                .expect_err(changed)
+                .code,
+            RejectionCode::EvidenceUnknown,
+            "{changed}"
+        );
     }
 }
