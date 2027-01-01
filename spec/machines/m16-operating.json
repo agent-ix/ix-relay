@@ -308,11 +308,20 @@
         {
           "fact": "unfenced_registration",
           "expected": true
+        },
+        {
+          "fact": "heartbeat_current",
+          "expected": true
+        },
+        {
+          "fact": "heartbeat_policy",
+          "expected": true
         }
       ],
       "target": "live",
       "effects": [
-        "admit_live"
+        "admit_live",
+        "renew_registration_lease"
       ],
       "emits": [
         "registration_verified"
@@ -397,11 +406,20 @@
         {
           "fact": "unfenced_registration",
           "expected": true
+        },
+        {
+          "fact": "heartbeat_current",
+          "expected": true
+        },
+        {
+          "fact": "heartbeat_policy",
+          "expected": true
         }
       ],
       "target": "live",
       "effects": [
-        "admit_live"
+        "admit_live",
+        "renew_registration_lease"
       ],
       "emits": [
         "registration_verified"
@@ -645,12 +663,29 @@
         {
           "fact": "replacement_reclaim_authorized",
           "expected": true
+        },
+        {
+          "fact": "heartbeat_current",
+          "expected": true
+        },
+        {
+          "fact": "heartbeat_policy",
+          "expected": true
+        },
+        {
+          "fact": "topology_verified",
+          "expected": true
+        },
+        {
+          "fact": "home_verified",
+          "expected": true
         }
       ],
       "target": "live",
       "effects": [
         "remove_fence",
         "admit_live",
+        "renew_registration_lease",
         "finish_replacement_cancellation"
       ],
       "emits": [
@@ -1069,12 +1104,21 @@
         {
           "fact": "live_admission_available",
           "expected": true
+        },
+        {
+          "fact": "heartbeat_current",
+          "expected": true
+        },
+        {
+          "fact": "heartbeat_policy",
+          "expected": true
         }
       ],
       "target": "live",
       "effects": [
         "remove_fence",
         "admit_live",
+        "renew_registration_lease",
         "finish_replacement_cancellation"
       ],
       "emits": [
@@ -1122,12 +1166,21 @@
         {
           "fact": "live_admission_available",
           "expected": true
+        },
+        {
+          "fact": "heartbeat_current",
+          "expected": true
+        },
+        {
+          "fact": "heartbeat_policy",
+          "expected": true
         }
       ],
       "target": "live",
       "effects": [
         "remove_fence",
         "admit_live",
+        "renew_registration_lease",
         "finish_replacement_cancellation"
       ],
       "emits": [
