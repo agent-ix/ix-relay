@@ -33,12 +33,21 @@ This factors the existing M16 Evidence input to [FR-1576](FR-1576.md). It is a r
 | replacement | JsonObject | 0..1 |  |
 | replacement_observation | JsonObject | 0..1 |  |
 | replacement_cancellation | JsonObject | 0..1 |  |
-| original | JsonObject | 1 | Exact accepted Present/refused Rejected/proven-Absent/Unknown original-event ledger lookup |
-| admission | JsonObject | 0..1 | Matching canonical BusinessRequestRecord, not a copied State |
-| producers | JsonObject | 0..5 | Exact current clock-producing RecordedEvents from canonical receipts |
-| replacement_original | JsonObject | 0..1 | Exact canonical original for the matching replacement kind/actor phase |
+| original | JsonObject | 1 |  |
+| admission | JsonObject | 0..1 |  |
+| producers | JsonObject | 0..5 |  |
+| replacement_original | JsonObject | 0..1 |  |
 
 ## Source binding
+
+`original` is the exact accepted Present, refused Rejected, proven-Absent or
+Unknown original-event ledger lookup. `admission` is the matching canonical
+BusinessRequestRecord, not a copied State. `producers` contains at most five
+exact current clock-producing RecordedEvents from canonical receipts.
+`replacement_original` is the exact canonical original for the matching
+replacement kind/actor phase. These fields are Relay-ledger-owned readbacks;
+the backend overwrites native/source-supplied journal assertions with actual
+same-CAS reads, including scoped absence.
 
 Each optional field is the existing named source record: authenticated role, original start/native process and thread, complete topology/home, heartbeat/loss, operator claim, successor/fence, retirement/custody, original policy resolution, current address index, displaced original deadline or replacement intent/observation/cancellation. The guard contracts in FR-1576 select and qualify these records; an omitted record never means false or empty. An independently persisted displaced-wait record is bound to its exact native-end observation and current binding, not manufactured from State.
 

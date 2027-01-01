@@ -13,7 +13,7 @@ This factors the existing M15 Evidence input to [FR-1575](FR-1575.md). It is a r
 | Field | Type | Multiplicity | Constraints |
 |---|---|---|---|
 | refresh_failure | JsonObject | 0..1 |  |
-| observation | JsonObject | 0..1 | Actual qualified immutable source frame |
+| observation | JsonObject | 0..1 |  |
 | publication_owner | JsonObject | 0..1 |  |
 | actor | JsonObject | 0..1 |  |
 | clock | JsonObject | 0..1 |  |
