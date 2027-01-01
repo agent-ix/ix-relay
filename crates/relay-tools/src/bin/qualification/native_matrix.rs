@@ -1757,7 +1757,7 @@ fn copy_quiescent_home(source: &Path, target: &Path) -> Result<()> {
     copy(source, target, 0)
 }
 
-struct NativeRpc {
+pub(super) struct NativeRpc {
     child: Child,
     input: Option<ChildStdin>,
     lines: Receiver<std::io::Result<Vec<u8>>>,
@@ -1769,9 +1769,14 @@ struct NativeRpc {
 impl NativeRpc {
     fn start(home: &Path, name: &str) -> Result<Self> {
         let mut command = codex_command(home, true);
+        command.args(["app-server", "--stdio"]);
         let (stderr, _) = private_output(&format!("{name}.native-server.stderr"))?;
+        let (trace, _) = private_output(&format!("{name}.native-rpc.jsonl"))?;
+        Self::start_command(command, stderr, trace)
+    }
+
+    pub(super) fn start_command(mut command: Command, stderr: File, trace: File) -> Result<Self> {
         let mut child = command
-            .args(["app-server", "--stdio"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(stderr)
@@ -1813,7 +1818,6 @@ impl NativeRpc {
                 }
             }
         });
-        let (trace, _) = private_output(&format!("{name}.native-rpc.jsonl"))?;
         let mut rpc = Self {
             child,
             input: Some(input),
@@ -1845,7 +1849,7 @@ impl NativeRpc {
         input.flush()?;
         Ok(())
     }
-    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+    pub(super) fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.next = self
             .next
             .checked_add(1)
@@ -1884,7 +1888,7 @@ impl NativeRpc {
             "native diagnostic notification bound exceeded",
         ))
     }
-    fn stop(&mut self) -> Result<()> {
+    pub(super) fn stop(&mut self) -> Result<()> {
         self.input.take();
         stop_child(&mut self.child)?;
         if let Some(reader) = self.reader.take() {
