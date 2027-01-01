@@ -2838,9 +2838,14 @@ fn admitted_candidate_must_leave_live_before_qualified_cancellation_and_cannot_r
             .clone()
             .expect("same immutable proposal");
         if !operator {
-            assert_eq!(registration::transition(&world.old, &replacement, &evidence, &policy)
-                .expect_err("reusing the original transport ID with a changed intent is a conflict").code,
-                RejectionCode::IdentityConflict);
+            assert_eq!(
+                registration::transition(&world.old, &replacement, &evidence, &policy)
+                    .expect_err(
+                        "reusing the original transport ID with a changed intent is a conflict"
+                    )
+                    .code,
+                RejectionCode::IdentityConflict
+            );
         }
         replacement.identity.id = "fresh-envelope-cannot-regrant-revoked-generation".into();
         assert_eq!(
