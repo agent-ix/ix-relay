@@ -247,6 +247,89 @@ struct ReplacementOriginal {
 
 type MoveHistory = Vec<(IdentityRef, crate::moves::MoveEvent)>;
 
+#[cfg(test)]
+mod diagnostic_projection_tests {
+    use super::{MoveHistory, move_diagnostic_visible};
+    use crate::{
+        machine::IdentityRef,
+        moves::{MoveEvent, MoveKind},
+    };
+    use ix_trace_rs::trace;
+
+    fn event(lead: &str, kind: MoveKind, at_ms: i64) -> MoveEvent {
+        MoveEvent {
+            lead: lead.parse().expect("diagnostic lead"),
+            machine: "test-host".parse().expect("diagnostic machine"),
+            kind,
+            session_id: Some("diagnostic-session".parse().expect("diagnostic session")),
+            previous_pane: None,
+            pane: Some("w1:p1".parse().expect("diagnostic pane")),
+            old_place: None,
+            new_place: None,
+            at_ms,
+        }
+    }
+
+    #[test]
+    #[trace("FR-043-AC-3")]
+    fn committed_rename_visibility_keeps_the_original_gap_anchor_and_every_relink() {
+        let identity = IdentityRef {
+            kind: "event".into(),
+            issuer: "diagnostic-owner".into(),
+            id: "first".into(),
+        };
+        let first = event("test-host:work:code", MoveKind::Rename, 1_000);
+        let history: MoveHistory = vec![(identity.clone(), first)];
+        let original = history.clone();
+        assert!(!move_diagnostic_visible(
+            &history,
+            &event("test-host:work:code", MoveKind::Rename, 1_001)
+        ));
+        assert!(!move_diagnostic_visible(
+            &history,
+            &event("test-host:work:code", MoveKind::Rename, 300_999)
+        ));
+        assert!(move_diagnostic_visible(
+            &history,
+            &event("test-host:work:code", MoveKind::Rename, 301_000)
+        ));
+        assert!(!move_diagnostic_visible(
+            &history,
+            &event("test-host:work:code", MoveKind::Rename, 999)
+        ));
+        assert!(move_diagnostic_visible(
+            &history,
+            &event("test-host:work:code", MoveKind::Relink, 1_001)
+        ));
+        assert!(move_diagnostic_visible(
+            &history,
+            &event("test-host:work:other", MoveKind::Rename, 1_001)
+        ));
+        assert_eq!(history, original);
+        let mut history = history;
+        history.push((
+            identity,
+            event("test-host:work:code", MoveKind::Rename, 301_000),
+        ));
+        assert!(!move_diagnostic_visible(
+            &history,
+            &event("test-host:work:code", MoveKind::Rename, 301_001)
+        ));
+    }
+}
+
+#[implements("FR-043-AC-3")]
+fn move_diagnostic_visible(history: &MoveHistory, diagnostic: &crate::moves::MoveEvent) -> bool {
+    diagnostic.kind != crate::moves::MoveKind::Rename
+        || history
+            .iter()
+            .rev()
+            .find(|(_, entry)| {
+                entry.lead == diagnostic.lead && entry.kind == crate::moves::MoveKind::Rename
+            })
+            .is_none_or(|(_, entry)| diagnostic.at_ms.saturating_sub(entry.at_ms) >= 5 * 60 * 1000)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt<E, R> {
@@ -647,16 +730,6 @@ impl Snapshot<'_> {
                 crate::moves::MoveKind::Rename
             };
             let mut history: MoveHistory = self.read("move-history")?.unwrap_or_default();
-            let suppressed = !relink
-                && history
-                    .iter()
-                    .rev()
-                    .find(|(_, entry)| {
-                        entry.lead == metadata.name && entry.kind == crate::moves::MoveKind::Rename
-                    })
-                    .is_some_and(|(_, entry)| {
-                        clock.now_ms.saturating_sub(entry.at_ms) < 5 * 60 * 1000
-                    });
             let diagnostic = crate::moves::MoveEvent {
                 lead: metadata.name.clone(),
                 machine: metadata.machine.clone(),
@@ -681,7 +754,7 @@ impl Snapshot<'_> {
                 pending.push(event.identity.clone());
             }
             self.write("scope-follow-pending".into(), &pending)?;
-            if !suppressed {
+            if move_diagnostic_visible(&history, &diagnostic) {
                 history.push((event.identity.clone(), diagnostic));
                 if history.len() > 1000 {
                     history.drain(..history.len() - 1000);
