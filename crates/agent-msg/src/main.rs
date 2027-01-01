@@ -691,14 +691,14 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
 }
 
 #[implements("FR-039-AC-5", "FR-081-AC-1")]
-fn dispatch(
+fn dispatch<R: herdr_cli::ProcessRunner>(
     cli: Cli,
     settings: &relay_core::config::CoreSettings,
     body: Option<String>,
     mut relay: Relay,
     mut out: impl Write,
     redial: retry::Redial,
-    caller: identity::CallerSource,
+    caller: identity::CallerSource<R>,
 ) -> Result<(), BoxError> {
     match cli.cmd {
         Cmd::DeliveryStatus {
@@ -1544,10 +1544,10 @@ fn require_interactive_claim(
 
 /// [`identity::derive`], with a way out added to the collision error: the
 /// derived name is held by another live lead, so this one must be told a name.
-fn derive_or_hint(
+fn derive_or_hint<R: herdr_cli::ProcessRunner>(
     relay: &mut Relay,
     machine: &MachineName,
-    caller: &identity::CallerSource,
+    caller: &identity::CallerSource<R>,
 ) -> Result<Option<identity::Identity>, BoxError> {
     identity::derive_with_source(relay, machine, caller).map_err(|e| match e {
         identity::IdentityError::Relay(e) => e.into(),
@@ -1557,11 +1557,11 @@ fn derive_or_hint(
 /// Resolves this invocation's identity: `--as`/`AGENT_MSG_NAME` verbatim
 /// when set, else a name derived from this pane's herdr location
 /// ([`identity::derive`], AGE-2018).
-fn me(
+fn me<R: herdr_cli::ProcessRunner>(
     explicit_name: Option<&str>,
     relay: &mut Relay,
     machine: &MachineName,
-    caller: &identity::CallerSource,
+    caller: &identity::CallerSource<R>,
 ) -> Result<AgentName, BoxError> {
     let _ = explicit_name; // Preserved environment metadata, never a routing identity.
     // AGE-2018 PR review, finding 11: a genuine Redis failure inside
@@ -1580,12 +1580,12 @@ fn me(
 /// Resolves a peek target from its exact address in the verified directory;
 /// without `--as`, it uses this invocation's verified lead identity.
 #[implements("FR-012-AC-7")]
-fn inbox_peek_target(
+fn inbox_peek_target<R: herdr_cli::ProcessRunner>(
     relay: &mut Relay,
     redial: &retry::Redial,
     address: Option<&relay_core::Address>,
     machine: &MachineName,
-    caller: &identity::CallerSource,
+    caller: &identity::CallerSource<R>,
 ) -> Result<AgentName, BoxError> {
     let Some(address) = address else {
         return me(None, relay, machine, caller);
@@ -1701,11 +1701,11 @@ fn recipient_registration(
 
 /// Resolves full and relative addresses through the relay directory.
 /// The unique genuine recipient is enrolled before its durable queue is used.
-fn resolve_send_target(
+fn resolve_send_target<R: herdr_cli::ProcessRunner>(
     relay: &mut Relay,
     machine: &MachineName,
     input: &str,
-    caller: &identity::CallerSource,
+    caller: &identity::CallerSource<R>,
 ) -> Result<SendTarget, BoxError> {
     if input == "all" {
         if !relay.directory_available(machine)? {

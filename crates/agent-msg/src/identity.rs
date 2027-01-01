@@ -99,20 +99,63 @@ struct ClaudeProcessSource<R> {
 }
 
 /// One invocation's raw source snapshot; no address or native-generation proof.
-#[derive(Default)]
-pub(crate) struct CallerSource(std::cell::OnceCell<CapturedCallerSource>);
+pub(crate) struct CallerSource<R: herdr_cli::ProcessRunner = herdr_cli::RealProcessRunner> {
+    captured: std::cell::OnceCell<CapturedCallerSource>,
+    topology: relay_ops::find::RealFindHerdr<R>,
+    declared_homes: std::cell::OnceCell<(Option<std::ffi::OsString>, Option<std::ffi::OsString>)>,
+}
 
-impl From<CapturedCallerSource> for CallerSource {
-    fn from(source: CapturedCallerSource) -> Self {
-        let cell = std::cell::OnceCell::new();
-        let _ = cell.set(source);
-        Self(cell)
+impl Default for CallerSource {
+    fn default() -> Self {
+        Self {
+            captured: std::cell::OnceCell::new(),
+            topology: relay_ops::find::RealFindHerdr::new(),
+            declared_homes: std::cell::OnceCell::new(),
+        }
     }
 }
 
-impl CallerSource {
+impl From<CapturedCallerSource> for CallerSource {
+    fn from(source: CapturedCallerSource) -> Self {
+        Self::with_runner(source, herdr_cli::RealProcessRunner, None, None)
+    }
+}
+
+impl<R: herdr_cli::ProcessRunner> CallerSource<R> {
+    pub(crate) fn with_runner(
+        source: CapturedCallerSource,
+        runner: R,
+        codex_home: Option<std::ffi::OsString>,
+        process_home: Option<std::ffi::OsString>,
+    ) -> Self {
+        Self {
+            captured: std::cell::OnceCell::from(source),
+            topology: relay_ops::find::RealFindHerdr::with_runner(runner),
+            declared_homes: std::cell::OnceCell::from((codex_home, process_home)),
+        }
+    }
+
     fn get(&self) -> &CapturedCallerSource {
-        self.0.get_or_init(CapturedCallerSource::capture)
+        self.captured.get_or_init(CapturedCallerSource::capture)
+    }
+
+    #[implements("FR-074-AC-1", "FR-075-AC-10")]
+    fn current(
+        &self,
+        machine: &MachineName,
+        session: &SessionId,
+    ) -> Result<relay_core::Registration, enrollment::EnrollmentError> {
+        let (codex_home, process_home) = self
+            .declared_homes
+            .get_or_init(|| (std::env::var_os("CODEX_HOME"), std::env::var_os("HOME")));
+        enrollment::current_with(
+            &self.topology,
+            machine,
+            session,
+            SESSION_START_HERDR_BUDGET,
+            codex_home.clone(),
+            process_home.clone(),
+        )
     }
 }
 
@@ -176,9 +219,10 @@ impl CapturedCallerSource {
     }
 }
 
-fn process_registration(
+fn process_registration<R: herdr_cli::ProcessRunner>(
     machine: &MachineName,
     source: &CapturedCallerSource,
+    caller: &CallerSource<R>,
 ) -> Result<relay_core::Registration, enrollment::EnrollmentError> {
     let session = if let Some(session) = &source.codex_thread {
         session
@@ -190,7 +234,7 @@ fn process_registration(
             .and_then(|record| record.session_id.parse().ok())
             .ok_or("caller has no genuine harness session identity")?
     };
-    enrollment::current(machine, &session, SESSION_START_HERDR_BUDGET)
+    caller.current(machine, &session)
 }
 
 /// A Claude CLI inherits its harness as an ancestor. Match that process's own
@@ -380,10 +424,11 @@ pub fn derive(relay: &mut Relay, machine: &MachineName) -> Result<Option<Identit
     derive_with_source(relay, machine, &CallerSource::default())
 }
 
-pub(crate) fn derive_with_source(
+#[implements("FR-074-AC-1")]
+pub(crate) fn derive_with_source<R: herdr_cli::ProcessRunner>(
     relay: &mut Relay,
     machine: &MachineName,
-    caller: &CallerSource,
+    caller: &CallerSource<R>,
 ) -> Result<Option<Identity>, IdentityError> {
     let source = caller.get();
     let session = source.session();
@@ -397,7 +442,7 @@ pub(crate) fn derive_with_source(
             source: Source::Location,
         }));
     }
-    match process_registration(machine, source) {
+    match process_registration(machine, source, caller) {
         Ok(registration) => {
             enrollment::enroll(relay, &registration)?;
             Ok(Some(Identity {
