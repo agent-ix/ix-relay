@@ -468,7 +468,9 @@ pub(crate) mod tests {
                     .as_ref()
                     .expect("qualified fixture requires a native session");
                 metadata.name = AgentName::for_session(&metadata.machine, session);
-                metadata.codex_home = Some("/synthetic/qualified-watcher/home".into());
+                if metadata.kind == "codex" {
+                    metadata.codex_home = Some("/synthetic/qualified-watcher/home".into());
+                }
                 let native = GenerationRef {
                     subject: id("native_session", "native-owner", session.as_str()),
                     generation: id(
@@ -526,6 +528,22 @@ pub(crate) mod tests {
                 self.calls.lock().expect("actual owner calls").clone()
             }
         }
+        fn same_metadata(source: &Registration, observed: &Registration) -> bool {
+            let normalize = |metadata: &Registration| {
+                let mut metadata = metadata.clone();
+                metadata.last_seen_ms = 0;
+                if let Some(ids) = metadata
+                    .place
+                    .as_mut()
+                    .and_then(|place| place.herdr_ids.as_mut())
+                {
+                    ids.verified_at_ms = 0;
+                }
+                metadata
+            };
+            // Diagnostic capture times cannot qualify native identity or location.
+            normalize(source) == normalize(observed)
+        }
         impl RegistrationOwnerPort for Owner {
             fn qualify(
                 &self,
@@ -547,7 +565,7 @@ pub(crate) mod tests {
                     .session_id
                     .as_ref()
                     .and_then(|session| records.get(session.as_str()))
-                    .filter(|record| record.metadata == observation.registration)
+                    .filter(|record| same_metadata(&record.metadata, &observation.registration))
                     .ok_or_else(|| gap("native_metadata_not_qualified"))?;
                 if current.is_some_and(|state| {
                     state.binding.identity != record.subject
