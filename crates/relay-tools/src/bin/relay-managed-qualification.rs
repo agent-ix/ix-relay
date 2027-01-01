@@ -17,7 +17,7 @@ use std::{
     net::{SocketAddr, TcpListener},
     num::NonZeroUsize,
     os::unix::{
-        fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -1603,7 +1603,7 @@ impl Lab {
         Ok(())
     }
 
-    fn exec_codex(&mut self, name: &str, args: &[String]) -> Result<Vec<u8>> {
+    fn exec_native(&mut self, name: &str, args: &[String]) -> Result<Vec<u8>> {
         let mut command = vec![
             "sandbox".into(),
             "exec".into(),
@@ -1625,9 +1625,15 @@ impl Lab {
         ] {
             command.extend(["--env".into(), format!("{key}={value}")]);
         }
-        command.extend(["--".into(), "codex".into()]);
+        command.push("--".into());
         command.extend_from_slice(args);
         self.shell(name, &command)
+    }
+
+    fn exec_codex(&mut self, name: &str, args: &[String]) -> Result<Vec<u8>> {
+        let mut command = vec!["codex".into()];
+        command.extend_from_slice(args);
+        self.exec_native(name, &command)
     }
 
     #[implements("FR-19430-AC-1", "FR-19430-AC-2", "FR-19430-AC-3")]
@@ -1735,6 +1741,24 @@ impl Lab {
             .find(|event| event["type"] == "thread.started")
             .and_then(|event| event["thread_id"].as_str().map(str::to_owned))
             .ok_or(Error::Assertion("native Codex emitted no thread.started"))?;
+        let history: FixtureWarmupHistory = serde_json::from_slice(&self.exec_native(
+            "warmup-history-preflight",
+            &[
+                format!("{FIXTURE_ROOT}/runner"),
+                "verify-warmup-history".into(),
+                self.config.run_id.clone(),
+                thread.clone(),
+            ],
+        )?)?;
+        if history.run_id != self.config.run_id || history.thread_id != thread {
+            return Err(Error::Assertion(
+                "native warmup history readback belongs to another run or thread",
+            ));
+        }
+        save_json(
+            &self.config.evidence_dir.join("warmup-history.json"),
+            &history,
+        )?;
         let recipient = OpenShellRecipient {
             gateway: self.config.gateway.clone(),
             workspace: "default".into(),
@@ -2765,6 +2789,104 @@ fn codex_config() -> String {
     )
 }
 
+fn configure_fixture_history(home: &Path) -> Result<()> {
+    fs::create_dir_all(home)?;
+    let sqlite_home = home.join("history-state");
+    fs::DirBuilder::new().mode(0o700).create(&sqlite_home)?;
+    let sqlite_home = sqlite_home
+        .to_str()
+        .ok_or(Error::Input("fixture SQLite home is not UTF-8"))?;
+    let config = format!(
+        "sqlite_home = {}\n{}",
+        serde_json::to_string(sqlite_home)?,
+        codex_config()
+    );
+    private_write(&home.join("config.toml"), config.as_bytes())
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FixtureWarmupHistory {
+    run_id: String,
+    thread_id: String,
+    turn_id: String,
+}
+
+fn fixture_warmup_history(
+    run_id: &str,
+    thread_id: &str,
+    thread: &Value,
+    page: &Value,
+) -> Result<FixtureWarmupHistory> {
+    if thread["thread"]["id"] != thread_id || page.get("nextCursor") != Some(&Value::Null) {
+        return Err(Error::Assertion(
+            "native warmup history has a different thread or incomplete page",
+        ));
+    }
+    let turns = page["data"]
+        .as_array()
+        .ok_or(Error::Input("native warmup history omitted turns"))?;
+    let [turn] = turns.as_slice() else {
+        return Err(Error::Assertion(
+            "fresh native history must contain exactly one warmup turn",
+        ));
+    };
+    let turn_id = turn["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or(Error::Input("native warmup turn omitted its identity"))?;
+    if turn["rootTurnId"] != turn_id
+        || turn["status"] != "completed"
+        || turn.get("error") != Some(&Value::Null)
+        || !turn["completedAt"].as_i64().is_some_and(|at| at > 0)
+    {
+        return Err(Error::Assertion(
+            "native warmup history does not prove a completed original turn",
+        ));
+    }
+    Ok(FixtureWarmupHistory {
+        run_id: run_id.into(),
+        thread_id: thread_id.into(),
+        turn_id: turn_id.into(),
+    })
+}
+
+fn verify_fixture_warmup_history(run_id: &str, thread_id: &str) -> Result<()> {
+    if !safe_name(run_id, 12)
+        || thread_id.is_empty()
+        || read_bounded(Path::new("/sandbox/fixture-ready"), 64)? != run_id.as_bytes()
+        || std::env::var_os("CODEX_HOME").as_deref() != Some(OsStr::new(NATIVE_CODEX_HOME))
+    {
+        return Err(Error::Input(
+            "warmup readback requires the exact private fixture",
+        ));
+    }
+    let private_output = |name| {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(Path::new("/sandbox").join(name))
+    };
+    let stderr = private_output("warmup-history-native.stderr")?;
+    let trace = private_output("warmup-history-rpc.jsonl")?;
+    let mut command = Command::new("/usr/local/bin/codex");
+    command.arg("app-server");
+    let mut rpc = native_matrix::NativeRpc::start_command(command, stderr, trace)?;
+    let result = (|| {
+        let thread = rpc.call("thread/read", json!({"threadId":thread_id}))?;
+        let page = rpc.call(
+            "thread/turns/list",
+            json!({"threadId":thread_id,"limit":2,"itemsView":"notLoaded"}),
+        )?;
+        fixture_warmup_history(run_id, thread_id, &thread, &page)
+    })();
+    let stopped = rpc.stop();
+    let history = result.and_then(|history| stopped.map(|()| history))?;
+    serde_json::to_writer(std::io::stdout().lock(), &history)?;
+    Ok(())
+}
+
 #[derive(Serialize)]
 struct FixtureTrace<'a> {
     synthetic: bool,
@@ -2895,7 +3017,7 @@ fn fixture(run_id: &str) -> Result<()> {
     if !safe_name(run_id, 12) {
         return Err(Error::Input("invalid fixture run ID"));
     }
-    fs::create_dir_all("/sandbox/.aidlc/codex")?;
+    configure_fixture_history(Path::new(NATIVE_CODEX_HOME))?;
     fixture_tls(run_id)?;
     let initialized = Command::new("/usr/bin/git")
         .args(["init", "--quiet", "/sandbox/work"])
@@ -2906,10 +3028,6 @@ fn fixture(run_id: &str) -> Result<()> {
             "fresh fixture repository could not be initialized",
         ));
     }
-    private_write(
-        Path::new("/sandbox/.aidlc/codex/config.toml"),
-        codex_config().as_bytes(),
-    )?;
     let cert = File::open("/sandbox/fixture-tls/server.crt")?;
     let certs =
         rustls_pemfile::certs(&mut BufReader::new(cert)).collect::<std::io::Result<Vec<_>>>()?;
@@ -4774,6 +4892,13 @@ fn main() -> ExitCode {
             .to_str()
             .ok_or(Error::Input("fixture run ID is not UTF-8"))
             .and_then(|run_id| fixture(run_id).map(|()| true)),
+        [mode, run_id, thread_id] if mode == "verify-warmup-history" => run_id
+            .to_str()
+            .zip(thread_id.to_str())
+            .ok_or(Error::Input("warmup readback arguments are not UTF-8"))
+            .and_then(|(run_id, thread_id)| {
+                verify_fixture_warmup_history(run_id, thread_id).map(|()| true)
+            }),
         [mode, binding, stage] if mode == "capture-native-artifacts" => binding
             .to_str()
             .zip(stage.to_str())
@@ -4833,6 +4958,118 @@ mod tests {
     use ix_trace_rs::trace;
 
     use super::*;
+
+    #[test]
+    fn fixture_history_home_is_private_writable_and_keeps_hook_config() {
+        let root = tempfile::tempdir().expect("fresh fixture root");
+        let home = root.path().join("codex");
+        configure_fixture_history(&home).expect("configure the fresh fixture");
+        let sqlite_home = home.join("history-state");
+        assert_eq!(
+            fs::symlink_metadata(&sqlite_home)
+                .expect("fixture history directory")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let state = sqlite_home.join("write-check");
+        private_write(&state, b"fixture-owned history").expect("history must be writable");
+        assert_eq!(
+            fs::read(state).expect("read history"),
+            b"fixture-owned history"
+        );
+        let config = fs::read_to_string(home.join("config.toml")).expect("fixture config");
+        let setting = format!(
+            "sqlite_home = {}\n",
+            serde_json::to_string(&sqlite_home).expect("SQLite path")
+        );
+        assert!(config.starts_with(&setting));
+        assert!(config.contains("[features]\nhooks = true\n"));
+        assert!(config.contains("model_provider = \"relay_fixture\"\n"));
+        assert!(config.contains("requires_openai_auth = false\n"));
+        assert_eq!(
+            fs::metadata(home.join("config.toml"))
+                .expect("private fixture config")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn fixture_history_home_refuses_reuse_and_linked_state() {
+        let root = tempfile::tempdir().expect("fresh fixture root");
+        let home = root.path().join("codex");
+        configure_fixture_history(&home).expect("configure the fresh fixture");
+        let config = fs::read(home.join("config.toml")).expect("original config");
+        assert!(matches!(
+            configure_fixture_history(&home),
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(
+            fs::read(home.join("config.toml")).expect("retained config"),
+            config
+        );
+        let linked_home = root.path().join("linked-codex");
+        fs::create_dir(&linked_home).expect("new actor home");
+        let external = root.path().join("external-state");
+        fs::create_dir(&external).expect("other state");
+        std::os::unix::fs::symlink(&external, linked_home.join("history-state"))
+            .expect("linked fixture path");
+        assert!(configure_fixture_history(&linked_home).is_err());
+        assert!(!linked_home.join("config.toml").exists());
+        assert_eq!(
+            fs::read_dir(external)
+                .expect("other state unchanged")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn fixture_history_readback_requires_exact_thread_and_completed_only_turn() {
+        let thread = json!({"thread":{"id":"fresh-thread"}});
+        let page = json!({"data":[{"id":"warmup-turn","rootTurnId":"warmup-turn",
+            "status":"completed","error":null,"completedAt":1}],"nextCursor":null});
+        assert_eq!(
+            fixture_warmup_history("fresh-run", "fresh-thread", &thread, &page)
+                .expect("the exact fresh warmup was read"),
+            FixtureWarmupHistory {
+                run_id: "fresh-run".into(),
+                thread_id: "fresh-thread".into(),
+                turn_id: "warmup-turn".into(),
+            }
+        );
+        assert!(fixture_warmup_history("fresh-run", "other-thread", &thread, &page).is_err());
+        for bad in [
+            json!({"data":[],"nextCursor":null}),
+            json!({"data":[page["data"][0].clone(),page["data"][0].clone()],"nextCursor":null}),
+            json!({"data":page["data"],"nextCursor":"older-history"}),
+            json!({"data":page["data"]}),
+            json!({"data":null,"nextCursor":null}),
+        ] {
+            assert!(
+                fixture_warmup_history("fresh-run", "fresh-thread", &thread, &bad).is_err(),
+                "unreadable, unexpected or incomplete history must stop before enqueue: {bad}"
+            );
+        }
+        for (field, value) in [
+            ("id", json!("")),
+            ("rootTurnId", json!("other-turn")),
+            ("status", json!("inProgress")),
+            ("error", json!({"message":"failed warmup"})),
+            ("completedAt", Value::Null),
+        ] {
+            let mut bad = page.clone();
+            bad["data"][0][field] = value;
+            assert!(
+                fixture_warmup_history("fresh-run", "fresh-thread", &thread, &bad).is_err(),
+                "a completed warmup needs trustworthy {field}"
+            );
+        }
+    }
 
     #[test]
     #[trace("FR-19430-AC-4", "FR-19430-AC-5")]
