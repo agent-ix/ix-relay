@@ -359,7 +359,8 @@ impl Error {
     pub fn is_connection(&self) -> bool {
         match self {
             Self::Redis(e) => e.is_io_error() || e.is_unrecoverable_error(),
-            Self::HandoffOutcomeUnknown { cause, .. } | Self::MachineOutcomeUnknown { cause, .. } => cause.is_connection(),
+            Self::HandoffOutcomeUnknown { cause, .. }
+            | Self::MachineOutcomeUnknown { cause, .. } => cause.is_connection(),
             Self::Work(_)
             | Self::Machine(_)
             | Self::Validity(_)

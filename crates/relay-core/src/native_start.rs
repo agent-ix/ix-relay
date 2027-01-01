@@ -6,6 +6,103 @@ use sha2::{Digest, Sha256};
 
 use crate::{DirectoryRecipient, Harness, PaneId, Registration, SessionId};
 
+/// Qualified M16 input supplied separately from the unchanged native challenge
+/// schema. Only the native owner can supply its generation/home source records.
+#[derive(Debug, Clone, Serialize)]
+pub struct RegistrationAdmission {
+    /// Shared exact typed M16 envelope.
+    pub event: crate::registration::Event,
+    /// Attributable native, topology, home and operator source records.
+    pub evidence: crate::registration::Evidence,
+}
+
+/// Native enrollment observation at the M16 normalization boundary. This Rust
+/// API does not add fields to NativeStartReceipt or NativeChallengeReply v1.
+#[derive(Debug, Clone, Serialize)]
+pub struct RegistrationObservation {
+    /// Original observation/transport identity, retained for an exact retry.
+    pub identity: crate::machine::IdentityRef,
+    /// Actual invoking boundary; a start observation cannot authorize pruning.
+    pub purpose: RegistrationObservationKind,
+    /// Genuine observed session metadata; it grants no lifecycle authority.
+    pub registration: Registration,
+    /// Separately qualified native-generation input, absent on the v1 protocol.
+    pub admission: Option<RegistrationAdmission>,
+    /// Exact native provider handle, when this observation supplies one.
+    pub native_target: Option<crate::OpenShellRegistration>,
+    /// Attributable failure of the actual owning port, never a false guard bit.
+    pub unavailable: Option<crate::machine::EvidenceGap>,
+}
+
+/// Native/registration adapter boundary which produced an observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationObservationKind {
+    /// Genuine native SessionStart or authorized launcher start.
+    NativeStart,
+    /// Current native owner heartbeat/presence.
+    NativePresence,
+    /// Exact operator claim or cancellation decision.
+    OperatorClaim,
+    /// Watcher topology/relocation/replacement observation.
+    Topology,
+    /// Native provider/lane retirement observation.
+    Retirement,
+    /// Retention's complete final custody read.
+    Prune,
+}
+
+impl RegistrationObservation {
+    /// Normalize an existing session observation whose producer supplies no M26
+    /// generation. The resulting gap can only refuse, never synthesize a binding.
+    pub fn without_generation(purpose: RegistrationObservationKind, registration: &Registration) -> Self {
+        Self { identity: crate::machine::IdentityRef { kind: "native_registration_observation".into(), issuer: format!("ix-relay/native-observer/{}", registration.machine), id: uuid::Uuid::new_v4().to_string() }, purpose, registration: registration.clone(), admission: None, native_target: None, unavailable: None }
+    }
+}
+
+/// Qualified owning input port used by native hooks, watchers, operators and
+/// retention. It produces the shared Event/Evidence; it cannot select a row.
+pub trait RegistrationOwnerPort: Send + Sync {
+    /// Obtain attributable current native/actor/topology/home/custody records
+    /// for this actual boundary and original observation. Missing owner data
+    /// returns a named gap instead of reconstructing it from legacy metadata.
+    fn qualify(
+        &self,
+        observation: &RegistrationObservation,
+        current: Option<&crate::registration::State>,
+    ) -> Result<RegistrationAdmission, crate::machine::EvidenceGap>;
+}
+
+/// Current installed native v1 boundary. Its schema contains no M26 generation;
+/// the separate SWM-1655 owner port is required for qualified native admission.
+pub(crate) struct NativeV1RegistrationPort;
+
+impl RegistrationOwnerPort for NativeV1RegistrationPort {
+    fn qualify(&self, observation: &RegistrationObservation, _current: Option<&crate::registration::State>) -> Result<RegistrationAdmission, crate::machine::EvidenceGap> {
+        let (cause, owner) = match observation.purpose {
+            RegistrationObservationKind::NativeStart | RegistrationObservationKind::NativePresence => ("native_generation_not_produced_by_v1", "M26 native execution owner (SWM-1655)"),
+            RegistrationObservationKind::Prune => ("final_custody_owner_input_unavailable", "M22 final custody and M16 retention owner"),
+            RegistrationObservationKind::OperatorClaim => ("qualified_operator_decision_unavailable", "M16 operator authority owner"),
+            RegistrationObservationKind::Topology | RegistrationObservationKind::Retirement => ("qualified_native_owner_observation_unavailable", "M26 native execution and local topology/provider owner"),
+        };
+        Err(crate::machine::EvidenceGap { cause: cause.into(), owner: owner.into(), subject: None })
+    }
+}
+
+impl RegistrationObservationKind {
+    pub(crate) fn permits(self, input: crate::registration::Kind) -> bool {
+        use crate::registration::Kind;
+        match self {
+            Self::NativeStart => matches!(input, Kind::RegistrationRequested | Kind::PolicyResolved | Kind::NativeSessionStarted),
+            Self::NativePresence => matches!(input, Kind::RegistrationRenewed | Kind::NativeSessionStarted),
+            Self::OperatorClaim => matches!(input, Kind::RegistrationClaimed | Kind::ReplacementCancelled),
+            Self::Topology => matches!(input, Kind::RegistrationVerified | Kind::DirectoryPublished | Kind::RegistrationRelinked | Kind::DirectoryRefreshFailed | Kind::PublicationDeadlineElapsed | Kind::ReplacementObserved | Kind::RegistrationReplaced),
+            Self::Retirement => matches!(input, Kind::RegistrationRetired | Kind::NativeSessionEnded),
+            Self::Prune => input == Kind::PruneRequested,
+        }
+    }
+}
+
 /// Identity carried by a native start event. Child events use the parent
 /// session from the common hook envelope and a separate opaque agent ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

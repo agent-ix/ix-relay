@@ -1,0 +1,1825 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+//! M15/M16 Redis component contracts. Requires an explicitly supplied disposable
+//! IX_RELAY_TEST_URL. Native/provider authority records are controlled fixtures;
+//! these tests do not qualify a native platform or execute external effects.
+#![expect(clippy::expect_used, reason = "fixture assertions fail the component test")]
+
+use std::{
+    collections::BTreeMap,
+    num::NonZeroUsize,
+    sync::{Arc, Barrier},
+    time::{Duration, Instant},
+};
+
+use ix_trace_rs::trace;
+use redis::Commands;
+use relay_core::{
+    Address, AgentName, Claim, Error, MachineName, Message, Popper, Relay, SessionId,
+    directory::{self, Input as DirectoryInput, ResolutionStatus},
+    machine::{
+        Actor, AuthorityEvidence, ClockEvidence, ClockPurpose, Committed, Deadline, DurationPolicy,
+        EvidenceGap, EvidenceRef, GenerationRef, IdentityRef, Output, RegistrationBindingRef,
+        RegistrationStatus as Status, RejectionCode, SPEC_REVISION,
+    },
+    registration::{
+        BusinessRequest, ClaimEvidence, Coverage, CustodyEvidence, EffectKind as F,
+        EmissionKind as O, Event, Evidence, HeartbeatEvidence, Holder, HomeEvidence, Kind,
+        NativeEvidence, Policy, ReplacementCancellationEvidence, ReplacementObservationEvidence,
+        ReplacementPhase, ReplacementRequest, RetirementEvidence, RetirementReason, RoleOwner,
+        StartEvidence, State, TopologyEvidence, Transition,
+    },
+};
+use uuid::Uuid;
+
+struct Bus {
+    relay: Relay,
+    raw: redis::Connection,
+    url: String,
+    prefix: String,
+}
+
+impl Bus {
+    fn connect(label: &str) -> Self {
+        let url = std::env::var("IX_RELAY_TEST_URL").expect(
+            "machine_store requires explicit IX_RELAY_TEST_URL; no service is skipped or started",
+        );
+        let prefix = format!("test:machine-store:{label}:{}:", Uuid::new_v4());
+        let raw = redis::Client::open(url.as_str())
+            .expect("explicit test Redis URL")
+            .get_connection()
+            .expect("explicit disposable Redis must be available");
+        let relay = Relay::connect(&url, Duration::from_secs(2))
+            .expect("explicit disposable Redis connection")
+            .with_prefix(prefix.clone());
+        Self {
+            relay,
+            raw,
+            url,
+            prefix,
+        }
+    }
+
+    fn restart(&mut self) {
+        self.relay = Relay::connect(&self.url, Duration::from_secs(2))
+            .expect("new client reads same test authority")
+            .with_prefix(self.prefix.clone());
+    }
+
+    fn key(&self, suffix: &str) -> String {
+        format!("{}{suffix}", self.prefix)
+    }
+
+    fn hash(&mut self) -> BTreeMap<String, String> {
+        self.raw
+            .hgetall(self.key("machine-authority:v2"))
+            .expect("read actual committed machine hash")
+    }
+
+    fn index(&mut self) -> serde_json::Value {
+        let fields = self.hash();
+        let indexes: Vec<_> = fields
+            .iter()
+            .filter(|(field, _)| field.starts_with("address/"))
+            .collect();
+        assert_eq!(
+            indexes.len(),
+            1,
+            "this test owns one canonical address index"
+        );
+        let record: serde_json::Value =
+            serde_json::from_str(indexes[0].1).expect("published stored schema");
+        assert_eq!(record["schema"], 2);
+        assert_eq!(record["model_revision"], SPEC_REVISION);
+        record["value"].clone()
+    }
+
+    fn outbox_count(&mut self) -> usize {
+        self.hash()
+            .keys()
+            .filter(|field| field.starts_with("outbox/"))
+            .count()
+    }
+
+    fn state(&mut self, subject: &IdentityRef) -> State {
+        self.relay
+            .registration_state(subject)
+            .expect("actual owning readback")
+            .expect("committed registration exists")
+    }
+
+    fn apply(
+        &mut self,
+        state: &State,
+        event: &Event,
+        evidence: &Evidence,
+        policy: &Policy,
+        status: Status,
+        effects: &[F],
+        emissions: &[O],
+    ) -> Transition {
+        let committed = self
+            .relay
+            .apply_registration(event, evidence, policy)
+            .expect("machine CAS transport result");
+        assert!(!committed.replay);
+        let result = committed.result.expect("qualified owning transition");
+        assert_eq!(result.next.binding.status, status);
+        assert_eq!(
+            result
+                .effects
+                .iter()
+                .map(|effect| effect.kind)
+                .collect::<Vec<_>>(),
+            effects
+        );
+        assert_eq!(
+            result
+                .emissions
+                .iter()
+                .map(|emission| emission.kind)
+                .collect::<Vec<_>>(),
+            emissions
+        );
+        assert_eq!(
+            self.state(&event.subject),
+            result.next,
+            "actual stored registration equals committed result"
+        );
+        assert_eq!(result.next.binding.native, state.binding.native);
+        assert_eq!(result.next.binding.queue, state.binding.queue);
+        for effect in &result.effects {
+            let item = self
+                .relay
+                .machine_outbox(&effect.identity)
+                .expect("actual effect outbox read")
+                .expect("effect committed with owning move");
+            assert_eq!(item.identity, effect.identity);
+            assert_eq!(item.causation, event.identity);
+            assert_eq!(item.subject, event.subject);
+            assert_eq!(
+                item.output,
+                Output::RegistrationEffect(Box::new(effect.clone()))
+            );
+            let external = matches!(
+                effect.kind,
+                F::RequestOpenCustodyRecovery
+                    | F::RequestSuccessorCustody
+                    | F::RequestRetiredCustody
+                    | F::MarkPublicationDirty
+            );
+            assert_eq!(item.acknowledgement.is_none(), external);
+            assert_eq!(
+                item.consumer,
+                match effect.kind {
+                    F::RequestOpenCustodyRecovery
+                    | F::RequestSuccessorCustody
+                    | F::RequestRetiredCustody => policy.custody_owner.clone(),
+                    F::MarkPublicationDirty => policy.topology_owner.clone(),
+                    _ => None,
+                }
+            );
+        }
+        for emission in &result.emissions {
+            let item = self
+                .relay
+                .machine_outbox(&emission.identity)
+                .expect("actual event outbox read")
+                .expect("event committed atomically");
+            assert_eq!(
+                item.output,
+                Output::RegistrationEvent(Box::new(emission.clone()))
+            );
+            assert_eq!(item.causation, event.identity);
+        }
+        result
+    }
+
+    fn wait_until(&mut self, ends_at_ms: i64) {
+        let budget = Instant::now();
+        loop {
+            if self.relay.relay_now_ms().expect("authoritative Redis TIME") >= ends_at_ms {
+                return;
+            }
+            assert!(
+                budget.elapsed() < Duration::from_secs(4),
+                "bounded server-clock observation did not reach test deadline"
+            );
+            std::thread::yield_now();
+        }
+    }
+}
+
+impl Drop for Bus {
+    fn drop(&mut self) {
+        let pattern = format!("{}*", self.prefix);
+        let keys = match self.raw.scan_match::<_, String>(&pattern) {
+            Ok(iter) => iter.collect::<Vec<_>>(),
+            Err(error) => {
+                eprintln!("owned machine_store cleanup could not scan: {error}");
+                return;
+            }
+        };
+        assert!(
+            keys.iter().all(|key| key.starts_with(&self.prefix)),
+            "cleanup is confined to this UUID namespace"
+        );
+        if !keys.is_empty() {
+            let result: redis::RedisResult<usize> = self.raw.del(&keys);
+            if let Err(error) = result {
+                eprintln!("owned machine_store cleanup failed: {error}");
+            }
+        }
+    }
+}
+
+fn id(kind: &str, issuer: &str, value: &str) -> IdentityRef {
+    IdentityRef {
+        kind: kind.into(),
+        issuer: issuer.into(),
+        id: value.into(),
+    }
+}
+fn owner(value: &str) -> IdentityRef {
+    id("authority", "synthetic-root", value)
+}
+fn address() -> Address {
+    "test-host:machine-store:code"
+        .parse()
+        .expect("synthetic exact lane")
+}
+fn host() -> MachineName {
+    "test-host".parse().expect("synthetic host")
+}
+fn native(label: &str) -> GenerationRef {
+    GenerationRef {
+        subject: id("native_session", "native-owner", label),
+        generation: id(
+            "native_generation",
+            "native-owner",
+            &format!("{label}-generation"),
+        ),
+    }
+}
+fn duration(label: &str, duration_ms: u64) -> DurationPolicy {
+    DurationPolicy {
+        identity: id("duration", "policy-owner", label),
+        approval: id("approval", "policy-owner", label),
+        model_revision: SPEC_REVISION.into(),
+        duration_ms,
+    }
+}
+
+fn policy() -> Policy {
+    Policy {
+        model_revision: SPEC_REVISION.into(),
+        scope: id("scope", "relay-owner", "synthetic-M16"),
+        roles: [
+            Actor::NativeHook,
+            Actor::Watcher,
+            Actor::Clock,
+            Actor::Operator,
+            Actor::Retention,
+            Actor::NativeOwner,
+            Actor::Launcher,
+        ]
+        .into_iter()
+        .map(|role| RoleOwner {
+            role,
+            identity: owner(&format!("{role:?}-auth")),
+        })
+        .collect(),
+        native_owner: Some(owner("native-owner")),
+        start_owner: Some(owner("start-owner")),
+        launcher_owner: Some(owner("launch-owner")),
+        topology_owner: Some(owner("topology-owner")),
+        home_owner: Some(owner("home-owner")),
+        home_qualifications: vec![id("qualification", "policy-owner", "synthetic-home-rule")],
+        registration_owner: Some(owner("relay-owner")),
+        operator_owner: Some(owner("operator-owner")),
+        custody_owner: Some(owner("custody-owner")),
+        lane_owner: Some(owner("lane-owner")),
+        clock_authority: Some(owner("redis-clock")),
+        clock_domain: Some("test-redis-domain".into()),
+        policy_owner: Some(owner("policy-owner")),
+        verification: Some(duration("verification", 60_000)),
+        relink: Some(duration("relink", 60_000)),
+        heartbeat: Some(duration("heartbeat", 60_000)),
+        stale: Some(duration("stale", 250)),
+        displaced: Some(duration("displaced", 60_000)),
+    }
+}
+
+fn seed(label: &str) -> State {
+    let session: SessionId = label.parse().expect("synthetic session");
+    State {
+        binding: RegistrationBindingRef {
+            identity: id(
+                "registration",
+                "relay-owner",
+                &format!("registration-{label}"),
+            ),
+            revision: 0,
+            address: address(),
+            native: native(label),
+            queue: AgentName::for_session(&host(), &session),
+            status: Status::Absent,
+            lease: None,
+        },
+        request: None,
+        deadlines: Vec::new(),
+        fence: None,
+        processed: Vec::new(),
+        home: None,
+        replacement: None,
+    }
+}
+
+fn reference(state: &State, issuer: &str, label: &str) -> EvidenceRef {
+    EvidenceRef {
+        identity: id("evidence", issuer, label),
+        subject: state.binding.identity.clone(),
+        revision: state.binding.revision,
+        generation: Some(state.binding.native.clone()),
+    }
+}
+
+fn inputs(state: &State, kind: Kind, actor: Actor, label: &str) -> (Event, Evidence) {
+    let policy = policy();
+    let actor_identity = id(
+        "actor",
+        "synthetic-authentication",
+        &format!("{actor:?}-producer"),
+    );
+    let request = state
+        .request
+        .as_ref()
+        .map(|record| record.request.clone())
+        .unwrap_or_else(|| BusinessRequest {
+            original: id(
+                "original_request",
+                "native-owner",
+                &format!("{}-original", state.binding.native.subject.id),
+            ),
+            scope: policy.scope.clone(),
+            address: state.binding.address.clone(),
+            native: state.binding.native.clone(),
+            declared_home: "/synthetic/home".into(),
+            correlation: id(
+                "native_start",
+                "native-owner",
+                &format!("{}-genuine-start", state.binding.native.subject.id),
+            ),
+            topology: id("topology", "topology-owner", "original-topology"),
+        });
+    let event = Event {
+        identity: id("event", &actor_identity.id, label),
+        subject: state.binding.identity.clone(),
+        expected_revision: state.binding.revision,
+        model_revision: SPEC_REVISION.into(),
+        kind,
+        actor,
+        actor_identity: actor_identity.clone(),
+        native: state.binding.native.clone(),
+        request: matches!(kind, Kind::RegistrationRequested | Kind::PolicyResolved)
+            .then_some(request.clone()),
+        deadline: None,
+        resolution: None,
+        replacement: matches!(
+            kind,
+            Kind::RegistrationReplaced | Kind::ReplacementCancelled
+        )
+        .then(|| {
+            state
+                .replacement
+                .as_ref()
+                .expect("actual original intent")
+                .request
+                .clone()
+        }),
+    };
+    let process = id(
+        "process",
+        "native-owner",
+        &format!("{}-process", state.binding.native.subject.id),
+    );
+    let thread = id(
+        "thread",
+        "native-owner",
+        &format!("{}-thread", state.binding.native.subject.id),
+    );
+    let evidence = Evidence {
+        authority: Some(AuthorityEvidence {
+            reference: reference(state, &format!("{actor:?}-auth"), label),
+            actor: actor_identity.clone(),
+            role: actor,
+            scope: policy.scope,
+        }),
+        start: Some(StartEvidence {
+            reference: reference(state, "start-owner", label),
+            request: request.clone(),
+            process: process.clone(),
+            thread: thread.clone(),
+        }),
+        native: Some(NativeEvidence {
+            reference: reference(state, "native-owner", label),
+            current: state.binding.native.clone(),
+            superseded: Vec::new(),
+            process: process.clone(),
+            thread: thread.clone(),
+            ended: None,
+        }),
+        topology: Some(TopologyEvidence {
+            reference: reference(state, "topology-owner", label),
+            coverage: Coverage::Complete,
+            holders: vec![Holder {
+                native: state.binding.native.clone(),
+                process: process.clone(),
+                thread: thread.clone(),
+                address: state.binding.address.clone(),
+            }],
+        }),
+        home: Some(HomeEvidence {
+            reference: reference(state, "home-owner", label),
+            qualification: id("qualification", "policy-owner", "synthetic-home-rule"),
+            process,
+            thread,
+            declared: request.declared_home.clone(),
+            canonical: request.declared_home,
+        }),
+        heartbeat: Some(HeartbeatEvidence {
+            reference: reference(state, &format!("{actor:?}-auth"), label),
+            event: event.identity.clone(),
+        }),
+        claim: Some(ClaimEvidence {
+            reference: reference(state, "operator-owner", label),
+            operator: actor_identity,
+            claimant: state.binding.native.clone(),
+        }),
+        retirement: Some(RetirementEvidence {
+            reference: reference(state, "native-owner", label),
+            reason: RetirementReason::ProviderGone {
+                observation: id("provider_gone", "native-owner", label),
+            },
+        }),
+        custody: Some(CustodyEvidence {
+            reference: reference(state, "custody-owner", label),
+            queued: 0,
+            in_flight: 0,
+            managed: 0,
+            fleet: 0,
+            native_operations: 0,
+            wakes: 0,
+            final_acknowledgement: Some(id("final_ack", "custody-owner", label)),
+        }),
+        clock: Some(ClockEvidence {
+            authority: owner("redis-clock"),
+            domain: "test-redis-domain".into(),
+            now_ms: 0,
+        }),
+        ..Evidence::default()
+    };
+    (event, evidence)
+}
+
+fn enroll(bus: &mut Bus, label: &str, live: bool, policy: &Policy) -> State {
+    let absent = seed(label);
+    let (event, evidence) = inputs(
+        &absent,
+        Kind::RegistrationRequested,
+        Actor::NativeHook,
+        &format!("{label}-T01"),
+    );
+    let before = bus
+        .relay
+        .relay_now_ms()
+        .expect("before authoritative start");
+    let pending = bus
+        .apply(
+            &absent,
+            &event,
+            &evidence,
+            policy,
+            Status::Pending,
+            &[F::PersistRequest, F::StartVerificationDeadline],
+            &[],
+        )
+        .next;
+    let after = bus.relay.relay_now_ms().expect("after authoritative start");
+    let clock = &pending.deadlines[0];
+    assert!(before <= clock.started.now_ms && clock.started.now_ms <= after);
+    assert_ne!(
+        clock.started.now_ms, 0,
+        "store must override caller clock with Redis TIME"
+    );
+    assert_eq!(clock.start_event, event.identity);
+    let (event, evidence) = inputs(
+        &pending,
+        Kind::RegistrationVerified,
+        Actor::Watcher,
+        &format!("{label}-T03"),
+    );
+    let verified = bus
+        .apply(
+            &pending,
+            &event,
+            &evidence,
+            policy,
+            Status::Verified,
+            &[F::BindRegistration, F::CancelVerificationDeadline],
+            &[O::RegistrationVerified],
+        )
+        .next;
+    assert!(verified.deadlines[0].ended_by.is_some());
+    if !live {
+        return verified;
+    }
+    let (event, evidence) = inputs(
+        &verified,
+        Kind::RegistrationRenewed,
+        Actor::Watcher,
+        &format!("{label}-T05"),
+    );
+    bus.apply(
+        &verified,
+        &event,
+        &evidence,
+        policy,
+        Status::Live,
+        &[
+            F::AdmitLive,
+            F::RenewRegistrationLease,
+            F::MarkPublicationDirty,
+        ],
+        &[],
+    )
+    .next
+}
+
+fn observe(
+    bus: &mut Bus,
+    old: &State,
+    candidate: &State,
+    operator: bool,
+    policy: &Policy,
+) -> State {
+    let kind = if operator {
+        Kind::RegistrationClaimed
+    } else {
+        Kind::ReplacementObserved
+    };
+    let (mut event, mut evidence) = inputs(
+        old,
+        kind,
+        if operator {
+            Actor::Operator
+        } else {
+            Actor::Watcher
+        },
+        if operator {
+            "original-operator-claim"
+        } else {
+            "original-replacement-observation"
+        },
+    );
+    let request = ReplacementRequest {
+        identity: id("replacement", "relay-owner", "original-replacement-intent"),
+        cause: id(
+            "native_observation",
+            "native-owner",
+            "original-candidate-observation",
+        ),
+        old: old.binding.clone(),
+        successor: candidate.binding.clone(),
+    };
+    let (_, candidate_evidence) = inputs(
+        candidate,
+        Kind::RegistrationVerified,
+        Actor::Watcher,
+        "independent-current-candidate",
+    );
+    evidence.replacement_observation = Some(ReplacementObservationEvidence {
+        reference: reference(old, "relay-owner", "current-old-and-candidate-cut"),
+        request: request.clone(),
+        native: candidate_evidence.native.expect("candidate owner proof"),
+        topology: candidate_evidence
+            .topology
+            .expect("unique candidate topology"),
+    });
+    evidence.claim.as_mut().expect("operator decision").claimant = candidate.binding.native.clone();
+    event.replacement = Some(request);
+    let result = if operator {
+        bus.apply(
+            old,
+            &event,
+            &evidence,
+            policy,
+            Status::Displaced,
+            &[
+                F::FenceGeneration,
+                F::ReserveReplacementAdmission,
+                F::HoldNewAttempts,
+                F::RequestOpenCustodyRecovery,
+            ],
+            &[O::RegistrationClaimed],
+        )
+    } else {
+        bus.apply(
+            old,
+            &event,
+            &evidence,
+            policy,
+            Status::Unverified,
+            &[
+                F::FenceGeneration,
+                F::HoldNewAttempts,
+                F::ReserveReplacementAdmission,
+                F::CancelRelinkDeadline,
+            ],
+            &[],
+        )
+    };
+    let index = bus.index();
+    assert_eq!(
+        index["live"].as_array().expect("actual live index").len(),
+        0
+    );
+    assert_eq!(index["hold"]["intent"]["phase"], "held");
+    assert_eq!(
+        index["hold"]["intent"]["request"]["successor"]["identity"],
+        serde_json::to_value(&candidate.binding.identity).expect("shared identity")
+    );
+    result.next
+}
+
+fn rejection<T>(committed: Committed<T>, expected: RejectionCode) {
+    let Err(error) = committed.result else {
+        panic!("expected typed machine refusal")
+    };
+    assert_eq!(error.code, expected);
+}
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4")]
+fn redis_replacement_chain_commits_actual_hold_successor_live_finality_and_original_outbox() {
+    let mut bus = Bus::connect("replacement-chain");
+    let policy = policy();
+    let old = enroll(&mut bus, "old", true, &policy);
+    let candidate = enroll(&mut bus, "candidate", false, &policy);
+    assert_eq!(bus.index()["live"].as_array().expect("sole Live").len(), 1);
+    let old_deadlines = old.deadlines.clone();
+    let held = observe(&mut bus, &old, &candidate, false, &policy);
+    assert_eq!(held.deadlines, old_deadlines);
+    assert_eq!(held.binding.queue, old.binding.queue);
+    let intent = held.replacement.clone().expect("actual stored intent");
+    bus.restart();
+    assert_eq!(bus.state(&old.binding.identity), held);
+    let (heartbeat, evidence) = inputs(
+        &candidate,
+        Kind::RegistrationRenewed,
+        Actor::Watcher,
+        "candidate-real-T05",
+    );
+    let live = bus
+        .apply(
+            &candidate,
+            &heartbeat,
+            &evidence,
+            &policy,
+            Status::Live,
+            &[
+                F::AdmitLive,
+                F::RenewRegistrationLease,
+                F::MarkPublicationDirty,
+            ],
+            &[],
+        )
+        .next;
+    let index = bus.index();
+    assert_eq!(index["live"].as_array().expect("sole Live").len(), 1);
+    assert_eq!(
+        index["live"][0]["identity"],
+        serde_json::to_value(&live.binding.identity).expect("actual successor")
+    );
+    assert_eq!(index["hold"]["intent"]["phase"], "admitted");
+    let held = bus.state(&old.binding.identity);
+    assert_eq!(held.binding.status, Status::Unverified);
+    assert_eq!(
+        held.replacement
+            .as_ref()
+            .expect("owning ledger readback")
+            .phase,
+        ReplacementPhase::Admitted
+    );
+    let (final_event, evidence) = inputs(
+        &held,
+        Kind::RegistrationReplaced,
+        Actor::Watcher,
+        "actual-live-final-T18",
+    );
+    let final_move = bus.apply(
+        &held,
+        &final_event,
+        &evidence,
+        &policy,
+        Status::Replaced,
+        &[
+            F::FenceGeneration,
+            F::CancelRegistrationDeadlines,
+            F::RequestSuccessorCustody,
+            F::CompleteReplacementIntent,
+        ],
+        &[O::RegistrationReplaced],
+    );
+    assert_eq!(final_move.next.fence, Some(intent.fence));
+    assert_eq!(
+        final_move
+            .next
+            .replacement
+            .as_ref()
+            .expect("completed original")
+            .token,
+        intent.token
+    );
+    assert!(bus.index()["hold"].is_null());
+    assert_eq!(
+        bus.index()["live"]
+            .as_array()
+            .expect("actual sole successor")
+            .len(),
+        1
+    );
+    let hash_before = bus.hash();
+    let count = bus.outbox_count();
+    bus.restart();
+    let replay = bus
+        .relay
+        .apply_registration(&final_event, &evidence, &policy)
+        .expect("lost-ack exact original readback");
+    assert!(replay.replay);
+    assert_eq!(
+        replay.result.expect("original final disposition"),
+        final_move
+    );
+    assert_eq!(bus.hash(), hash_before);
+    assert_eq!(bus.outbox_count(), count);
+}
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4")]
+fn redis_business_retries_restart_and_changed_envelopes_preserve_original_clock_and_disposition() {
+    let mut bus = Bus::connect("business-replay");
+    let policy = policy();
+    let initial = seed("original");
+    let (event, evidence) = inputs(
+        &initial,
+        Kind::RegistrationRequested,
+        Actor::NativeHook,
+        "original-E112",
+    );
+    let first = bus.apply(
+        &initial,
+        &event,
+        &evidence,
+        &policy,
+        Status::Pending,
+        &[F::PersistRequest, F::StartVerificationDeadline],
+        &[],
+    );
+    let original = first.next.request.clone();
+    let deadline = first.next.deadlines.clone();
+    let original_outbox = bus.hash();
+    bus.restart();
+    let replay = bus
+        .relay
+        .apply_registration(&event, &evidence, &policy)
+        .expect("exact replay after restart");
+    assert!(replay.replay);
+    assert_eq!(replay.result.expect("original decision"), first);
+    assert_eq!(bus.hash(), original_outbox);
+    let current = bus.state(&event.subject);
+    let (copy, proof) = inputs(
+        &current,
+        Kind::RegistrationRequested,
+        Actor::NativeHook,
+        "same-business-different-event",
+    );
+    bus.apply(
+        &current,
+        &copy,
+        &proof,
+        &policy,
+        Status::Pending,
+        &[F::ReturnOriginalDisposition],
+        &[],
+    );
+    let current = bus.state(&event.subject);
+    assert_eq!(current.request, original);
+    assert_eq!(current.deadlines, deadline);
+    assert_eq!(current.binding, first.next.binding);
+    assert_eq!(
+        bus.outbox_count(),
+        first.effects.len() + first.emissions.len() + 1,
+        "different-ID business retry adds only its return-original diagnostic intent"
+    );
+    for effect in &first.effects {
+        let original = bus
+            .relay
+            .machine_outbox(&effect.identity)
+            .expect("original intent readback")
+            .expect("original effect remains committed");
+        assert_eq!(
+            original.output,
+            Output::RegistrationEffect(Box::new(effect.clone()))
+        );
+    }
+    let before = bus.hash();
+    let mut changed = event.clone();
+    changed
+        .request
+        .as_mut()
+        .expect("original payload")
+        .declared_home = "/changed".into();
+    assert!(
+        matches!(bus.relay.apply_registration(&changed, &evidence, &policy), Err(Error::Machine(error)) if error.code == RejectionCode::IdentityConflict)
+    );
+    assert_eq!(
+        bus.hash(),
+        before,
+        "changed immutable envelope cannot write another disposition"
+    );
+}
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4")]
+fn redis_unknown_policy_retains_only_original_diagnostic_without_registration_or_outbox() {
+    let mut bus = Bus::connect("policy-unknown");
+    let initial = seed("held-request");
+    let mut policy = policy();
+    policy.verification = None;
+    let (event, evidence) = inputs(
+        &initial,
+        Kind::RegistrationRequested,
+        Actor::NativeHook,
+        "held-original-E112",
+    );
+    let refusal = bus
+        .relay
+        .apply_registration(&event, &evidence, &policy)
+        .expect("diagnostic committed once");
+    assert!(!refusal.replay);
+    assert_eq!(
+        refusal.result.as_ref().expect_err("P17 unavailable").code,
+        RejectionCode::EvidenceUnknown
+    );
+    assert!(
+        bus.relay
+            .registration_state(&event.subject)
+            .expect("no lifecycle writer")
+            .is_none()
+    );
+    assert_eq!(bus.outbox_count(), 0);
+    assert!(
+        !bus.hash()
+            .keys()
+            .any(|field| field.starts_with("registration/")
+                || field.starts_with("address/")
+                || field.starts_with("host/"))
+    );
+    bus.restart();
+    let before = bus.hash();
+    let replay = bus
+        .relay
+        .apply_registration(&event, &evidence, &policy)
+        .expect("same original held diagnostic");
+    assert!(replay.replay);
+    assert_eq!(replay.result, refusal.result);
+    assert_eq!(bus.hash(), before);
+}
+
+#[test]
+#[trace("FR-1576-AC-4")]
+fn redis_current_native_proof_and_expected_revision_are_checked_before_live_and_cas() {
+    let mut bus = Bus::connect("stale-proof");
+    let policy = policy();
+    let verified = enroll(&mut bus, "verified", false, &policy);
+    let (mut event, evidence) = inputs(
+        &verified,
+        Kind::RegistrationRenewed,
+        Actor::Watcher,
+        "stale-cas-heartbeat",
+    );
+    event.expected_revision -= 1;
+    rejection(
+        bus.relay
+            .apply_registration(&event, &evidence, &policy)
+            .expect("typed stale decision"),
+        RejectionCode::StaleRevision,
+    );
+    assert_eq!(bus.state(&verified.binding.identity), verified);
+    let (event, mut evidence) = inputs(
+        &verified,
+        Kind::RegistrationRenewed,
+        Actor::Watcher,
+        "foreign-native-generation",
+    );
+    evidence.native.as_mut().expect("M26 proof").current = native("caller-invented-generation");
+    rejection(
+        bus.relay
+            .apply_registration(&event, &evidence, &policy)
+            .expect("typed native refusal"),
+        RejectionCode::EvidenceUnknown,
+    );
+    assert_eq!(bus.state(&verified.binding.identity), verified);
+    let (event, mut evidence) = inputs(
+        &verified,
+        Kind::RegistrationRenewed,
+        Actor::Watcher,
+        "stale-source-revision",
+    );
+    evidence
+        .authority
+        .as_mut()
+        .expect("authenticated source")
+        .reference
+        .revision -= 1;
+    rejection(
+        bus.relay
+            .apply_registration(&event, &evidence, &policy)
+            .expect("typed actor cut refusal"),
+        RejectionCode::EvidenceUnknown,
+    );
+    assert_eq!(bus.state(&verified.binding.identity), verified);
+}
+
+fn directory_policy() -> directory::Policy {
+    directory::Policy {
+        model_revision: Some(SPEC_REVISION.into()),
+        watcher: Some(owner("directory-watcher")),
+        resolver: Some(owner("directory-resolver")),
+        clock: Some(owner("redis-clock")),
+        clock_domain: Some("test-redis-domain".into()),
+        registration_authority: Some(owner("relay-owner")),
+        topology_owner: Some(owner("topology-owner")),
+        policy_owner: Some(owner("policy-owner")),
+        publication_lease: Some(duration("directory-publication", 60_000)),
+        refresh: Some(duration("directory-refresh", 60_000)),
+    }
+}
+
+fn directory_input(
+    subject: IdentityRef,
+    revision: u64,
+    actor: Actor,
+    input: DirectoryInput,
+    label: &str,
+) -> (directory::Event, directory::Evidence) {
+    let actor_identity = if actor == Actor::Watcher {
+        owner("directory-watcher")
+    } else {
+        owner("directory-resolver")
+    };
+    let reference = EvidenceRef {
+        identity: id("evidence", &actor_identity.id, label),
+        subject: subject.clone(),
+        revision,
+        generation: None,
+    };
+    let event = directory::Event {
+        identity: id("event", &actor_identity.id, label),
+        actor,
+        actor_identity: actor_identity.clone(),
+        subject: subject.clone(),
+        expected_revision: revision,
+        model_revision: SPEC_REVISION.into(),
+        input,
+    };
+    let evidence = directory::Evidence {
+        actor: Some(AuthorityEvidence {
+            reference: reference.clone(),
+            actor: actor_identity,
+            role: actor,
+            scope: subject.clone(),
+        }),
+        clock: Some(ClockEvidence {
+            authority: owner("redis-clock"),
+            domain: "test-redis-domain".into(),
+            now_ms: 0,
+        }),
+        observation_fence: None,
+        registrations: directory::RegistrationCut::Unavailable {
+            gap: EvidenceGap {
+                cause: "adapter-must-read-current-owner".into(),
+                owner: "relay-owner".into(),
+                subject: Some(subject),
+            },
+        },
+        references: vec![reference],
+        publication_owner: None,
+    };
+    (event, evidence)
+}
+
+#[test]
+#[trace("FR-1575-AC-2", "FR-1575-AC-4", "FR-1576-AC-4")]
+fn redis_directory_publishes_actual_live_binding_and_commits_exact_resolution_and_replay() {
+    let mut bus = Bus::connect("directory");
+    let registration = enroll(&mut bus, "directory-native", true, &policy());
+    let policy = directory_policy();
+    let subject =
+        directory::publication_subject(&host(), policy.watcher.as_ref().expect("owning watcher"));
+    let generation = bus
+        .relay
+        .begin_directory_observation(&host())
+        .expect("actual allocated observation fence");
+    let now = bus.relay.relay_now_ms().expect("actual publication clock");
+    let event_id = id("event", "directory-watcher", "owning-directory-publication");
+    let publication = directory::PublicationSnapshot {
+        host: host(),
+        generation,
+        watcher: owner("directory-watcher"),
+        coverage: directory::Coverage::Complete {
+            host: host(),
+            proof: EvidenceRef {
+                identity: id("topology", "topology-owner", "complete-owned-host-cut"),
+                subject: subject.clone(),
+                revision: generation,
+                generation: None,
+            },
+        },
+        bindings: vec![registration.binding.clone()],
+        deadline: Deadline::try_start(
+            id("deadline", "relay-owner", "actual-publication-deadline"),
+            subject.clone(),
+            None,
+            ClockPurpose::Publication,
+            event_id.clone(),
+            1,
+            policy.publication_lease.clone().expect("P13"),
+            ClockEvidence {
+                authority: owner("redis-clock"),
+                domain: "test-redis-domain".into(),
+                now_ms: now,
+            },
+        )
+        .expect("server-time bound publication"),
+    };
+    let (event, evidence) = directory_input(
+        subject.clone(),
+        0,
+        Actor::Watcher,
+        DirectoryInput::DirectoryPublished(Box::new(publication.clone())),
+        "owning-directory-publication",
+    );
+    assert_eq!(event.identity, event_id);
+    let committed = bus
+        .relay
+        .apply_directory(&event, &evidence, &policy)
+        .expect("M15 CAS transport");
+    let result = committed.result.expect("actual host publication");
+    assert!(!committed.replay);
+    assert_eq!(result.next_state.state, directory::State::Fresh);
+    assert_eq!(result.next_state.publication, Some(publication));
+    assert_eq!(
+        result
+            .effects
+            .iter()
+            .map(|effect| effect.kind)
+            .collect::<Vec<_>>(),
+        [
+            directory::EffectKind::WritePublication,
+            directory::EffectKind::StartPublicationLease
+        ]
+    );
+    assert!(result.emitted_events.is_empty());
+    assert_eq!(
+        bus.relay
+            .directory_state(&subject)
+            .expect("actual owning host read"),
+        Some(result.next_state.clone())
+    );
+    let before = bus.hash();
+    bus.restart();
+    let replay = bus
+        .relay
+        .apply_directory(&event, &evidence, &policy)
+        .expect("publication lost-ack exact replay");
+    assert!(replay.replay);
+    assert_eq!(replay.result.expect("original publication"), result);
+    assert_eq!(bus.hash(), before);
+    let lookup_id = id("lookup", "directory-resolver", "original-directory-lookup");
+    let lookup = directory::Lookup {
+        identity: lookup_id.clone(),
+        address: address().to_string(),
+        host: host(),
+        deadline: None,
+        refresh: None,
+    };
+    let (lookup_event, proof) = directory_input(
+        lookup_id.clone(),
+        0,
+        Actor::Resolver,
+        DirectoryInput::LookupRequested(lookup),
+        "exact-directory-lookup",
+    );
+    let answer = bus
+        .relay
+        .apply_directory(&lookup_event, &proof, &policy)
+        .expect("actual lookup CAS")
+        .result
+        .expect("actual sole current Live binding");
+    assert_eq!(answer.next_state.state, directory::State::Unique);
+    assert_eq!(
+        answer
+            .effects
+            .iter()
+            .map(|effect| effect.kind)
+            .collect::<Vec<_>>(),
+        [directory::EffectKind::ReturnBinding]
+    );
+    assert_eq!(
+        answer
+            .emitted_events
+            .iter()
+            .map(|event| event.kind)
+            .collect::<Vec<_>>(),
+        [directory::EmissionKind::DirectoryResolved]
+    );
+    let resolved = answer.next_state.resolved.as_ref().expect("committed E134");
+    assert_eq!(resolved.status, ResolutionStatus::Unique);
+    assert_eq!(resolved.cardinality, 1);
+    assert_eq!(resolved.binding, Some(registration.binding));
+    assert_eq!(resolved.lookup, lookup_id);
+    assert_eq!(
+        bus.relay
+            .directory_state(&lookup_id)
+            .expect("actual terminal lookup"),
+        Some(answer.next_state.clone())
+    );
+    let emission = &answer.emitted_events[0];
+    let outbox = bus
+        .relay
+        .machine_outbox(&emission.identity)
+        .expect("actual E134 outbox")
+        .expect("E134 committed with result");
+    assert_eq!(
+        outbox.output,
+        Output::DirectoryEvent(Box::new(emission.clone()))
+    );
+    assert!(outbox.acknowledgement.is_none());
+    let count = bus.outbox_count();
+    let malformed_id = id("lookup", "directory-resolver", "malformed-lookup");
+    let invalid = directory::Lookup {
+        identity: malformed_id.clone(),
+        address: "test-host:machine-store".into(),
+        host: host(),
+        deadline: None,
+        refresh: None,
+    };
+    let (invalid, evidence) = directory_input(
+        malformed_id.clone(),
+        0,
+        Actor::Resolver,
+        DirectoryInput::LookupRequested(invalid),
+        "malformed-before-admission",
+    );
+    rejection(
+        bus.relay
+            .apply_directory(&invalid, &evidence, &policy)
+            .expect("recorded invalid syntax"),
+        RejectionCode::InvalidInput,
+    );
+    assert!(
+        bus.relay
+            .directory_state(&malformed_id)
+            .expect("no invalid lookup write")
+            .is_none()
+    );
+    assert_eq!(bus.outbox_count(), count);
+}
+
+#[test]
+#[trace("FR-1576-AC-4")]
+fn redis_concurrent_candidates_converge_on_exactly_one_actual_live_address_holder() {
+    let mut bus = Bus::connect("concurrent-live");
+    let policy = policy();
+    let first = enroll(&mut bus, "first-candidate", false, &policy);
+    let second = enroll(&mut bus, "second-candidate", false, &policy);
+    let barrier = Arc::new(Barrier::new(2));
+    let url = bus.url.clone();
+    let prefix = bus.prefix.clone();
+    let contenders: Vec<_> = [first.clone(), second.clone()]
+        .into_iter()
+        .map(|state| {
+            let relay = Relay::connect(&url, Duration::from_secs(2))
+                .expect("independent test contender before barrier")
+                .with_prefix(prefix.clone());
+            (state, relay)
+        })
+        .collect();
+    let results = std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        for (state, mut relay) in contenders {
+            let barrier = Arc::clone(&barrier);
+            let policy = policy.clone();
+            jobs.push(scope.spawn(move || {
+                let (event, evidence) = inputs(
+                    &state,
+                    Kind::RegistrationRenewed,
+                    Actor::Watcher,
+                    &format!("{}-contending-T05", state.binding.native.subject.id),
+                );
+                barrier.wait();
+                relay.apply_registration(&event, &evidence, &policy)
+            }));
+        }
+        jobs.into_iter()
+            .map(|job| job.join().expect("contender must not panic"))
+            .collect::<Vec<_>>()
+    });
+    let admitted = results.iter().filter(|result| matches!(result, Ok(committed) if committed.result.as_ref().is_ok_and(|result| result.next.binding.status == Status::Live))).count();
+    assert_eq!(
+        admitted, 1,
+        "actual current state/index CAS admits only one contender"
+    );
+    for result in &results {
+        match result {
+            Ok(committed) if committed.result.is_ok() => {}
+            Ok(committed) => assert!(matches!(
+                committed
+                    .result
+                    .as_ref()
+                    .expect_err("loser is refused")
+                    .code,
+                RejectionCode::Blocked | RejectionCode::StaleRevision
+            )),
+            Err(Error::Machine(rejection)) => {
+                assert_eq!(rejection.code, RejectionCode::StaleRevision)
+            }
+            Err(error) => panic!("unexpected contender transport failure: {error}"),
+        }
+    }
+    let states = [
+        bus.state(&first.binding.identity),
+        bus.state(&second.binding.identity),
+    ];
+    assert_eq!(
+        states
+            .iter()
+            .filter(|state| state.binding.status == Status::Live)
+            .count(),
+        1
+    );
+    let index = bus.index();
+    assert_eq!(
+        index["live"]
+            .as_array()
+            .expect("actual address index")
+            .len(),
+        1
+    );
+    let actual = states
+        .iter()
+        .find(|state| state.binding.status == Status::Live)
+        .expect("one actual holder");
+    assert_eq!(
+        index["live"][0]["identity"],
+        serde_json::to_value(&actual.binding.identity).expect("shared identity")
+    );
+}
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4")]
+fn redis_cancelled_operator_hold_revokes_late_candidate_before_and_after_safe_reclaim() {
+    let mut bus = Bus::connect("cancel-hold");
+    let policy = policy();
+    let old = enroll(&mut bus, "old", true, &policy);
+    let candidate = enroll(&mut bus, "candidate", false, &policy);
+    let displaced = observe(&mut bus, &old, &candidate, true, &policy);
+    let intent = displaced
+        .replacement
+        .as_ref()
+        .expect("produced operator intent");
+    let (retire, proof) = inputs(
+        &displaced,
+        Kind::RegistrationRetired,
+        Actor::Watcher,
+        "retire-unresolved-hold",
+    );
+    rejection(
+        bus.relay
+            .apply_registration(&retire, &proof, &policy)
+            .expect("held retirement diagnostic"),
+        RejectionCode::Blocked,
+    );
+    assert_eq!(
+        bus.state(&old.binding.identity).binding.status,
+        Status::Displaced
+    );
+    let (event, mut proof) = inputs(
+        &displaced,
+        Kind::ReplacementCancelled,
+        Actor::Operator,
+        "actual-cancel-original-token",
+    );
+    proof.replacement_cancellation = Some(ReplacementCancellationEvidence {
+        reference: reference(&displaced, "operator-owner", "exact-cancellation-decision"),
+        intent: intent.request.identity.clone(),
+        token: intent.token.clone(),
+    });
+    let cancelled = bus
+        .apply(
+            &displaced,
+            &event,
+            &proof,
+            &policy,
+            Status::Displaced,
+            &[F::CancelReplacementAdmission],
+            &[],
+        )
+        .next;
+    assert_eq!(bus.index()["hold"]["intent"]["phase"], "cancel_authorized");
+    assert_eq!(
+        bus.index()["revoked"]
+            .as_array()
+            .expect("durable revocation")
+            .len(),
+        1
+    );
+    let (late, proof) = inputs(
+        &candidate,
+        Kind::RegistrationRenewed,
+        Actor::Watcher,
+        "late-before-original-reclaim",
+    );
+    rejection(
+        bus.relay
+            .apply_registration(&late, &proof, &policy)
+            .expect("recorded revoked candidate refusal"),
+        RejectionCode::Blocked,
+    );
+    bus.restart();
+    let cancelled = bus.state(&cancelled.binding.identity);
+    let (event, proof) = inputs(
+        &cancelled,
+        Kind::RegistrationClaimed,
+        Actor::Operator,
+        "qualified-original-T16",
+    );
+    let reclaimed = bus
+        .apply(
+            &cancelled,
+            &event,
+            &proof,
+            &policy,
+            Status::Live,
+            &[
+                F::RemoveFence,
+                F::AdmitLive,
+                F::RenewRegistrationLease,
+                F::FinishReplacementCancellation,
+            ],
+            &[O::RegistrationClaimed],
+        )
+        .next;
+    assert!(reclaimed.fence.is_none());
+    assert_eq!(
+        reclaimed
+            .replacement
+            .as_ref()
+            .expect("actual completed cancellation")
+            .phase,
+        ReplacementPhase::Cancelled
+    );
+    assert!(bus.index()["hold"].is_null());
+    assert_eq!(
+        bus.index()["live"]
+            .as_array()
+            .expect("atomic original Live admission")
+            .len(),
+        1
+    );
+    assert_eq!(
+        bus.index()["revoked"]
+            .as_array()
+            .expect("tombstone survives release")
+            .len(),
+        1
+    );
+    let (late, proof) = inputs(
+        &candidate,
+        Kind::RegistrationRenewed,
+        Actor::Watcher,
+        "late-new-event-after-hold-release",
+    );
+    rejection(
+        bus.relay
+            .apply_registration(&late, &proof, &policy)
+            .expect("durably revoked same native generation"),
+        RejectionCode::Blocked,
+    );
+    assert_eq!(
+        bus.state(&candidate.binding.identity).binding.status,
+        Status::Verified
+    );
+}
+
+fn stale(bus: &mut Bus, label: &str) -> State {
+    let mut policy = policy();
+    policy.heartbeat = Some(duration("short-heartbeat", 500));
+    policy.stale = Some(duration("short-stale", 250));
+    let live = enroll(bus, label, true, &policy);
+    let lease = live.binding.lease.clone().expect("real P15 producer");
+    bus.wait_until(lease.ends_at_ms);
+    let (mut event, evidence) = inputs(
+        &live,
+        Kind::RegistrationDeadlineElapsed,
+        Actor::Clock,
+        &format!("{label}-actual-P15-expiry"),
+    );
+    event.deadline = Some(lease.identity);
+    let stale = bus
+        .apply(
+            &live,
+            &event,
+            &evidence,
+            &policy,
+            Status::Stale,
+            &[
+                F::HoldNewAttempts,
+                F::RequestOpenCustodyRecovery,
+                F::StartStaleAge,
+            ],
+            &[O::RegistrationExpired],
+        )
+        .next;
+    let age = stale
+        .deadlines
+        .iter()
+        .find(|deadline| deadline.purpose == ClockPurpose::Stale && deadline.ended_by.is_none())
+        .expect("actual T09 age producer");
+    bus.wait_until(age.ends_at_ms);
+    stale
+}
+
+fn queue_one(bus: &mut Bus, recipient: &AgentName) {
+    let message = Message {
+        from: "synthetic-sender".parse().expect("test sender"),
+        to: relay_core::Target::Agent(recipient.clone()),
+        text: "retained original".into(),
+        sent_at_ms: bus.relay.relay_now_ms().expect("server time"),
+        forwarded: false,
+        assignment: None,
+    };
+    let encoded = serde_json::to_vec(&message).expect("shared message writer");
+    let entry = relay_core::receipts::InboxEntry::try_from(encoded.as_slice())
+        .expect("shared original row reader");
+    bus.relay
+        .requeue_front(recipient, &[entry])
+        .expect("public retained-original queue producer");
+}
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4")]
+fn redis_actual_queued_and_inflight_originals_block_prune_without_changing_original_rows() {
+    let mut bus = Bus::connect("queued-inflight-custody");
+    let state = stale(&mut bus, "retained-native");
+    queue_one(&mut bus, &state.binding.queue);
+    let inbox = bus.key(&format!("inbox:{}", state.binding.queue));
+    let inflight = bus.key(&format!("inflight:{}", state.binding.queue));
+    let originals: Vec<Vec<u8>> = bus
+        .raw
+        .lrange(&inbox, 0, -1)
+        .expect("actual original queue bytes");
+    assert_eq!(originals.len(), 1);
+    let (event, evidence) = inputs(
+        &state,
+        Kind::PruneRequested,
+        Actor::Retention,
+        "prune-with-actual-queue",
+    );
+    let refusal = bus.apply(
+        &state,
+        &event,
+        &evidence,
+        &policy(),
+        Status::Stale,
+        &[F::RefuseCustody],
+        &[],
+    );
+    assert_eq!(refusal.next.binding, state.binding);
+    let retained: Vec<Vec<u8>> = bus
+        .raw
+        .lrange(&inbox, 0, -1)
+        .expect("original queue readback");
+    assert_eq!(retained, originals);
+    let claimed = bus
+        .relay
+        .pop_inbox_budget(
+            &state.binding.queue,
+            NonZeroUsize::new(1).expect("one"),
+            64 * 1024,
+            Claim::new(Popper::Watcher),
+        )
+        .expect("public actual inflight producer");
+    assert!(claimed.batch.is_some());
+    assert_eq!(claimed.messages.len(), 1);
+    let claims: Vec<Vec<u8>> = bus
+        .raw
+        .lrange(&inflight, 0, -1)
+        .expect("actual inflight rows and original deadlines");
+    assert_eq!(claims.len(), 1);
+    let state = bus.state(&state.binding.identity);
+    let (event, evidence) = inputs(
+        &state,
+        Kind::PruneRequested,
+        Actor::Retention,
+        "prune-with-actual-inflight",
+    );
+    bus.apply(
+        &state,
+        &event,
+        &evidence,
+        &policy(),
+        Status::Stale,
+        &[F::RefuseCustody],
+        &[],
+    );
+    let retained: Vec<Vec<u8>> = bus
+        .raw
+        .lrange(&inflight, 0, -1)
+        .expect("inflight deadline preserved byte for byte");
+    assert_eq!(retained, claims);
+    assert_eq!(bus.state(&state.binding.identity).binding, state.binding);
+}
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4")]
+fn redis_external_fleet_native_and_wake_custody_records_block_prune() {
+    for custody in ["fleet", "native", "wake", "managed"] {
+        let mut bus = Bus::connect(custody);
+        let state = stale(&mut bus, "custody-native");
+        let mut actual_key = None;
+        match custody {
+            "fleet" => {
+                // A retained, unreadable external Fleet row must still hold custody.
+                let key = bus.key(&format!("codex-fleet:{}", state.binding.queue));
+                let claim = relay_core::delivery::DeliveryClaim {
+                    original_id: "retained-original".into(),
+                    attempt_id: "original-attempt".into(),
+                };
+                let _: usize = bus
+                    .raw
+                    .hset(
+                        &key,
+                        "retained-external-claim",
+                        serde_json::to_string(&claim).expect("shared claim fixture"),
+                    )
+                    .expect("retained Fleet custody row");
+                actual_key = Some(key);
+            }
+            "native" => {
+                let key = bus.key("native-operations");
+                let message = Message {
+                    from: "synthetic-sender".parse().expect("sender"),
+                    to: relay_core::Target::Agent(state.binding.queue.clone()),
+                    text: "exclusive original with uncertain native outcome".into(),
+                    sent_at_ms: bus.relay.relay_now_ms().expect("server source time"),
+                    forwarded: false,
+                    assignment: None,
+                };
+                let original = relay_core::native_operation::NativeOriginal {
+                    row: serde_json::to_vec(&message).expect("shared original writer"),
+                    message,
+                    original_id: "native-original-id".into(),
+                    receipt_attempt: "native-original-attempt".into(),
+                    sender_queue: None,
+                };
+                let operation = relay_core::native_operation::NativeOperation {
+                    schema: 1,
+                    lead: state.binding.queue.clone(),
+                    batch: 1,
+                    attempt_id: 1,
+                    recipient: relay_core::OpenShellRecipient {
+                        gateway: "synthetic-gateway".into(),
+                        workspace: "synthetic-workspace".into(),
+                        sandbox_name: "synthetic-sandbox".into(),
+                        sandbox_id: "synthetic-incarnation".into(),
+                        thread_id: state.binding.native.subject.id.clone(),
+                        lane: address().to_string(),
+                    },
+                    originals: vec![original],
+                    prepared_at_ms: bus.relay.relay_now_ms().expect("actual source clock"),
+                    managed: None,
+                    outcome: relay_core::native_operation::NativeOutcome::Ambiguous,
+                    recipient_unavailable: None,
+                    receipts_committed: false,
+                    settled: false,
+                };
+                let _: usize = bus
+                    .raw
+                    .hset(
+                        &key,
+                        operation.key(),
+                        serde_json::to_string(&operation).expect("shared native operation fixture"),
+                    )
+                    .expect("retained native original outcome");
+                actual_key = Some(key);
+            }
+            "wake" => {
+                let key = bus.key(&format!(
+                    "codex-wake:{}",
+                    address().to_string().to_lowercase()
+                ));
+                let _: () = bus
+                    .raw
+                    .set(&key, "unreadable-retained-original-wake")
+                    .expect("unreadable wake is retained custody, never empty");
+                actual_key = Some(key);
+            }
+            "managed" => {}
+            _ => unreachable!(),
+        }
+        let (event, mut evidence) = inputs(
+            &state,
+            Kind::PruneRequested,
+            Actor::Retention,
+            &format!("prune-with-{custody}"),
+        );
+        if custody == "managed" {
+            evidence
+                .custody
+                .as_mut()
+                .expect("qualified complete M22 readback")
+                .managed = 1;
+        }
+        let before: Option<Vec<u8>> = actual_key.as_ref().map(|key| {
+            redis::cmd("DUMP")
+                .arg(key)
+                .query(&mut bus.raw)
+                .expect("exact original external row snapshot")
+        });
+        bus.apply(
+            &state,
+            &event,
+            &evidence,
+            &policy(),
+            Status::Stale,
+            &[F::RefuseCustody],
+            &[],
+        );
+        if let Some(key) = actual_key {
+            let after: Vec<u8> = redis::cmd("DUMP")
+                .arg(key)
+                .query(&mut bus.raw)
+                .expect("external custody retained");
+            assert_eq!(Some(after), before);
+        }
+        assert_eq!(bus.state(&state.binding.identity).binding, state.binding);
+    }
+}
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4")]
+fn redis_retirement_finalizes_produced_revocation_and_keeps_late_candidate_fenced() {
+    let mut bus = Bus::connect("retirement-finality");
+    let policy = policy();
+    let old = enroll(&mut bus, "old", true, &policy);
+    let candidate = enroll(&mut bus, "candidate", false, &policy);
+    let held = observe(&mut bus, &old, &candidate, false, &policy);
+    let intent = held.replacement.clone().expect("actual held intent");
+    let (cancel, mut evidence) = inputs(
+        &held,
+        Kind::ReplacementCancelled,
+        Actor::Operator,
+        "retirement-token-revocation",
+    );
+    evidence.replacement_cancellation = Some(ReplacementCancellationEvidence {
+        reference: reference(&held, "operator-owner", "retirement-cancel-decision"),
+        intent: intent.request.identity,
+        token: intent.token.clone(),
+    });
+    let cancelled = bus
+        .apply(
+            &held,
+            &cancel,
+            &evidence,
+            &policy,
+            Status::Unverified,
+            &[F::CancelReplacementAdmission],
+            &[],
+        )
+        .next;
+    bus.restart();
+    let cancelled = bus.state(&cancelled.binding.identity);
+    let (retire, evidence) = inputs(
+        &cancelled,
+        Kind::RegistrationRetired,
+        Actor::Watcher,
+        "actual-retirement-finality",
+    );
+    let retired = bus.apply(
+        &cancelled,
+        &retire,
+        &evidence,
+        &policy,
+        Status::Retired,
+        &[
+            F::FenceGeneration,
+            F::FinalizeReplacementAdmission,
+            F::CancelRegistrationDeadlines,
+            F::RequestRetiredCustody,
+        ],
+        &[O::RegistrationRetired],
+    );
+    assert_eq!(
+        retired
+            .next
+            .replacement
+            .as_ref()
+            .expect("committed finality")
+            .phase,
+        ReplacementPhase::Finalized
+    );
+    assert_eq!(
+        retired
+            .next
+            .replacement
+            .as_ref()
+            .expect("original capability")
+            .token,
+        intent.token
+    );
+    assert_eq!(retired.next.fence, held.fence);
+    let index = bus.index();
+    assert!(index["hold"].is_null());
+    assert!(
+        index["live"]
+            .as_array()
+            .expect("no retired Live holder")
+            .is_empty()
+    );
+    assert_eq!(
+        index["revoked"]
+            .as_array()
+            .expect("retained tombstone")
+            .len(),
+        1
+    );
+    let (late, proof) = inputs(
+        &candidate,
+        Kind::RegistrationRenewed,
+        Actor::Watcher,
+        "late-generation-after-retirement-release",
+    );
+    rejection(
+        bus.relay
+            .apply_registration(&late, &proof, &policy)
+            .expect("revocation checked after finality release"),
+        RejectionCode::Blocked,
+    );
+    let before = bus.hash();
+    let replay = bus
+        .relay
+        .apply_registration(&retire, &evidence, &policy)
+        .expect("lost finality response");
+    assert!(replay.replay);
+    assert_eq!(replay.result.expect("original retirement result"), retired);
+    assert_eq!(bus.hash(), before);
+}
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4")]
+fn redis_actual_stale_age_empty_custody_and_no_related_admission_commit_one_prune() {
+    let mut bus = Bus::connect("final-prune");
+    let state = stale(&mut bus, "prunable-native");
+    let (event, evidence) = inputs(
+        &state,
+        Kind::PruneRequested,
+        Actor::Retention,
+        "actual-empty-final-prune",
+    );
+    let pruned = bus.apply(
+        &state,
+        &event,
+        &evidence,
+        &policy(),
+        Status::Pruned,
+        &[F::RemoveBinding],
+        &[O::RegistrationPruned],
+    );
+    assert_eq!(pruned.next.binding.queue, state.binding.queue);
+    assert_eq!(pruned.next.binding.native, state.binding.native);
+    let index = bus.index();
+    assert!(index["hold"].is_null());
+    assert!(index["live"].as_array().expect("pruned index").is_empty());
+    let before = bus.hash();
+    bus.restart();
+    let replay = bus
+        .relay
+        .apply_registration(&event, &evidence, &policy())
+        .expect("original prune readback");
+    assert!(replay.replay);
+    assert_eq!(replay.result.expect("original prune result"), pruned);
+    assert_eq!(bus.hash(), before);
+}

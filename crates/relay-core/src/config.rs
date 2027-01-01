@@ -1457,3 +1457,13 @@ mod fleet_file_tests {
         );
     }
 }
+/// Qualified deployment bindings supplied by the owning integration. Missing
+/// bindings stay unknown; a Redis connection alone approves no lifecycle actor.
+#[derive(Debug, Clone, Default)]
+pub struct MachinePolicies {
+    /// Actual approved M15 authority and clock policies, when installed.
+    pub directory: Option<crate::directory::Policy>,
+    /// Actual approved M16 authority, native/home and duration policies.
+    pub registration: Option<crate::registration::Policy>,
+}
+

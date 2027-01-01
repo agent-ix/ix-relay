@@ -63,88 +63,6 @@ fn openshell_run_token_verifier(token: &str) -> String {
     verifier
 }
 
-const REGISTER_OPEN_SHELL: &str = r#"
-local old_reg = redis.call('HGET', KEYS[1], ARGV[1])
-local old_target = redis.call('HGET', KEYS[2], ARGV[1])
-local current = redis.call('HGET', KEYS[3], ARGV[2])
-
-if old_reg then
-  if not old_target or current ~= ARGV[1] then return -1 end
-  local ok_old, old = pcall(cjson.decode, old_reg)
-  local ok_new, new = pcall(cjson.decode, ARGV[3])
-  local ok_old_target, old_target_record = pcall(cjson.decode, old_target)
-  local ok_new_target, new_target_record = pcall(cjson.decode, ARGV[4])
-  if not ok_old or not ok_new then return -2 end
-  local function same_place(a, b)
-    if a == cjson.null or b == cjson.null then return a == b end
-    return a.workspace == b.workspace and a.tab == b.tab and a.herdr_ids == b.herdr_ids
-  end
-  local same = old.name == new.name and old.machine == new.machine
-    and old.kind == new.kind and old.session_id == new.session_id
-    and old.cwd == new.cwd and old.herdr_pane == new.herdr_pane
-    and same_place(old.place, new.place)
-  if same and ok_old_target and ok_new_target
-      and type(old_target_record) == 'table' and type(new_target_record) == 'table'
-      and type(old_target_record.recipient) == 'table'
-      and type(new_target_record.recipient) == 'table'
-      and old_target_record.recipient.gateway == new_target_record.recipient.gateway
-      and old_target_record.recipient.workspace == new_target_record.recipient.workspace
-      and old_target_record.recipient.sandbox_name == new_target_record.recipient.sandbox_name
-      and old_target_record.recipient.sandbox_id == new_target_record.recipient.sandbox_id
-      and old_target_record.recipient.thread_id == new_target_record.recipient.thread_id
-      and old_target_record.recipient.lane == new_target_record.recipient.lane
-      and cjson.encode(old_target_record.exec_env or {}) == cjson.encode(new_target_record.exec_env or {}) then
-    local old_verifier = old_target_record.run_token_verifier
-    local new_verifier = new_target_record.run_token_verifier
-    if old_verifier and old_verifier ~= cjson.null and old_verifier ~= '' then
-      if not new_verifier or new_verifier == cjson.null then return 0 end
-      if new_verifier == old_verifier then return 0 end
-      if ARGV[8] ~= old_verifier then return -4 end
-    end
-    redis.call('HSET', KEYS[2], ARGV[1], ARGV[4])
-    return 0
-  end
-  return -1
-end
-if old_target then return -1 end
-
--- A lane with an ordinary identity is not taken over by a native handle.
-local all = redis.call('HVALS', KEYS[1])
-for _, raw in ipairs(all) do
-  local ok, reg = pcall(cjson.decode, raw)
-  if not ok then return -2 end
-  if reg.machine == ARGV[5] and reg.place ~= cjson.null
-    and reg.place.workspace == ARGV[6] and reg.place.tab == ARGV[7] then
-    if reg.kind ~= 'openshell-codex' then return -3 end
-    local existing_target = redis.call('HGET', KEYS[2], reg.name)
-    if not existing_target then return -2 end
-    local ok_target, target = pcall(cjson.decode, existing_target)
-    if not ok_target or target.recipient.lane ~= ARGV[2] then return -2 end
-  end
-end
-
-if current and current ~= ARGV[1] then
-  local current_reg = redis.call('HGET', KEYS[1], current)
-  local current_target = redis.call('HGET', KEYS[2], current)
-  if not current_reg or not current_target then return -2 end
-  local ok_reg, reg = pcall(cjson.decode, current_reg)
-  local ok_target, target = pcall(cjson.decode, current_target)
-  if not ok_reg or not ok_target or reg.kind ~= 'openshell-codex'
-    or target.recipient.lane ~= ARGV[2] then return -2 end
-end
-
--- Retire the prior public binding while preserving its inbox/in-flight keys for
--- settlement. The old lane must no longer resolve to a deliverable recipient.
-if current and current ~= ARGV[1] then
-  redis.call('HDEL', KEYS[1], current)
-end
-
-redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
-redis.call('HSET', KEYS[2], ARGV[1], ARGV[4])
-redis.call('HSET', KEYS[3], ARGV[2], ARGV[1])
-return 1
-"#;
-
 const UNREGISTER_OPEN_SHELL: &str = r#"
 -- KEYS: agents, recipients, lanes, inbox, in-flight, dead letters, receipt stream, receipt meta,
 -- directory, directory sequence, directory committed fence
@@ -290,16 +208,6 @@ static UNREGISTER_OPEN_SHELL_SCRIPT: std::sync::LazyLock<redis::Script> =
         ))
     });
 
-const REGISTER_ORDINARY: &str = r#"
-if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then return -1 end
-if ARGV[2] ~= '' then
-  local current = redis.call('HGET', KEYS[3], ARGV[2])
-  if current and current ~= ARGV[1] then return -1 end
-end
-redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
-return 1
-"#;
-
 /// Key prefix used in production. Tests use their own so they can share one Redis.
 pub const DEFAULT_PREFIX: &str = "ixr:v3:";
 
@@ -397,6 +305,8 @@ type Connection = crate::test_support::ObservedConnection;
 
 /// A connection to the bus.
 pub struct Relay {
+    machine_policies: crate::config::MachinePolicies,
+    registration_owner: std::sync::Arc<dyn crate::native_start::RegistrationOwnerPort>,
     delivery_observer: Option<crate::delivery_observation::DeliveryObserver>,
     conn: Connection,
     keys: Keys,
@@ -411,6 +321,18 @@ pub struct Relay {
 }
 
 impl Relay {
+    /// Install the actual native/registration owning input port. All normal
+    /// admission, observation, claim and retention adapters invoke this port.
+    pub fn with_registration_owner(mut self, owner: std::sync::Arc<dyn crate::native_start::RegistrationOwnerPort>) -> Self {
+        self.registration_owner = owner;
+        self
+    }
+    /// Bind qualified owning policies to this adapter. The caller owns their
+    /// approval/readback; no default or legacy registration can supply them.
+    pub fn with_machine_policies(mut self, policies: crate::config::MachinePolicies) -> Self {
+        self.machine_policies = policies;
+        self
+    }
     /// Attach a per-connection observer for actual delivery producer boundaries.
     pub fn with_delivery_observer(
         mut self,
@@ -452,6 +374,8 @@ impl Relay {
         #[cfg(feature = "test-support")]
         let conn = Connection::new(conn);
         Ok(Self {
+            machine_policies: Default::default(),
+            registration_owner: std::sync::Arc::new(crate::native_start::NativeV1RegistrationPort),
             delivery_observer: None,
             conn,
             keys: Keys::new(DEFAULT_PREFIX),
@@ -497,27 +421,10 @@ impl Relay {
         Ok(())
     }
 
-    /// Adds or refreshes a session-bound lead registration.
-    #[implements("FR-19430-AC-7")]
+    /// Normalize an observed session through the owning M16 admission port.
+    #[implements("FR-1576-AC-1", "FR-1576-AC-2")]
     pub fn register(&mut self, reg: &Registration) -> Result<()> {
-        // A claimed place selects only a collision-refusal key, never routing proof.
-        let lane = reg.place.as_ref().map_or_else(String::new, |place| {
-            place.tab_address(&reg.machine).to_string()
-        });
-        let reply: i64 = redis::Script::new(REGISTER_ORDINARY)
-            .key(self.keys.agents_key())
-            .key(self.keys.openshell_recipients_key())
-            .key(self.keys.openshell_lanes_key())
-            .arg(reg.name.as_str())
-            .arg(lane)
-            .arg(encode(reg))
-            .invoke(&mut self.conn)?;
-        if reply < 0 {
-            return Err(Error::UnverifiedEnrollment {
-                reason: "ordinary registration conflicts with a current OpenShell identity".into(),
-            });
-        }
-        Ok(())
+        self.normalize_registration_observation(crate::native_start::RegistrationObservationKind::NativeStart, reg)
     }
 
     /// Registers a sandboxed Codex lead from the exact handle emitted by SPAWN.
@@ -574,7 +481,7 @@ impl Relay {
         exec_env: &[crate::OpenShellExecEnv],
         client_profile: Option<&crate::OpenShellClientProfile>,
         run_token_verifier: Option<String>,
-        prior_run_token: Option<&str>,
+        _prior_run_token: Option<&str>,
     ) -> Result<()> {
         let address = target.validate()?;
         if reg.kind != crate::OPENSHELL_KIND
@@ -605,46 +512,10 @@ impl Relay {
             client_profile: client_profile.cloned(),
             exec_env: exec_env.to_vec(),
         };
-        let tab = address.tab().ok_or_else(|| Error::UnverifiedEnrollment {
-            reason: "OpenShell recipient lane has no tab".into(),
-        })?;
-        let reply: i64 = redis::Script::new(REGISTER_OPEN_SHELL)
-            .key(self.keys.agents_key())
-            .key(self.keys.openshell_recipients_key())
-            .key(self.keys.openshell_lanes_key())
-            .arg(reg.name.as_str())
-            .arg(address.to_string())
-            .arg(encode(reg))
-            .arg(encode(&registration))
-            .arg(address.server())
-            .arg(address.workspace())
-            .arg(tab)
-            .arg(
-                prior_run_token
-                    .map(openshell_run_token_verifier)
-                    .unwrap_or_default(),
-            )
-            .invoke(&mut self.conn)?;
-        match reply {
-            0 | 1 => {}
-            -3 => {
-                return Err(Error::UnverifiedEnrollment {
-                    reason: "OpenShell lane conflicts with an ordinary identity".into(),
-                });
-            }
-            -4 => {
-                return Err(Error::UnverifiedEnrollment {
-                    reason: "re-registering this OpenShell run requires its current run token"
-                        .into(),
-                });
-            }
-            _ => {
-                return Err(Error::UnverifiedEnrollment {
-                    reason: "OpenShell registration conflicts with an existing identity".into(),
-                });
-            }
-        }
-        Ok(())
+        let mut observation = crate::native_start::RegistrationObservation::without_generation(
+            crate::native_start::RegistrationObservationKind::NativeStart, reg);
+        observation.native_target = Some(registration);
+        self.observe_registration_source(observation)?.result.map(|_| ()).map_err(Error::from)
     }
 
     /// Retires only the exact native registration named by its immutable handle
@@ -1015,9 +886,9 @@ impl Relay {
         Ok(regs)
     }
 
-    /// Remove a registration only when its last-seen value still matches.
-    /// Concurrent session refreshes are preserved.
-    #[implements("FR-008-AC-6")]
+    /// Request M16 retention with a qualified final custody cut. The observed
+    /// last-seen value remains diagnostic and supplies no removal authority.
+    #[implements("FR-1576-AC-1", "FR-1576-AC-3")]
     pub fn prune(
         &mut self,
         name: &AgentName,
@@ -1026,12 +897,12 @@ impl Relay {
         self.prune_observed(name, seen_last_seen_ms, false)
     }
 
-    /// Prunes the observed registration only if queued and in-flight mail are
-    /// still empty in the same atomic operation. Concurrent sends are preserved.
+    /// Request the same M16 retention authority; empty lists alone cannot prove
+    /// final managed/Fleet/native/wake custody or settle an original operation.
     ///
     /// # Errors
     /// Fails when Redis cannot inspect the registry or mail lists.
-    #[implements("FR-008-AC-6")]
+    #[implements("FR-1576-AC-1", "FR-1576-AC-3")]
     pub fn prune_if_empty(
         &mut self,
         name: &AgentName,
@@ -1044,39 +915,12 @@ impl Relay {
     fn prune_observed(
         &mut self,
         name: &AgentName,
-        seen_last_seen_ms: i64,
-        require_empty: bool,
+        _seen_last_seen_ms: i64,
+        _require_empty: bool,
     ) -> Result<Option<Vec<AgentName>>> {
-        // Returns false on a changed record, otherwise an empty success payload.
-        const SCRIPT: &str = r"
-            if #KEYS > 1 and (redis.call('LLEN', KEYS[2]) > 0 or redis.call('LLEN', KEYS[3]) > 0) then return false end
-            local raw = redis.call('HGET', KEYS[1], ARGV[1])
-            if not raw then return false end
-            local ok, reg = pcall(cjson.decode, raw)
-            if not ok or type(reg) ~= 'table'
-                or reg.last_seen_ms ~= tonumber(ARGV[2]) then
-                return false
-            end
-            redis.call('HDEL', KEYS[1], ARGV[1])
-            return {}";
-        let script = redis::Script::new(SCRIPT);
-        let mut invocation = script.prepare_invoke();
-        invocation.key(self.keys.agents_key());
-        if require_empty {
-            invocation
-                .key(self.keys.inbox_key(name))
-                .key(self.keys.inflight_key(name));
-        }
-        let removed: Option<Vec<String>> = invocation
-            .arg(name.as_str())
-            .arg(seen_last_seen_ms)
-            .invoke(&mut self.conn)?;
-        Ok(removed.map(|removed| {
-            let mut ids: Vec<AgentName> =
-                removed.into_iter().filter_map(|a| a.parse().ok()).collect();
-            ids.sort();
-            ids
-        }))
+        let Some(registration) = self.agent(name)? else { return Ok(None); };
+        self.normalize_registration_observation(crate::native_start::RegistrationObservationKind::Prune, &registration)?;
+        Ok(None)
     }
 
     /// Read suppression and the session queue in one atomic request/reply.
