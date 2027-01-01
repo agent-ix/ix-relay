@@ -228,6 +228,8 @@ pub(crate) trait Bus {
     /// The place `name` last registered.
     /// Every identity write of this hook call, as one atomic step.
     fn commit_identity(&mut self, commit: &IdentityCommit) -> relay_core::Result<CommitOutcome>;
+    /// Qualify the exact native SessionEnd at its owning registration boundary.
+    fn observe_session_end(&mut self, _session: &SessionId) -> relay_core::Result<()> { Ok(()) }
     /// Takes `name`'s next batch of messages into flight, in one round trip.
     fn pop_inbox(&mut self, name: &AgentName) -> relay_core::Result<BudgetPopResult>;
     /// Acknowledges `batch`: its messages were delivered.
@@ -319,6 +321,9 @@ impl Bus for RelayBus {
 
     fn commit_identity(&mut self, commit: &IdentityCommit) -> relay_core::Result<CommitOutcome> {
         self.relay.commit_identity(commit)
+    }
+    fn observe_session_end(&mut self, session: &SessionId) -> relay_core::Result<()> {
+        self.relay.observe_registration_end(&AgentName::for_session(&self.machine, session), session)
     }
 
     fn pop_inbox(&mut self, name: &AgentName) -> relay_core::Result<BudgetPopResult> {
@@ -898,6 +903,13 @@ fn try_call<B: Bus>(
         return Ok(());
     }
     let spool_failure = spool_activity(cx, event, &input, clock).err();
+    if event == Event::SessionEnd && let Some(session) = input.session_id.as_ref() {
+        let budget = Budget::starting_at(clock, started, hook_deadline_budget(event));
+        if let Some(left) = budget.remaining() {
+            let result = connect(left).and_then(|mut bus| bus.observe_session_end(session));
+            if let Err(error) = result { rec.say(format_args!("agent-msg hook: native end qualification unavailable: {error}")); }
+        }
+    }
     if !event.delivers_mail() {
         return spool_failure.map_or(Ok(()), Err);
     }

@@ -2280,7 +2280,7 @@ fn tick<H: Herdr + Deliverer>(
                     alive(herdr) && last_seen::touch(relay, &mut state.live, reg, now_ms(), now)?
                 };
             }
-            if !refreshed && old_enough_to_prune(reg.last_seen_ms) && state.prune_due(name, now) {
+            if !refreshed && state.prune_due(name, now) {
                 state.prune_checked.insert(name.clone(), now);
                 // What herdr cannot say proves nothing about a session that is alive.
                 if !(blocked && alive(herdr)) {
@@ -2800,11 +2800,11 @@ fn episode_lines(
 #[cfg(test)]
 const PRUNE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// How long a record whose pane id this binary refuses is kept when herdr cannot
-/// confirm it: a week (see [`prune_refused`]).
+#[cfg(test)]
 const REFUSED_PANE_PRUNE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// Whether a registration last seen at `last_seen_ms` has reached [`PRUNE_AGE`].
+/// Diagnostic legacy age fixture; it never admits a production prune.
+#[cfg(test)]
 #[implements("FR-008-AC-6")]
 fn old_enough_to_prune(last_seen_ms: i64) -> bool {
     let age_ms = now_ms().saturating_sub(last_seen_ms);
@@ -2812,12 +2812,12 @@ fn old_enough_to_prune(last_seen_ms: i64) -> bool {
         .is_ok_and(|retention| age_ms >= i64::try_from(retention.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// Unbound registrations cannot be visited by the pane delivery loop. Apply the
-/// same idle TTL here, preserving live socket sessions and any retained mail.
+/// Unbound observations also reach the owning retention port. Only M16's exact
+/// Stale clock, current generation and complete custody cut may remove one.
 #[implements("FR-008-AC-6")]
 fn prune_unbound(
     relay: &mut Relay,
-    herdr: &impl Herdr,
+    _herdr: &impl Herdr,
     machine: &MachineName,
     regs: &mut Vec<relay_core::Registration>,
     log: &mut impl FnMut(String),
@@ -2827,42 +2827,6 @@ fn prune_unbound(
         .iter()
         .filter(|reg| reg.machine == *machine && reg.herdr_pane.is_none())
     {
-        if !old_enough_to_prune(reg.last_seen_ms)
-            || reg
-                .session_id
-                .as_ref()
-                .is_some_and(|session| herdr.session_alive(session))
-        {
-            continue;
-        }
-        let inbox_len = match relay.inbox_len(&reg.name) {
-            Ok(len) => len,
-            Err(error) if error.is_connection() => return Err(error),
-            Err(error) => {
-                log(format!(
-                    "{}: cannot inspect inbox while pruning an unbound registration: {error}",
-                    reg.name
-                ));
-                continue;
-            }
-        };
-        if inbox_len > 0 {
-            continue;
-        }
-        let inflight_len = match relay.inflight_len(&reg.name) {
-            Ok(len) => len,
-            Err(error) if error.is_connection() => return Err(error),
-            Err(error) => {
-                log(format!(
-                    "{}: cannot inspect in-flight mail while pruning an unbound registration: {error}",
-                    reg.name
-                ));
-                continue;
-            }
-        };
-        if inflight_len > 0 {
-            continue;
-        }
         match relay.prune_if_empty(&reg.name, reg.last_seen_ms) {
             Ok(Some(_)) => {
                 removed.insert(reg.name.clone());
@@ -2879,74 +2843,33 @@ fn prune_unbound(
     Ok(())
 }
 
-/// Whether the session in a pane is provably not the registered one: both
-/// ids known and different.
-fn positively_replaced(registered: Option<&SessionId>, live: Option<&SessionId>) -> bool {
-    matches!((registered, live), (Some(r), Some(l)) if r != l)
-}
-
-/// Removes `name`'s registration once it's old enough (see [`PRUNE_AGE`])
-/// and its herdr pane no longer hosts the session it registered under
-/// (AGE-2018 PR review, finding 7) — checked live via `herdr`, the same way
-/// [`try_deliver`] already tells a genuinely stale registration apart from a
-/// live one. Only ever called with an empty inbox (`tick`'s own caller
-/// already checked): a registration whose inbox still has something queued
-/// is not pruned here, so a message queued for a lead that's been away for a
-/// while still has somewhere to land when it comes back. Mail queued for a
-/// session that has left its pane is the [`stranded`] pass's: forwarded to the
-/// session that holds the address now, or dead-lettered with the registration
-/// (FR-053).
-///
-/// A herdr failure here is logged and treated as "not stale" — the same
-/// fail-safe default every other herdr call in this process uses: an
-/// uncertain answer never deletes something that might still be live.
+/// Submit the exact observed queue to M16's retention owner. Herdr absence and
+/// diagnostic last_seen do not establish a Stale clock or final custody.
 fn maybe_prune(
     relay: &mut Relay,
-    herdr: &impl Herdr,
+    _herdr: &impl Herdr,
     name: &AgentName,
     pane: &PaneId,
-    session_id: Option<&SessionId>,
+    _session_id: Option<&SessionId>,
     last_seen_ms: i64,
 ) -> relay_core::Result<()> {
-    if !old_enough_to_prune(last_seen_ms) {
-        return Ok(());
-    }
-    let stale = match herdr.get(pane) {
-        // herdr reports nobody in the pane at all: positive evidence it is gone.
-        Ok(None) => true,
-        // Someone is there: only a *different* session id proves the
-        // registered one left. An id missing on either side proves nothing
-        // (a lead registered without one is still live), and unlike
-        // `session_matches` — where "unknown" means "do not type into it" —
-        // here "unknown" must mean "do not delete it".
-        Ok(Some(info)) => positively_replaced(session_id, info.session_id.as_ref()),
-        Err(e) => {
-            eprintln!("relay-watcher: {name}: prune liveness check failed: {e}");
-            false
-        }
-    };
-    if !stale {
-        return Ok(());
-    }
     prune_stale(relay, name, pane, last_seen_ms)
 }
 
-/// Removes the registration the caller has judged stale, and says so.
+/// Report only the actual owning retention result.
 fn prune_stale(
     relay: &mut Relay,
     name: &AgentName,
     pane: &dyn std::fmt::Display,
     last_seen_ms: i64,
 ) -> relay_core::Result<()> {
-    let age_ms = now_ms().saturating_sub(last_seen_ms);
     match relay.prune_if_empty(name, last_seen_ms) {
         Ok(None) => {
-            eprintln!("relay-watcher: {name}: registration changed since the snapshot; not pruned")
+            eprintln!("relay-watcher: {name}: owning retention did not remove the registration")
         }
         Ok(Some(_)) => {
             eprintln!(
-                "relay-watcher: pruned stale registration for {name} (pane {pane}, empty inbox, last seen {}h ago)",
-                age_ms / (60 * 60 * 1000)
+                "relay-watcher: owning M16 retention pruned registration for {name} (pane {pane})"
             );
         }
         Err(e) => per_lead(e, format_args!("{name}: prune failed"))?,
@@ -2954,18 +2877,11 @@ fn prune_stale(
     Ok(())
 }
 
-/// [`maybe_prune`] for the records this binary refuses to decode (a session,
-/// pane or machine an older binary wrote outside its type's rule): read tolerantly
-/// from the raw JSON, so a stale one is pruned as a new watcher would have pruned
-/// it before those ids were typed, not left to be reported on every read forever.
-///
-/// A pane that is not a [`PaneId`] cannot be asked of herdr: it is pruned on age
-/// alone only after [`REFUSED_PANE_PRUNE_AGE`]; a session that is not a [`SessionId`] cannot be the one herdr
-/// reports, so any live session there replaces it. A record with no pane was
-/// never this watcher's, as before.
+/// An unreadable diagnostic projection cannot authorize deletion. The owning
+/// port must independently recover its exact current generation and custody.
 fn prune_refused(
     relay: &mut Relay,
-    herdr: &impl Herdr,
+    _herdr: &impl Herdr,
     machine: &MachineName,
     state: &mut WatcherState,
 ) -> relay_core::Result<()> {
@@ -2973,48 +2889,12 @@ fn prune_refused(
     for salvage in state.refused.clone() {
         let name = &salvage.name;
         if salvage.machine != *machine
-            || !old_enough_to_prune(salvage.last_seen_ms)
             || !state.prune_due(name, now)
         {
             continue;
         }
-        match relay.inbox_len(name) {
-            Ok(0) => {}
-            Ok(_) => continue,
-            Err(e) => {
-                per_lead(e, format_args!("{name}: inbox_len failed"))?;
-                continue;
-            }
-        }
         state.prune_checked.insert(name.clone(), now);
-        let stale = match &salvage.pane {
-            relay_core::Salvaged::Absent => false,
-            // herdr cannot be asked about a pane id this binary refuses, and a newer
-            // binary with a wider rule may have written one for a live lead that
-            // no watcher refreshes (FR-042 serves decodable records only): age
-            // alone prunes it only after REFUSED_PANE_PRUNE_AGE.
-            relay_core::Salvaged::Refused => {
-                now_ms().saturating_sub(salvage.last_seen_ms)
-                    >= i64::try_from(REFUSED_PANE_PRUNE_AGE.as_millis()).unwrap_or(i64::MAX)
-            }
-            relay_core::Salvaged::Valid(pane) => match herdr.get(pane) {
-                Ok(None) => true,
-                Ok(Some(info)) => match &salvage.session {
-                    relay_core::Salvaged::Refused => info.session_id.is_some(),
-                    relay_core::Salvaged::Valid(registered) => {
-                        positively_replaced(Some(registered), info.session_id.as_ref())
-                    }
-                    relay_core::Salvaged::Absent => false,
-                },
-                Err(e) => {
-                    eprintln!("relay-watcher: {name}: prune liveness check failed: {e}");
-                    false
-                }
-            },
-        };
-        if stale {
-            prune_stale(relay, name, &"unreadable", salvage.last_seen_ms)?;
-        }
+        prune_stale(relay, name, &"unreadable", salvage.last_seen_ms)?;
     }
     Ok(())
 }

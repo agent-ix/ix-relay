@@ -41,6 +41,9 @@ use relay_core::{
 };
 use uuid::Uuid;
 
+#[path = "fixtures/machine_fault.rs"]
+mod machine_fault;
+
 fn id(kind: &str, issuer: &str, value: &str) -> IdentityRef {
     IdentityRef {
         kind: kind.into(),
@@ -847,6 +850,63 @@ fn assert_stale_send(bus: &mut Bus, record: &NativeRecord, proof: &DirectoryReci
             .expect("owning proof recheck")
             .is_none()
     );
+}
+
+#[test]
+#[trace("FR-1575-AC-2", "FR-1576-AC-2", "FR-1576-AC-4", "FR-081-AC-5")]
+fn protected_delivery_compares_actual_original_clock_and_binding_at_the_commit() {
+    for expire in [true, false] {
+        let heartbeat = if expire { 1500 } else { 60_000 };
+        let mut bus = Bus::new(if expire { "commit-clock" } else { "commit-binding" }, policies(heartbeat), false);
+        let record = NativeRecord::new(bus.relay.relay_now_ms().expect("server time"), "commit", false);
+        let live = bus.live(&record);
+        let proof = bus.publish(&record);
+        let original = message(&record, bus.relay.relay_now_ms().expect("server time"));
+        bus.relay.send_directory(&original, &proof).expect("actual original enqueue");
+        let pop = bus.relay.pop_inbox_budget(&record.registration.name, std::num::NonZeroUsize::new(1).expect("one original"), 16 * 1024, Claim::new(Popper::Watcher)).expect("actual claimed original");
+        let batch = pop.batch.expect("actual batch identity");
+        let ready = bus.relay.prepare_delivery(&record.registration.name, batch, Popper::Watcher).expect("unchanged cut actually permits preparation");
+        assert_eq!(ready.messages.len(), 1);
+        let original_rows: Vec<Vec<u8>> = bus.raw.lrange(format!("{}inflight:{}", bus.prefix, record.registration.name), 0, -1).expect("exact original claimed rows");
+        let receipts: Option<Vec<u8>> = redis::cmd("DUMP").arg(format!("{}receipt-meta", bus.prefix)).query(&mut bus.raw).expect("original receipt bytes");
+        let url = std::env::var("IX_RELAY_TEST_URL").expect("explicit isolated Redis URL");
+        let (guarded, fault) = machine_fault::intercept(&url, &bus.prefix, machine_fault::Fault::PauseBeforeProtectedHandoff);
+        let mut guarded = guarded.with_machine_policies(policies(heartbeat)).with_registration_owner(bus.owner.clone());
+        guarded.set_timeout(Duration::from_secs(12)).expect("bounded fixture read budget");
+        let target = record.registration.name.clone();
+        let result = std::thread::scope(|scope| {
+            let pending = scope.spawn(move || { let result = guarded.prepare_delivery(&target, batch, Popper::Watcher); drop(guarded); result });
+            fault.wait_paused();
+            let expected_hash = if expire {
+                let hash = bus.hash();
+                let end = live.binding.lease.as_ref().expect("actual original P15").ends_at_ms;
+                let budget = Instant::now();
+                while bus.relay.relay_now_ms().expect("actual Redis TIME") < end {
+                    assert!(budget.elapsed() < Duration::from_secs(3), "original clock must actually elapse within fixture bound");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                hash
+            } else {
+                let renewed = bus.qualify_observation(&record, Purpose::NativePresence);
+                assert_eq!(renewed.next.binding.revision, live.binding.revision + 1);
+                bus.hash()
+            };
+            fault.release();
+            let result = pending.join().expect("owned bounded preparation thread");
+            assert_eq!(bus.hash(), expected_hash, "refused protected cut adds no machine disposition or outbox");
+            result
+        });
+        let report = fault.finish();
+        assert_eq!(report.commits, 1);
+        assert_eq!(report.reply, 0, "actual EXEC/Lua refuses the changed cut");
+        assert!(!report.dropped);
+        assert!(matches!(result, Err(Error::HandoffRejected(_))), "no delivery snapshot is authorized after the protected cut changes: {result:?}");
+        let retained: Vec<Vec<u8>> = bus.raw.lrange(format!("{}inflight:{}", bus.prefix, record.registration.name), 0, -1).expect("original remains claimed");
+        assert_eq!(retained, original_rows);
+        let retained_receipts: Option<Vec<u8>> = redis::cmd("DUMP").arg(format!("{}receipt-meta", bus.prefix)).query(&mut bus.raw).expect("retained receipt bytes");
+        assert_eq!(retained_receipts, receipts);
+        assert_eq!(bus.relay.inbox_len(&record.registration.name).expect("original was not cloned"), 0);
+    }
 }
 
 #[test]
