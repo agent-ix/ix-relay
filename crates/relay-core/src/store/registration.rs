@@ -1241,9 +1241,18 @@ impl Snapshot<'_> {
                             .as_ref()
                             .is_some_and(|owner| owner.id == proof.identity.issuer)
                     {
-                        self.write(field("registration-schedule-ack", &(&publication.host, identity))?, proof)?;
+                        self.write(
+                            field("registration-schedule-ack", &(&publication.host, identity))?,
+                            proof,
+                        )?;
                         let remaining_field = field("registration-schedule-hosts", identity)?;
-                        let mut remaining: Vec<MachineName> = self.read(&remaining_field)?.ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "original scheduling host set is missing"))?;
+                        let mut remaining: Vec<MachineName> =
+                            self.read(&remaining_field)?.ok_or_else(|| {
+                                Rejection::new(
+                                    RejectionCode::EvidenceUnknown,
+                                    "original scheduling host set is missing",
+                                )
+                            })?;
                         remaining.retain(|host| host != &publication.host);
                         self.write(remaining_field, &remaining)?;
                         if remaining.is_empty() && record.acknowledgement.is_none() {
@@ -1733,13 +1742,15 @@ impl Snapshot<'_> {
                     transition.next.binding.address.server(),
                 ] {
                     let host: MachineName = host.parse()?;
-                    self.queue_identifier(
-                        registration_signals_field(&host)?,
-                        &effect.identity,
-                    )?;
-                    if !hosts.contains(&host) { hosts.push(host); }
+                    self.queue_identifier(registration_signals_field(&host)?, &effect.identity)?;
+                    if !hosts.contains(&host) {
+                        hosts.push(host);
+                    }
                 }
-                self.write(field("registration-schedule-hosts", &effect.identity)?, &hosts)?;
+                self.write(
+                    field("registration-schedule-hosts", &effect.identity)?,
+                    &hosts,
+                )?;
             }
             if let Some(deadline) = &effect.deadline
                 && deadline.ended_by.is_none()
