@@ -2,12 +2,13 @@
 // Copyright (C) 2026 Agent-IX
 //! M16 pure contracts: real operating-table selection against independent row
 //! oracles. Synthetic approvals here do not qualify a production platform.
+#![expect(clippy::expect_used, reason = "fixture assertions fail the contract test")]
 
 use ix_trace_rs::trace;
 use relay_core::{
     Address,
     machine::{
-        Actor, ClockEvidence, ClockPurpose, Deadline, DurationPolicy, EvidenceRef, GenerationRef,
+        Actor, ClockEvidence, ClockPurpose, DurationPolicy, EvidenceRef, GenerationRef,
         IdentityRef, RegistrationBindingRef, RegistrationStatus as Status, RejectionCode,
         SPEC_REVISION,
     },
