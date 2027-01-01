@@ -768,14 +768,13 @@ impl Snapshot<'_> {
             && matches!(
                 event.kind,
                 registration::Kind::ReplacementObserved | registration::Kind::RegistrationClaimed
-            ) {
-                let candidate: Option<registration::State> =
-                    self.read(&registration_field(&request.successor.identity)?)?;
-                if candidate.as_ref().map(|candidate| &candidate.binding)
-                    != Some(&request.successor)
-                {
-                    evidence.replacement_observation = None;
-                }
+            )
+        {
+            let candidate: Option<registration::State> =
+                self.read(&registration_field(&request.successor.identity)?)?;
+            if candidate.as_ref().map(|candidate| &candidate.binding) != Some(&request.successor) {
+                evidence.replacement_observation = None;
+            }
         }
         if let Some(owner) = &policy.registration_owner {
             evidence.successor = evidence
@@ -965,10 +964,10 @@ impl Snapshot<'_> {
             })?;
             if let Some(deadline) = &effect.deadline
                 && deadline.ended_by.is_none()
-                    && deadline.start_revision == transition.next.binding.revision
-                {
-                    self.before(deadline.ends_at_ms);
-                }
+                && deadline.start_revision == transition.next.binding.revision
+            {
+                self.before(deadline.ends_at_ms);
+            }
         }
         if index.live.len() > 1 {
             return Err(Rejection::new(

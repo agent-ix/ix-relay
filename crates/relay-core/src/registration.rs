@@ -2346,10 +2346,10 @@ fn cancel_deadlines(state: &mut State, event: &Event, purpose: Option<ClockPurpo
     }
     if let Some(lease) = &mut state.binding.lease
         && purpose.is_none_or(|purpose| purpose == ClockPurpose::Registration)
-            && lease.ended_by.is_none()
-        {
-            lease.ended_by = Some(event.identity.clone());
-        }
+        && lease.ended_by.is_none()
+    {
+        lease.ended_by = Some(event.identity.clone());
+    }
 }
 
 /// Select every potentially applicable row from the pinned table, derive guards
@@ -2407,21 +2407,26 @@ pub fn transition(
                 "replacement business identity changed its original payload",
             ));
         }
-        let disposition = state.processed.iter().find(|recorded|
-            recorded.event.kind == event.kind && recorded.event.actor == event.actor
-                && recorded.event.replacement.as_ref() == Some(request))
+        let disposition = state
+            .processed
+            .iter()
+            .find(|recorded| {
+                recorded.event.kind == event.kind
+                    && recorded.event.actor == event.actor
+                    && recorded.event.replacement.as_ref() == Some(request)
+            })
             .map(|recorded| recorded.disposition.clone());
         if let Some(disposition) = disposition {
             return Ok(Transition {
-            next: state.clone(),
-            source: disposition.source.clone(),
-            variant: disposition.variant.clone(),
-            effects: Vec::new(),
-            emissions: Vec::new(),
-            evidence: Vec::new(),
-            original: state.request.clone(),
-            disposition,
-            replay: true,
+                next: state.clone(),
+                source: disposition.source.clone(),
+                variant: disposition.variant.clone(),
+                effects: Vec::new(),
+                emissions: Vec::new(),
+                evidence: Vec::new(),
+                original: state.request.clone(),
+                disposition,
+                replay: true,
             });
         }
     }
@@ -2553,9 +2558,10 @@ pub fn transition(
                 cancel_deadlines(&mut next, event, Some(purpose));
                 let mut created = create_deadline(&context, purpose, next.binding.revision)?;
                 if purpose == ClockPurpose::Verification
-                    && let Some(request) = &next.request {
-                        created.start_event = request.original_event.identity.clone();
-                    }
+                    && let Some(request) = &next.request
+                {
+                    created.start_event = request.original_event.identity.clone();
+                }
                 if purpose == ClockPurpose::Registration {
                     next.binding.lease = Some(created.clone());
                 }
@@ -2795,9 +2801,10 @@ pub fn transition(
             .collect(),
     };
     if row.effects.contains(&EffectKind::PersistRequest)
-        && let Some(request) = &mut next.request {
-            request.disposition = Some(disposition.clone());
-        }
+        && let Some(request) = &mut next.request
+    {
+        request.disposition = Some(disposition.clone());
+    }
     if row
         .effects
         .contains(&EffectKind::ReserveReplacementAdmission)
