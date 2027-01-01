@@ -4,7 +4,6 @@
 //! publish M15 or infer provider termination from token possession.
 
 use ix_trace_rs::implements;
-use redis::Commands;
 
 use super::{Relay, decode, encode, inflight::script, openshell_run_token_verifier};
 use crate::{

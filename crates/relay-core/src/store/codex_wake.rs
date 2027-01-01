@@ -1163,7 +1163,7 @@ impl Relay {
         };
         Ok(self
             .codex_wake_session_at_cut(binding, &proof)?
-            .then_some(proof))
+            .then_some(*proof))
     }
 
     #[implements("FR-1575-AC-2", "FR-1576-AC-2")]
