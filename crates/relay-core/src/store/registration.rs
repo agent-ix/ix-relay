@@ -10,7 +10,7 @@ use ix_trace_rs::implements;
 use redis::Commands;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::{Relay, decode};
+use super::{AgentList, Relay, SkippedRegistration, decode};
 use crate::{
     Address, AgentName, Error, MachineName, Result, SessionId, directory,
     machine::{
@@ -108,7 +108,7 @@ fn read_stored<T: DeserializeOwned>(key: &str, raw: &str) -> Result<T> {
     if raw.len() > MAX_RECORD_BYTES {
         return Err(Rejection::new(
             RejectionCode::EvidenceUnknown,
-            "stored machine record exceeds its bounded format",
+            &format!("stored machine record at {key} exceeds its bounded format"),
         )
         .into());
     }
@@ -116,7 +116,7 @@ fn read_stored<T: DeserializeOwned>(key: &str, raw: &str) -> Result<T> {
     if stored.schema != SCHEMA || stored.model_revision != machine::SPEC_REVISION {
         return Err(Rejection::new(
             RejectionCode::ModelUnavailable,
-            "stored machine schema/model revision is unsupported",
+            &format!("stored machine schema/model revision at {key} is unsupported"),
         )
         .into());
     }
@@ -229,6 +229,18 @@ impl AddressIndex {
 struct HostBindings {
     revision: u64,
     subjects: Vec<IdentityRef>,
+}
+
+struct HostInventory {
+    bindings: Vec<RegistrationBindingRef>,
+    skipped: Vec<SkippedRegistration>,
+}
+
+fn registry_record_error(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::Decode { .. } | crate::Error::Machine(_)
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,6 +359,13 @@ struct ClockAdmission<'a> {
     authority: &'a machine::AuthorityEvidence,
 }
 
+#[derive(Default)]
+struct RegistrationProjection<'a> {
+    metadata: Option<&'a crate::Registration>,
+    native_target: Option<&'a crate::OpenShellRecipient>,
+    expected: Option<&'a RegistrationBindingRef>,
+}
+
 #[derive(Serialize)]
 struct Check {
     field: String,
@@ -383,6 +402,7 @@ struct Snapshot<'a> {
     before: Option<i64>,
     eligibility_since: Option<i64>,
     receipt_context: Option<machine::ReceiptContext>,
+    last_read: Option<String>,
 }
 
 impl<'a> Snapshot<'a> {
@@ -397,6 +417,7 @@ impl<'a> Snapshot<'a> {
             before: None,
             eligibility_since: None,
             receipt_context: None,
+            last_read: None,
         }
     }
 
@@ -404,7 +425,26 @@ impl<'a> Snapshot<'a> {
         if let Some(raw) = self.reads.get(field) {
             return Ok(raw.clone());
         }
-        let raw: Option<String> = redis::cmd("EVAL").arg("if redis.call('HSTRLEN', KEYS[1], ARGV[1]) > tonumber(ARGV[2]) then return redis.error_reply('machine field exceeds bounded read') end; return redis.call('HGET', KEYS[1], ARGV[1])").arg(1).arg(&self.key).arg(field).arg(MAX_RECORD_BYTES).query(&mut self.relay.conn)?;
+        let (oversized, bytes): (bool, Option<Vec<u8>>) = redis::cmd("EVAL").arg("if redis.call('HSTRLEN', KEYS[1], ARGV[1]) > tonumber(ARGV[2]) then return {1, false} end; return {0, redis.call('HGET', KEYS[1], ARGV[1])}").arg(1).arg(&self.key).arg(field).arg(MAX_RECORD_BYTES).query(&mut self.relay.conn)?;
+        let key = format!("{}/{field}", self.key);
+        if oversized {
+            return Err(Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                &format!("stored machine record at {key} exceeds its bounded format"),
+            )
+            .into());
+        }
+        let raw = bytes
+            .map(|bytes| {
+                String::from_utf8(bytes).map_err(|_| crate::Error::Decode {
+                    key: key.clone(),
+                    source: serde_json::Error::io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "machine record is not UTF-8",
+                    )),
+                })
+            })
+            .transpose()?;
         self.reads.insert(field.into(), raw.clone());
         Ok(raw)
     }
@@ -435,9 +475,27 @@ impl<'a> Snapshot<'a> {
     }
 
     fn read<T: DeserializeOwned>(&mut self, field: &str) -> Result<Option<T>> {
+        self.last_read = Some(field.into());
         self.raw(field)?
-            .map(|raw| read_stored(&self.key, &raw))
+            .map(|raw| read_stored(&format!("{}/{field}", self.key), &raw))
             .transpose()
+    }
+
+    fn skipped(&self, error: crate::Error) -> SkippedRegistration {
+        let field = match &error {
+            crate::Error::Decode { key, .. } => key.clone(),
+            _ => format!(
+                "{}/{}",
+                self.key,
+                self.last_read.as_deref().unwrap_or("unknown-field")
+            ),
+        };
+        SkippedRegistration {
+            field,
+            error,
+            // An authoritative record is not a legacy Registration salvage input.
+            raw: Vec::new(),
+        }
     }
 
     fn write<T: Serialize>(&mut self, field: String, value: &T) -> Result<()> {
@@ -697,6 +755,50 @@ fn reference(owner: &IdentityRef, subject: &RegistrationBindingRef, purpose: &st
 }
 
 impl Snapshot<'_> {
+    fn metadata_for(
+        &mut self,
+        binding: &RegistrationBindingRef,
+    ) -> Result<Option<crate::Registration>> {
+        let state: registration::State = self
+            .read(&registration_field(&binding.identity)?)?
+            .ok_or_else(|| {
+                Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "metadata has no current M16 subject",
+                )
+            })?;
+        if state.binding != *binding {
+            return Err(Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "M16 subject changed during diagnostic inventory",
+            )
+            .into());
+        }
+        let metadata: crate::Registration = self
+            .read(&field("metadata", &binding.identity)?)?
+            .ok_or_else(|| {
+                Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "M16 metadata projection is missing",
+                )
+            })?;
+        if metadata.name != binding.queue
+            || metadata.machine.as_str() != binding.address.server()
+            || metadata.session_id.as_ref().map(SessionId::as_str)
+                != Some(binding.native.subject.id.as_str())
+            || metadata.full_address().as_ref() != Some(&binding.address)
+            || (binding.status != RegistrationStatus::Pending
+                && registration::pane_projection(&metadata)? != state.pane)
+        {
+            return Err(Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "native metadata and current M16 binding disagree",
+            )
+            .into());
+        }
+        Ok(Some(metadata))
+    }
+
     fn project_diagnostics(
         &mut self,
         old: &registration::State,
@@ -797,10 +899,14 @@ impl Snapshot<'_> {
         else {
             return Ok(None);
         };
-        if state.binding.queue != *queue
-            || state.binding.status != RegistrationStatus::Live
-            || state.fence.is_some()
-        {
+        if state.binding.queue != *queue || state.binding.identity != subject {
+            return Err(Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "queue projection and current M16 subject disagree",
+            )
+            .into());
+        }
+        if state.binding.status != RegistrationStatus::Live || state.fence.is_some() {
             return Ok(None);
         }
         let Some(lease) = &state.binding.lease else {
@@ -850,9 +956,7 @@ impl Snapshot<'_> {
         {
             return Ok(None);
         }
-        let Some(mut metadata): Option<crate::Registration> =
-            self.read(&field("metadata", &subject)?)?
-        else {
+        let Some(mut metadata) = self.metadata_for(&state.binding)? else {
             return Ok(None);
         };
         if metadata.name != *queue
@@ -862,7 +966,11 @@ impl Snapshot<'_> {
             || metadata.verified_place().is_none()
             || registration::pane_projection(&metadata)? != state.pane
         {
-            return Ok(None);
+            return Err(Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "Live M16 metadata projection is not verified",
+            )
+            .into());
         }
         if metadata.kind == "codex" {
             let Some(home) = &state.home else {
@@ -2094,8 +2202,14 @@ impl Relay {
                 deadline,
                 authority: &authority,
             };
-            self.apply_registration_input(&event, &evidence, &policy, None, None, &envelope)?
-                .result?;
+            self.apply_registration_input(
+                &event,
+                &evidence,
+                &policy,
+                RegistrationProjection::default(),
+                &envelope,
+            )?
+            .result?;
             return Ok(());
         }
         let mut observation = crate::native_start::RegistrationObservation::without_generation(
@@ -2260,13 +2374,69 @@ impl Relay {
         &mut self,
         host: &MachineName,
     ) -> Result<Vec<crate::Registration>> {
-        let mut observations = Vec::new();
-        for queue in self.machine_host_queues(host)? {
-            if let Some(metadata) = self.machine_metadata(&queue)? {
-                observations.push(metadata);
+        let inventory = self.registration_observation_inventory(host)?;
+        if !inventory.skipped.is_empty() {
+            return Err(Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "complete M16 observation inventory contains unreadable records",
+            )
+            .into());
+        }
+        Ok(inventory.registrations)
+    }
+
+    /// Tolerant diagnostic inventory for watcher observation dispatch. Skipped
+    /// authoritative keys are reported and never count as absent recipients.
+    #[implements("FR-008-AC-4", "FR-008-AC-7", "FR-1576-AC-4")]
+    pub fn registration_observation_inventory(&mut self, host: &MachineName) -> Result<AgentList> {
+        self.machine_inventory(Some(host), false)
+    }
+
+    pub(super) fn machine_inventory(
+        &mut self,
+        host: Option<&MachineName>,
+        live_only: bool,
+    ) -> Result<AgentList> {
+        let hosts = match host {
+            Some(host) => vec![host.clone()],
+            None => self.machine_hosts()?,
+        };
+        let mut result = AgentList::default();
+        for host in hosts {
+            let inventory = self.machine_host_inventory(&host)?;
+            result.skipped.extend(inventory.skipped);
+            for binding in inventory.bindings {
+                let mut snapshot = Snapshot::new(self);
+                let read = if live_only {
+                    snapshot
+                        .eligible(&binding.queue)
+                        .map(|current| current.map(|current| current.metadata))
+                } else {
+                    snapshot.metadata_for(&binding)
+                };
+                match read {
+                    Ok(Some(metadata)) => result.registrations.push(metadata),
+                    Ok(None) => {}
+                    Err(error) if registry_record_error(&error) => {
+                        result.skipped.push(snapshot.skipped(error))
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
-        Ok(observations)
+        result
+            .registrations
+            .sort_by(|left, right| left.name.cmp(&right.name));
+        result
+            .registrations
+            .dedup_by(|left, right| left.name == right.name);
+        result
+            .skipped
+            .sort_by(|left, right| left.field.cmp(&right.field));
+        result
+            .skipped
+            .dedup_by(|left, right| left.field == right.field);
+        Ok(result)
     }
 
     pub(super) fn registration_move_diagnostics(
@@ -2369,26 +2539,92 @@ impl Relay {
     }
 
     pub(super) fn machine_host_queues(&mut self, host: &MachineName) -> Result<Vec<AgentName>> {
+        let inventory = self.machine_host_inventory(host)?;
+        if !inventory.skipped.is_empty() {
+            let mut refusal = Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "complete M16 host inventory contains unreadable records",
+            );
+            refusal.gaps = inventory
+                .skipped
+                .into_iter()
+                .map(|entry| machine::EvidenceGap {
+                    cause: "unreadable_authoritative_record".into(),
+                    owner: entry.field,
+                    subject: None,
+                })
+                .collect();
+            return Err(refusal.into());
+        }
+        Ok(inventory
+            .bindings
+            .into_iter()
+            .map(|binding| binding.queue)
+            .collect())
+    }
+
+    fn machine_host_inventory(&mut self, host: &MachineName) -> Result<HostInventory> {
         let mut snapshot = Snapshot::new(self);
-        let Some(bindings): Option<HostBindings> = snapshot.read(&field("host", host)?)? else {
-            return Ok(Vec::new());
+        let mut inventory = HostInventory {
+            bindings: Vec::new(),
+            skipped: Vec::new(),
         };
-        let mut queues = std::collections::BTreeSet::new();
+        let bindings: HostBindings = match snapshot.read(&field("host", host)?) {
+            Ok(Some(bindings)) => bindings,
+            Ok(None) => return Ok(inventory),
+            Err(error) if registry_record_error(&error) => {
+                inventory.skipped.push(snapshot.skipped(error));
+                return Ok(inventory);
+            }
+            Err(error) => return Err(error),
+        };
+        drop(snapshot);
         for subject in bindings.subjects {
-            if let Some(state) =
-                snapshot.read::<registration::State>(&registration_field(&subject)?)?
-            {
-                if state.binding.address.server() != host.as_str() {
+            let mut snapshot = Snapshot::new(self);
+            let read = (|| {
+                let state: registration::State = snapshot
+                    .read(&registration_field(&subject)?)?
+                    .ok_or_else(|| {
+                        Rejection::new(
+                            RejectionCode::EvidenceUnknown,
+                            "host index names a missing M16 subject",
+                        )
+                    })?;
+                if state.binding.identity != subject
+                    || state.binding.address.server() != host.as_str()
+                {
                     return Err(Rejection::new(
                         RejectionCode::EvidenceUnknown,
-                        "host index has foreign M16 binding",
+                        "host index and M16 subject disagree",
                     )
                     .into());
                 }
-                queues.insert(state.binding.queue);
+                let current: Option<IdentityRef> =
+                    snapshot.read(&field("queue", &state.binding.queue)?)?;
+                if current.as_ref() != Some(&subject) {
+                    return Err(Rejection::new(
+                        RejectionCode::EvidenceUnknown,
+                        "queue projection and indexed M16 subject disagree",
+                    )
+                    .into());
+                }
+                Ok(state.binding)
+            })();
+            match read {
+                Ok(binding) => inventory.bindings.push(binding),
+                Err(error) if registry_record_error(&error) => {
+                    inventory.skipped.push(snapshot.skipped(error))
+                }
+                Err(error) => return Err(error),
             }
         }
-        Ok(queues.into_iter().collect())
+        inventory
+            .bindings
+            .sort_by(|left, right| left.queue.cmp(&right.queue));
+        inventory
+            .bindings
+            .dedup_by(|left, right| left.queue == right.queue);
+        Ok(inventory)
     }
 
     pub(super) fn machine_recipient(
@@ -2460,24 +2696,7 @@ impl Relay {
         let Some(state) = self.machine_binding_for_queue(queue)? else {
             return Ok(None);
         };
-        let mut snapshot = Snapshot::new(self);
-        let metadata: Option<crate::Registration> =
-            snapshot.read(&field("metadata", &state.binding.identity)?)?;
-        if let Some(metadata) = &metadata
-            && (metadata.name != state.binding.queue
-                || metadata.session_id.as_ref().map(SessionId::as_str)
-                    != Some(state.binding.native.subject.id.as_str())
-                || metadata.full_address().as_ref() != Some(&state.binding.address)
-                || (state.binding.status != RegistrationStatus::Pending
-                    && registration::pane_projection(metadata)? != state.pane))
-        {
-            return Err(Rejection::new(
-                RejectionCode::EvidenceUnknown,
-                "native metadata and current M16 binding disagree",
-            )
-            .into());
-        }
-        Ok(metadata)
+        Snapshot::new(self).metadata_for(&state.binding)
     }
 
     pub(super) fn machine_native_target(
@@ -2546,7 +2765,7 @@ impl Relay {
         let state: Option<registration::State> = snapshot.read(&registration_field(&subject)?)?;
         if state
             .as_ref()
-            .is_some_and(|state| state.binding.queue != *queue)
+            .is_some_and(|state| state.binding.queue != *queue || state.binding.identity != subject)
         {
             return Err(Rejection::new(
                 RejectionCode::EvidenceUnknown,
@@ -2859,7 +3078,13 @@ impl Relay {
         source: &registration::Evidence,
         policy: &registration::Policy,
     ) -> Result<Committed<registration::Transition>> {
-        self.apply_registration_input(event, source, policy, None, None, event)
+        self.apply_registration_input(
+            event,
+            source,
+            policy,
+            RegistrationProjection::default(),
+            event,
+        )
     }
 
     fn apply_registration_input<E: Serialize>(
@@ -2867,8 +3092,7 @@ impl Relay {
         event: &registration::Event,
         source: &registration::Evidence,
         policy: &registration::Policy,
-        metadata: Option<&crate::Registration>,
-        native_target: Option<&crate::OpenShellRecipient>,
+        projection: RegistrationProjection<'_>,
         envelope: &E,
     ) -> Result<Committed<registration::Transition>> {
         event.identity.validate()?;
@@ -2877,6 +3101,11 @@ impl Relay {
         if let Some(original) = snapshot.original(&event.identity, envelope)? {
             return Ok(original);
         }
+        let RegistrationProjection {
+            metadata,
+            native_target,
+            expected,
+        } = projection;
         let state_field = registration_field(&event.subject)?;
         let mut state: registration::State = match snapshot.read(&state_field)? {
             Some(state) => state,
@@ -2909,6 +3138,19 @@ impl Relay {
                 }
             }
         };
+        if let Some(expected) = expected
+            && (state.binding != *expected
+                || snapshot
+                    .read::<crate::Registration>(&field("metadata", &state.binding.identity)?)?
+                    .as_ref()
+                    != metadata)
+        {
+            return Err(Rejection::new(
+                RejectionCode::StaleRevision,
+                "observed native binding or diagnostic metadata changed before renewal",
+            )
+            .into());
+        }
         if state.binding.status == RegistrationStatus::Absent {
             state.request = snapshot.read(&admission_field(&event.subject)?)?;
         }
@@ -3018,6 +3260,17 @@ impl Relay {
                         )?)?
                     {
                         retained = previous;
+                    }
+                    if transition.effects.iter().any(|effect| {
+                        effect.kind == registration::EffectKind::RenewRegistrationLease
+                    }) {
+                        let clock = evidence.clock.as_ref().ok_or_else(|| {
+                            Rejection::new(
+                                RejectionCode::EvidenceUnknown,
+                                "qualified renewal has no owning Redis clock",
+                            )
+                        })?;
+                        retained.last_seen_ms = clock.now_ms;
                     }
                     let metadata = &retained;
                     let binding = &transition.next.binding;
@@ -3171,6 +3424,14 @@ impl Relay {
         &mut self,
         observation: &crate::native_start::RegistrationObservation,
     ) -> Result<Committed<registration::Transition>> {
+        self.observe_native_registration_at(observation, None)
+    }
+
+    fn observe_native_registration_at(
+        &mut self,
+        observation: &crate::native_start::RegistrationObservation,
+        expected: Option<&RegistrationBindingRef>,
+    ) -> Result<Committed<registration::Transition>> {
         observation.identity.validate()?;
         if observation.admission.is_some() && observation.unavailable.is_some() {
             return Err(Rejection::new(
@@ -3220,8 +3481,11 @@ impl Relay {
                 &admission.event,
                 &admission.evidence,
                 &policy,
-                Some(&observation.registration),
-                observation.native_target.as_ref(),
+                RegistrationProjection {
+                    metadata: Some(&observation.registration),
+                    native_target: observation.native_target.as_ref(),
+                    expected,
+                },
                 observation,
             );
         }
@@ -3279,9 +3543,20 @@ impl Relay {
         purpose: crate::native_start::RegistrationObservationKind,
         registration: &crate::Registration,
     ) -> Result<()> {
+        self.normalize_registration_snapshot(purpose, registration, None)
+    }
+
+    pub(super) fn normalize_registration_snapshot(
+        &mut self,
+        purpose: crate::native_start::RegistrationObservationKind,
+        registration: &crate::Registration,
+        expected: Option<&RegistrationBindingRef>,
+    ) -> Result<()> {
         let observation =
             crate::native_start::RegistrationObservation::without_generation(purpose, registration);
-        let transition = self.observe_registration_source(observation)?.result?;
+        let transition = self
+            .observe_registration_source_at(observation, expected)?
+            .result?;
         if transition.effects.iter().any(|effect| {
             matches!(
                 effect.kind,
@@ -3299,9 +3574,26 @@ impl Relay {
 
     pub(super) fn observe_registration_source(
         &mut self,
+        observation: crate::native_start::RegistrationObservation,
+    ) -> Result<Committed<registration::Transition>> {
+        self.observe_registration_source_at(observation, None)
+    }
+
+    fn observe_registration_source_at(
+        &mut self,
         mut observation: crate::native_start::RegistrationObservation,
+        expected: Option<&RegistrationBindingRef>,
     ) -> Result<Committed<registration::Transition>> {
         let current = self.machine_binding_for_queue(&observation.registration.name)?;
+        if expected
+            .is_some_and(|expected| current.as_ref().map(|state| &state.binding) != Some(expected))
+        {
+            return Err(Rejection::new(
+                RejectionCode::StaleRevision,
+                "observed native binding changed before owner qualification",
+            )
+            .into());
+        }
         match self
             .registration_owner
             .qualify(&observation, current.as_ref())
@@ -3315,7 +3607,7 @@ impl Relay {
                 observation.unavailable = Some(gap);
             }
         }
-        self.observe_native_registration(&observation)
+        self.observe_native_registration_at(&observation, expected)
     }
 
     /// Read one exact durable outbox record; no transport retry creates a new ID.

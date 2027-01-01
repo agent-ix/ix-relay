@@ -1181,6 +1181,7 @@ mod tests {
     /// for these inputs (AGE-2027 phase B), and an older binary reads what this
     /// one writes.
     #[test]
+    #[trace("FR-008-AC-7")]
     fn a_spool_record_is_byte_identical_to_main() {
         let minimal = SpoolRecord::new(3, &subject(), Stage::Pop, ErrorKind::Timeout);
         assert_eq!(

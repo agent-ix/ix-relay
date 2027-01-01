@@ -3016,6 +3016,105 @@ fn inconsistent_old_metadata_cannot_be_repaired_from_a_new_location_candidate() 
 }
 
 #[test]
+#[trace("FR-008-AC-4", "FR-008-AC-7", "FR-1576-AC-4", "FR-1575-AC-1")]
+fn corrupt_current_records_are_reported_without_hiding_healthy_registrations() {
+    for corruption in [
+        "json",
+        "utf8",
+        "schema",
+        "model",
+        "oversized",
+        "metadata",
+        "queue",
+    ] {
+        let mut bus = Bus::new("corrupt-current-inventory", policies(60_000), false);
+        let now = bus.relay.relay_now_ms().unwrap();
+        let healthy = NativeRecord::new(now, "healthy", false);
+        let bad = NativeRecord::new(now, "bad", false);
+        let healthy_live = bus.live(&healthy);
+        bus.live(&bad);
+        queue_original(&mut bus, &bad);
+        let mail = originals(&mut bus, &bad);
+        let authority = format!("{}machine-authority:v2", bus.prefix);
+        let subject = serde_json::to_string(&bad.subject).unwrap();
+        let field = match corruption {
+            "metadata" => format!("metadata/{subject}"),
+            "queue" => format!(
+                "queue/{}",
+                serde_json::to_string(&bad.registration.name).unwrap()
+            ),
+            _ => format!("registration/{subject}"),
+        };
+        let original: String = bus.raw.hget(&authority, &field).unwrap();
+        let mut stored: serde_json::Value = serde_json::from_str(&original).unwrap();
+        let changed = match corruption {
+            "json" => b"{invalid".to_vec(),
+            "utf8" => vec![0xff, 0xfe],
+            "schema" => {
+                stored["schema"] = serde_json::json!(999);
+                serde_json::to_vec(&stored).unwrap()
+            }
+            "model" => {
+                stored["model_revision"] = serde_json::json!("unsupported-model");
+                serde_json::to_vec(&stored).unwrap()
+            }
+            "oversized" => vec![b' '; 1_048_577],
+            "metadata" => {
+                stored["value"]["name"] = serde_json::json!("foreign-queue");
+                serde_json::to_vec(&stored).unwrap()
+            }
+            "queue" => {
+                stored["value"] = serde_json::to_value(&healthy.subject).unwrap();
+                serde_json::to_vec(&stored).unwrap()
+            }
+            _ => unreachable!("closed corruption cases"),
+        };
+        // Only negative corruption is injected; both lifecycle producers above are real.
+        let _: () = bus.raw.hset(&authority, &field, &changed).unwrap();
+        let before: BTreeMap<String, Vec<u8>> = bus.raw.hgetall(&authority).unwrap();
+        let listed = bus
+            .relay
+            .agents()
+            .expect("one corrupt record cannot abort healthy listing");
+        assert_eq!(listed.registrations.len(), 1, "{corruption}");
+        assert_eq!(listed.registrations[0].name, healthy.registration.name);
+        assert_eq!(listed.skipped.len(), 1, "{corruption}");
+        assert_eq!(listed.skipped[0].field, format!("{authority}/{field}"));
+        assert!(
+            listed.skipped[0].raw.is_empty(),
+            "owning record is never legacy salvage"
+        );
+        let observed = bus
+            .relay
+            .registration_observation_inventory(&bad.registration.machine)
+            .unwrap();
+        assert_eq!(observed.registrations.len(), 1);
+        assert_eq!(observed.skipped.len(), 1);
+        assert!(
+            matches!(
+                bus.relay.agent(&bad.registration.name),
+                Err(Error::Decode { .. } | Error::Machine(_))
+            ),
+            "direct bad read remains a typed error: {corruption}"
+        );
+        assert!(
+            matches!(
+                bus.relay.registration_observations(&bad.registration.machine),
+                Err(Error::Machine(ref refusal)) if refusal.code == RejectionCode::EvidenceUnknown
+            ),
+            "incomplete inventory cannot become authoritative absence: {corruption}"
+        );
+        assert_eq!(bus.state(&healthy), healthy_live);
+        assert_eq!(originals(&mut bus, &bad), mail);
+        let after: BTreeMap<String, Vec<u8>> = bus.raw.hgetall(&authority).unwrap();
+        assert_eq!(
+            after, before,
+            "diagnostic and failed authority reads never write: {corruption}"
+        );
+    }
+}
+
+#[test]
 #[trace("FR-1576-AC-2", "FR-1576-AC-4", "FR-043-AC-4")]
 fn same_label_locator_cas_loses_to_an_actual_qualified_second_move_without_partial_writes() {
     let mut bus = Bus::new("locator-cas-race", policies(60_000), false);

@@ -518,19 +518,28 @@ impl Relay {
     fn touch_last_seen_between(
         &mut self,
         name: &AgentName,
-        _seen_last_seen_ms: i64,
+        seen_last_seen_ms: i64,
         _now_ms: i64,
         between: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<bool> {
         let Some(metadata) = self.machine_metadata(name)? else {
             return Ok(false);
         };
+        if metadata.last_seen_ms != seen_last_seen_ms {
+            return Ok(false);
+        }
         let before = self.registration_for_queue(name)?;
         between(self)?;
-        self.normalize_registration_observation(
+        let renewal = self.normalize_registration_snapshot(
             crate::native_start::RegistrationObservationKind::NativePresence,
             &metadata,
-        )?;
+            before.as_ref().map(|state| &state.binding),
+        );
+        if matches!(&renewal, Err(crate::Error::Machine(refusal)) if refusal.code == crate::machine::RejectionCode::StaleRevision)
+        {
+            return Ok(false);
+        }
+        renewal?;
         let after = self.registration_for_queue(name)?;
         Ok(matches!((before, after), (Some(before), Some(after))
             if before.binding.identity == after.binding.identity

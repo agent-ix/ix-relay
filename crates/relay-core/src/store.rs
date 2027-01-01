@@ -635,22 +635,9 @@ impl Relay {
     /// One undecodable record (written by a binary whose format this one cannot
     /// read, or by hand) must not hide every other lead from a mixed-version
     /// fleet, so it is reported in [`AgentList::skipped`] and the rest come back.
-    #[implements("FR-1576-AC-1", "FR-1576-AC-2")]
+    #[implements("FR-1576-AC-1", "FR-1576-AC-2", "FR-008-AC-4", "FR-008-AC-7")]
     pub fn agents(&mut self) -> Result<AgentList> {
-        let mut registrations = Vec::new();
-        for host in self.machine_hosts()? {
-            for queue in self.machine_host_queues(&host)? {
-                if let Some(current) = self.current_registration(&queue)? {
-                    registrations.push(current.metadata);
-                }
-            }
-        }
-        registrations.sort_by(|a, b| a.name.cmp(&b.name));
-        registrations.dedup_by(|a, b| a.name == b.name);
-        Ok(AgentList {
-            registrations,
-            skipped: Vec::new(),
-        })
+        self.machine_inventory(None, true)
     }
 
     /// Current Live M16 metadata; legacy registry rows grant no authority.
@@ -1746,7 +1733,8 @@ pub struct SkippedRegistration {
     pub field: String,
     /// Why it failed to decode.
     pub error: Error,
-    /// The record's stored bytes, for [`SkippedRegistration::salvage`].
+    /// Legacy diagnostic bytes for [`SkippedRegistration::salvage`]. Authoritative
+    /// machine-record reports leave this empty and cannot become a salvage grant.
     pub raw: Vec<u8>,
 }
 

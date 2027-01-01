@@ -45,6 +45,8 @@ mod herdr_gate;
 mod last_seen;
 mod liveness;
 mod otlp;
+#[cfg(test)]
+mod registration_freshness_tests;
 mod relink;
 mod scoped_wake;
 mod socket;
@@ -1201,7 +1203,12 @@ fn refresh_places(
 ) -> relay_core::Result<HashSet<AgentName>> {
     relay.drain_registration_scope_follows(machine)?;
     let clock_now = relay.relay_now_ms()?;
-    for registration in relay.registration_observations(machine)? {
+    let (observations, refused) = decodable(
+        relay.registration_observation_inventory(machine)?,
+        &mut state.skipped_reported,
+    );
+    state.refused.extend(refused);
+    for registration in observations {
         let Some(owning) = relay.registration_for_queue(&registration.name)? else {
             continue;
         };
@@ -1308,7 +1315,11 @@ fn refresh_places(
     let mut resumed = HashSet::new();
     let mut publication_candidate = None;
     if let Some(view) = &layout.view {
-        let mut owning_metadata = relay.registration_observations(machine)?;
+        let (mut owning_metadata, refused) = decodable(
+            relay.registration_observation_inventory(machine)?,
+            &mut state.skipped_reported,
+        );
+        state.refused.extend(refused);
         resumed = observe_declared_resumes(relay, herdr, view, &mut owning_metadata)?;
         let resumed_metadata: Vec<_> = owning_metadata
             .into_iter()
@@ -1365,9 +1376,12 @@ fn refresh_places(
                                     == relay_core::machine::RegistrationStatus::Live
                             })
                         {
+                            let Some(owning) = relay.agent(&registration.name)? else {
+                                return relay_core::Result::Ok(());
+                            };
                             relay.touch_last_seen(
                                 &registration.name,
-                                registration.last_seen_ms,
+                                owning.last_seen_ms,
                                 now_ms(),
                             )?;
                         }

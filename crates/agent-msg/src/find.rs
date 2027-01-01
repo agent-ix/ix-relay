@@ -270,6 +270,7 @@ pub fn sendable_targets(rows: &[FoundAgent]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use ix_trace_rs::trace;
     use serde_json::json;
 
     use super::*;
@@ -298,6 +299,7 @@ mod tests {
     /// `find --json` is byte-identical to what `main` printed when the machine and
     /// pane were bare strings (literals captured from `main`, AGE-2027 phase B).
     #[test]
+    #[trace("FR-008-AC-7")]
     fn found_json_is_byte_identical_to_main() {
         assert_eq!(
             serde_json::to_string(&FoundJson::from(&row())).unwrap(),
