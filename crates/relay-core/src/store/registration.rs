@@ -22,6 +22,19 @@ use crate::{
 
 const SCHEMA: u32 = 2;
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
+const CUT_BOUNDS: &str = r#"
+local function bounded(key, bytes, items)
+  local kind = redis.call('TYPE', key).ok
+  local count = 0
+  if kind == 'hash' then count = redis.call('HLEN', key)
+  elseif kind == 'list' then count = redis.call('LLEN', key)
+  elseif kind == 'set' then count = redis.call('SCARD', key)
+  elseif kind ~= 'none' and kind ~= 'string' then return false end
+  if count > items then return false end
+  local size = redis.call('MEMORY', 'USAGE', key, 'SAMPLES', 0)
+  return not size or size <= bytes
+end
+"#;
 
 // The script has no lifecycle predicates. It checks exact bytes and clock
 // bounds before its single mutating command, so a provider command error cannot
@@ -31,6 +44,7 @@ local kind = redis.call('TYPE', KEYS[1]).ok
 if kind ~= 'none' and kind ~= 'hash' then return -2 end
 local plan = cjson.decode(ARGV[1])
 for _, check in ipairs(plan.external) do
+  if not bounded(KEYS[check.key], plan.maximum_external_bytes, plan.maximum_external_items) then return 0 end
   local dump = redis.call('DUMP', KEYS[check.key])
   local digest = dump and redis.sha1hex(dump) or cjson.null
   if digest ~= check.digest then return 0 end
@@ -206,6 +220,8 @@ struct Plan {
     checks: Vec<Check>,
     writes: Vec<Write>,
     external: Vec<ExternalCheck>,
+    maximum_external_bytes: usize,
+    maximum_external_items: usize,
     not_before: Option<String>,
     before: Option<String>,
 }
@@ -237,7 +253,7 @@ impl<'a> Snapshot<'a> {
         if let Some(raw) = self.reads.get(field) {
             return Ok(raw.clone());
         }
-        let raw: Option<String> = self.relay.conn.hget(&self.key, field)?;
+        let raw: Option<String> = redis::cmd("EVAL").arg("if redis.call('HSTRLEN', KEYS[1], ARGV[1]) > tonumber(ARGV[2]) then return redis.error_reply('machine field exceeds bounded read') end; return redis.call('HGET', KEYS[1], ARGV[1])").arg(1).arg(&self.key).arg(field).arg(MAX_RECORD_BYTES).query(&mut self.relay.conn)?;
         self.reads.insert(field.into(), raw.clone());
         Ok(raw)
     }
@@ -265,7 +281,8 @@ impl<'a> Snapshot<'a> {
         if self.external.contains_key(&key) {
             return Ok(());
         }
-        let digest: Option<String> = redis::cmd("EVAL").arg("local raw = redis.call('DUMP', KEYS[1]); if raw then return redis.sha1hex(raw) end; return false").arg(1).arg(&key).query(&mut self.relay.conn)?;
+        let script = format!("{CUT_BOUNDS}\nif not bounded(KEYS[1], tonumber(ARGV[1]), tonumber(ARGV[2])) then return redis.error_reply('machine evidence exceeds bounded snapshot') end; local raw = redis.call('DUMP', KEYS[1]); if raw then return redis.sha1hex(raw) end; return false");
+        let digest: Option<String> = redis::cmd("EVAL").arg(script).arg(1).arg(&key).arg(MAX_RECORD_BYTES).arg(super::BACKLOG_SCAN_BOUND).query(&mut self.relay.conn)?;
         self.external.insert(key, digest);
         Ok(())
     }
@@ -320,6 +337,8 @@ impl<'a> Snapshot<'a> {
                 .map(|(field, value)| Write { field, value })
                 .collect(),
             external,
+            maximum_external_bytes: MAX_RECORD_BYTES,
+            maximum_external_items: super::BACKLOG_SCAN_BOUND,
             not_before: self.not_before.map(|value| value.to_string()),
             before: self.before.map(|value| value.to_string()),
         };
@@ -341,7 +360,7 @@ impl<'a> Snapshot<'a> {
             )
         })?;
         let reply: std::result::Result<i64, redis::RedisError> = redis::cmd("EVAL")
-            .arg(COMMIT)
+            .arg(format!("{CUT_BOUNDS}\n{COMMIT}"))
             .arg(keys.len())
             .arg(&keys)
             .arg(encoded)
@@ -666,7 +685,7 @@ impl Snapshot<'_> {
             index.revoked.push(state.binding.native.clone());
         }
         if let Some(intent) = &state.replacement {
-            state.replacement = self.intent(&intent.request.identity)?;
+            state.replacement = Some(self.intent(&intent.request.identity)?.ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "original replacement ledger entry is missing"))?);
         }
         let mut intents = Vec::new();
         if let Some(intent) = &state.replacement {
@@ -801,7 +820,8 @@ impl Snapshot<'_> {
             evidence.successor = None;
             evidence.successor_absence = None;
         }
-        if let Some(custody) = &mut evidence.custody {
+        if let Some(mut custody) = evidence.custody.take() {
+            let readback: Result<()> = (|| {
             let queue = self.relay.keys.inbox_key(&state.binding.queue);
             let inflight = self.relay.keys.inflight_key(&state.binding.queue);
             let fleet = self.relay.keys.codex_fleet_key(&state.binding.queue);
@@ -810,12 +830,26 @@ impl Snapshot<'_> {
                 .relay
                 .keys
                 .codex_wake_key(&state.binding.address.to_string().to_lowercase());
+            custody.queued = custody.queued.max(self.relay.conn.llen(&queue)?);
+            custody.in_flight = custody.in_flight.max(self.relay.conn.llen(&inflight)?);
+            if [custody.queued, custody.in_flight, custody.managed, custody.fleet, custody.native_operations, custody.wakes].iter().any(|count| *count != 0) { return Ok(()); }
             for key in [&queue, &inflight, &fleet, &native, &wake] {
                 self.observe(key.clone())?;
             }
-            custody.queued = self.relay.conn.llen(&queue)?;
-            custody.in_flight = self.relay.conn.llen(&inflight)?;
-            custody.fleet = self.relay.conn.hlen(&fleet)?;
+            custody.queued = custody.queued.max(self.relay.conn.llen(&queue)?);
+            custody.in_flight = custody.in_flight.max(self.relay.conn.llen(&inflight)?);
+            custody.fleet = custody.fleet.max(self.relay.conn.hlen(&fleet)?);
+            let programs_key = self.relay.keys.program_index_key();
+            self.observe(programs_key.clone())?;
+            let programs: Vec<String> = self.relay.conn.smembers(&programs_key)?;
+            if programs.len() > super::BACKLOG_SCAN_BOUND { return Err(Rejection::new(RejectionCode::EvidenceUnknown, "scoped wake registry exceeds bounded custody read").into()); }
+            for program in programs {
+                let keys = super::Keys::new(self.relay.keys.scoped_codex_wake_prefix(&program));
+                let scoped = keys.codex_wake_key(&state.binding.address.to_string().to_lowercase());
+                self.observe(scoped.clone())?;
+                let exists: bool = self.relay.conn.exists(&scoped)?;
+                custody.wakes = custody.wakes.max(u64::from(exists));
+            }
             let operations: Vec<String> = self.relay.conn.hvals(&native)?;
             let mut retained = 0_u64;
             for raw in operations {
@@ -829,9 +863,16 @@ impl Snapshot<'_> {
                     })?;
                 }
             }
-            custody.native_operations = retained;
+            custody.native_operations = custody.native_operations.max(retained);
             let wake_exists: bool = self.relay.conn.exists(&wake)?;
             custody.wakes = custody.wakes.max(u64::from(wake_exists));
+            Ok(())
+            })();
+            match readback {
+                Ok(()) => evidence.custody = Some(custody),
+                Err(error) if error.is_connection() => return Err(error),
+                Err(_) => evidence.custody = None,
+            }
         }
         evidence.clock = self.clock(
             policy.clock_authority.as_ref(),
@@ -1196,7 +1237,7 @@ impl Relay {
         if let Some(state) = &mut state
             && let Some(intent) = &state.replacement
         {
-            state.replacement = snapshot.intent(&intent.request.identity)?;
+            state.replacement = Some(snapshot.intent(&intent.request.identity)?.ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "original replacement ledger entry is missing"))?);
         }
         Ok(state)
     }

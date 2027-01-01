@@ -3,7 +3,10 @@
 //! M15/M16 Redis component contracts. Requires an explicitly supplied disposable
 //! IX_RELAY_TEST_URL. Native/provider authority records are controlled fixtures;
 //! these tests do not qualify a native platform or execute external effects.
-#![expect(clippy::expect_used, reason = "fixture assertions fail the component test")]
+#![expect(
+    clippy::expect_used,
+    reason = "fixture assertions fail the component test"
+)]
 
 use std::{
     collections::BTreeMap,
@@ -31,6 +34,9 @@ use relay_core::{
     },
 };
 use uuid::Uuid;
+
+#[path = "fixtures/machine_fault.rs"]
+mod machine_fault;
 
 struct Bus {
     relay: Relay,
@@ -804,23 +810,45 @@ fn redis_business_retries_restart_and_changed_envelopes_preserve_original_clock_
         Actor::NativeHook,
         "same-business-different-event",
     );
-    bus.apply(
-        &current,
-        &copy,
-        &proof,
-        &policy,
-        Status::Pending,
-        &[F::ReturnOriginalDisposition],
-        &[],
+    let before_copy = bus.hash();
+    let duplicate = bus
+        .relay
+        .apply_registration(&copy, &proof, &policy)
+        .expect("same business request returns original disposition");
+    assert!(duplicate.replay);
+    let duplicate = duplicate
+        .result
+        .expect("original admitted business request");
+    assert_eq!(duplicate.disposition, first.disposition);
+    assert_eq!(duplicate.next, current);
+    assert!(duplicate.emissions.is_empty());
+    assert_eq!(duplicate.original, first.original);
+    let after_copy = bus.hash();
+    for (field, original) in &before_copy {
+        assert_eq!(
+            after_copy.get(field),
+            Some(original),
+            "business retry cannot rewrite original state/index/outbox bytes"
+        );
+    }
+    let new_fields: Vec<_> = after_copy
+        .keys()
+        .filter(|field| !before_copy.contains_key(*field))
+        .collect();
+    assert_eq!(
+        new_fields.len(),
+        1,
+        "only the new transport event's original-disposition correlation is committed"
     );
+    assert!(new_fields[0].starts_with("event/"));
     let current = bus.state(&event.subject);
     assert_eq!(current.request, original);
     assert_eq!(current.deadlines, deadline);
     assert_eq!(current.binding, first.next.binding);
     assert_eq!(
         bus.outbox_count(),
-        first.effects.len() + first.emissions.len() + 1,
-        "different-ID business retry adds only its return-original diagnostic intent"
+        first.effects.len() + first.emissions.len(),
+        "different-ID business retry creates no fresh effect or outbox record"
     );
     for effect in &first.effects {
         let original = bus
@@ -1822,4 +1850,196 @@ fn redis_actual_stale_age_empty_custody_and_no_related_admission_commit_one_prun
     assert!(replay.replay);
     assert_eq!(replay.result.expect("original prune result"), pruned);
     assert_eq!(bus.hash(), before);
+}
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4")]
+fn redis_successful_commit_with_lost_reply_recovers_one_original_deadline_and_outbox() {
+    let mut bus = Bus::connect("actual-lost-commit-reply");
+    let initial = seed("lost-reply-native");
+    let policy = policy();
+    let (event, evidence) = inputs(
+        &initial,
+        Kind::RegistrationRequested,
+        Actor::NativeHook,
+        "lost-reply-original-E112",
+    );
+    let (mut guarded, fault) = machine_fault::intercept(
+        &bus.url,
+        &bus.prefix,
+        machine_fault::Fault::DropSuccessfulReply,
+    );
+    let result = guarded.apply_registration(&event, &evidence, &policy);
+    match result {
+        Err(Error::MachineOutcomeUnknown {
+            event: uncertain, ..
+        }) => assert_eq!(uncertain, event.identity),
+        _ => panic!("a real successful COMMIT reply loss must surface MachineOutcomeUnknown"),
+    }
+    drop(guarded);
+    let report = fault.finish();
+    assert_eq!(report.commits, 1);
+    assert_eq!(report.reply, 1);
+    assert!(report.dropped);
+
+    bus.restart();
+    let stored = bus.state(&event.subject);
+    assert_eq!(stored.binding.status, Status::Pending);
+    assert_eq!(stored.binding.revision, 1);
+    assert_eq!(stored.deadlines.len(), 1);
+    let original_deadline = stored.deadlines[0].clone();
+    assert_eq!(original_deadline.purpose, ClockPurpose::Verification);
+    assert_eq!(original_deadline.start_event, event.identity);
+    assert_eq!(original_deadline.start_revision, stored.binding.revision);
+    assert!(original_deadline.ended_by.is_none());
+    assert!(original_deadline.started.now_ms > 0);
+    assert_eq!(
+        original_deadline
+            .ends_at_ms
+            .checked_sub(original_deadline.started.now_ms),
+        Some(60_000)
+    );
+    let original_business = stored
+        .request
+        .clone()
+        .expect("original business admission committed with lost reply");
+    assert_eq!(original_business.original_event, event);
+    let index = bus.index();
+    assert!(
+        index["live"]
+            .as_array()
+            .expect("Pending has no Live index holder")
+            .is_empty()
+    );
+    assert!(index["hold"].is_null());
+    assert_eq!(
+        bus.outbox_count(),
+        2,
+        "only persist-request and original P17 effect exist"
+    );
+    let before = bus.hash();
+    let recovered = bus
+        .relay
+        .apply_registration(&event, &evidence, &policy)
+        .expect("new client reads exact original decision");
+    assert!(recovered.replay);
+    let recovered = recovered
+        .result
+        .expect("original successful Pending admission");
+    assert_eq!(recovered.next, stored);
+    assert_eq!(
+        recovered
+            .effects
+            .iter()
+            .map(|effect| effect.kind)
+            .collect::<Vec<_>>(),
+        [F::PersistRequest, F::StartVerificationDeadline]
+    );
+    assert!(recovered.emissions.is_empty());
+    assert_eq!(
+        recovered.disposition,
+        original_business
+            .disposition
+            .expect("original accepted disposition")
+    );
+    assert_eq!(
+        bus.hash(),
+        before,
+        "exact retry performs no second state, index, disposition or outbox write"
+    );
+    assert_eq!(bus.state(&event.subject).deadlines, vec![original_deadline]);
+    for effect in &recovered.effects {
+        let original = bus
+            .relay
+            .machine_outbox(&effect.identity)
+            .expect("original outbox read")
+            .expect("original effect remained committed");
+        assert_eq!(original.causation, event.identity);
+        assert_eq!(original.subject, event.subject);
+        assert_eq!(
+            original.output,
+            Output::RegistrationEffect(Box::new(effect.clone()))
+        );
+        assert!(
+            original.acknowledgement.is_some(),
+            "internal effect receipt committed before lost reply"
+        );
+    }
+    assert_eq!(bus.outbox_count(), 2);
+}
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4")]
+fn redis_custody_arriving_after_reads_invalidates_the_exact_prune_commit_atomically() {
+    let mut bus = Bus::connect("actual-external-cas-race");
+    let state = stale(&mut bus, "custody-race-native");
+    let (event, evidence) = inputs(
+        &state,
+        Kind::PruneRequested,
+        Actor::Retention,
+        "prune-racing-real-new-original",
+    );
+    let policy = policy();
+    let original_hash = bus.hash();
+    let original_index = bus.index();
+    let original_outbox = bus.outbox_count();
+    let inbox = bus.key(&format!("inbox:{}", state.binding.queue));
+    let initial_rows: Vec<Vec<u8>> = bus
+        .raw
+        .lrange(&inbox, 0, -1)
+        .expect("actual empty queue before snapshot");
+    assert!(initial_rows.is_empty());
+    let (mut guarded, fault) = machine_fault::intercept(
+        &bus.url,
+        &bus.prefix,
+        machine_fault::Fault::PauseBeforeForward,
+    );
+    let attempt = event.clone();
+    let proof = evidence.clone();
+    let policy = policy.clone();
+    let (result, injected_rows) = std::thread::scope(|scope| {
+        let pending = scope.spawn(move || {
+            let result = guarded.apply_registration(&attempt, &proof, &policy);
+            drop(guarded);
+            result
+        });
+        fault.wait_paused();
+        assert_eq!(
+            bus.hash(),
+            original_hash,
+            "read snapshot has not written any original disposition or effect"
+        );
+        assert_eq!(bus.state(&state.binding.identity), state);
+        // This direct client uses the public retained-original producer after
+        // the guarded adapter's DUMP/read set, before its one COMMIT EVAL.
+        queue_one(&mut bus, &state.binding.queue);
+        let rows: Vec<Vec<u8>> = bus
+            .raw
+            .lrange(&inbox, 0, -1)
+            .expect("actual concurrent queue write");
+        assert_eq!(rows.len(), 1);
+        fault.release();
+        (pending.join().expect("bounded protected CAS worker"), rows)
+    });
+    let report = fault.finish();
+    assert_eq!(report.commits, 1);
+    assert_eq!(report.reply, 0);
+    assert!(!report.dropped);
+    assert!(
+        matches!(result, Err(Error::Machine(ref rejection)) if rejection.code == RejectionCode::StaleRevision),
+        "Redis's actual external DUMP comparison must refuse the stale protected plan"
+    );
+    assert_eq!(
+        bus.hash(),
+        original_hash,
+        "failed COMMIT writes no registration, intent, index, original disposition or outbox field"
+    );
+    assert_eq!(bus.index(), original_index);
+    assert_eq!(bus.outbox_count(), original_outbox);
+    assert_eq!(bus.state(&state.binding.identity), state);
+    let retained: Vec<Vec<u8>> = bus
+        .raw
+        .lrange(&inbox, 0, -1)
+        .expect("concurrent original remains accountable");
+    assert_eq!(retained, injected_rows);
 }

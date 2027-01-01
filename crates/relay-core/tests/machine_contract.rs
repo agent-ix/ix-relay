@@ -781,6 +781,9 @@ fn fixture(
             }
             record.publication = Some(current.clone());
             if kind == InputKind::DirectoryPublished {
+                if record.lookup.is_none() {
+                    record.lookup = Some(lookup_for(&record.subject, "original-lookup-before-publication-fact", 300));
+                }
                 Input::DirectoryPublished(Box::new(current))
             } else {
                 Input::LookupRequested(
