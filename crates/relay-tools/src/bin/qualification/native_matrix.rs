@@ -10,7 +10,7 @@ use std::{
     os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver},
+    sync::mpsc::{self, Receiver, RecvTimeoutError},
     thread,
     time::{Duration, Instant},
 };
@@ -1858,13 +1858,7 @@ impl NativeRpc {
         self.write(&json!({"id":id,"method":method,"params":params}))?;
         let deadline = Instant::now() + Duration::from_secs(15);
         for _ in 0..1024 {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or_else(|| Error::Timeout(format!("native {method}")))?;
-            let bytes = self
-                .lines
-                .recv_timeout(remaining)
-                .map_err(|_| Error::Timeout(format!("native {method}")))??;
+            let bytes = self.receive_line(method, deadline)?;
             let value: Value = serde_json::from_slice(&bytes)?;
             serde_json::to_writer(
                 &mut self.trace,
@@ -1888,6 +1882,25 @@ impl NativeRpc {
             "native diagnostic notification bound exceeded",
         ))
     }
+
+    fn receive_line(&mut self, method: &str, deadline: Instant) -> Result<Vec<u8>> {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| Error::Timeout(format!("native {method}")))?;
+        match self.lines.recv_timeout(remaining) {
+            Ok(line) => Ok(line?),
+            Err(RecvTimeoutError::Timeout) => Err(Error::Timeout(format!("native {method}"))),
+            Err(RecvTimeoutError::Disconnected) => {
+                let status = self.child.try_wait()?;
+                Err(Error::NativeRpcClosed {
+                    method: method.into(),
+                    child_exited: status.is_some(),
+                    exit_code: status.and_then(|status| status.code()),
+                })
+            }
+        }
+    }
+
     pub(super) fn stop(&mut self) -> Result<()> {
         self.input.take();
         stop_child(&mut self.child)?;
@@ -2010,6 +2023,43 @@ mod tests {
     use super::*;
     use ix_trace_rs::trace;
     use std::collections::BTreeSet;
+
+    fn exited_native_rpc(lines: Receiver<std::io::Result<Vec<u8>>>) -> NativeRpc {
+        let mut child = Command::new("/usr/bin/false")
+            .env_clear()
+            .spawn()
+            .expect("non-model child");
+        assert_eq!(child.wait().expect("reap child").code(), Some(1));
+        NativeRpc {
+            child,
+            input: None,
+            lines,
+            reader: None,
+            trace: tempfile::tempfile().expect("private trace"),
+            next: 0,
+        }
+    }
+
+    #[test]
+    fn native_rpc_closed_channel_reports_child_exit_without_deadline_claim() {
+        let (send, lines) = mpsc::sync_channel(1);
+        drop(send);
+        let mut rpc = exited_native_rpc(lines);
+        let result = rpc.receive_line("initialize", Instant::now() + Duration::from_secs(15));
+        assert!(matches!(result, Err(Error::NativeRpcClosed {
+            method, child_exited: true, exit_code: Some(1),
+        }) if method == "initialize"));
+    }
+
+    #[test]
+    fn native_rpc_expired_deadline_still_refuses_without_wait_extension() {
+        let (_send, lines) = mpsc::sync_channel(1);
+        let mut rpc = exited_native_rpc(lines);
+        assert!(matches!(
+            rpc.receive_line("initialize", Instant::now()),
+            Err(Error::Timeout(method)) if method == "native initialize"
+        ));
+    }
 
     #[test]
     #[trace("FR-082-AC-2")]
