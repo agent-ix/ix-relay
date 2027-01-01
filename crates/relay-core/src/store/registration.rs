@@ -2395,7 +2395,7 @@ impl Relay {
                     }
                 }
                 snapshot.registration_effects(event, &state, transition, index, policy)?;
-                if changed {
+                if transition.next.binding.status != RegistrationStatus::Absent && transition.next != state {
                     snapshot.write(state_field, &transition.next)?;
                 }
                 if transition

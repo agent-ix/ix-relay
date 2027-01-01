@@ -156,7 +156,7 @@ pub struct BusinessRequestRecord {
     /// Immutable equality payload and business key.
     pub request: BusinessRequest,
     /// Original authenticated envelope.
-    pub original_event: Event,
+    pub original_event: Box<Event>,
     /// Accepted original disposition, if admission committed.
     pub disposition: Option<Disposition>,
     /// Original held diagnostic, if policy/evidence prevented Pending.
@@ -170,7 +170,7 @@ pub struct BusinessRequestRecord {
 #[serde(deny_unknown_fields)]
 pub struct RecordedEvent {
     /// Exact bytes represented by the shared typed envelope.
-    pub event: Event,
+    pub event: Box<Event>,
     /// Original result, independent of subsequent lifecycle movement.
     pub disposition: Disposition,
 }
@@ -2203,7 +2203,7 @@ pub fn unresolved_admission(
         .ok_or_else(|| Rejection::new(RejectionCode::InvalidInput, "missing request"))?;
     Ok(BusinessRequestRecord {
         request,
-        original_event: event.clone(),
+        original_event: Box::new(event.clone()),
         disposition: None,
         unresolved: Some(rejection.clone()),
         admission_revision: None,
@@ -2621,7 +2621,7 @@ pub fn transition(
                     .request
                     .as_ref()
                     .map(|record| record.original_event.clone())
-                    .unwrap_or_else(|| event.clone());
+                    .unwrap_or_else(|| Box::new(event.clone()));
                 next.request = Some(BusinessRequestRecord {
                     request,
                     original_event,
@@ -2907,7 +2907,7 @@ pub fn transition(
         }
     }
     next.processed.push(RecordedEvent {
-        event: event.clone(),
+        event: Box::new(event.clone()),
         disposition: disposition.clone(),
     });
     Ok(Transition {

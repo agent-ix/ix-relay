@@ -2052,7 +2052,7 @@ fn redis_successful_commit_with_lost_reply_recovers_one_original_deadline_and_ou
         .request
         .clone()
         .expect("original business admission committed with lost reply");
-    assert_eq!(original_business.original_event, event);
+    assert_eq!(*original_business.original_event, event);
     let index = bus.index();
     assert!(
         index["live"]
