@@ -24,6 +24,7 @@ pub mod health;
 pub mod hook_skips;
 mod ids;
 pub mod lane_registry;
+pub mod machine;
 mod message;
 pub mod moves;
 mod name;
