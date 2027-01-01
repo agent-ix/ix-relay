@@ -178,9 +178,9 @@ struct BusinessBinding {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Receipt<E, T> {
+struct Receipt<E, R> {
     envelope: E,
-    committed: Committed<T>,
+    committed: R,
 }
 
 #[derive(Serialize)]
@@ -371,7 +371,7 @@ impl<'a> Snapshot<'a> {
         event: &IdentityRef,
         envelope: &E,
     ) -> Result<Option<Committed<T>>> {
-        let Some(receipt): Option<Receipt<serde_json::Value, T>> =
+        let Some(receipt): Option<Receipt<serde_json::Value, Committed<T>>> =
             self.read(&event_field(event)?)?
         else {
             return Ok(None);
