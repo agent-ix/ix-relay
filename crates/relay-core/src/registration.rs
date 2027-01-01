@@ -1258,13 +1258,9 @@ impl Context<'_> {
                             holder.native == self.state.binding.native
                                 && holder.process == native.process
                                 && holder.thread == native.thread
-                                && if moved {
-                                    true
-                                } else {
-                                    holder.address == self.state.binding.address
-                                        || self.state.binding.status
-                                            == RegistrationStatus::Relinking
-                                },
+                                && (moved
+                                    || holder.address == self.state.binding.address
+                                    || self.state.binding.status == RegistrationStatus::Relinking),
                         ),
                         || {
                             let location = self.pane_location(&holder.address);

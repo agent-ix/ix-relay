@@ -120,6 +120,10 @@ pub trait RegistrationOwnerPort: Send + Sync {
     /// Obtain attributable current native/actor/topology/home/custody records
     /// for this actual boundary and original observation. Missing owner data
     /// returns a named gap instead of reconstructing it from legacy metadata.
+    /// Pane-bearing bindings require `Evidence.pane`: its current coordinates
+    /// come from independently read complete topology, while previous coordinates
+    /// equal the supplied committed State.pane. Registration metadata is only a
+    /// candidate; labels and capture times cannot qualify location or presence.
     fn qualify(
         &self,
         observation: &RegistrationObservation,
