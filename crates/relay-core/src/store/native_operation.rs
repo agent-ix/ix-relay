@@ -429,9 +429,14 @@ impl Relay {
                 "native-reply:{}:{}",
                 operation.recipient.thread_id, original.original_id
             );
+            if self.conn.hexists::<_, _, bool>(self.keys.openshell_replies_key(), &idempotency)? { continue; }
+            let sender = original.sender_queue.as_ref().ok_or(INVALID)?;
+            let current = self.current_registration(sender)?.ok_or_else(|| Error::UnknownAgent(sender.clone()))?;
+            let crate::DirectoryRead::Unique(destination) = self.directory_recipient(&current.binding.address)? else { return Ok(false); };
+            if destination.registration.name != *sender { return Ok(false); }
             let message = Message {
                 from: operation.recipient.lane.parse()?,
-                to: Target::Agent(original.message.from.clone()),
+                to: Target::Agent(destination.proof.address.to_string().parse()?),
                 text: format!(
                     "[reply batch={} thread={}] {}",
                     operation.batch, operation.recipient.thread_id, reply
@@ -442,20 +447,14 @@ impl Relay {
             };
             Self::validate_external_message(&message)?;
             Self::validate_message(&message)?;
-            let sender = original.sender_queue.as_ref().ok_or(INVALID)?;
-            if !self
-                .conn
-                .hexists::<_, _, bool>(self.keys.agents_key(), sender.as_str())?
-            {
-                return Err(Error::UnknownAgent(sender.clone()));
-            }
-            let publications = [(
+            let mut publications = destination.fences;
+            publications.push((
                 journal.clone(),
                 PublicationFence::HashFieldEquals {
                     field: key.to_owned(),
                     value: raw.clone(),
                 },
-            )];
+            ));
             if !self.enqueue_receipted(
                 &message,
                 std::slice::from_ref(sender),

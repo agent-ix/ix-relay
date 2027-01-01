@@ -6,7 +6,7 @@ use super::{
     LOG_CAP, Relay, Result, codex_wake_route::ScopedWakeReady, decode_bytes, encode, keys::Keys,
     lane::revision_key,
 };
-use crate::{AgentName, Message, PaneId, Registration, SessionId, Target, work::WorkBinding};
+use crate::{AgentName, DirectoryRead, Message, PaneId, SessionId, Target, work::WorkBinding};
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -177,17 +177,11 @@ impl Relay {
             return Ok(Refused);
         }
         let address = crate::assignment::lane_address(&binding.address)?;
-        let Some((_, false)) = self.registry_lane(&address)? else {
+        let DirectoryRead::Unique(recipient) = self.directory_recipient(&address)? else {
             return Ok(Refused);
         };
         let target = AgentName::for_session(&binding.machine, &binding.session);
-        let agents = self.keys.agents_key();
-        let Some(proof): Option<Vec<u8>> =
-            redis::Commands::hget(&mut self.conn, &agents, target.as_str())?
-        else {
-            return Ok(Refused);
-        };
-        let reg: Registration = decode_bytes(&agents, &proof)?;
+        let reg = &recipient.registration;
         if reg.name != target
             || reg.full_address().as_ref() != Some(&address)
             || reg.kind != binding.kind
@@ -197,8 +191,6 @@ impl Relay {
                 .is_none_or(|ids| {
                     ids.pane != req.pane
                         || ids.session_id != req.session
-                        || ids.verified_at_ms > now
-                        || ids.is_stale(now)
                 })
         {
             return Ok(Refused);
@@ -249,7 +241,7 @@ impl Relay {
             .arg(17)
             .arg(delivery_keys.inbox_key(&target))
             .arg(delivery_keys.log_key())
-            .arg(agents)
+            .arg(self.keys.machine_authority_key())
             .arg(self.keys.lane_pause_key())
             .arg(self.keys.lane_scope_key())
             .arg(self.keys.scope_versions_key())
@@ -269,7 +261,7 @@ impl Relay {
             .arg(scoped.map_or(inbox.as_str(), |scoped| scoped.lease_key))
             .arg(encode(req))
             .arg(target.as_str())
-            .arg(proof)
+            .arg(encode(&recipient.fences))
             .arg(&lane)
             .arg(revision_key(&lane))
             .arg(spellings)
@@ -286,6 +278,7 @@ impl Relay {
                     .and_then(|scoped| scoped.source_observed_at_ms)
                     .unwrap_or(0),
             )
+            .arg(encode(&recipient.proof.binding))
             // The shared receipt prelude reads its keys from the final two arguments.
             .arg(delivery_keys.receipt_stream_key())
             .arg(delivery_keys.receipt_meta_key());

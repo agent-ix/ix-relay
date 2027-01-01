@@ -1,30 +1,21 @@
--- KEYS: delivery inbox, delivery log, agents, operator pauses, scopes, revisions, program,
+-- KEYS: delivery inbox, delivery log, machine authority, operator pauses, scopes, revisions, program,
 -- session pause, ordinary in-flight, last activity, watcher, work events, watcher capability,
 -- ordinary inbox, delivery in-flight, scoped readiness, scoped lease.
 -- ARGV: request, target, proof, scope lane, folded lane, spellings, message, log cap,
 -- program revision, recovery folds, wake deadline, scoped owner, scoped lease ID,
--- exact scoped lease, terminal source observation, and the two delivery receipt keys.
+-- exact scoped lease, terminal source observation, exact encoded registration binding,
+-- and the two delivery receipt keys.
 local r, target, lane, key = cjson.decode(ARGV[1]), ARGV[2], ARGV[4], ARGV[5]
 local now, spellings = now_ms(''), cjson.decode(ARGV[6])
 local scoped = ARGV[12] ~= ''
 local terminal_source = tonumber(ARGV[15])
 if now < r.observed_at_ms or now - r.observed_at_ms > 10000
-    or redis.call('HGET', KEYS[3], target) ~= ARGV[3]
+    or not machine_cut_valid(KEYS[3], ARGV[3])
     or redis.call('HGET', KEYS[7], 'revision') ~= ARGV[9] then return 0 end
 if scoped and terminal_source > 0 then
     if now >= tonumber(ARGV[11]) or terminal_source > now or now - terminal_source > 10000
         or redis.call('GET', KEYS[16]) ~= ARGV[12]
         or redis.call('GET', KEYS[17]) ~= ARGV[14] then return 0 end
-end
-local registrations = redis.call('HGETALL', KEYS[3])
-for i = 1, #registrations, 2 do
-    if registrations[i] ~= target then
-        local reg = cjson.decode(registrations[i+1])
-        if type(reg.place) == 'table' and type(reg.place.herdr_ids) == 'table' then
-            local addr = reg.machine .. ':' .. reg.place.workspace .. ':' .. reg.place.tab
-            if lane_key(addr, spellings) == key then return 0 end
-        end
-    end
 end
 local pauses = redis.call('HGETALL', KEYS[4])
 for i = 1, #pauses, 2 do
@@ -78,8 +69,7 @@ budget.last = now
 local encoded = cjson.encode(budget)
 if r.mode == 'wake' then
     if not readable(KEYS[2], 'stream') or not receipt_ready() then return 0 end
-    local reg = cjson.decode(ARGV[3])
-    local fence = {until_ms=now+30000, inbox=KEYS[1], address=reg.machine..':'..reg.place.workspace..':'..reg.place.tab, key=key, rev=revision,
+    local fence = {until_ms=now+30000, inbox=KEYS[1], address=r.lane, key=key, rev=revision, machine_cut=ARGV[3],
         observed=r.observed_at_ms, events=KEYS[12], folds=cjson.decode(ARGV[10]),
         program_revision=ARGV[9], pane=r.pane, session=r.session,
         activity=redis.sha1hex(activity), keys={KEYS[3],KEYS[4],KEYS[6],KEYS[7],KEYS[8],KEYS[10]}}
@@ -89,7 +79,7 @@ if r.mode == 'wake' then
             ordinary_inbox=KEYS[14], ordinary_inflight=KEYS[9]}
     end
     local id = redis.call('XADD', KEYS[2], 'MAXLEN', '~', ARGV[8], '*', 'msg', ARGV[7])
-    local marked = receipt_entry(ARGV[7], {original=id..'/1', recipient=target, recovery=fence})
+    local marked = receipt_entry(ARGV[7], {original=id..'/1', recipient=target, recovery=fence, registration_binding=ARGV[16]})
     receipt_append(marked, 'queued', now)
     redis.call('RPUSH', KEYS[1], marked)
 end

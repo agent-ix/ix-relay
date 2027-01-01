@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 /// Immutable common-contract revision used by the two Relay machines.
 pub const COMMON_REVISION: &str = "aba3ce767b18eb268c1bbbb18876d9297d0da7a9";
 /// Immutable normalized owning-spec revision preceding this implementation.
-pub const SPEC_REVISION: &str = "84ae25f8b9ddb44f82214b94447bef87e7dfbf67";
+pub const SPEC_REVISION: &str = "68941893528a6fa25f30bfff63c7d6d6c9bb6a0f";
 
 /// Role named by the operating table; identity and authority are separate facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,10 +357,47 @@ pub enum Output {
     RegistrationEvent(Box<crate::registration::Emission>),
 }
 
+/// Producer occurrence remains explicit unknown until its owner supplies it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "gap", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProducerOccurrence {
+    /// This input did not supply attributable producer occurrence time.
+    Unknown(EvidenceGap),
+}
+
+/// Actual durable normalization metadata, separate from producer occurrence,
+/// qualified row clocks and the complete factory event envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptContext {
+    /// Exact supported normalized input codec version.
+    pub schema_version: u32,
+    /// Explicit source gap; receipt time is never substituted for occurrence.
+    pub producer_occurrence: ProducerOccurrence,
+    /// First actual Redis observation, encoded as an RFC 3339 UTC Timestamp.
+    pub observed_at: String,
+}
+
+impl ReceiptContext {
+    /// Validate a retained context without upgrading unknown producer time.
+    pub fn validate(&self) -> Result<(), Rejection> {
+        if self.schema_version != 2 || self.observed_at.len() > 64 || self.observed_at.parse::<jiff::Timestamp>().is_err() {
+            return Err(Rejection::new(RejectionCode::ModelUnavailable, "normalization receipt context is unsupported"));
+        }
+        let ProducerOccurrence::Unknown(gap) = &self.producer_occurrence;
+        if gap.cause.is_empty() || gap.owner.is_empty() || gap.cause.len() > crate::MAX_ID_BYTES || gap.owner.len() > crate::MAX_ID_BYTES {
+            return Err(Rejection::new(RejectionCode::EvidenceUnknown, "producer occurrence has no named source gap"));
+        }
+        Ok(())
+    }
+}
+
 /// One original outbox item. Transport and effect receipts do not replace it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutboxRecord {
+    /// Original immutable observation context shared with the causal receipt.
+    pub context: ReceiptContext,
     /// Stable original effect/event identity.
     pub identity: IdentityRef,
     /// Original causal input.

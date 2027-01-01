@@ -17,9 +17,7 @@ end
 for i = 1, fences do
     local base = (i - 1) * 3 + 3
     local actual
-    if ARGV[base] == 'get' then
-        actual = redis.call('GET', KEYS[i])
-    elseif ARGV[base] == 'hget' then
+    if ARGV[base] == 'hget' then
         actual = redis.call('HGET', KEYS[i], ARGV[base + 1])
     elseif ARGV[base] == 'habsent' then
         if redis.call('HEXISTS', KEYS[i], ARGV[base + 1]) ~= 0 then return 0 end

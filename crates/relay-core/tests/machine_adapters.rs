@@ -779,7 +779,7 @@ impl Bus {
             recipient.proof.binding.as_ref(),
             Some(&self.state(record).binding)
         );
-        recipient
+        *recipient
     }
 }
 impl Drop for Bus {

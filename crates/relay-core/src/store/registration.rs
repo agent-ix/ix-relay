@@ -217,6 +217,7 @@ type MoveHistory = Vec<(IdentityRef, crate::moves::MoveEvent)>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt<E, R> {
+    context: machine::ReceiptContext,
     envelope: E,
     committed: R,
 }
@@ -256,6 +257,7 @@ struct Snapshot<'a> {
     not_before: Option<i64>,
     before: Option<i64>,
     eligibility_since: Option<i64>,
+    receipt_context: Option<machine::ReceiptContext>,
 }
 
 impl<'a> Snapshot<'a> {
@@ -269,6 +271,7 @@ impl<'a> Snapshot<'a> {
             not_before: None,
             before: None,
             eligibility_since: None,
+            receipt_context: None,
         }
     }
 
@@ -279,6 +282,15 @@ impl<'a> Snapshot<'a> {
         let raw: Option<String> = redis::cmd("EVAL").arg("if redis.call('HSTRLEN', KEYS[1], ARGV[1]) > tonumber(ARGV[2]) then return redis.error_reply('machine field exceeds bounded read') end; return redis.call('HGET', KEYS[1], ARGV[1])").arg(1).arg(&self.key).arg(field).arg(MAX_RECORD_BYTES).query(&mut self.relay.conn)?;
         self.reads.insert(field.into(), raw.clone());
         Ok(raw)
+    }
+
+    fn context(&mut self) -> Result<machine::ReceiptContext> {
+        if let Some(context) = &self.receipt_context { return Ok(context.clone()); }
+        let observed_at = jiff::Timestamp::from_millisecond(self.relay.relay_now_ms()?).map_err(|_| Rejection::new(RejectionCode::EvidenceUnknown, "Redis observation timestamp is outside the supported encoding"))?.to_string();
+        let context = machine::ReceiptContext { schema_version: SCHEMA,
+            producer_occurrence: machine::ProducerOccurrence::Unknown(machine::EvidenceGap { cause: "producer_occurrence_not_supplied_by_input".into(), owner: "source event producer".into(), subject: None }), observed_at };
+        self.receipt_context = Some(context.clone());
+        Ok(context)
     }
 
     fn read<T: DeserializeOwned>(&mut self, field: &str) -> Result<Option<T>> {
@@ -427,8 +439,10 @@ impl<'a> Snapshot<'a> {
         let Some(receipt): Option<Receipt<serde_json::Value, Committed<T>>> =
             self.read(&event_field(event)?)?
         else {
+            self.context()?;
             return Ok(None);
         };
+        receipt.context.validate()?;
         let current = serde_json::to_value(envelope).map_err(|_| {
             Rejection::new(
                 RejectionCode::InvalidInput,
@@ -452,9 +466,11 @@ impl<'a> Snapshot<'a> {
         envelope: &E,
         committed: &Committed<T>,
     ) -> Result<()> {
+        let context = self.context()?;
         self.write(
             event_field(&committed.event)?,
             &Receipt {
+                context,
                 envelope,
                 committed,
             },
@@ -926,7 +942,9 @@ impl Snapshot<'_> {
                     }
                 })
             };
+            let context = self.context()?;
             self.outbox(&OutboxRecord {
+                context,
                 identity,
                 causation: event.identity.clone(),
                 subject: event.subject.clone(),
@@ -949,7 +967,9 @@ impl Snapshot<'_> {
                     },
                 )?;
             }
+            let context = self.context()?;
             self.outbox(&OutboxRecord {
+                context,
                 identity: emission.identity.clone(),
                 causation: event.identity.clone(),
                 subject: event.subject.clone(),
@@ -1354,7 +1374,9 @@ impl Snapshot<'_> {
                 if effect.kind == registration::EffectKind::ReturnOriginalDisposition {
                     continue;
                 }
+                let context = self.context()?;
                 self.outbox(&OutboxRecord {
+                    context,
                     identity: effect.identity.clone(),
                     causation: event.identity.clone(),
                     subject: event.subject.clone(),
@@ -1446,7 +1468,9 @@ impl Snapshot<'_> {
                     .as_ref()
                     .map(|owner| reference(owner, &transition.next.binding, "committed-effect"))
             };
+            let context = self.context()?;
             self.outbox(&OutboxRecord {
+                context,
                 identity: effect.identity.clone(),
                 causation: event.identity.clone(),
                 subject: event.subject.clone(),
@@ -1498,7 +1522,9 @@ impl Snapshot<'_> {
             self.write(index_field(&previous.address)?, &previous)?;
         }
         for emission in &transition.emissions {
+            let context = self.context()?;
             self.outbox(&OutboxRecord {
+                context,
                 identity: emission.identity.clone(),
                 causation: event.identity.clone(),
                 subject: event.subject.clone(),
@@ -2559,6 +2585,16 @@ impl Relay {
     /// Read one exact durable outbox record; no transport retry creates a new ID.
     pub fn machine_outbox(&mut self, identity: &IdentityRef) -> Result<Option<OutboxRecord>> {
         identity.validate()?;
-        Snapshot::new(self).read(&outbox_field(identity)?)
+        let record: Option<OutboxRecord> = Snapshot::new(self).read(&outbox_field(identity)?)?;
+        if let Some(record) = &record { record.context.validate()?; }
+        Ok(record)
+    }
+
+    /// Read the exact first observation context retained with the original
+    /// admitted or refused input. A replay never observes a fresh timestamp.
+    pub fn machine_input_context(&mut self, identity: &IdentityRef) -> Result<Option<machine::ReceiptContext>> {
+        identity.validate()?;
+        let receipt: Option<Receipt<serde_json::Value, serde_json::Value>> = Snapshot::new(self).read(&event_field(identity)?)?;
+        receipt.map(|receipt| { receipt.context.validate()?; Ok(receipt.context) }).transpose()
     }
 }
