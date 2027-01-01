@@ -2462,6 +2462,18 @@ pub fn transition(
         event.actor,
         |guard| context.evaluate(guard),
     )?;
+    if row.effects.as_slice() == [EffectKind::ReturnOriginalDisposition] {
+        let original = state.request.as_ref().ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "original business admission unavailable"))?;
+        let disposition = original.disposition.clone().ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "original business disposition unavailable"))?;
+        let refs = evidence_refs(evidence);
+        return Ok(Transition {
+            next: state.clone(), source: row.source.clone(), variant: row.id.clone(),
+            effects: vec![Effect { identity: stable_identity(&original.original_event.identity, &state.binding.identity, "return-original-disposition"),
+                kind: EffectKind::ReturnOriginalDisposition, binding: state.binding.clone(), original_request: Some(original.request.original.clone()),
+                deadline: None, fence: state.fence.clone(), successor: None, evidence: refs.clone(), replacement: state.replacement.clone() }],
+            emissions: Vec::new(), evidence: refs, original: Some(original.clone()), disposition, replay: false,
+        });
+    }
     if row.effects.contains(&EffectKind::AdmitLive) {
         let address = if row.effects.contains(&EffectKind::UpdatePlace) {
             evidence

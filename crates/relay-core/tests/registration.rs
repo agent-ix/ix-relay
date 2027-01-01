@@ -2,7 +2,10 @@
 // Copyright (C) 2026 Agent-IX
 //! M16 pure contracts: real operating-table selection against independent row
 //! oracles. Synthetic approvals here do not qualify a production platform.
-#![expect(clippy::expect_used, reason = "fixture assertions fail the contract test")]
+#![expect(
+    clippy::expect_used,
+    reason = "fixture assertions fail the contract test"
+)]
 
 use ix_trace_rs::trace;
 use relay_core::{
@@ -1557,6 +1560,7 @@ fn different_event_ids_for_one_business_request_preserve_all_seven_current_nonte
         assert_eq!(result.next.deadlines, state.deadlines);
         assert_eq!(result.next.fence, state.fence);
         assert_eq!(result.original, Some(original.clone()));
+        assert_eq!(result.disposition, original.disposition.clone().expect("original admission disposition"));
         assert_eq!(
             result
                 .effects
@@ -1584,6 +1588,7 @@ fn different_event_ids_for_one_business_request_preserve_all_seven_current_nonte
         assert_eq!(again.next.binding, state.binding);
         assert_eq!(again.next.deadlines, state.deadlines);
         assert_eq!(again.original, Some(original));
+        assert_eq!(again.disposition, result.disposition);
         assert!(again.emissions.is_empty());
         for change in ["home", "correlation", "original", "topology", "address"] {
             let mut changed = second.clone();

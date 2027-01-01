@@ -879,6 +879,15 @@ impl Snapshot<'_> {
         mut index: AddressIndex,
         policy: &registration::Policy,
     ) -> Result<()> {
+        if transition.next.binding.revision == old.binding.revision {
+            for effect in &transition.effects {
+                if effect.kind == registration::EffectKind::ReturnOriginalDisposition { continue; }
+                self.outbox(&OutboxRecord { identity: effect.identity.clone(), causation: event.identity.clone(), subject: event.subject.clone(),
+                    output: Output::RegistrationEffect(Box::new(effect.clone())), consumer: None,
+                    acknowledgement: policy.registration_owner.as_ref().map(|owner| reference(owner, &old.binding, "committed-diagnostic")) })?;
+            }
+            return Ok(());
+        }
         index
             .live
             .retain(|binding| binding.identity != old.binding.identity);
@@ -1042,12 +1051,24 @@ fn empty_directory(subject: &IdentityRef, lookup: bool) -> directory::Record {
 }
 
 impl Relay {
-    pub(super) fn machine_binding_for_queue(&mut self, queue: &AgentName) -> Result<Option<registration::State>> {
+    pub(super) fn machine_binding_for_queue(
+        &mut self,
+        queue: &AgentName,
+    ) -> Result<Option<registration::State>> {
         let mut snapshot = Snapshot::new(self);
-        let Some(subject): Option<IdentityRef> = snapshot.read(&field("queue", queue)?)? else { return Ok(None); };
+        let Some(subject): Option<IdentityRef> = snapshot.read(&field("queue", queue)?)? else {
+            return Ok(None);
+        };
         let state: Option<registration::State> = snapshot.read(&registration_field(&subject)?)?;
-        if state.as_ref().is_some_and(|state| state.binding.queue != *queue) {
-            return Err(Rejection::new(RejectionCode::EvidenceUnknown, "queue projection and M16 subject disagree").into());
+        if state
+            .as_ref()
+            .is_some_and(|state| state.binding.queue != *queue)
+        {
+            return Err(Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "queue projection and M16 subject disagree",
+            )
+            .into());
         }
         Ok(state)
     }
@@ -1252,39 +1273,69 @@ impl Relay {
         let result = registration::transition(&state, event, &evidence, policy);
         match &result {
             Ok(transition) if !transition.replay => {
-                if let Some(metadata) = metadata {
+                let changed = transition.next.binding.revision != state.binding.revision;
+                if let Some(metadata) = metadata && changed {
                     let binding = &transition.next.binding;
                     if metadata.name != binding.queue
                         || metadata.machine.as_str() != binding.address.server()
-                        || metadata.session_id.as_ref().map(SessionId::as_str) != Some(binding.native.subject.id.as_str())
+                        || metadata.session_id.as_ref().map(SessionId::as_str)
+                            != Some(binding.native.subject.id.as_str())
                         || metadata.full_address().as_ref() != Some(&binding.address)
-                        || metadata.verified_place().is_none()
-                        || metadata.codex_home.as_ref().is_some_and(|home|
-                            transition.next.home.as_ref().is_some_and(|proof| home.to_str() != Some(proof.canonical.as_str())))
+                        || (matches!(binding.status, RegistrationStatus::Verified | RegistrationStatus::Live) && metadata.verified_place().is_none())
+                        || metadata.codex_home.as_ref().is_some_and(|home| {
+                            transition.next.home.as_ref().is_some_and(|proof| {
+                                home.to_str() != Some(proof.canonical.as_str())
+                            })
+                        })
                     {
-                        return Err(Rejection::new(RejectionCode::InvalidInput, "observed metadata does not match the exact native M16 binding").into());
+                        return Err(Rejection::new(
+                            RejectionCode::InvalidInput,
+                            "observed metadata does not match the exact native M16 binding",
+                        )
+                        .into());
                     }
                     snapshot.write(field("metadata", &binding.identity)?, metadata)?;
                     if let Some(target) = native_target {
                         let address = target.recipient.validate()?;
-                        if metadata.kind != crate::OPENSHELL_KIND || address != binding.address
-                            || target.recipient.thread_id != binding.native.subject.id {
-                            return Err(Rejection::new(RejectionCode::InvalidInput, "native target differs from its exact admitted M16 generation").into());
+                        if metadata.kind != crate::OPENSHELL_KIND
+                            || address != binding.address
+                            || target.recipient.thread_id != binding.native.subject.id
+                        {
+                            return Err(Rejection::new(
+                                RejectionCode::InvalidInput,
+                                "native target differs from its exact admitted M16 generation",
+                            )
+                            .into());
                         }
-                        for value in &target.exec_env { value.validate()?; }
-                        if let Some(profile) = &target.client_profile { profile.validate()?; }
+                        for value in &target.exec_env {
+                            value.validate()?;
+                        }
+                        if let Some(profile) = &target.client_profile {
+                            profile.validate()?;
+                        }
                         let target_field = field("native-target", &binding.identity)?;
-                        if let Some(original) = snapshot.read::<crate::OpenShellRegistration>(&target_field)?
-                            && original != *target {
-                            return Err(Rejection::new(RejectionCode::IdentityConflict, "native generation changed its immutable provider binding").into());
+                        if let Some(original) =
+                            snapshot.read::<crate::OpenShellRegistration>(&target_field)?
+                            && original != *target
+                        {
+                            return Err(Rejection::new(
+                                RejectionCode::IdentityConflict,
+                                "native generation changed its immutable provider binding",
+                            )
+                            .into());
                         }
                         snapshot.write(target_field, target)?;
                     }
                 }
                 snapshot.registration_effects(event, &state, transition, index, policy)?;
-                snapshot.write(state_field, &transition.next)?;
-                snapshot.write(field("queue", &transition.next.binding.queue)?, &transition.next.binding.identity)?;
-                if let Some(request) = &transition.next.request {
+                if changed {
+                    snapshot.write(state_field, &transition.next)?;
+                    snapshot.write(
+                        field("queue", &transition.next.binding.queue)?,
+                        &transition.next.binding.identity,
+                    )?;
+                }
+                if let Some(request) = &transition.next.request && changed {
                     snapshot.write(
                         business_field,
                         &BusinessBinding {
@@ -1326,7 +1377,7 @@ impl Relay {
         }
         let committed = Committed {
             event: event.identity.clone(),
-            replay: result.as_ref().is_ok_and(|result| result.replay),
+            replay: result.as_ref().is_ok_and(|result| result.replay || result.effects.iter().any(|effect| effect.kind == registration::EffectKind::ReturnOriginalDisposition)),
             result,
         };
         snapshot.finish(envelope, &committed)?;
@@ -1344,52 +1395,122 @@ impl Relay {
     ) -> Result<Committed<registration::Transition>> {
         observation.identity.validate()?;
         if observation.admission.is_some() && observation.unavailable.is_some() {
-            return Err(Rejection::new(RejectionCode::InvalidInput, "native source cannot be both qualified and unavailable").into());
+            return Err(Rejection::new(
+                RejectionCode::InvalidInput,
+                "native source cannot be both qualified and unavailable",
+            )
+            .into());
         }
         if let Some(admission) = &observation.admission
             && let Some(policy) = self.machine_policies.registration.clone()
         {
-            if admission.event.identity != observation.identity || !observation.purpose.permits(admission.event.kind) {
-                return Err(Rejection::new(RejectionCode::InvalidIdentity, "native observation and M16 input have different original identities").into());
+            if admission.event.identity != observation.identity
+                || !observation.purpose.permits(admission.event.kind)
+            {
+                return Err(Rejection::new(
+                    RejectionCode::InvalidIdentity,
+                    "native observation and M16 input have different original identities",
+                )
+                .into());
             }
-            return self.apply_registration_input(&admission.event, &admission.evidence, &policy,
-                Some(&observation.registration), observation.native_target.as_ref(), observation);
+            return self.apply_registration_input(
+                &admission.event,
+                &admission.evidence,
+                &policy,
+                Some(&observation.registration),
+                observation.native_target.as_ref(),
+                observation,
+            );
         }
         let mut snapshot = Snapshot::new(self);
-        if let Some(original) = snapshot.original(&observation.identity, observation)? { return Ok(original); }
-        let mut rejection = Rejection::new(RejectionCode::EvidenceUnknown, "native registration lacks qualified M26 generation or owning policy evidence");
+        if let Some(original) = snapshot.original(&observation.identity, observation)? {
+            return Ok(original);
+        }
+        let mut rejection = Rejection::new(
+            RejectionCode::EvidenceUnknown,
+            "native registration lacks qualified M26 generation or owning policy evidence",
+        );
         if observation.admission.is_none() {
-            if let Some(gap) = &observation.unavailable { rejection.gaps.push(gap.clone()); }
-            else {
-            let (cause, owner) = if observation.purpose == crate::native_start::RegistrationObservationKind::NativeStart {
-                ("native_generation_not_produced_by_v1", "M26 native execution owner (SWM-1655)")
-            } else { ("qualified_owner_observation_unavailable", "M16 role/native/operator or M22 final-custody owner") };
-            rejection.gaps.push(machine::EvidenceGap { cause: cause.into(), owner: owner.into(), subject: None });
+            if let Some(gap) = &observation.unavailable {
+                rejection.gaps.push(gap.clone());
+            } else {
+                let (cause, owner) = if observation.purpose
+                    == crate::native_start::RegistrationObservationKind::NativeStart
+                {
+                    (
+                        "native_generation_not_produced_by_v1",
+                        "M26 native execution owner (SWM-1655)",
+                    )
+                } else {
+                    (
+                        "qualified_owner_observation_unavailable",
+                        "M16 role/native/operator or M22 final-custody owner",
+                    )
+                };
+                rejection.gaps.push(machine::EvidenceGap {
+                    cause: cause.into(),
+                    owner: owner.into(),
+                    subject: None,
+                });
             }
         }
         if snapshot.relay.machine_policies.registration.is_none() {
-            rejection.gaps.push(machine::EvidenceGap { cause: "registration_policy_binding_unavailable".into(), owner: "M16 D-048/D-049 deployment owner".into(), subject: None });
+            rejection.gaps.push(machine::EvidenceGap {
+                cause: "registration_policy_binding_unavailable".into(),
+                owner: "M16 D-048/D-049 deployment owner".into(),
+                subject: None,
+            });
         }
-        let committed = Committed { event: observation.identity.clone(), result: Err(rejection), replay: false };
+        let committed = Committed {
+            event: observation.identity.clone(),
+            result: Err(rejection),
+            replay: false,
+        };
         snapshot.finish(observation, &committed)?;
         snapshot.commit(&observation.identity)?;
         Ok(committed)
     }
 
-    pub(super) fn normalize_registration_observation(&mut self, purpose: crate::native_start::RegistrationObservationKind, registration: &crate::Registration) -> Result<()> {
-        let observation = crate::native_start::RegistrationObservation::without_generation(purpose, registration);
+    pub(super) fn normalize_registration_observation(
+        &mut self,
+        purpose: crate::native_start::RegistrationObservationKind,
+        registration: &crate::Registration,
+    ) -> Result<()> {
+        let observation =
+            crate::native_start::RegistrationObservation::without_generation(purpose, registration);
         let transition = self.observe_registration_source(observation)?.result?;
-        if transition.effects.iter().any(|effect| matches!(effect.kind, registration::EffectKind::RefuseRequest | registration::EffectKind::RefuseCustody)) {
-            return Err(Rejection::new(RejectionCode::Blocked, "owning M16 transition refused this observation").into());
+        if transition.effects.iter().any(|effect| {
+            matches!(
+                effect.kind,
+                registration::EffectKind::RefuseRequest | registration::EffectKind::RefuseCustody
+            )
+        }) {
+            return Err(Rejection::new(
+                RejectionCode::Blocked,
+                "owning M16 transition refused this observation",
+            )
+            .into());
         }
         Ok(())
     }
 
-    pub(super) fn observe_registration_source(&mut self, mut observation: crate::native_start::RegistrationObservation) -> Result<Committed<registration::Transition>> {
+    pub(super) fn observe_registration_source(
+        &mut self,
+        mut observation: crate::native_start::RegistrationObservation,
+    ) -> Result<Committed<registration::Transition>> {
         let current = self.machine_binding_for_queue(&observation.registration.name)?;
-        match self.registration_owner.qualify(&observation, current.as_ref()) {
-            Ok(admission) => { observation.admission = Some(admission); observation.unavailable = None; }
-            Err(gap) => { observation.admission = None; observation.unavailable = Some(gap); }
+        match self
+            .registration_owner
+            .qualify(&observation, current.as_ref())
+        {
+            Ok(admission) => {
+                observation.admission = Some(admission);
+                observation.unavailable = None;
+            }
+            Err(gap) => {
+                observation.admission = None;
+                observation.unavailable = Some(gap);
+            }
         }
         self.observe_native_registration(&observation)
     }

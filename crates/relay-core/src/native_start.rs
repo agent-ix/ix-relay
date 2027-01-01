@@ -55,8 +55,22 @@ pub enum RegistrationObservationKind {
 impl RegistrationObservation {
     /// Normalize an existing session observation whose producer supplies no M26
     /// generation. The resulting gap can only refuse, never synthesize a binding.
-    pub fn without_generation(purpose: RegistrationObservationKind, registration: &Registration) -> Self {
-        Self { identity: crate::machine::IdentityRef { kind: "native_registration_observation".into(), issuer: format!("ix-relay/native-observer/{}", registration.machine), id: uuid::Uuid::new_v4().to_string() }, purpose, registration: registration.clone(), admission: None, native_target: None, unavailable: None }
+    pub fn without_generation(
+        purpose: RegistrationObservationKind,
+        registration: &Registration,
+    ) -> Self {
+        Self {
+            identity: crate::machine::IdentityRef {
+                kind: "native_registration_observation".into(),
+                issuer: format!("ix-relay/native-observer/{}", registration.machine),
+                id: uuid::Uuid::new_v4().to_string(),
+            },
+            purpose,
+            registration: registration.clone(),
+            admission: None,
+            native_target: None,
+            unavailable: None,
+        }
     }
 }
 
@@ -78,14 +92,35 @@ pub trait RegistrationOwnerPort: Send + Sync {
 pub(crate) struct NativeV1RegistrationPort;
 
 impl RegistrationOwnerPort for NativeV1RegistrationPort {
-    fn qualify(&self, observation: &RegistrationObservation, _current: Option<&crate::registration::State>) -> Result<RegistrationAdmission, crate::machine::EvidenceGap> {
+    fn qualify(
+        &self,
+        observation: &RegistrationObservation,
+        _current: Option<&crate::registration::State>,
+    ) -> Result<RegistrationAdmission, crate::machine::EvidenceGap> {
         let (cause, owner) = match observation.purpose {
-            RegistrationObservationKind::NativeStart | RegistrationObservationKind::NativePresence => ("native_generation_not_produced_by_v1", "M26 native execution owner (SWM-1655)"),
-            RegistrationObservationKind::Prune => ("final_custody_owner_input_unavailable", "M22 final custody and M16 retention owner"),
-            RegistrationObservationKind::OperatorClaim => ("qualified_operator_decision_unavailable", "M16 operator authority owner"),
-            RegistrationObservationKind::Topology | RegistrationObservationKind::Retirement => ("qualified_native_owner_observation_unavailable", "M26 native execution and local topology/provider owner"),
+            RegistrationObservationKind::NativeStart
+            | RegistrationObservationKind::NativePresence => (
+                "native_generation_not_produced_by_v1",
+                "M26 native execution owner (SWM-1655)",
+            ),
+            RegistrationObservationKind::Prune => (
+                "final_custody_owner_input_unavailable",
+                "M22 final custody and M16 retention owner",
+            ),
+            RegistrationObservationKind::OperatorClaim => (
+                "qualified_operator_decision_unavailable",
+                "M16 operator authority owner",
+            ),
+            RegistrationObservationKind::Topology | RegistrationObservationKind::Retirement => (
+                "qualified_native_owner_observation_unavailable",
+                "M26 native execution and local topology/provider owner",
+            ),
         };
-        Err(crate::machine::EvidenceGap { cause: cause.into(), owner: owner.into(), subject: None })
+        Err(crate::machine::EvidenceGap {
+            cause: cause.into(),
+            owner: owner.into(),
+            subject: None,
+        })
     }
 }
 
@@ -93,11 +128,31 @@ impl RegistrationObservationKind {
     pub(crate) fn permits(self, input: crate::registration::Kind) -> bool {
         use crate::registration::Kind;
         match self {
-            Self::NativeStart => matches!(input, Kind::RegistrationRequested | Kind::PolicyResolved | Kind::NativeSessionStarted),
-            Self::NativePresence => matches!(input, Kind::RegistrationRenewed | Kind::NativeSessionStarted),
-            Self::OperatorClaim => matches!(input, Kind::RegistrationClaimed | Kind::ReplacementCancelled),
-            Self::Topology => matches!(input, Kind::RegistrationVerified | Kind::DirectoryPublished | Kind::RegistrationRelinked | Kind::DirectoryRefreshFailed | Kind::PublicationDeadlineElapsed | Kind::ReplacementObserved | Kind::RegistrationReplaced),
-            Self::Retirement => matches!(input, Kind::RegistrationRetired | Kind::NativeSessionEnded),
+            Self::NativeStart => matches!(
+                input,
+                Kind::RegistrationRequested | Kind::PolicyResolved | Kind::NativeSessionStarted
+            ),
+            Self::NativePresence => matches!(
+                input,
+                Kind::RegistrationRenewed | Kind::NativeSessionStarted
+            ),
+            Self::OperatorClaim => matches!(
+                input,
+                Kind::RegistrationClaimed | Kind::ReplacementCancelled
+            ),
+            Self::Topology => matches!(
+                input,
+                Kind::RegistrationVerified
+                    | Kind::DirectoryPublished
+                    | Kind::RegistrationRelinked
+                    | Kind::DirectoryRefreshFailed
+                    | Kind::PublicationDeadlineElapsed
+                    | Kind::ReplacementObserved
+                    | Kind::RegistrationReplaced
+            ),
+            Self::Retirement => {
+                matches!(input, Kind::RegistrationRetired | Kind::NativeSessionEnded)
+            }
             Self::Prune => input == Kind::PruneRequested,
         }
     }

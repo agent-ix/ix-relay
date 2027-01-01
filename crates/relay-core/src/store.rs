@@ -323,7 +323,10 @@ pub struct Relay {
 impl Relay {
     /// Install the actual native/registration owning input port. All normal
     /// admission, observation, claim and retention adapters invoke this port.
-    pub fn with_registration_owner(mut self, owner: std::sync::Arc<dyn crate::native_start::RegistrationOwnerPort>) -> Self {
+    pub fn with_registration_owner(
+        mut self,
+        owner: std::sync::Arc<dyn crate::native_start::RegistrationOwnerPort>,
+    ) -> Self {
         self.registration_owner = owner;
         self
     }
@@ -424,7 +427,10 @@ impl Relay {
     /// Normalize an observed session through the owning M16 admission port.
     #[implements("FR-1576-AC-1", "FR-1576-AC-2")]
     pub fn register(&mut self, reg: &Registration) -> Result<()> {
-        self.normalize_registration_observation(crate::native_start::RegistrationObservationKind::NativeStart, reg)
+        self.normalize_registration_observation(
+            crate::native_start::RegistrationObservationKind::NativeStart,
+            reg,
+        )
     }
 
     /// Registers a sandboxed Codex lead from the exact handle emitted by SPAWN.
@@ -513,9 +519,14 @@ impl Relay {
             exec_env: exec_env.to_vec(),
         };
         let mut observation = crate::native_start::RegistrationObservation::without_generation(
-            crate::native_start::RegistrationObservationKind::NativeStart, reg);
+            crate::native_start::RegistrationObservationKind::NativeStart,
+            reg,
+        );
         observation.native_target = Some(registration);
-        self.observe_registration_source(observation)?.result.map(|_| ()).map_err(Error::from)
+        self.observe_registration_source(observation)?
+            .result
+            .map(|_| ())
+            .map_err(Error::from)
     }
 
     /// Retires only the exact native registration named by its immutable handle
@@ -918,8 +929,13 @@ impl Relay {
         _seen_last_seen_ms: i64,
         _require_empty: bool,
     ) -> Result<Option<Vec<AgentName>>> {
-        let Some(registration) = self.agent(name)? else { return Ok(None); };
-        self.normalize_registration_observation(crate::native_start::RegistrationObservationKind::Prune, &registration)?;
+        let Some(registration) = self.agent(name)? else {
+            return Ok(None);
+        };
+        self.normalize_registration_observation(
+            crate::native_start::RegistrationObservationKind::Prune,
+            &registration,
+        )?;
         Ok(None)
     }
 
