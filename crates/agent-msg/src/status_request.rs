@@ -316,6 +316,7 @@ pub(super) fn clear_capacity(
 }
 
 /// Groups registrations by server and joins explicit capacity records.
+#[implements("FR-058-AC-3")]
 pub(super) fn server_list(
     relay: &mut relay_core::Relay,
     out: &mut impl Write,
@@ -328,12 +329,11 @@ pub(super) fn server_list(
         .into_iter()
         .map(|capacity| (capacity.machine.clone(), capacity))
         .collect::<BTreeMap<_, _>>();
-    let mut lanes = BTreeMap::<MachineName, Vec<AgentName>>::new();
+    let mut lanes = BTreeMap::<MachineName, Vec<relay_core::Address>>::new();
     for registration in registrations {
-        lanes
-            .entry(registration.machine)
-            .or_default()
-            .push(registration.name);
+        if let Some(address) = registration.full_address() {
+            lanes.entry(registration.machine).or_default().push(address);
+        }
     }
     let servers = lanes
         .keys()
@@ -347,7 +347,7 @@ pub(super) fn server_list(
         } else {
             names
                 .iter()
-                .map(AgentName::as_str)
+                .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ")
         };

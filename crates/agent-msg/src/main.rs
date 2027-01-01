@@ -23,6 +23,8 @@ mod identity;
 mod inbox_report;
 mod json;
 mod managed_native;
+#[cfg(test)]
+mod program_command_tests;
 mod render;
 mod report;
 mod retry;
