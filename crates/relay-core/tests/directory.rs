@@ -222,4 +222,3 @@ fn wrong_log_type_never_leaves_a_partial_enqueue() {
         0
     );
 }
-

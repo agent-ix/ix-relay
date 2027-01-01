@@ -219,12 +219,20 @@ impl Bus {
 impl Drop for Bus {
     fn drop(&mut self) {
         let pattern = format!("{}*", self.prefix);
-        let keys = match self.raw.scan_match::<_, String>(&pattern) {
-            Ok(iter) => iter.collect::<Vec<_>>(),
+        let scanned = match self.raw.scan_match::<_, String>(&pattern) {
+            Ok(iter) => iter.collect::<redis::RedisResult<Vec<_>>>(),
             Err(error) => {
                 eprintln!("owned machine_store cleanup could not scan: {error}");
                 return;
             }
+        };
+        let keys = match scanned {
+            Ok(keys) => keys,
+            Err(error) if std::thread::panicking() => {
+                eprintln!("owned machine_store cleanup failed: {error}");
+                return;
+            }
+            Err(error) => panic!("owned machine_store cleanup failed: {error}"),
         };
         assert!(
             keys.iter().all(|key| key.starts_with(&self.prefix)),
