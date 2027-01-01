@@ -30,7 +30,10 @@ use std::{
 use ix_trace_rs::implements;
 use relay_core::{
     AgentName, Message, OpenShellFixtureLaunch, OpenShellRecipient, Registration, Relay, Target,
-    native_operation::{NativeOperation, NativeOutcome},
+    native_operation::{
+        MAX_NATIVE_OUTPUT_BYTES, NATIVE_DIAGNOSTIC_RECORD_BYTES, NativeDeliveryDiagnostic,
+        NativeOperation, NativeOutcome,
+    },
     receipts::{DeliveryEvidence, OrderedReceipt, ReceiptOutcome, ReceiptRequest},
 };
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -169,6 +172,8 @@ struct Lab {
     env: BTreeMap<String, String>,
     gateway_process: Option<Child>,
     watcher_process: Option<Child>,
+    watcher_stderr: Vec<PathBuf>,
+    native_original: Option<Message>,
     sandbox_created: bool,
     sandbox_id: Option<String>,
     native_recipient: Option<OpenShellRecipient>,
@@ -291,6 +296,163 @@ struct NativeCaptureManifest {
     capture_complete: bool,
     limits: NativeCaptureLimits,
     artifacts: Vec<NativeCapturedArtifact>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WatcherDiagnosticBinding {
+    operation: String,
+    attempt_id: u64,
+    original_id: String,
+    recipient: OpenShellRecipient,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WatcherDiagnosticCapture {
+    run_id: String,
+    diagnostics_only: bool,
+    status: NativeCaptureStatus,
+    bindings: Vec<WatcherDiagnosticBinding>,
+    records: Vec<NativeDeliveryDiagnostic>,
+    withheld_records: u64,
+}
+
+fn watcher_diagnostic_bindings(
+    operations: &[NativeOperation],
+    recipient: &OpenShellRecipient,
+    original: &Message,
+) -> Result<Vec<WatcherDiagnosticBinding>> {
+    let machine = recipient.validate()?.server().parse()?;
+    let session = recipient.thread_id.parse()?;
+    let lead = AgentName::for_session(&machine, &session);
+    let mut bindings = Vec::new();
+    for operation in operations {
+        if operation.recipient != *recipient || operation.lead != lead {
+            continue;
+        }
+        if let [saved] = operation.originals.as_slice()
+            && saved.message == *original
+        {
+            bindings.push(WatcherDiagnosticBinding {
+                operation: operation.key(),
+                attempt_id: operation.attempt_id,
+                original_id: saved.original_id.clone(),
+                recipient: recipient.clone(),
+            });
+        }
+    }
+    if bindings.len() > 1 {
+        return Err(Error::Assertion(
+            "ambiguous watcher diagnostic original binding",
+        ));
+    }
+    Ok(bindings)
+}
+
+fn capture_watcher_diagnostics(
+    run_id: &str,
+    paths: &[PathBuf],
+    bindings: Vec<WatcherDiagnosticBinding>,
+) -> Result<WatcherDiagnosticCapture> {
+    let mut capture = WatcherDiagnosticCapture {
+        run_id: run_id.into(),
+        diagnostics_only: true,
+        status: NativeCaptureStatus::Absent,
+        bindings,
+        records: Vec::new(),
+        withheld_records: 0,
+    };
+    if capture.bindings.is_empty() {
+        return Ok(capture);
+    }
+    let mut remaining = MAX_NATIVE_OUTPUT_BYTES;
+    for path in paths {
+        native_evidence_home_is_unlinked(
+            path.parent()
+                .ok_or(Error::Input("watcher log parent absent"))?,
+        )?;
+        let descriptor = rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        let file = File::from(descriptor);
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || metadata.uid() != nix::unistd::geteuid().as_raw()
+            || metadata.permissions().mode() & 0o077 != 0
+        {
+            return Err(Error::Input("watcher diagnostic file authority refused"));
+        }
+        let mut bytes = Vec::new();
+        file.take(
+            u64::try_from(remaining).map_err(|_| Error::Input("diagnostic limit overflow"))? + 1,
+        )
+        .read_to_end(&mut bytes)?;
+        if bytes.len() > remaining {
+            return Err(Error::Input("watcher diagnostic total bound exceeded"));
+        }
+        remaining -= bytes.len();
+        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+            if !line.ends_with(b"\n") || line.len() > NATIVE_DIAGNOSTIC_RECORD_BYTES {
+                return Err(Error::Input(
+                    "partial or oversized watcher diagnostic record",
+                ));
+            }
+            let text = std::str::from_utf8(line)
+                .map_err(|_| Error::Input("watcher diagnostic is not UTF-8"))?;
+            let Some(record) = NativeDeliveryDiagnostic::from_log_line(text)? else {
+                continue;
+            };
+            if !capture.bindings.iter().any(|binding| {
+                binding.operation == record.operation && binding.attempt_id == record.attempt_id
+            }) {
+                continue;
+            }
+            let mut encoded = serde_json::to_vec(&record)?;
+            encoded.push(b'\n');
+            let (_, withheld) = redact_native_records(&encoded);
+            capture.withheld_records += withheld;
+            if withheld == 0 {
+                if capture.records.len() >= 128 {
+                    return Err(Error::Input("watcher diagnostic record count exceeded"));
+                }
+                capture.records.push(record);
+            }
+        }
+    }
+    capture.status = if capture.records.is_empty() {
+        NativeCaptureStatus::Absent
+    } else {
+        NativeCaptureStatus::Captured
+    };
+    Ok(capture)
+}
+
+fn cleanup_with_diagnostics<T>(
+    state: &mut T,
+    stop: impl FnOnce(&mut T) -> Result<()>,
+    capture: impl FnOnce(&mut T, bool) -> Result<()>,
+    dispose: impl FnOnce(&mut T) -> Vec<String>,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    let stopped = match stop(state) {
+        Ok(()) => true,
+        Err(error) => {
+            errors.push(error.to_string());
+            false
+        }
+    };
+    if capture(state, stopped).is_err() {
+        errors.push("watcher diagnostic retention failed; inspect typed capture".into());
+    }
+    errors.extend(dispose(state));
+    errors
 }
 
 #[implements("FR-19430-AC-2", "FR-19430-AC-4")]
@@ -1134,6 +1296,8 @@ impl Lab {
             env,
             gateway_process: None,
             watcher_process: None,
+            watcher_stderr: Vec::new(),
+            native_original: None,
             sandbox_created: false,
             sandbox_id: None,
             native_recipient: None,
@@ -1832,6 +1996,11 @@ impl Lab {
                 "1".into(),
             ],
         )?);
+        self.watcher_stderr.push(
+            self.config
+                .evidence_dir
+                .join(format!("watcher-{suffix}.stderr")),
+        );
         Ok(())
     }
 
@@ -2081,6 +2250,7 @@ impl Lab {
                 .join("ordinary-producer-message.json"),
             &message,
         )?;
+        self.native_original = Some(message.clone());
         self.start_watcher("first")?;
         let deadline = Instant::now() + WAIT;
         let operation = loop {
@@ -2515,12 +2685,57 @@ impl Lab {
         Ok(())
     }
 
-    fn cleanup(&mut self) -> Vec<String> {
-        let mut errors = Vec::new();
-        let cleanup_started = Instant::now();
-        if let Err(error) = self.stop_watcher() {
-            errors.push(error.to_string());
+    fn retain_watcher_diagnostics(&mut self, watcher_stopped: bool) -> Result<()> {
+        let captured = (|| {
+            if !watcher_stopped {
+                return Err(Error::Assertion(
+                    "watcher writer was not reaped; log not read",
+                ));
+            }
+            let bindings = match (&self.native_recipient, &self.native_original) {
+                (Some(recipient), Some(original)) => {
+                    let mut relay = Relay::connect(&self.config.redis_url, Duration::from_secs(3))?
+                        .with_prefix(self.config.prefix.clone());
+                    watcher_diagnostic_bindings(&relay.native_operations()?, recipient, original)?
+                }
+                _ => Vec::new(),
+            };
+            capture_watcher_diagnostics(&self.config.run_id, &self.watcher_stderr, bindings)
+        })();
+        let failed = captured.is_err();
+        let capture = captured.unwrap_or_else(|_| WatcherDiagnosticCapture {
+            run_id: self.config.run_id.clone(),
+            diagnostics_only: true,
+            status: NativeCaptureStatus::Refused,
+            bindings: Vec::new(),
+            records: Vec::new(),
+            withheld_records: 0,
+        });
+        save_json(
+            &self
+                .config
+                .evidence_dir
+                .join("watcher-native-diagnostics.json"),
+            &capture,
+        )?;
+        if failed {
+            return Err(Error::Assertion("watcher diagnostic capture refused"));
         }
+        Ok(())
+    }
+
+    fn cleanup(&mut self) -> Vec<String> {
+        let cleanup_started = Instant::now();
+        cleanup_with_diagnostics(
+            self,
+            Self::stop_watcher,
+            Self::retain_watcher_diagnostics,
+            |lab| lab.cleanup_runtime(cleanup_started),
+        )
+    }
+
+    fn cleanup_runtime(&mut self, cleanup_started: Instant) -> Vec<String> {
+        let mut errors = Vec::new();
         if self.control_created {
             // A failed actor has already retained its diagnostics; a live actor must do so now.
             let running = self.docker(
@@ -4998,6 +5213,235 @@ mod tests {
     use ix_trace_rs::trace;
 
     use super::*;
+
+    fn watcher_observation() -> NativeDeliveryDiagnostic {
+        use relay_core::native_operation::{
+            NativeDiagnosticOutput, NativeFailureCategory, NativeFailureDiagnostic,
+        };
+        NativeDeliveryDiagnostic {
+            operation: "recipient/1/7".into(),
+            attempt_id: 7,
+            diagnostic: NativeFailureDiagnostic {
+                category: NativeFailureCategory::IncompleteOutput,
+                status: Some(0),
+                timeout_secs: None,
+                detail: NativeDiagnosticOutput {
+                    bytes: 4,
+                    text: "safe reason".into(),
+                    truncated: false,
+                },
+                stdout: None,
+                stderr: None,
+            },
+        }
+    }
+
+    fn watcher_binding() -> WatcherDiagnosticBinding {
+        WatcherDiagnosticBinding {
+            operation: "recipient/1/7".into(),
+            attempt_id: 7,
+            original_id: "original/1".into(),
+            recipient: native_capture_binding().recipient,
+        }
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-2", "FR-19430-AC-4")]
+    fn watcher_capture_keeps_only_exact_operation_and_redacts_sensitive_records() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("watcher-first.stderr");
+        let safe = watcher_observation();
+        let mut other = safe.clone();
+        other.operation = "different/1/7".into();
+        let mut sensitive = safe.clone();
+        sensitive.diagnostic.detail.text = "AUTH_TOKEN=opaque-value".into();
+        private_write(
+            &path,
+            format!(
+                "unrelated log\n{}\n{}\n{}\n",
+                other.to_log_line().unwrap(),
+                safe.to_log_line().unwrap(),
+                sensitive.to_log_line().unwrap()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let ignored = root.path().join("not-started-by-runner.stderr");
+        private_write(&ignored, b"never read this unrelated file").unwrap();
+        let captured =
+            capture_watcher_diagnostics("q-test", &[path], vec![watcher_binding()]).unwrap();
+        assert_eq!(captured.status, NativeCaptureStatus::Captured);
+        assert!(captured.diagnostics_only);
+        assert_eq!(captured.records, [safe]);
+        assert_eq!(captured.withheld_records, 1);
+        assert_eq!(captured.bindings[0].original_id, "original/1");
+        assert!(
+            !serde_json::to_string(&captured)
+                .unwrap()
+                .contains("opaque-value")
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn watcher_capture_refuses_links_modes_partial_records_and_bounds() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("watcher-first.stderr");
+        let safe = watcher_observation().to_log_line().unwrap();
+        for bytes in [
+            safe.as_bytes().to_vec(),
+            vec![b'x'; NATIVE_DIAGNOSTIC_RECORD_BYTES + 1],
+            vec![b'x'; MAX_NATIVE_OUTPUT_BYTES + 1],
+            b"native delivery diagnostic {invalid}\n".to_vec(),
+            format!("{}\n", vec![safe.clone(); 129].join("\n")).into_bytes(),
+        ] {
+            private_write(&path, &bytes).unwrap();
+            assert!(
+                capture_watcher_diagnostics(
+                    "q-test",
+                    std::slice::from_ref(&path),
+                    vec![watcher_binding()]
+                )
+                .is_err()
+            );
+            fs::remove_file(&path).unwrap();
+        }
+        private_write(&path, format!("{safe}\n").as_bytes()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            capture_watcher_diagnostics(
+                "q-test",
+                std::slice::from_ref(&path),
+                vec![watcher_binding()]
+            )
+            .is_err()
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let linked = root.path().join("linked.stderr");
+        std::os::unix::fs::symlink(&path, &linked).unwrap();
+        assert!(capture_watcher_diagnostics("q-test", &[linked], vec![watcher_binding()]).is_err());
+        assert!(
+            capture_watcher_diagnostics("q-test", &[root.path().into()], vec![watcher_binding()])
+                .is_err()
+        );
+        let absent =
+            capture_watcher_diagnostics("q-test", &[root.path().join("absent")], Vec::new())
+                .unwrap();
+        assert_eq!(
+            absent.status,
+            NativeCaptureStatus::Absent,
+            "missing exact binding cannot read a file"
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-2", "FR-19430-AC-4")]
+    fn watcher_capture_binding_requires_the_saved_original_and_recipient() {
+        use relay_core::native_operation::NativeOriginal;
+        let recipient = native_capture_binding().recipient;
+        let machine = recipient.validate().unwrap().server().parse().unwrap();
+        let session = recipient.thread_id.parse().unwrap();
+        let message = Message {
+            from: "source:work:origin".parse().unwrap(),
+            to: Target::Agent("target".parse().unwrap()),
+            text: "probe".into(),
+            sent_at_ms: 1,
+            forwarded: false,
+            assignment: None,
+        };
+        let mut operation = NativeOperation {
+            schema: 1,
+            lead: AgentName::for_session(&machine, &session),
+            batch: 1,
+            attempt_id: 7,
+            recipient: recipient.clone(),
+            originals: vec![NativeOriginal {
+                row: vec![1],
+                message: message.clone(),
+                original_id: "original/1".into(),
+                receipt_attempt: "claim/1".into(),
+                sender_queue: None,
+            }],
+            prepared_at_ms: 1,
+            managed: None,
+            outcome: NativeOutcome::Ambiguous,
+            recipient_unavailable: None,
+            receipts_committed: false,
+            settled: false,
+        };
+        let binding =
+            watcher_diagnostic_bindings(std::slice::from_ref(&operation), &recipient, &message)
+                .unwrap();
+        assert_eq!(binding[0].operation, operation.key());
+        assert_eq!(binding[0].original_id, "original/1");
+        assert!(
+            watcher_diagnostic_bindings(
+                &[operation.clone(), operation.clone()],
+                &recipient,
+                &message
+            )
+            .is_err()
+        );
+        operation.originals[0].message.text = "other original".into();
+        assert!(
+            watcher_diagnostic_bindings(std::slice::from_ref(&operation), &recipient, &message)
+                .unwrap()
+                .is_empty()
+        );
+        operation.originals[0].message = message.clone();
+        operation.recipient.thread_id = "different".into();
+        assert!(
+            watcher_diagnostic_bindings(&[operation], &recipient, &message)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn watcher_capture_cleanup_reaps_then_captures_before_disposal_even_on_capture_failure() {
+        let mut events = Vec::new();
+        let errors = cleanup_with_diagnostics(
+            &mut events,
+            |events| {
+                events.push("reaped");
+                Ok(())
+            },
+            |events, stopped| {
+                assert!(stopped);
+                events.push("captured");
+                Err(Error::Input("capture refused"))
+            },
+            |events| {
+                events.push("disposed");
+                Vec::new()
+            },
+        );
+        assert_eq!(events, ["reaped", "captured", "disposed"]);
+        assert_eq!(errors.len(), 1);
+        events.clear();
+        let errors = cleanup_with_diagnostics(
+            &mut events,
+            |events| {
+                events.push("reap failed");
+                Err(Error::Input("still running"))
+            },
+            |events, stopped| {
+                assert!(!stopped);
+                events.push("capture refused without reading");
+                Err(Error::Input("not reaped"))
+            },
+            |events| {
+                events.push("disposed");
+                Vec::new()
+            },
+        );
+        assert_eq!(
+            events,
+            ["reap failed", "capture refused without reading", "disposed"]
+        );
+        assert_eq!(errors.len(), 2);
+    }
 
     #[test]
     #[trace("FR-19430-AC-3", "FR-19430-AC-4")]

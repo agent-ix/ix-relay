@@ -309,25 +309,19 @@ struct NativeResult {
 #[implements("FR-19430-AC-4")]
 fn native_diagnostic_line(
     task: &NativeTask,
-    diagnostic: &herdr::NativeFailureDiagnostic,
+    diagnostic: &relay_core::native_operation::NativeFailureDiagnostic,
 ) -> String {
-    #[derive(serde::Serialize)]
-    struct Observation<'a> {
-        operation: String,
-        attempt_id: u64,
-        diagnostic: &'a herdr::NativeFailureDiagnostic,
-    }
-    let observation = Observation {
+    let observation = relay_core::native_operation::NativeDeliveryDiagnostic {
         operation: relay_core::native_operation::NativeOperation::binding_key(
             &task.lead,
             task.batch.get(),
             task.attempt_id,
         ),
         attempt_id: task.attempt_id,
-        diagnostic,
+        diagnostic: diagnostic.clone(),
     };
-    match serde_json::to_string(&observation) {
-        Ok(line) => format!("native delivery diagnostic {line}"),
+    match observation.to_log_line() {
+        Ok(line) => line,
         Err(_) => format!(
             "native delivery diagnostic encoding failed for {} attempt {}",
             observation.operation, task.attempt_id
@@ -5727,6 +5721,47 @@ mod tests {
 
     #[test]
     #[trace("FR-19430-AC-4", "FR-19430-AC-5")]
+    fn native_diagnostic_line_uses_shared_original_operation_and_attempt() {
+        let (registration, recipient) = native_registration(
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "diagnostic-native",
+            "diagnostic-immutable",
+        );
+        let task = NativeTask {
+            recipient,
+            exec_env: Vec::new(),
+            lead: registration.name,
+            batch: relay_core::BatchId::new(3),
+            attempt_id: 17,
+            book: AddressBook::default(),
+        };
+        let diagnostic = herdr::native_process_diagnostic(
+            &herdr_cli::ProcessError::Timeout {
+                program: "openshell".into(),
+                secs: 30,
+            },
+            "private original body",
+            &[],
+        );
+        let line = native_diagnostic_line(&task, &diagnostic);
+        let observed = relay_core::native_operation::NativeDeliveryDiagnostic::from_log_line(&line)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            observed.operation,
+            relay_core::native_operation::NativeOperation::binding_key(&task.lead, 3, 17)
+        );
+        assert_eq!(observed.attempt_id, 17);
+        assert_eq!(
+            observed.diagnostic.category,
+            relay_core::native_operation::NativeFailureCategory::Timeout
+        );
+        assert_eq!(observed.diagnostic.timeout_secs, Some(30));
+        assert!(!line.contains("private original body"));
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4", "FR-19430-AC-5")]
     fn native_failure_diagnostic_keeps_original_ambiguous_without_receipts_or_settlement() {
         let Some(mut relay) = test_relay("native-failure-diagnostic") else {
             return;
@@ -5771,8 +5806,7 @@ mod tests {
             program: "openshell".into(),
             secs: 30,
         };
-        let diagnostic =
-            herdr::NativeFailureDiagnostic::process(&error, "private original body", &[]);
+        let diagnostic = herdr::native_process_diagnostic(&error, "private original body", &[]);
         let line = native_diagnostic_line(&task, &diagnostic);
         let observed: serde_json::Value =
             serde_json::from_str(line.strip_prefix("native delivery diagnostic ").unwrap())
