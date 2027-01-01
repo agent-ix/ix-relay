@@ -1063,6 +1063,13 @@ fn redis_directory_publishes_actual_live_binding_and_commits_exact_resolution_an
     let mut bus = Bus::connect("directory");
     let registration = enroll(&mut bus, "directory-native", true, &policy());
     let policy = directory_policy();
+    bus.relay = Relay::connect(&bus.url, Duration::from_secs(2))
+        .expect("configured directory observation connection")
+        .with_prefix(bus.prefix.clone())
+        .with_machine_policies(relay_core::config::MachinePolicies {
+            directory: Some(policy.clone()),
+            registration: None,
+        });
     let subject =
         directory::publication_subject(&host(), policy.watcher.as_ref().expect("owning watcher"));
     let generation = bus

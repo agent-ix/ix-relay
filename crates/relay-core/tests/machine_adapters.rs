@@ -2622,6 +2622,33 @@ fn withdrawal_verifier_requires_actual_metadata_target_and_persists_only_qualifi
     assert_eq!(requests.len(), 1);
     assert!(requests[0].acknowledgement.is_none());
     assert_eq!(requests[0].consumer, Some(owner("custody-owner")));
+    let calls = bus
+        .owner
+        .observations
+        .lock()
+        .expect("owner observations")
+        .len();
+    assert_eq!(
+        bus.relay
+            .unregister_openshell_with_run_token(target, &gone, Some(&credential))
+            .expect("exact retired target recovers its original outcome"),
+        (true, 0, 0)
+    );
+    assert_eq!(bus.owner.withdrawal_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        bus.owner
+            .observations
+            .lock()
+            .expect("owner observations")
+            .len(),
+        calls
+    );
+    assert_eq!(
+        bus.hash(),
+        fields,
+        "retry cannot produce another custody request"
+    );
+    assert_eq!(originals(&mut bus, &record), before);
 }
 
 #[test]

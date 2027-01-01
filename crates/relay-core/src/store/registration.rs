@@ -2543,6 +2543,18 @@ impl Relay {
                         )
                     })?;
                 receipt.context.validate()?;
+                if event.subject != receipt.envelope.subject
+                    || event.input != receipt.envelope.input
+                    || event.actor != receipt.envelope.actor
+                    || event.actor_identity != receipt.envelope.actor_identity
+                    || event.model_revision != receipt.envelope.model_revision
+                {
+                    return Err(Rejection::new(
+                        RejectionCode::IdentityConflict,
+                        "consumed M16 signal changed its original M15 request",
+                    )
+                    .into());
+                }
                 let mut committed = receipt.committed;
                 committed.replay = true;
                 return Ok(committed);
