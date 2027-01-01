@@ -25,7 +25,10 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Exactly one fault at the protected machine write boundary.
 #[derive(Clone, Copy)]
-#[expect(dead_code, reason = "the shared fixture modes are used by separate contract test binaries")]
+#[expect(
+    dead_code,
+    reason = "the shared fixture modes are used by separate contract test binaries"
+)]
 pub(crate) enum Fault {
     /// Forward COMMIT, read integer 1, then close without that reply.
     DropSuccessfulReply,
@@ -230,11 +233,28 @@ fn machine_commit(arguments: &[Vec<u8>], prefix: &[u8], authority_key: &[u8]) ->
 }
 
 fn protected_handoff(arguments: &[Vec<u8>], prefix: &[u8], authority_key: &[u8]) -> bool {
-    let [verb, script, count, first_key, ..] = arguments else { return false; };
-    let Some(keys) = std::str::from_utf8(count).ok().and_then(|count| count.parse::<usize>().ok()).filter(|keys| *keys > 0 && keys.checked_add(3).is_some_and(|end| end < arguments.len())) else { return false; };
-    verb.eq_ignore_ascii_case(b"EVAL") && first_key.as_slice() == authority_key
-        && arguments[3..3 + keys].iter().all(|key| key.starts_with(prefix))
-        && [b"if not machine_cut_valid(KEYS[1], ARGV[1]) then return 0 end".as_slice(), b"protected command bound".as_slice(), b"for _, command in ipairs(commands) do redis.call(unpack(command)) end".as_slice()].iter().all(|marker| script.windows(marker.len()).any(|part| part == *marker))
+    let [verb, script, count, first_key, ..] = arguments else {
+        return false;
+    };
+    let Some(keys) = std::str::from_utf8(count)
+        .ok()
+        .and_then(|count| count.parse::<usize>().ok())
+        .filter(|keys| *keys > 0 && keys.checked_add(3).is_some_and(|end| end < arguments.len()))
+    else {
+        return false;
+    };
+    verb.eq_ignore_ascii_case(b"EVAL")
+        && first_key.as_slice() == authority_key
+        && arguments[3..3 + keys]
+            .iter()
+            .all(|key| key.starts_with(prefix))
+        && [
+            b"if not machine_cut_valid(KEYS[1], ARGV[1]) then return 0 end".as_slice(),
+            b"protected command bound".as_slice(),
+            b"for _, command in ipairs(commands) do redis.call(unpack(command)) end".as_slice(),
+        ]
+        .iter()
+        .all(|marker| script.windows(marker.len()).any(|part| part == *marker))
 }
 
 fn serve(
@@ -289,12 +309,18 @@ fn serve(
             break;
         };
         commands += 1;
-        let targeted = report.commits == 0 && if matches!(fault, Fault::PauseBeforeProtectedHandoff) {
-            protected_handoff(&arguments, prefix.as_bytes(), authority_key.as_bytes())
-        } else { machine_commit(&arguments, prefix.as_bytes(), authority_key.as_bytes()) };
+        let targeted = report.commits == 0
+            && if matches!(fault, Fault::PauseBeforeProtectedHandoff) {
+                protected_handoff(&arguments, prefix.as_bytes(), authority_key.as_bytes())
+            } else {
+                machine_commit(&arguments, prefix.as_bytes(), authority_key.as_bytes())
+            };
         if targeted {
             report.commits += 1;
-            if matches!(fault, Fault::PauseBeforeForward | Fault::PauseBeforeProtectedHandoff) {
+            if matches!(
+                fault,
+                Fault::PauseBeforeForward | Fault::PauseBeforeProtectedHandoff
+            ) {
                 paused
                     .send(())
                     .map_err(|_| invalid("fixture pause receiver was dropped"))?;
@@ -307,27 +333,35 @@ fn serve(
         let reply = response(&mut upstream, 0)?;
         if targeted {
             if matches!(fault, Fault::PauseBeforeProtectedHandoff) {
-                if reply != b"+QUEUED\r\n" { return Err(invalid("protected handoff was not inside its existing MULTI")); }
-                awaiting_protected_exec = true;
-            } else {
-            if reply.first() != Some(&b':') {
-                client.get_mut().write_all(&reply)?;
-                return Err(invalid("machine COMMIT did not return an integer"));
-            }
-            report.reply = number(&reply)?;
-            if matches!(fault, Fault::DropSuccessfulReply) {
-                if report.reply != 1 {
-                    client.get_mut().write_all(&reply)?;
+                if reply != b"+QUEUED\r\n" {
                     return Err(invalid(
-                        "targeted COMMIT was not successful; no success reply was dropped",
+                        "protected handoff was not inside its existing MULTI",
                     ));
                 }
-                report.dropped = true;
-                client.get_mut().shutdown(Shutdown::Both)?;
-                return Ok(report);
+                awaiting_protected_exec = true;
+            } else {
+                if reply.first() != Some(&b':') {
+                    client.get_mut().write_all(&reply)?;
+                    return Err(invalid("machine COMMIT did not return an integer"));
+                }
+                report.reply = number(&reply)?;
+                if matches!(fault, Fault::DropSuccessfulReply) {
+                    if report.reply != 1 {
+                        client.get_mut().write_all(&reply)?;
+                        return Err(invalid(
+                            "targeted COMMIT was not successful; no success reply was dropped",
+                        ));
+                    }
+                    report.dropped = true;
+                    client.get_mut().shutdown(Shutdown::Both)?;
+                    return Ok(report);
+                }
             }
-            }
-        } else if awaiting_protected_exec && arguments.first().is_some_and(|verb| verb.eq_ignore_ascii_case(b"EXEC")) {
+        } else if awaiting_protected_exec
+            && arguments
+                .first()
+                .is_some_and(|verb| verb.eq_ignore_ascii_case(b"EXEC"))
+        {
             report.reply = match reply.as_slice() {
                 b"*1\r\n:1\r\n" => 1,
                 b"*1\r\n:0\r\n" | b"*-1\r\n" => 0,
@@ -349,7 +383,8 @@ fn serve(
 /// Read-only DUMP/SHA1 EVALs cannot satisfy the exact COMMIT predicate.
 pub(crate) fn intercept(url: &str, prefix: &str, fault: Fault) -> (Relay, Control) {
     assert!(
-        (prefix.starts_with("test:machine-store:") || prefix.starts_with("test:machine-adapters:")) && prefix.ends_with(':'),
+        (prefix.starts_with("test:machine-store:") || prefix.starts_with("test:machine-adapters:"))
+            && prefix.ends_with(':'),
         "fault is confined to the owned test namespace"
     );
     let info = url

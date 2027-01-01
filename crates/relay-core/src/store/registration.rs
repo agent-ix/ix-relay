@@ -157,7 +157,12 @@ fn refresh_failure_field(identity: &IdentityRef) -> Result<String> {
     field("refresh-failure", identity)
 }
 fn displaced_wait_field(state: &registration::State) -> Result<String> {
-    let fence = state.fence.as_ref().ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "displaced wait has no original generation fence"))?;
+    let fence = state.fence.as_ref().ok_or_else(|| {
+        Rejection::new(
+            RejectionCode::EvidenceUnknown,
+            "displaced wait has no original generation fence",
+        )
+    })?;
     field("displaced-wait", &(&state.binding.identity, &fence.fence))
 }
 fn revoked_field(native: &GenerationRef) -> Result<String> {
@@ -1293,7 +1298,9 @@ impl Snapshot<'_> {
         )?;
         evidence.displaced_wait = if state.binding.status == RegistrationStatus::Displaced {
             self.read(&displaced_wait_field(state)?)?
-        } else { None };
+        } else {
+            None
+        };
         Ok(index)
     }
 
@@ -1558,14 +1565,22 @@ impl Relay {
             return Ok(());
         };
         let now = self.relay_now_ms()?;
-        let displaced_wait: Option<registration::DisplacedWaitEvidence> = if state.binding.status == RegistrationStatus::Displaced {
-            Snapshot::new(self).read(&displaced_wait_field(&state)?)?
-        } else { None };
-        let Some(deadline) = state.deadlines.iter().chain(displaced_wait.iter().map(|wait| &wait.deadline)).find(|deadline| {
-            deadline.ended_by.is_none()
-                && deadline.purpose != machine::ClockPurpose::Stale
-                && deadline.ends_at_ms <= now
-        }) else {
+        let displaced_wait: Option<registration::DisplacedWaitEvidence> =
+            if state.binding.status == RegistrationStatus::Displaced {
+                Snapshot::new(self).read(&displaced_wait_field(&state)?)?
+            } else {
+                None
+            };
+        let Some(deadline) = state
+            .deadlines
+            .iter()
+            .chain(displaced_wait.iter().map(|wait| &wait.deadline))
+            .find(|deadline| {
+                deadline.ended_by.is_none()
+                    && deadline.purpose != machine::ClockPurpose::Stale
+                    && deadline.ends_at_ms <= now
+            })
+        else {
             return Ok(());
         };
         let mut observation = crate::native_start::RegistrationObservation::without_generation(
@@ -1601,23 +1616,56 @@ impl Relay {
     /// Observe a genuine harness end through the native owner. End metadata
     /// alone cannot retire a binding or settle any retained original.
     #[implements("FR-1576-AC-1", "FR-1576-AC-2", "FR-1576-AC-4")]
-    pub fn observe_registration_end(&mut self, queue: &AgentName, session: &SessionId) -> Result<()> {
-        let Some(metadata) = self.machine_metadata(queue)? else { return Ok(()); };
-        if metadata.session_id.as_ref() != Some(session) { return Err(Rejection::new(RejectionCode::InvalidIdentity, "native end names a different original session").into()); }
+    pub fn observe_registration_end(
+        &mut self,
+        queue: &AgentName,
+        session: &SessionId,
+    ) -> Result<()> {
+        let Some(metadata) = self.machine_metadata(queue)? else {
+            return Ok(());
+        };
+        if metadata.session_id.as_ref() != Some(session) {
+            return Err(Rejection::new(
+                RejectionCode::InvalidIdentity,
+                "native end names a different original session",
+            )
+            .into());
+        }
         let current = self.machine_binding_for_queue(queue)?;
-        let mut observation = crate::native_start::RegistrationObservation::without_generation(crate::native_start::RegistrationObservationKind::Retirement, &metadata);
-        match self.registration_owner.qualify(&observation, current.as_ref()) {
+        let mut observation = crate::native_start::RegistrationObservation::without_generation(
+            crate::native_start::RegistrationObservationKind::Retirement,
+            &metadata,
+        );
+        match self
+            .registration_owner
+            .qualify(&observation, current.as_ref())
+        {
             Ok(admission) => observation.admission = Some(admission),
             Err(gap) => observation.unavailable = Some(gap),
         }
-        if observation.admission.as_ref().is_some_and(|admission| admission.event.identity != observation.identity || admission.event.kind != registration::Kind::NativeSessionEnded) {
-            return Err(Rejection::new(RejectionCode::InvalidInput, "native end port returned a different input").into());
+        if observation.admission.as_ref().is_some_and(|admission| {
+            admission.event.identity != observation.identity
+                || admission.event.kind != registration::Kind::NativeSessionEnded
+        }) {
+            return Err(Rejection::new(
+                RejectionCode::InvalidInput,
+                "native end port returned a different input",
+            )
+            .into());
         }
-        if current.as_ref().is_some_and(|state| state.binding.status == RegistrationStatus::Displaced)
+        if current
+            .as_ref()
+            .is_some_and(|state| state.binding.status == RegistrationStatus::Displaced)
             && let Some(admission) = &observation.admission
         {
-            let policy = self.machine_policies.registration.clone().ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "displaced wait policy unavailable"))?;
-            self.record_displaced_native_end(&admission.event, &admission.evidence, &policy)?.result?;
+            let policy = self.machine_policies.registration.clone().ok_or_else(|| {
+                Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "displaced wait policy unavailable",
+                )
+            })?;
+            self.record_displaced_native_end(&admission.event, &admission.evidence, &policy)?
+                .result?;
         } else {
             self.observe_native_registration(&observation)?.result?;
         }
@@ -1627,23 +1675,50 @@ impl Relay {
     /// Persist an exact qualified native-end clock under its original held
     /// fence, without inventing a lifecycle edge or registration revision.
     #[implements("FR-1576-AC-2", "FR-1576-AC-4")]
-    pub fn record_displaced_native_end(&mut self, event: &registration::Event, source: &registration::Evidence, policy: &registration::Policy) -> Result<Committed<machine::Deadline>> {
+    pub fn record_displaced_native_end(
+        &mut self,
+        event: &registration::Event,
+        source: &registration::Evidence,
+        policy: &registration::Policy,
+    ) -> Result<Committed<machine::Deadline>> {
         event.identity.validate()?;
         let envelope = (event, source);
         let mut snapshot = Snapshot::new(self);
-        if let Some(original) = snapshot.original(&event.identity, &envelope)? { return Ok(original); }
-        let mut state: registration::State = snapshot.read(&registration_field(&event.subject)?)?.ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "native end has no exact registration"))?;
+        if let Some(original) = snapshot.original(&event.identity, &envelope)? {
+            return Ok(original);
+        }
+        let mut state: registration::State = snapshot
+            .read(&registration_field(&event.subject)?)?
+            .ok_or_else(|| {
+            Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "native end has no exact registration",
+            )
+        })?;
         let mut evidence = source.clone();
         snapshot.hydrate_registration(&mut state, event, &mut evidence, policy)?;
         let result = registration::displaced_wait_deadline(&state, event, &evidence, policy);
         if let Ok(deadline) = &result {
-            let owner = policy.registration_owner.as_ref().ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "displaced clock owner unavailable"))?;
-            snapshot.write(displaced_wait_field(&state)?, &registration::DisplacedWaitEvidence {
-                reference: reference(owner, &state.binding, "displaced-clock"),
-                end: deadline.start_event.clone(), deadline: deadline.clone(),
+            let owner = policy.registration_owner.as_ref().ok_or_else(|| {
+                Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "displaced clock owner unavailable",
+                )
             })?;
+            snapshot.write(
+                displaced_wait_field(&state)?,
+                &registration::DisplacedWaitEvidence {
+                    reference: reference(owner, &state.binding, "displaced-clock"),
+                    end: deadline.start_event.clone(),
+                    deadline: deadline.clone(),
+                },
+            )?;
         }
-        let committed = Committed { event: event.identity.clone(), result, replay: false };
+        let committed = Committed {
+            event: event.identity.clone(),
+            result,
+            replay: false,
+        };
         snapshot.finish(&envelope, &committed)?;
         snapshot.commit(&event.identity)?;
         Ok(committed)
@@ -2372,9 +2447,13 @@ impl Relay {
                                 != Some(request.successor.native.subject.id.as_str())
                             || successor.full_address().as_ref() != Some(&request.successor.address)
                     }))
-                {
-                    return Err(Rejection::new(RejectionCode::InvalidInput, "qualified claim does not match its exact old binding and successor proposal").into());
-                }
+            {
+                return Err(Rejection::new(
+                    RejectionCode::InvalidInput,
+                    "qualified claim does not match its exact old binding and successor proposal",
+                )
+                .into());
+            }
             return self.apply_registration_input(
                 &admission.event,
                 &admission.evidence,

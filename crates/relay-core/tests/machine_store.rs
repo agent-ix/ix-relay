@@ -1470,41 +1470,98 @@ fn redis_native_end_produces_original_displaced_wait_before_actual_t17() {
     let old = enroll(&mut bus, "displaced-end-old", true, &policy);
     let candidate = enroll(&mut bus, "displaced-end-candidate", false, &policy);
     let displaced = observe(&mut bus, &old, &candidate, true, &policy);
-    let (event, mut evidence) = inputs(&displaced, Kind::NativeSessionEnded, Actor::NativeOwner, "qualified-original-end");
+    let (event, mut evidence) = inputs(
+        &displaced,
+        Kind::NativeSessionEnded,
+        Actor::NativeOwner,
+        "qualified-original-end",
+    );
     let end = id("native_end", "native-owner", "actual-original-session-end");
-    evidence.native.as_mut().expect("native owner readback").ended = Some(end.clone());
+    evidence
+        .native
+        .as_mut()
+        .expect("native owner readback")
+        .ended = Some(end.clone());
     let original_outboxes = bus.outbox_count();
-    let committed = bus.relay.record_displaced_native_end(&event, &evidence, &policy).expect("end clock CAS");
+    let committed = bus
+        .relay
+        .record_displaced_native_end(&event, &evidence, &policy)
+        .expect("end clock CAS");
     assert!(!committed.replay);
-    let deadline = committed.result.expect("qualified end creates its separate wait");
+    let deadline = committed
+        .result
+        .expect("qualified end creates its separate wait");
     assert_eq!(deadline.start_event, end);
     assert_eq!(deadline.start_revision, displaced.binding.revision);
-    assert_eq!(deadline.generation.as_ref(), Some(&displaced.binding.native));
+    assert_eq!(
+        deadline.generation.as_ref(),
+        Some(&displaced.binding.native)
+    );
     assert_eq!(deadline.purpose, ClockPurpose::Displaced);
     assert_eq!(deadline.ends_at_ms - deadline.started.now_ms, 250);
-    assert_eq!(bus.state(&old.binding.identity), displaced, "metadata clock creates no lifecycle edge");
+    assert_eq!(
+        bus.state(&old.binding.identity),
+        displaced,
+        "metadata clock creates no lifecycle edge"
+    );
     assert_eq!(bus.outbox_count(), original_outboxes);
     let original_hash = bus.hash();
     bus.restart();
-    let replay = bus.relay.record_displaced_native_end(&event, &evidence, &policy).expect("lost end response readback");
+    let replay = bus
+        .relay
+        .record_displaced_native_end(&event, &evidence, &policy)
+        .expect("lost end response readback");
     assert!(replay.replay);
     assert_eq!(replay.result.expect("original end deadline"), deadline);
     assert_eq!(bus.hash(), original_hash);
     let mut duplicate = event.clone();
-    duplicate.identity = id("event", &event.actor_identity.id, "same-native-end-another-envelope");
-    assert_eq!(bus.relay.record_displaced_native_end(&duplicate, &evidence, &policy).expect("same end new event").result.expect("original end disposition"), deadline);
+    duplicate.identity = id(
+        "event",
+        &event.actor_identity.id,
+        "same-native-end-another-envelope",
+    );
+    assert_eq!(
+        bus.relay
+            .record_displaced_native_end(&duplicate, &evidence, &policy)
+            .expect("same end new event")
+            .result
+            .expect("original end disposition"),
+        deadline
+    );
     assert_eq!(bus.outbox_count(), original_outboxes);
     let mut wrong = evidence.clone();
-    wrong.native.as_mut().expect("native proof").ended = Some(id("native_end", "native-owner", "different-end"));
+    wrong.native.as_mut().expect("native proof").ended =
+        Some(id("native_end", "native-owner", "different-end"));
     duplicate.identity.id = "changed-end-must-not-restart-wait".into();
-    rejection(bus.relay.record_displaced_native_end(&duplicate, &wrong, &policy).expect("changed end refusal"), RejectionCode::IdentityConflict);
-    let (mut expiry, proof) = inputs(&displaced, Kind::DisplacedDeadlineElapsed, Actor::Clock, "actual-T17-clock");
+    rejection(
+        bus.relay
+            .record_displaced_native_end(&duplicate, &wrong, &policy)
+            .expect("changed end refusal"),
+        RejectionCode::IdentityConflict,
+    );
+    let (mut expiry, proof) = inputs(
+        &displaced,
+        Kind::DisplacedDeadlineElapsed,
+        Actor::Clock,
+        "actual-T17-clock",
+    );
     expiry.deadline = Some(deadline.identity.clone());
     let mut proof = proof;
     proof.native.as_mut().expect("current native end").ended = Some(end);
     bus.wait_until(deadline.ends_at_ms);
-    let result = bus.apply(&displaced, &expiry, &proof, &policy, Status::Stale,
-        &[F::HoldNewAttempts, F::RequestOpenCustodyRecovery, F::StartStaleAge], &[O::RegistrationExpired]);
+    let result = bus.apply(
+        &displaced,
+        &expiry,
+        &proof,
+        &policy,
+        Status::Stale,
+        &[
+            F::HoldNewAttempts,
+            F::RequestOpenCustodyRecovery,
+            F::StartStaleAge,
+        ],
+        &[O::RegistrationExpired],
+    );
     assert_eq!(result.next.binding.native, old.binding.native);
     assert_eq!(bus.state(&candidate.binding.identity), candidate);
 }

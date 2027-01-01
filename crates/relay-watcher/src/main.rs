@@ -2888,9 +2888,7 @@ fn prune_refused(
     let now = Instant::now();
     for salvage in state.refused.clone() {
         let name = &salvage.name;
-        if salvage.machine != *machine
-            || !state.prune_due(name, now)
-        {
+        if salvage.machine != *machine || !state.prune_due(name, now) {
             continue;
         }
         state.prune_checked.insert(name.clone(), now);
