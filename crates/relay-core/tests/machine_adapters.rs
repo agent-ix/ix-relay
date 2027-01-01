@@ -19,9 +19,9 @@ use std::{
 use ix_trace_rs::trace;
 use redis::Commands;
 use relay_core::{
-    Address, AgentName, Claim, DirectoryRead, DirectoryRecipient, Error, IdentityCommit,
+    Address, AgentName, Claim, DirectoryRead, DirectoryRecipient, Error, IdentityCommit, LaneScope,
     MachineName, Message, OpenShellLifecycleProof, OpenShellLifecycleState, OpenShellRecipient,
-    Place, Popper, Registration, Relay, SessionId, Target,
+    Place, PlaceRefresh, Popper, Registration, Relay, ScopeRef, ScopeRefKind, SessionId, Target,
     config::MachinePolicies,
     directory,
     machine::{
@@ -29,14 +29,17 @@ use relay_core::{
         GenerationRef, IdentityRef, Output, RegistrationBindingRef, RegistrationStatus as Status,
         RejectionCode, SPEC_REVISION,
     },
+    moves::{MoveEvent, MoveKind},
     native_start::{
         RegistrationAdmission, RegistrationObservation, RegistrationObservationKind as Purpose,
         RegistrationOwnerPort,
     },
     registration::{
-        BusinessRequest, Coverage, EffectKind as F, EmissionKind as O, Event, Evidence,
-        HeartbeatEvidence, Holder, HomeEvidence, Kind, NativeEvidence, Policy, RetirementEvidence,
-        RetirementReason, RoleOwner, StartEvidence, State, TopologyEvidence, TopologyLossEvidence,
+        BusinessRequest, ClaimEvidence, Coverage, DisplacedWaitEvidence, EffectKind as F,
+        EmissionKind as O, Event, Evidence, HeartbeatEvidence, Holder, HomeEvidence, Kind,
+        NativeEvidence, Policy, ReplacementObservationEvidence, ReplacementPhase,
+        ReplacementRequest, RetirementEvidence, RetirementReason, RoleOwner, StartEvidence, State,
+        TopologyEvidence, TopologyLossEvidence,
     },
 };
 use uuid::Uuid;
@@ -270,6 +273,34 @@ fn reference(state: &State, issuer: &str, event: &IdentityRef) -> EvidenceRef {
     }
 }
 
+#[derive(Clone)]
+struct NativeEndSource {
+    native: GenerationRef,
+    process: IdentityRef,
+    thread: IdentityRef,
+    end: IdentityRef,
+}
+#[derive(Clone)]
+struct TopologySource {
+    identity: IdentityRef,
+    holders: Vec<Holder>,
+}
+#[derive(Clone)]
+struct OperatorSource {
+    reference: EvidenceRef,
+    operator: IdentityRef,
+    request: ReplacementRequest,
+    native: NativeEvidence,
+    topology: TopologyEvidence,
+}
+#[derive(Clone)]
+struct DisplacedClockSource {
+    original: DisplacedWaitEvidence,
+    native: GenerationRef,
+    end: IdentityRef,
+    policy: DurationPolicy,
+}
+
 struct FixtureOwner {
     clocks: Mutex<BTreeMap<IdentityRef, relay_core::machine::Deadline>>,
     records: Mutex<BTreeMap<String, NativeRecord>>,
@@ -278,6 +309,10 @@ struct FixtureOwner {
     credential: String,
     withdrawal: Mutex<Option<EvidenceRef>>,
     provider: Mutex<Option<OpenShellLifecycleProof>>,
+    topology: Mutex<BTreeMap<IdentityRef, TopologySource>>,
+    operators: Mutex<BTreeMap<IdentityRef, OperatorSource>>,
+    ends: Mutex<BTreeMap<IdentityRef, NativeEndSource>>,
+    displaced: Mutex<BTreeMap<IdentityRef, DisplacedClockSource>>,
 }
 impl FixtureOwner {
     fn new() -> Self {
@@ -289,6 +324,10 @@ impl FixtureOwner {
             credential: Uuid::new_v4().to_string(),
             withdrawal: Mutex::new(None),
             provider: Mutex::new(None),
+            topology: Mutex::new(BTreeMap::new()),
+            operators: Mutex::new(BTreeMap::new()),
+            ends: Mutex::new(BTreeMap::new()),
+            displaced: Mutex::new(BTreeMap::new()),
         }
     }
     fn add(&self, record: &NativeRecord) {
@@ -304,6 +343,26 @@ impl FixtureOwner {
             .last()
             .expect("actual owner invocation")
             .clone()
+    }
+    fn observe_topology(&self, record: &NativeRecord) {
+        self.topology
+            .lock()
+            .expect("independent topology source")
+            .insert(
+                record.native.generation.clone(),
+                TopologySource {
+                    identity: id("topology", "topology-owner", &Uuid::new_v4().to_string()),
+                    holders: vec![Holder {
+                        native: record.native.clone(),
+                        process: record.process.clone(),
+                        thread: record.thread.clone(),
+                        address: record
+                            .registration
+                            .full_address()
+                            .expect("observed native place"),
+                    }],
+                },
+            );
     }
 }
 impl RegistrationOwnerPort for FixtureOwner {
@@ -394,6 +453,22 @@ impl RegistrationOwnerPort for FixtureOwner {
             Some(_) => return Err(gap("native_generation_not_current")),
             None => &absent,
         };
+        let topology_source = self
+            .topology
+            .lock()
+            .expect("qualified topology sources")
+            .get(&record.native.generation)
+            .cloned();
+        let moved = topology_source.as_ref().is_some_and(|source| {
+            matches!(source.holders.as_slice(), [holder]
+                if holder.native == record.native && holder.address != state.binding.address)
+        });
+        let end_source = self
+            .ends
+            .lock()
+            .expect("independent native ends")
+            .get(&record.native.generation)
+            .cloned();
         let (kind, actor) = match (observation.purpose, state.binding.status) {
             (Purpose::NativeStart, Status::Absent | Status::Pending | Status::Live) => {
                 (Kind::RegistrationRequested, Actor::NativeHook)
@@ -402,9 +477,53 @@ impl RegistrationOwnerPort for FixtureOwner {
                 (Kind::NativeSessionStarted, Actor::NativeOwner)
             }
             (Purpose::Topology, Status::Pending) => (Kind::RegistrationVerified, Actor::Watcher),
+            (Purpose::Topology, Status::Live) if moved => {
+                (Kind::DirectoryPublished, Actor::Watcher)
+            }
+            (Purpose::Topology, Status::Relinking) if moved => {
+                (Kind::RegistrationRelinked, Actor::Watcher)
+            }
             (Purpose::Topology, Status::Live) => (Kind::DirectoryRefreshFailed, Actor::Watcher),
             (Purpose::NativePresence, Status::Live) => (Kind::RegistrationRenewed, Actor::Watcher),
             (Purpose::Retirement, Status::Live) => (Kind::RegistrationRetired, Actor::Watcher),
+            (Purpose::Retirement, Status::Displaced) => {
+                (Kind::NativeSessionEnded, Actor::NativeOwner)
+            }
+            (Purpose::OperatorClaim, Status::Live | Status::Displaced) => {
+                (Kind::RegistrationClaimed, Actor::Operator)
+            }
+            (Purpose::Clock, Status::Displaced) => {
+                let deadline = observation
+                    .deadline
+                    .as_ref()
+                    .ok_or_else(|| gap("clock_original_missing"))?;
+                let source = self
+                    .displaced
+                    .lock()
+                    .expect("independent displaced clock source")
+                    .get(&record.subject)
+                    .cloned()
+                    .ok_or_else(|| gap("displaced_clock_owner_record_missing"))?;
+                let end = end_source
+                    .as_ref()
+                    .ok_or_else(|| gap("native_end_source_missing"))?;
+                if source.original.deadline != *deadline
+                    || source.native != record.native
+                    || source.end != end.end
+                    || source.original.end != end.end
+                    || deadline.start_event != end.end
+                    || deadline.policy != source.policy
+                    || deadline.generation.as_ref() != Some(&record.native)
+                    || deadline.subject != record.subject
+                    || deadline.purpose != ClockPurpose::Displaced
+                    || deadline.ended_by.is_some()
+                    || deadline.started.authority != owner("redis-clock")
+                    || deadline.started.domain != "synthetic-redis-domain"
+                {
+                    return Err(gap("displaced_clock_source_not_qualified"));
+                }
+                (Kind::DisplacedDeadlineElapsed, Actor::Clock)
+            }
             (Purpose::Clock, _) => {
                 let deadline = observation
                     .deadline
@@ -432,11 +551,34 @@ impl RegistrationOwnerPort for FixtureOwner {
             }
             _ => return Err(gap("unsupported_fixture_observation")),
         };
-        let actor_identity = id(
+        let mut actor_identity = id(
             "actor",
             "synthetic-authentication",
             &observation.identity.issuer,
         );
+        let operator = if kind == Kind::RegistrationClaimed {
+            let source = self
+                .operators
+                .lock()
+                .expect("independent operator decision")
+                .get(&record.subject)
+                .cloned()
+                .ok_or_else(|| gap("operator_decision_missing"))?;
+            let candidate = records
+                .values()
+                .find(|candidate| candidate.subject == source.request.successor.identity)
+                .ok_or_else(|| gap("claim_candidate_native_source_missing"))?;
+            if observation.successor.as_ref() != Some(&candidate.registration)
+                || candidate.native != source.request.successor.native
+                || source.operator.id != observation.identity.issuer
+            {
+                return Err(gap("operator_candidate_not_qualified"));
+            }
+            actor_identity = source.operator.clone();
+            Some(source)
+        } else {
+            None
+        };
         let event = Event {
             identity: observation.identity.clone(),
             subject: record.subject.clone(),
@@ -452,7 +594,7 @@ impl RegistrationOwnerPort for FixtureOwner {
                 .as_ref()
                 .map(|deadline| deadline.identity.clone()),
             resolution: None,
-            replacement: None,
+            replacement: operator.as_ref().map(|source| source.request.clone()),
         };
         let role_owner = format!("{actor:?}-authority");
         let mut evidence = Evidence {
@@ -508,18 +650,65 @@ impl RegistrationOwnerPort for FixtureOwner {
             }),
             ..Evidence::default()
         };
+        if let Some(source) = topology_source {
+            let mut reference = reference(state, "topology-owner", &event.identity);
+            reference.identity = source.identity;
+            evidence.topology = Some(TopologyEvidence {
+                reference,
+                coverage: Coverage::Complete,
+                holders: source.holders,
+            });
+        }
         if kind != Kind::RegistrationRequested {
             evidence.start = None;
         }
-        if kind != Kind::RegistrationVerified {
+        if !matches!(
+            kind,
+            Kind::RegistrationVerified | Kind::DirectoryPublished | Kind::RegistrationRelinked
+        ) {
             evidence.topology = None;
+        }
+        if kind != Kind::RegistrationVerified {
             evidence.home = None;
         }
-        if !matches!(kind, Kind::NativeSessionStarted | Kind::RegistrationRenewed) {
+        if !matches!(
+            kind,
+            Kind::NativeSessionStarted | Kind::RegistrationRenewed | Kind::RegistrationRelinked
+        ) {
             evidence.heartbeat = None;
         }
         if kind != Kind::DirectoryRefreshFailed {
             evidence.topology_loss = None;
+        }
+        if matches!(
+            kind,
+            Kind::NativeSessionEnded | Kind::DisplacedDeadlineElapsed
+        ) {
+            let source = end_source.ok_or_else(|| gap("native_end_source_missing"))?;
+            if source.native != record.native
+                || source.process != record.process
+                || source.thread != record.thread
+            {
+                return Err(gap("native_end_source_not_current"));
+            }
+            evidence
+                .native
+                .as_mut()
+                .expect("qualified native source")
+                .ended = Some(source.end);
+        }
+        if let Some(source) = operator {
+            evidence.claim = Some(ClaimEvidence {
+                reference: source.reference.clone(),
+                operator: source.operator,
+                claimant: source.request.successor.native.clone(),
+            });
+            evidence.replacement_observation = Some(ReplacementObservationEvidence {
+                reference: reference(state, "relay-owner", &source.request.cause),
+                request: source.request,
+                native: source.native,
+                topology: source.topology,
+            });
         }
         if kind == Kind::RegistrationRetired {
             let provider = self.provider.lock().expect("independent provider readback");
@@ -539,7 +728,20 @@ impl RegistrationOwnerPort for FixtureOwner {
                 },
             });
         }
-        Ok(RegistrationAdmission { event, evidence })
+        let admission = RegistrationAdmission { event, evidence };
+        let mut qualified = observation.clone();
+        qualified.admission = Some(admission.clone());
+        if let Some(saved) = self
+            .observations
+            .lock()
+            .expect("exact qualified observations")
+            .iter_mut()
+            .rev()
+            .find(|saved| saved.identity == observation.identity)
+        {
+            *saved = qualified;
+        }
+        Ok(admission)
     }
 }
 struct QualificationOnly(Arc<FixtureOwner>);
@@ -1386,22 +1588,70 @@ fn exact_server_lease_expiry_refuses_enqueue_without_fabricating_an_expiry_event
             .is_none()
     );
     let outboxes = bus.outboxes().len();
-    let unknown = machine_unknown(
-        bus.relay
-            .observe_registration_clock(&record.registration.name),
-    );
-    assert!(
-        unknown
-            .gaps
-            .iter()
-            .any(|gap| gap.cause == "clock_deadline_owner_record_not_supplied")
-    );
-    assert_eq!(
-        bus.owner.last().deadline.as_ref(),
-        live.binding.lease.as_ref()
-    );
+    let url = std::env::var("IX_RELAY_TEST_URL").expect("explicit test service");
+    for authority in [None, Some(owner("foreign-clock"))] {
+        let mut configured = policies(2_000);
+        configured
+            .registration
+            .as_mut()
+            .expect("fixture policy")
+            .clock_authority = authority;
+        let mut unqualified = Relay::connect(&url, Duration::from_secs(3))
+            .expect("independent clock boundary")
+            .with_prefix(bus.prefix.clone())
+            .with_machine_policies(configured)
+            .with_registration_owner(bus.owner.clone());
+        assert!(
+            matches!(unqualified.observe_registration_clock(&record.registration.name),
+            Err(Error::Machine(ref rejection)) if rejection.code == RejectionCode::EvidenceUnknown)
+        );
+    }
     assert_eq!(bus.state(&record), live);
     assert_eq!(bus.outboxes().len(), outboxes);
+    let calls = bus
+        .owner
+        .observations
+        .lock()
+        .expect("owner invocation records")
+        .len();
+    bus.relay
+        .observe_registration_clock(&record.registration.name)
+        .expect("Relay qualifies its actual original clock without M26");
+    let stale = bus.state(&record);
+    assert_eq!(stale.binding.status, Status::Stale);
+    assert_eq!(stale.binding.native, record.native);
+    assert_eq!(
+        bus.owner
+            .observations
+            .lock()
+            .expect("owner invocation records")
+            .len(),
+        calls
+    );
+    let event = &stale
+        .processed
+        .last()
+        .expect("actual ordinary clock receipt")
+        .event;
+    assert_eq!(event.kind, Kind::RegistrationDeadlineElapsed);
+    assert_eq!(
+        event.deadline.as_ref(),
+        live.binding
+            .lease
+            .as_ref()
+            .map(|deadline| &deadline.identity)
+    );
+    registration_outputs(
+        &mut bus,
+        &event.identity,
+        &stale.binding,
+        &[
+            F::HoldNewAttempts,
+            F::RequestOpenCustodyRecovery,
+            F::StartStaleAge,
+        ],
+        &[O::RegistrationExpired],
+    );
 }
 
 #[test]
@@ -1567,6 +1817,602 @@ fn native_v1_and_missing_policy_cannot_create_timerless_pending_or_publish() {
             .request_directory_refresh(&record.registration.machine),
     );
     assert!(bus.outboxes().is_empty());
+}
+
+fn registration_outputs(
+    bus: &mut Bus,
+    cause: &IdentityRef,
+    binding: &RegistrationBindingRef,
+    effects: &[F],
+    emissions: &[O],
+) {
+    let records: Vec<_> = bus
+        .outboxes()
+        .into_iter()
+        .filter(|record| record.causation == *cause)
+        .collect();
+    assert_eq!(records.len(), effects.len() + emissions.len());
+    for expected in effects {
+        assert_eq!(records.iter().filter(|record| matches!(&record.output,
+            Output::RegistrationEffect(effect) if effect.kind == *expected && effect.binding == *binding)).count(), 1);
+    }
+    for expected in emissions {
+        assert_eq!(records.iter().filter(|record| matches!(&record.output,
+            Output::RegistrationEvent(event) if event.kind == *expected && event.binding == *binding && event.cause == *cause)).count(), 1);
+    }
+    assert!(
+        records
+            .iter()
+            .all(|record| record.subject == binding.identity)
+    );
+}
+
+fn held_claim(bus: &mut Bus) -> (NativeRecord, NativeRecord, State) {
+    let old = NativeRecord::new(
+        bus.relay.relay_now_ms().expect("Redis TIME"),
+        "claimed",
+        false,
+    );
+    let live = bus.live(&old);
+    queue_original(bus, &old);
+    let mail = originals(bus, &old);
+    let candidate = NativeRecord::new(
+        bus.relay.relay_now_ms().expect("Redis TIME"),
+        "claimed",
+        false,
+    );
+    assert_ne!(candidate.native, old.native);
+    bus.owner.add(&candidate);
+    // Current native topology independently observes the candidate, while the
+    // old cached Live binding awaits the operator's actual fence commit.
+    bus.owner.observe_topology(&candidate);
+    bus.relay
+        .register(&candidate.registration)
+        .expect("normal candidate Pending admission");
+    let pending = bus.state(&candidate);
+    assert_eq!(pending.binding.status, Status::Pending);
+    assert_eq!(pending.binding.revision, 1);
+    assert_eq!(pending.deadlines.len(), 1);
+    let original = pending.deadlines[0].clone();
+    let verified = bus.qualify_observation(&candidate, Purpose::Topology).next;
+    assert_eq!(verified.binding.status, Status::Verified);
+    assert_eq!(verified.binding.revision, 2);
+    assert_eq!(verified.deadlines[0].identity, original.identity);
+    assert_eq!(verified.deadlines[0].start_event, original.start_event);
+    assert_eq!(
+        verified.deadlines[0].ended_by,
+        Some(bus.owner.last().identity)
+    );
+    assert_eq!(bus.state(&old), live);
+    assert!(
+        bus.relay
+            .current_registration(&candidate.registration.name)
+            .expect("candidate current read")
+            .is_none()
+    );
+    let decision = id(
+        "operator_decision",
+        "operator-owner",
+        &Uuid::new_v4().to_string(),
+    );
+    let request = ReplacementRequest {
+        identity: id("replacement", "relay-owner", &Uuid::new_v4().to_string()),
+        cause: decision.clone(),
+        old: live.binding.clone(),
+        successor: verified.binding.clone(),
+    };
+    let source = OperatorSource {
+        reference: reference(&live, "operator-owner", &decision),
+        operator: id(
+            "actor",
+            "synthetic-authentication",
+            &format!("ix-relay/native-observer/{}", old.registration.machine),
+        ),
+        request: request.clone(),
+        native: NativeEvidence {
+            reference: reference(&verified, "native-owner", &decision),
+            current: candidate.native.clone(),
+            superseded: Vec::new(),
+            process: candidate.process.clone(),
+            thread: candidate.thread.clone(),
+            ended: None,
+        },
+        topology: TopologyEvidence {
+            reference: EvidenceRef {
+                identity: bus
+                    .owner
+                    .topology
+                    .lock()
+                    .expect("observed candidate topology")
+                    .get(&candidate.native.generation)
+                    .expect("independent topology source")
+                    .identity
+                    .clone(),
+                subject: candidate.subject.clone(),
+                revision: verified.binding.revision,
+                generation: Some(candidate.native.clone()),
+            },
+            coverage: Coverage::Complete,
+            holders: vec![Holder {
+                native: candidate.native.clone(),
+                process: candidate.process.clone(),
+                thread: candidate.thread.clone(),
+                address: candidate.request.address.clone(),
+            }],
+        },
+    };
+    bus.owner
+        .operators
+        .lock()
+        .expect("qualified operator source")
+        .insert(old.subject.clone(), source);
+    let intent = bus
+        .relay
+        .claim_socket_placement(&old.registration, &candidate.registration)
+        .expect("normal operator producer fences the actual old Live holder");
+    let cause = bus.owner.last().identity;
+    let displaced = bus.state(&old);
+    let mut expected = live.binding.clone();
+    expected.status = Status::Displaced;
+    expected.revision = 4;
+    assert_eq!(displaced.binding, expected);
+    assert_eq!(displaced.deadlines, live.deadlines);
+    assert_eq!(displaced.request, live.request);
+    assert_eq!(displaced.fence.as_ref(), Some(&intent.fence));
+    assert_eq!(displaced.replacement.as_ref(), Some(&intent));
+    assert_eq!(intent.request, request);
+    assert_eq!(intent.phase, ReplacementPhase::Held);
+    assert_eq!(bus.state(&candidate), verified);
+    registration_outputs(
+        bus,
+        &cause,
+        &displaced.binding,
+        &[
+            F::FenceGeneration,
+            F::ReserveReplacementAdmission,
+            F::HoldNewAttempts,
+            F::RequestOpenCustodyRecovery,
+        ],
+        &[O::RegistrationClaimed],
+    );
+    assert!(
+        bus.relay
+            .current_registration(&old.registration.name)
+            .expect("fenced old read")
+            .is_none()
+    );
+    assert!(
+        bus.relay
+            .current_registration(&candidate.registration.name)
+            .expect("unadmitted candidate read")
+            .is_none()
+    );
+    let outputs = bus.outboxes();
+    let retry = bus
+        .relay
+        .claim_socket_placement(&old.registration, &candidate.registration)
+        .expect("same independent operator intent with a distinct transport ID");
+    assert_ne!(bus.owner.last().identity, cause);
+    assert_eq!(retry, intent);
+    assert_eq!(bus.state(&old), displaced);
+    assert_eq!(bus.outboxes(), outputs);
+    assert_eq!(originals(bus, &old), mail);
+    (old, candidate, displaced)
+}
+
+fn original_native_end(
+    bus: &mut Bus,
+    old: &NativeRecord,
+    policy: &DurationPolicy,
+) -> DisplacedWaitEvidence {
+    let source = NativeEndSource {
+        native: old.native.clone(),
+        process: old.process.clone(),
+        thread: old.thread.clone(),
+        end: id("native_end", "native-owner", &Uuid::new_v4().to_string()),
+    };
+    bus.owner
+        .ends
+        .lock()
+        .expect("native owner's independent end source")
+        .insert(old.native.generation.clone(), source.clone());
+    let before = bus.state(old);
+    let outputs = bus.outboxes();
+    let lower = bus
+        .relay
+        .relay_now_ms()
+        .expect("Redis TIME before original end");
+    bus.relay
+        .observe_registration_end(
+            &old.registration.name,
+            old.registration
+                .session_id
+                .as_ref()
+                .expect("original native session"),
+        )
+        .expect("normal native-end observation persists one original wait");
+    let upper = bus
+        .relay
+        .relay_now_ms()
+        .expect("Redis TIME after original end");
+    let wait = bus
+        .relay
+        .registration_displaced_wait(&old.registration.name)
+        .expect("owning wait readback")
+        .expect("original wait was committed");
+    assert_eq!(
+        bus.state(old),
+        before,
+        "E066 is not a registration lifecycle edge"
+    );
+    assert_eq!(bus.outboxes(), outputs);
+    assert_eq!(wait.end, source.end);
+    assert_eq!(wait.deadline.start_event, source.end);
+    assert_eq!(wait.deadline.start_revision, before.binding.revision);
+    assert_eq!(wait.deadline.subject, old.subject);
+    assert_eq!(wait.deadline.generation.as_ref(), Some(&source.native));
+    assert_eq!(wait.deadline.purpose, ClockPurpose::Displaced);
+    assert_eq!(&wait.deadline.policy, policy);
+    assert_eq!(wait.deadline.started.authority, owner("redis-clock"));
+    assert_eq!(wait.deadline.started.domain, "synthetic-redis-domain");
+    assert!((lower..=upper).contains(&wait.deadline.started.now_ms));
+    assert_eq!(
+        wait.deadline.ends_at_ms - wait.deadline.started.now_ms,
+        i64::try_from(policy.duration_ms).expect("bounded fixture policy")
+    );
+    assert!(wait.deadline.ended_by.is_none());
+    bus.owner
+        .displaced
+        .lock()
+        .expect("separate qualified clock source")
+        .insert(
+            old.subject.clone(),
+            DisplacedClockSource {
+                original: wait.clone(),
+                native: source.native,
+                end: source.end,
+                policy: policy.clone(),
+            },
+        );
+    wait
+}
+
+fn elapsed_original(bus: &mut Bus, deadline: &relay_core::machine::Deadline) {
+    let budget = Instant::now();
+    while bus.relay.relay_now_ms().expect("actual Redis TIME") < deadline.ends_at_ms {
+        assert!(
+            budget.elapsed() < Duration::from_secs(5),
+            "bounded original deadline observation"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+#[trace(
+    "FR-1576-AC-1",
+    "FR-1576-AC-2",
+    "FR-1576-AC-3",
+    "FR-1576-AC-4",
+    "FR-057-AC-10",
+    "FR-043-AC-3"
+)]
+fn normal_move_reserves_one_diagnostic_and_scope_follow_at_the_same_registration_commit() {
+    let configured = policies(60_000);
+    let mut bus = Bus::new("normal-move", configured.clone(), false);
+    let original = NativeRecord::new(
+        bus.relay.relay_now_ms().expect("Redis TIME"),
+        "before",
+        false,
+    );
+    let live = bus.live(&original);
+    let proof = bus.publish(&original);
+    queue_original(&mut bus, &original);
+    let mail = originals(&mut bus, &original);
+    let old_address = original.request.address.to_string();
+    let scope = bus
+        .relay
+        .set_lane_scope(
+            &old_address,
+            &LaneScope {
+                refs: vec![ScopeRef {
+                    kind: ScopeRefKind::Ticket,
+                    id: "SWM-1653".into(),
+                    label: Some("original accepted scope".into()),
+                }],
+                description: Some("immutable scope carried by this lane move".into()),
+                set_by: "fixture-host:adapters:plan".into(),
+                set_at_ms: 0,
+            },
+            0,
+        )
+        .expect("public original scope producer");
+    let mut moved = original.clone();
+    let mut place = original
+        .registration
+        .place
+        .clone()
+        .expect("independently observed original place");
+    place.tab = "after".into();
+    moved.registration.place = Some(place.clone());
+    let new_address = moved
+        .registration
+        .full_address()
+        .expect("observed new native address");
+    assert_ne!(new_address, original.request.address);
+    assert_eq!(
+        moved.request, original.request,
+        "native topology does not rewrite immutable admission business payload"
+    );
+    bus.owner.add(&moved);
+    bus.owner.observe_topology(&moved);
+    assert_eq!(
+        bus.relay
+            .refresh_place(&original.registration.name, &place, i64::MAX, true)
+            .expect("normal T11 observation starts bounded relink"),
+        PlaceRefresh::Unchanged
+    );
+    let t11 = bus.owner.last();
+    let relinking = bus.state(&original);
+    let mut expected = live.binding.clone();
+    expected.status = Status::Relinking;
+    expected.revision = 4;
+    assert_eq!(relinking.binding, expected);
+    assert_eq!(relinking.request, live.request);
+    assert_eq!(relinking.deadlines[..live.deadlines.len()], live.deadlines);
+    let deadline = relinking
+        .deadlines
+        .last()
+        .expect("original T11 P17")
+        .clone();
+    assert_eq!(deadline.purpose, ClockPurpose::Relink);
+    assert_eq!(deadline.start_event, t11.identity);
+    assert_eq!(deadline.start_revision, relinking.binding.revision);
+    assert_eq!(
+        deadline.policy,
+        configured
+            .registration
+            .as_ref()
+            .expect("policy")
+            .relink
+            .clone()
+            .expect("P17")
+    );
+    registration_outputs(
+        &mut bus,
+        &t11.identity,
+        &relinking.binding,
+        &[F::HoldNewAttempts, F::StartRelinkDeadline],
+        &[],
+    );
+    assert!(
+        bus.relay
+            .recent_moves(10)
+            .expect("pre-move diagnostic reader")
+            .entries
+            .is_empty()
+    );
+    assert_eq!(
+        bus.relay
+            .lane_scope(&old_address)
+            .expect("old scope before actual move"),
+        Some(scope.clone())
+    );
+    assert!(
+        bus.relay
+            .lane_scope(&new_address.to_string())
+            .expect("new scope before actual move")
+            .is_none()
+    );
+    assert_stale_send(&mut bus, &original, &proof);
+    let cut = bus.hash();
+    assert!(!cut.contains_key("move-history"));
+    assert!(!cut.contains_key("scope-follow-pending"));
+    let url = std::env::var("IX_RELAY_TEST_URL").expect("explicit test service");
+    let (guarded, fault) =
+        machine_fault::intercept(&url, &bus.prefix, machine_fault::Fault::PauseBeforeForward);
+    let mut guarded = guarded
+        .with_machine_policies(configured)
+        .with_registration_owner(bus.owner.clone());
+    let result = std::thread::scope(|threads| {
+        let name = &original.registration.name;
+        let place = &place;
+        let pending = threads.spawn(move || {
+            let result = guarded.refresh_place(name, place, i64::MAX, true);
+            drop(guarded);
+            result
+        });
+        fault.wait_paused();
+        assert_eq!(
+            bus.hash(),
+            cut,
+            "no diagnostic/scope-follow projection before the actual M16 commit"
+        );
+        assert_eq!(bus.state(&original), relinking);
+        assert_eq!(
+            bus.relay
+                .lane_scope(&old_address)
+                .expect("original scope at held commit"),
+            Some(scope.clone())
+        );
+        fault.release();
+        pending.join().expect("bounded actual move producer thread")
+    });
+    let report = fault.finish();
+    assert_eq!(report.commits, 1);
+    assert_eq!(report.reply, 1);
+    let PlaceRefresh::Renamed(diagnostic) = result.expect("normal T12 admitted move") else {
+        panic!("a committed same-pane label change returns its exact Rename diagnostic")
+    };
+    let t12 = bus.owner.last();
+    let current = bus.state(&original);
+    let mut expected = live.binding.clone();
+    expected.status = Status::Live;
+    expected.revision = 5;
+    expected.address = new_address.clone();
+    expected.lease = current.binding.lease.clone();
+    assert_eq!(current.binding, expected);
+    assert_eq!(current.request, live.request);
+    let lease = current
+        .binding
+        .lease
+        .as_ref()
+        .expect("T12 approved P15 original");
+    assert_ne!(
+        lease.identity,
+        live.binding.lease.as_ref().expect("old P15").identity
+    );
+    assert_eq!(lease.start_event, t12.identity);
+    assert_eq!(
+        lease.policy,
+        registration_policy(60_000).heartbeat.expect("P15")
+    );
+    let retained = current
+        .deadlines
+        .iter()
+        .find(|item| item.identity == deadline.identity)
+        .expect("retained original P17");
+    let mut ended = deadline;
+    ended.ended_by = Some(t12.identity.clone());
+    assert_eq!(retained, &ended);
+    registration_outputs(
+        &mut bus,
+        &t12.identity,
+        &current.binding,
+        &[
+            F::UpdatePlace,
+            F::CancelRelinkDeadline,
+            F::AdmitLive,
+            F::RenewRegistrationLease,
+        ],
+        &[O::RegistrationRelinked],
+    );
+    let expected_diagnostic = MoveEvent {
+        lead: original.registration.name.clone(),
+        machine: original.registration.machine.clone(),
+        kind: MoveKind::Rename,
+        session_id: original.registration.session_id.clone(),
+        previous_pane: None,
+        pane: original.registration.herdr_pane.clone(),
+        old_place: original.registration.place.clone(),
+        new_place: Some(place.clone()),
+        at_ms: lease.started.now_ms,
+    };
+    assert_eq!(*diagnostic, expected_diagnostic);
+    let fields = bus.hash();
+    let history: Vec<(IdentityRef, MoveEvent)> = stored_field(&fields, "move-history");
+    assert_eq!(
+        history,
+        [(t12.identity.clone(), expected_diagnostic.clone())]
+    );
+    let follow_field = format!(
+        "scope-follow/{}",
+        serde_json::to_string(&t12.identity).expect("shared semantic identity")
+    );
+    let follow: MoveEvent = stored_field(&fields, &follow_field);
+    let pending: Vec<IdentityRef> = stored_field(&fields, "scope-follow-pending");
+    assert_eq!(follow, expected_diagnostic);
+    assert_eq!(pending, [t12.identity.clone()]);
+    assert_eq!(
+        bus.relay
+            .recent_moves(10)
+            .expect("owning diagnostic readback")
+            .entries,
+        [expected_diagnostic.clone()]
+    );
+    let legacy: usize = bus
+        .raw
+        .xlen(format!("{}health:moves", bus.prefix))
+        .expect("no parallel legacy diagnostic writer");
+    assert_eq!(legacy, 0);
+    assert_eq!(
+        bus.relay
+            .lane_scope(&old_address)
+            .expect("scope original awaits dispatch"),
+        Some(scope.clone())
+    );
+    bus.relay
+        .drain_registration_scope_follows(&original.registration.machine)
+        .expect("public dispatch of exact retained scope-follow original");
+    assert_eq!(
+        bus.relay
+            .lane_scope(&new_address.to_string())
+            .expect("scope follows admitted native generation"),
+        Some(scope)
+    );
+    assert!(
+        bus.relay
+            .lane_scope(&old_address)
+            .expect("old scope transferred")
+            .is_none()
+    );
+    let pending: Vec<IdentityRef> = stored_field(&bus.hash(), "scope-follow-pending");
+    assert!(pending.is_empty());
+    assert_eq!(
+        stored_field::<MoveEvent>(&bus.hash(), &follow_field),
+        expected_diagnostic
+    );
+    assert_stale_send(&mut bus, &original, &proof);
+    let revision = bus
+        .relay
+        .begin_directory_observation(&moved.registration.machine)
+        .expect("complete new current publication observation");
+    assert!(
+        bus.relay
+            .publish_directory(
+                &moved.registration.machine,
+                revision,
+                std::slice::from_ref(&moved.registration)
+            )
+            .expect("normal complete M15 publication of moved owner readback")
+    );
+    let DirectoryRead::Unique(new_proof) = bus
+        .relay
+        .directory_recipient(&new_address)
+        .expect("new-address M15 proof")
+    else {
+        panic!("complete current new-address publication resolves uniquely")
+    };
+    assert_eq!(new_proof.proof.binding.as_ref(), Some(&current.binding));
+    assert!(
+        bus.relay
+            .directory_proof_times(&new_proof)
+            .expect("owning publication/registration proof")
+            .is_some()
+    );
+    assert!(!matches!(
+        bus.relay
+            .directory_recipient(&original.request.address)
+            .expect("old address complete lookup"),
+        DirectoryRead::Unique(_)
+    ));
+    let outputs = bus.outboxes();
+    assert_eq!(
+        bus.relay
+            .refresh_place(&original.registration.name, &place, 0, true)
+            .expect("exact already moved topology"),
+        PlaceRefresh::Unchanged
+    );
+    assert_eq!(bus.state(&original), current);
+    assert_eq!(bus.outboxes(), outputs);
+    assert_eq!(
+        bus.relay
+            .recent_moves(10)
+            .expect("one diagnostic after retry")
+            .entries,
+        [expected_diagnostic]
+    );
+    assert_eq!(originals(&mut bus, &original), mail);
+}
+
+fn stored_field<T: serde::de::DeserializeOwned>(
+    fields: &BTreeMap<String, String>,
+    name: &str,
+) -> T {
+    let stored: serde_json::Value =
+        serde_json::from_str(fields.get(name).expect("actual committed field"))
+            .expect("stored machine schema");
+    serde_json::from_value(stored["value"].clone()).expect("shared typed original")
 }
 
 fn provider(record: &NativeRecord, state: OpenShellLifecycleState) -> OpenShellLifecycleProof {
@@ -1810,6 +2656,326 @@ fn default_withdrawal_verifier_refuses_after_actual_qualified_native_admission()
 
 #[test]
 #[trace("FR-1576-AC-1", "FR-1576-AC-2", "FR-1576-AC-3", "FR-1576-AC-4")]
+fn normal_claim_native_end_and_clock_preserve_the_original_wait_across_restart_and_replay() {
+    let mut configured = policies(60_000);
+    let policy = duration("normal-displaced-wait", 250);
+    configured
+        .registration
+        .as_mut()
+        .expect("fixture policy")
+        .displaced = Some(policy.clone());
+    let mut bus = Bus::new("normal-displaced-clock", configured.clone(), false);
+    let (old, candidate, displaced) = held_claim(&mut bus);
+    let mail = originals(&mut bus, &old);
+    let wrong_session: SessionId = Uuid::new_v4()
+        .to_string()
+        .parse()
+        .expect("different genuine session");
+    assert!(
+        matches!(bus.relay.observe_registration_end(&old.registration.name, &wrong_session),
+        Err(Error::Machine(ref rejection)) if rejection.code == RejectionCode::InvalidIdentity)
+    );
+    assert!(
+        bus.relay
+            .registration_displaced_wait(&old.registration.name)
+            .expect("no wrong-session clock")
+            .is_none()
+    );
+    let wait = original_native_end(&mut bus, &old, &policy);
+    let url = std::env::var("IX_RELAY_TEST_URL").expect("explicit test service");
+    let mut restarted = Relay::connect(&url, Duration::from_secs(3))
+        .expect("new public adapter")
+        .with_prefix(bus.prefix.clone())
+        .with_machine_policies(configured.clone())
+        .with_registration_owner(bus.owner.clone());
+    restarted
+        .observe_registration_end(
+            &old.registration.name,
+            old.registration.session_id.as_ref().expect("session"),
+        )
+        .expect("new transport ID after restart retains original native-end wait");
+    assert_eq!(
+        restarted
+            .registration_displaced_wait(&old.registration.name)
+            .expect("restart wait"),
+        Some(wait.clone())
+    );
+    let outputs = bus.outboxes();
+    let original_end = bus
+        .owner
+        .ends
+        .lock()
+        .expect("independent native end")
+        .get(&old.native.generation)
+        .expect("original end")
+        .clone();
+    bus.owner
+        .ends
+        .lock()
+        .expect("independent native end")
+        .get_mut(&old.native.generation)
+        .expect("original end")
+        .end = id("native_end", "native-owner", &Uuid::new_v4().to_string());
+    assert!(
+        matches!(restarted.observe_registration_end(&old.registration.name, old.registration.session_id.as_ref().expect("session")),
+        Err(Error::Machine(ref rejection)) if rejection.code == RejectionCode::IdentityConflict)
+    );
+    bus.owner
+        .ends
+        .lock()
+        .expect("restore actual original end")
+        .insert(old.native.generation.clone(), original_end);
+    assert_eq!(bus.state(&old), displaced);
+    assert_eq!(bus.outboxes(), outputs);
+    assert_eq!(
+        bus.relay
+            .registration_displaced_wait(&old.registration.name)
+            .expect("retained original"),
+        Some(wait.clone())
+    );
+    elapsed_original(&mut bus, &wait.deadline);
+    bus.owner
+        .displaced
+        .lock()
+        .expect("clock source")
+        .get_mut(&old.subject)
+        .expect("qualified clock original")
+        .original
+        .deadline
+        .identity = id("deadline", "redis-clock", &Uuid::new_v4().to_string());
+    let unknown = machine_unknown(bus.relay.observe_registration_clock(&old.registration.name));
+    assert!(
+        unknown
+            .gaps
+            .iter()
+            .any(|gap| gap.cause == "displaced_clock_source_not_qualified")
+    );
+    assert_eq!(bus.state(&old), displaced);
+    assert_eq!(bus.outboxes(), outputs);
+    bus.owner
+        .displaced
+        .lock()
+        .expect("restore exact clock original")
+        .get_mut(&old.subject)
+        .expect("qualified clock source")
+        .original = wait.clone();
+    bus.relay
+        .observe_registration_clock(&old.registration.name)
+        .expect("normal exact end-bound clock producer");
+    let clock = bus.owner.last();
+    assert_eq!(clock.purpose, Purpose::Clock);
+    assert_eq!(clock.deadline.as_ref(), Some(&wait.deadline));
+    let qualified = clock
+        .admission
+        .as_ref()
+        .expect("actual qualified clock envelope");
+    assert_eq!(
+        qualified.event.deadline.as_ref(),
+        Some(&wait.deadline.identity)
+    );
+    assert_eq!(qualified.event.actor, Actor::Clock);
+    assert_eq!(
+        qualified
+            .evidence
+            .native
+            .as_ref()
+            .expect("independent native end proof")
+            .ended
+            .as_ref(),
+        Some(&wait.end)
+    );
+    let stale = bus.state(&old);
+    let mut expected = displaced.binding.clone();
+    expected.status = Status::Stale;
+    expected.revision = 5;
+    expected
+        .lease
+        .as_mut()
+        .expect("retained original P15")
+        .ended_by = Some(clock.identity.clone());
+    assert_eq!(stale.binding, expected);
+    assert_eq!(stale.request, displaced.request);
+    assert_eq!(stale.fence, displaced.fence);
+    assert_eq!(stale.replacement, displaced.replacement);
+    let mut ended = displaced.deadlines.clone();
+    for deadline in &mut ended {
+        if deadline.purpose == ClockPurpose::Registration && deadline.ended_by.is_none() {
+            deadline.ended_by = Some(clock.identity.clone());
+        }
+    }
+    assert_eq!(stale.deadlines[..ended.len()], ended);
+    let mut consumed_wait = wait.deadline.clone();
+    consumed_wait.ended_by = Some(clock.identity.clone());
+    assert_eq!(stale.deadlines.len(), displaced.deadlines.len() + 2);
+    assert_eq!(stale.deadlines[displaced.deadlines.len()], consumed_wait);
+    let retention = stale.deadlines.last().expect("actual original P16");
+    assert_eq!(retention.purpose, ClockPurpose::Stale);
+    assert_eq!(retention.start_event, clock.identity);
+    assert_eq!(
+        retention.policy,
+        configured
+            .registration
+            .as_ref()
+            .expect("policy")
+            .stale
+            .clone()
+            .expect("P16")
+    );
+    registration_outputs(
+        &mut bus,
+        &clock.identity,
+        &stale.binding,
+        &[
+            F::HoldNewAttempts,
+            F::RequestOpenCustodyRecovery,
+            F::StartStaleAge,
+        ],
+        &[O::RegistrationExpired],
+    );
+    assert_eq!(bus.state(&candidate).binding.status, Status::Verified);
+    assert_eq!(originals(&mut bus, &old), mail);
+    let fields = bus.hash();
+    let outputs = bus.outboxes();
+    let context = bus
+        .relay
+        .machine_input_context(&clock.identity)
+        .expect("original input context")
+        .expect("persisted actual first clock observation");
+    let replay = restarted
+        .observe_native_registration(&clock)
+        .expect("exact original clock replay after restart");
+    assert!(replay.replay);
+    assert_eq!(replay.result.expect("original disposition").next, stale);
+    assert_eq!(bus.hash(), fields);
+    assert_eq!(bus.outboxes(), outputs);
+    assert_eq!(
+        restarted
+            .machine_input_context(&clock.identity)
+            .expect("same first observation context"),
+        Some(context.clone())
+    );
+    assert!(
+        outputs
+            .iter()
+            .filter(|item| item.causation == clock.identity)
+            .all(|item| item.context == context)
+    );
+    restarted
+        .observe_registration_clock(&old.registration.name)
+        .expect("no new displaced timer after Stale");
+    assert_eq!(bus.state(&old), stale);
+    assert_eq!(bus.hash(), fields);
+    assert!(!outputs.iter().any(|item| matches!(&item.output,
+        Output::RegistrationEvent(event) if event.kind == O::RegistrationReplaced)));
+}
+
+#[test]
+#[trace("FR-1576-AC-1", "FR-1576-AC-2", "FR-1576-AC-3", "FR-1576-AC-4")]
+fn normal_displaced_clock_cannot_expire_after_the_exact_candidate_actually_becomes_live() {
+    let mut configured = policies(60_000);
+    let policy = duration("normal-displaced-wait", 250);
+    configured
+        .registration
+        .as_mut()
+        .expect("fixture policy")
+        .displaced = Some(policy.clone());
+    let mut bus = Bus::new("normal-clock-candidate-race", configured, false);
+    let (old, candidate, displaced) = held_claim(&mut bus);
+    let mail = originals(&mut bus, &old);
+    let wait = original_native_end(&mut bus, &old, &policy);
+    let verified = bus.state(&candidate);
+    bus.relay
+        .commit_identity(&IdentityCommit {
+            registration: Some(candidate.registration.clone()),
+            ..Default::default()
+        })
+        .expect("normal exact candidate first heartbeat consumes its held admission");
+    let live = bus.state(&candidate);
+    assert_eq!(live.binding.status, Status::Live);
+    assert_eq!(live.binding.revision, 3);
+    assert_eq!(live.binding.native, candidate.native);
+    assert_eq!(live.binding.queue, candidate.registration.name);
+    assert_eq!(live.request, verified.request);
+    assert_eq!(
+        live.deadlines[..verified.deadlines.len()],
+        verified.deadlines
+    );
+    let admitted = bus.owner.last();
+    let lease = live
+        .binding
+        .lease
+        .as_ref()
+        .expect("candidate's own approved original P15");
+    assert_eq!(lease.start_event, admitted.identity);
+    assert_eq!(lease.purpose, ClockPurpose::Registration);
+    registration_outputs(
+        &mut bus,
+        &admitted.identity,
+        &live.binding,
+        &[
+            F::AdmitLive,
+            F::RenewRegistrationLease,
+            F::MarkPublicationDirty,
+        ],
+        &[],
+    );
+    assert_eq!(
+        bus.relay
+            .current_registration(&candidate.registration.name)
+            .expect("sole Live current read")
+            .expect("candidate is current")
+            .binding,
+        live.binding
+    );
+    assert!(
+        bus.relay
+            .current_registration(&old.registration.name)
+            .expect("old fenced read")
+            .is_none()
+    );
+    let old_current = bus.state(&old);
+    assert_eq!(old_current.binding, displaced.binding);
+    assert_eq!(
+        old_current
+            .replacement
+            .as_ref()
+            .expect("actual current intent")
+            .phase,
+        ReplacementPhase::Admitted
+    );
+    let original_intent = displaced
+        .replacement
+        .as_ref()
+        .expect("original held intent");
+    let admitted_intent = old_current
+        .replacement
+        .as_ref()
+        .expect("actual admitted intent");
+    assert_eq!(admitted_intent.request, original_intent.request);
+    assert_eq!(admitted_intent.token, original_intent.token);
+    assert_eq!(admitted_intent.fence, original_intent.fence);
+    let outputs = bus.outboxes();
+    elapsed_original(&mut bus, &wait.deadline);
+    assert!(
+        matches!(bus.relay.observe_registration_clock(&old.registration.name),
+        Err(Error::Machine(ref rejection)) if rejection.code == RejectionCode::Blocked)
+    );
+    assert_eq!(bus.state(&old), old_current);
+    assert_eq!(bus.state(&candidate), live);
+    assert_eq!(bus.outboxes(), outputs);
+    assert_eq!(
+        bus.relay
+            .registration_displaced_wait(&old.registration.name)
+            .expect("original wait after successor race"),
+        Some(wait)
+    );
+    assert_eq!(originals(&mut bus, &old), mail);
+    assert!(!outputs.iter().any(|item| matches!(&item.output,
+        Output::RegistrationEvent(event) if event.kind == O::RegistrationExpired || event.kind == O::RegistrationReplaced)));
+}
+
+#[test]
+#[trace("FR-1576-AC-1", "FR-1576-AC-2", "FR-1576-AC-3", "FR-1576-AC-4")]
 fn normal_clock_consumes_the_actual_original_once_and_restart_preserves_custody() {
     let mut bus = Bus::new("qualified-clock", policies(250), false);
     let record = NativeRecord::new(
@@ -1818,17 +2984,20 @@ fn normal_clock_consumes_the_actual_original_once_and_restart_preserves_custody(
         false,
     );
     let live = bus.live(&record);
+    queue_original(&mut bus, &record);
+    let mail = originals(&mut bus, &record);
     let deadline = live
         .binding
         .lease
         .as_ref()
         .expect("actual P15 original")
         .clone();
-    bus.owner
-        .clocks
+    let owner_calls = bus
+        .owner
+        .observations
         .lock()
-        .expect("independent clock owner")
-        .insert(deadline.identity.clone(), deadline.clone());
+        .expect("native owner calls")
+        .len();
     let budget = Instant::now();
     while bus.relay.relay_now_ms().expect("actual Redis TIME") < deadline.ends_at_ms {
         assert!(
@@ -1857,20 +3026,62 @@ fn normal_clock_consumes_the_actual_original_once_and_restart_preserves_custody(
             .ended_by
             .is_some()
     );
-    let original = bus.owner.last();
-    assert_eq!(original.purpose, Purpose::Clock);
-    assert_eq!(original.deadline.as_ref(), Some(&deadline));
+    assert_eq!(
+        bus.owner
+            .observations
+            .lock()
+            .expect("native owner calls")
+            .len(),
+        owner_calls,
+        "ordinary P15 expiry uses configured Relay clock authority and no new native proof"
+    );
+    let original = &stale
+        .processed
+        .last()
+        .expect("actual ordinary clock original")
+        .event;
+    assert_eq!(original.kind, Kind::RegistrationDeadlineElapsed);
+    assert_eq!(original.actor, Actor::Clock);
+    assert_eq!(original.actor_identity, owner("redis-clock"));
+    assert_eq!(original.native, record.native);
+    assert_eq!(original.deadline.as_ref(), Some(&deadline.identity));
+    assert_eq!(original.expected_revision, live.binding.revision);
+    assert_eq!(
+        stale
+            .binding
+            .lease
+            .as_ref()
+            .expect("original consumed P15")
+            .ended_by
+            .as_ref(),
+        Some(&original.identity)
+    );
+    assert_eq!(
+        stale.deadlines.last().expect("original P16").start_event,
+        original.identity
+    );
+    registration_outputs(
+        &mut bus,
+        &original.identity,
+        &stale.binding,
+        &[
+            F::HoldNewAttempts,
+            F::RequestOpenCustodyRecovery,
+            F::StartStaleAge,
+        ],
+        &[O::RegistrationExpired],
+    );
+    let context = bus
+        .relay
+        .machine_input_context(&original.identity)
+        .expect("original ordinary clock context")
+        .expect("persisted first actual receipt");
     let fields = bus.hash();
     let outboxes = bus.outboxes();
-    let replay = bus
-        .relay
-        .observe_native_registration(&original)
-        .expect("exact clock recovery");
-    assert!(replay.replay);
-    assert_eq!(
-        replay.result.expect("original clock disposition").next,
-        stale
-    );
+    bus.relay
+        .observe_registration_clock(&record.registration.name)
+        .expect("normal repeated clock observation");
+    assert_eq!(bus.state(&record), stale);
     assert_eq!(bus.hash(), fields);
     assert_eq!(bus.outboxes(), outboxes);
     assert_eq!(
@@ -1890,6 +3101,12 @@ fn normal_clock_consumes_the_actual_original_once_and_restart_preserves_custody(
         .collect();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].acknowledgement.is_none());
+    assert!(
+        outboxes
+            .iter()
+            .filter(|item| item.causation == original.identity)
+            .all(|item| item.context == context)
+    );
     let url = std::env::var("IX_RELAY_TEST_URL").expect("explicit test service");
     let mut restarted = Relay::connect(&url, Duration::from_secs(2))
         .expect("new adapter")
@@ -1903,8 +3120,15 @@ fn normal_clock_consumes_the_actual_original_once_and_restart_preserves_custody(
         restarted
             .registration_for_queue(&record.registration.name)
             .expect("restart readback"),
-        Some(stale)
+        Some(stale.clone())
     );
+    assert_eq!(
+        restarted
+            .machine_input_context(&original.identity)
+            .expect("same original receipt context"),
+        Some(context)
+    );
+    assert_eq!(originals(&mut bus, &record), mail);
     assert_eq!(bus.hash(), fields);
 }
 
