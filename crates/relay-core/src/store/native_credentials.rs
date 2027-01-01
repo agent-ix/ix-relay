@@ -12,7 +12,10 @@ use crate::{
     machine::{EvidenceRef, RegistrationBindingRef, Rejection, RejectionCode},
 };
 
-pub(super) type NativeCredentialCut = (RegistrationBindingRef, Vec<(String, super::PublicationFence)>);
+pub(super) type NativeCredentialCut = (
+    RegistrationBindingRef,
+    Vec<(String, super::PublicationFence)>,
+);
 
 fn qualified(
     reference: &EvidenceRef,

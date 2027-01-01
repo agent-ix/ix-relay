@@ -1359,15 +1359,19 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                         result = Some(value);
                         break;
                     }
-                    Err(error @ relay_core::Error::Machine(_))
-                        if matches!(&error, relay_core::Error::Machine(rejection) if rejection.code == relay_core::machine::RejectionCode::EvidenceUnknown) => { unavailable = Some(error); }
+                    Err(error @ relay_core::Error::Machine(_)) if matches!(&error, relay_core::Error::Machine(rejection) if rejection.code == relay_core::machine::RejectionCode::EvidenceUnknown) =>
+                    {
+                        unavailable = Some(error);
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
             let (removed, _, _) = match result {
                 Some(value) => value,
                 None => {
-                    if let Some(error) = unavailable { return Err(error.into()); }
+                    if let Some(error) = unavailable {
+                        return Err(error.into());
+                    }
                     relay.unregister_openshell_with_run_token(&recipient, &proof, None)?
                 }
             };
