@@ -2041,6 +2041,7 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-19430-AC-4")]
     fn native_rpc_closed_channel_reports_child_exit_without_deadline_claim() {
         let (send, lines) = mpsc::sync_channel(1);
         drop(send);
@@ -2052,6 +2053,7 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-19430-AC-4")]
     fn native_rpc_expired_deadline_still_refuses_without_wait_extension() {
         let (_send, lines) = mpsc::sync_channel(1);
         let mut rpc = exited_native_rpc(lines);

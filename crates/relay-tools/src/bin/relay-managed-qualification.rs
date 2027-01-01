@@ -5243,6 +5243,7 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-19430-AC-2", "FR-19430-AC-4")]
     fn native_capture_keeps_bound_preflight_stderr_and_rpc_with_redaction() {
         let (_root, home, output) = native_capture_home();
         private_write(
