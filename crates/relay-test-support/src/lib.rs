@@ -16,6 +16,7 @@ use std::{
 use relay_core::Relay;
 
 pub mod directory;
+pub mod registration;
 
 static CASE: AtomicU64 = AtomicU64::new(0);
 

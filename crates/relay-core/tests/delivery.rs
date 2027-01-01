@@ -12,12 +12,16 @@ use relay_core::{
         AssignmentSchema, AssignmentState, CLOCK_SKEW_MS, ManagedAssignmentStamp, STALE_AFTER_MS,
         assignment_state,
     },
+    directory_observation::{SourceAssociation, SourceDomain},
     receipts::{
         CodexQueueAcceptance, CodexTurn, DeliveryEvidence, FleetRelease, InboxEntry,
         ReceiptOutcome, ReceiptRequest,
     },
 };
-use relay_test_support::Bus;
+use relay_test_support::{
+    Bus,
+    registration::{QualifiedRegistry, policies},
+};
 
 #[path = "fixtures/redis_fault.rs"]
 mod redis_fault;
@@ -187,18 +191,35 @@ fn setup_session(test: &str, recipient_session: &str) -> Option<(Bus, Registrati
     };
     let receiver = registration(recipient_session, "code", "w1:p1");
     let sender = registration("sender", "plan", "w1:p2");
-    bus.relay.register(&receiver).unwrap();
-    bus.relay.register(&sender).unwrap();
-    let rev = bus
-        .relay
-        .begin_directory_observation(&receiver.machine)
-        .unwrap();
-    assert!(
-        bus.relay
-            .publish_directory(&rev, &rev.event, &[receiver.clone(), sender.clone()])
-            .unwrap()
-    );
+    let authority = QualifiedRegistry::new(receiver.machine.clone());
+    bus.relay = authority.configure(bus.relay);
+    let sources = [
+        association(recipient_session, "code", Some("w1:p1")),
+        association("sender", "plan", Some("w1:p2")),
+    ];
+    for (registration, source) in [&receiver, &sender].into_iter().zip(sources) {
+        let record = authority.admit(registration.clone(), source, None);
+        authority.enroll(&mut bus.relay, &record);
+    }
+    authority.publish(&mut bus.relay, &[receiver.clone(), sender.clone()]);
     Some((bus, receiver, sender))
+}
+fn association(session: &str, tab: &str, pane: Option<&str>) -> SourceAssociation {
+    SourceAssociation {
+        domain: if pane.is_some() {
+            SourceDomain::Herdr
+        } else {
+            SourceDomain::Native
+        },
+        session: session.parse().unwrap(),
+        address: format!("fixture:work:{tab}").parse().unwrap(),
+        pane: pane.map(|pane| relay_core::registration::PaneLocator {
+            machine: "fixture".parse().unwrap(),
+            workspace: "w1".parse().unwrap(),
+            tab: format!("w1:t-{tab}").parse().unwrap(),
+            pane: pane.parse().unwrap(),
+        }),
+    }
 }
 fn scope(author: &str, ticket: &str) -> LaneScope {
     LaneScope {
@@ -226,10 +247,87 @@ fn namespace(bus: &mut Bus) -> BTreeMap<String, Vec<u8>> {
     bus.keys()
         .into_iter()
         .map(|key| {
-            let value: Vec<u8> = redis::cmd("DUMP").arg(&key).query(&mut bus.raw).unwrap();
+            let value = relay_test_support::canonical_dump(&mut bus.raw, &key);
             (key, value)
         })
         .collect()
+}
+fn custody_namespace(bus: &mut Bus) -> BTreeMap<String, Vec<u8>> {
+    let authority = bus.key("machine-authority:v2");
+    namespace(bus)
+        .into_iter()
+        .filter(|(key, _)| key != &authority)
+        .collect()
+}
+fn current_authority(
+    bus: &mut Bus,
+    receiver: &Registration,
+) -> (
+    relay_core::registration::State,
+    relay_core::directory::Record,
+) {
+    let state = bus
+        .relay
+        .registration_for_queue(&receiver.name)
+        .unwrap()
+        .unwrap();
+    let watcher = policies().directory.unwrap().watcher.unwrap();
+    let publication = bus
+        .relay
+        .directory_state(&relay_core::directory::publication_subject(
+            &receiver.machine,
+            &watcher,
+        ))
+        .unwrap()
+        .unwrap();
+    (state, publication)
+}
+
+fn forget_original_recipient_bindings(bus: &mut Bus, receiver: &Registration, claimed: bool) {
+    let key = bus.key(&format!(
+        "{}:{}",
+        if claimed { "inflight" } else { "inbox" },
+        receiver.name
+    ));
+    let rows: Vec<String> = bus.raw.lrange(&key, 0, -1).unwrap();
+    let mut removed = 0;
+    for (offset, row) in rows.iter().enumerate() {
+        let (header, body) = if claimed {
+            let mut parts = row.splitn(4, ' ');
+            let header = [
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+            ]
+            .join(" ");
+            (Some(header), parts.next().unwrap())
+        } else {
+            (None, row.as_str())
+        };
+        let mut stored: serde_json::Value = serde_json::from_str(body).unwrap();
+        if stored.get("assignment").is_some() {
+            let original = stored["_relay"]["original"].clone();
+            assert!(
+                stored["_relay"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("registration_binding")
+                    .is_some()
+            );
+            assert_eq!(stored["_relay"]["original"], original);
+            let body = serde_json::to_string(&stored).unwrap();
+            let edited = header.map_or_else(|| body.clone(), |header| format!("{header} {body}"));
+            let _: () = bus
+                .raw
+                .lset(&key, isize::try_from(offset).unwrap(), edited)
+                .unwrap();
+            removed += 1;
+        }
+    }
+    assert!(
+        removed > 0,
+        "fixture removes only original per-message recipient proof"
+    );
 }
 fn proof(bus: &mut Bus, address: &str) -> relay_core::DirectoryRecipient {
     let DirectoryRead::Unique(proof) = bus
@@ -314,6 +412,7 @@ fn codex_fleet_custody_survives_reaping_and_old_readers() {
     assert_eq!(prepared.states, [AssignmentState::Current]);
     let claims: Vec<_> = prepared.claims.into_iter().collect::<Option<_>>().unwrap();
     let (mut dropping, proxy) = redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", || true);
+    dropping = dropping.with_machine_policies(policies());
     assert!(
         dropping
             .reserve_codex_fleet(agent, batch, session, &claims)
@@ -487,6 +586,7 @@ fn codex_fleet_custody_survives_reaping_and_old_readers() {
     let inbox = bus.key(&format!("inbox:{agent}"));
     let _: usize = bus.raw.rpush(&inbox, vec![filler; 4097]).unwrap();
     let (mut dropping, proxy) = redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", || true);
+    dropping = dropping.with_machine_policies(policies());
     assert!(
         dropping
             .settle_codex_fleet(agent, batch, session, &claims, turn)
@@ -742,9 +842,15 @@ fn openshell_preparation_supports_managed_assignments_and_retains_unvalidated_fe
         }),
         last_seen_ms: 1,
     };
-    bus.relay
-        .register_openshell(&receiver, &recipient, &[])
-        .unwrap();
+    let authority = QualifiedRegistry::new(receiver.machine.clone());
+    bus.relay = authority.configure(bus.relay);
+    let record = authority.admit(
+        receiver.clone(),
+        association("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "code", None),
+        Some(recipient.clone()),
+    );
+    authority.enroll(&mut bus.relay, &record);
+    authority.publish(&mut bus.relay, std::slice::from_ref(&receiver));
     // FR-072 is supported for the genuine native registration; absence of a Herdr
     // pane must not turn supported work into a marker-only or silent-drop path.
     bus.relay
@@ -777,17 +883,19 @@ fn openshell_preparation_supports_managed_assignments_and_retains_unvalidated_fe
     );
     let mut replaced = recipient.clone();
     replaced.sandbox_id = "different-native-instance".into();
-    let before = namespace(&mut bus);
+    let before = custody_namespace(&mut bus);
+    let authority_before = current_authority(&mut bus, &receiver);
     assert!(
         bus.relay
             .prepare_openshell_delivery(&receiver.name, popped.batch.unwrap(), &replaced)
             .is_err()
     );
     assert_eq!(
-        namespace(&mut bus),
+        custody_namespace(&mut bus),
         before,
         "changed native target must retain lease without receipts"
     );
+    assert_eq!(current_authority(&mut bus, &receiver), authority_before);
     let snapshot = bus
         .relay
         .prepare_openshell_delivery(&receiver.name, popped.batch.unwrap(), &recipient)
@@ -830,7 +938,8 @@ fn openshell_preparation_supports_managed_assignments_and_retains_unvalidated_fe
         };
         let edited = format!("{header} {}", serde_json::to_string(&body).unwrap());
         let _: () = bus.raw.lset(&key, -1, edited).unwrap();
-        let before = namespace(&mut bus);
+        let before = custody_namespace(&mut bus);
+        let authority_before = current_authority(&mut bus, &receiver);
         assert!(
             bus.relay
                 .prepare_openshell_delivery(&receiver.name, batch, &recipient)
@@ -838,10 +947,11 @@ fn openshell_preparation_supports_managed_assignments_and_retains_unvalidated_fe
             "fence {fence}"
         );
         assert_eq!(
-            namespace(&mut bus),
+            custody_namespace(&mut bus),
             before,
             "fence {fence}: failure must retain lease and receipt truth"
         );
+        assert_eq!(current_authority(&mut bus, &receiver), authority_before);
         // Remove only this synthetic row after its no-write oracle, so it does
         // not alter the next independent fence's claimed batch.
         let _: () = bus.raw.del(&key).unwrap();
@@ -1096,7 +1206,7 @@ fn changed_authority_or_direct_clear_is_uncertain_and_missing_recipient_is_retai
                     .unwrap();
             }
             "recipient" => {
-                let _: usize = bus.raw.del(bus.key("directory:fixture")).unwrap();
+                forget_original_recipient_bindings(&mut bus, &receiver, true);
             }
             _ => unreachable!(),
         }
@@ -1201,7 +1311,7 @@ fn delivery_recovery_conflict_and_lost_committed_reply_never_return_a_successful
                 1,
             )
             .unwrap();
-        let mut changing = bus.another_connection();
+        let mut changing = bus.another_connection().with_machine_policies(policies());
         let (mut guarded, proxy) =
             redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", move || {
                 if !lose_reply {
@@ -1209,6 +1319,7 @@ fn delivery_recovery_conflict_and_lost_committed_reply_never_return_a_successful
                 }
                 lose_reply
             });
+        guarded = guarded.with_machine_policies(policies());
         let result =
             guarded.prepare_delivery(&receiver.name, popped.batch.unwrap(), Popper::Watcher);
         assert!(
@@ -1255,8 +1366,8 @@ fn plain_pop_watches_assignments_arriving_after_discovery_before_removing_a_repl
             return;
         };
         assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 0);
-        let mut assigning = bus.another_connection();
-        let mut clearing = bus.another_connection();
+        let mut assigning = bus.another_connection().with_machine_policies(policies());
+        let mut clearing = bus.another_connection().with_machine_policies(policies());
         let mut raw = redis::Client::open(bus.url.as_str())
             .unwrap()
             .get_connection()
@@ -1296,6 +1407,7 @@ fn plain_pop_watches_assignments_arriving_after_discovery_before_removing_a_repl
                 ),
             ],
         );
+        guarded = guarded.with_machine_policies(policies());
         let result = guarded.pop_inbox(&receiver.name, NonZeroUsize::new(20).unwrap());
         drop(guarded);
         proxy.join().unwrap();
@@ -1370,12 +1482,13 @@ fn delivery_recovery_ordinary_preparation_does_not_conflict_with_another_lanes_r
         .send(&message(&receiver.name, "ordinary queued text"))
         .unwrap();
     let popped = claim(&mut bus, &receiver);
-    let mut changing = bus.another_connection();
+    let mut changing = bus.another_connection().with_machine_policies(policies());
     let other = message(&sender.name, "unrelated receipt traffic");
     let (mut guarded, proxy) = redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", move || {
         changing.send(&other).unwrap();
         false
     });
+    guarded = guarded.with_machine_policies(policies());
     let snapshot = guarded
         .prepare_delivery(&receiver.name, popped.batch.unwrap(), Popper::Watcher)
         .unwrap();
@@ -1589,7 +1702,7 @@ fn withheld_assignments_keep_their_place_and_hold_no_other_mail_back() {
             .unwrap();
     }
     bus.relay.send(&message(agent, "mail")).unwrap();
-    let _: usize = bus.raw.del(bus.key("directory:fixture")).unwrap();
+    forget_original_recipient_bindings(&mut bus, &receiver, false);
     let waiting = |bus: &mut Bus| -> Vec<String> {
         let waiting = bus
             .relay

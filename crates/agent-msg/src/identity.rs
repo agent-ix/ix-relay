@@ -79,13 +79,116 @@ pub struct HookRequest<'a> {
     pub event: Event,
 }
 
+pub(crate) struct CapturedCallerSource {
+    codex_thread: Option<String>,
+    claude: Vec<ClaudeProcessSource<ClaudeSessionInput>>,
+}
+
+#[derive(Clone)]
+struct ClaudeSessionInput {
+    pid: u32,
+    proc_start: Option<String>,
+    session_id: String,
+}
+
+struct ClaudeProcessSource<R> {
+    pid: u32,
+    parent: u32,
+    process_start: Option<String>,
+    record: Option<R>,
+}
+
+/// One invocation's raw source snapshot; no address or native-generation proof.
+#[derive(Default)]
+pub(crate) struct CallerSource(std::cell::OnceCell<CapturedCallerSource>);
+
+impl From<CapturedCallerSource> for CallerSource {
+    fn from(source: CapturedCallerSource) -> Self {
+        let cell = std::cell::OnceCell::new();
+        let _ = cell.set(source);
+        Self(cell)
+    }
+}
+
+impl CallerSource {
+    fn get(&self) -> &CapturedCallerSource {
+        self.0.get_or_init(CapturedCallerSource::capture)
+    }
+}
+
+impl CapturedCallerSource {
+    /// A raw harness value, with no Claude-provider observation available.
+    pub(crate) fn from_codex_thread(codex_thread: Option<String>) -> Self {
+        Self {
+            codex_thread,
+            claude: Vec::new(),
+        }
+    }
+
+    fn capture() -> Self {
+        let codex_thread = std::env::var("CODEX_THREAD_ID").ok();
+        let claude = if codex_thread
+            .as_deref()
+            .is_some_and(|raw| raw.parse::<SessionId>().is_ok())
+        {
+            Vec::new()
+        } else {
+            read_claude_processes()
+                .into_iter()
+                .map(|source| ClaudeProcessSource {
+                    pid: source.pid,
+                    parent: source.parent,
+                    process_start: source.process_start,
+                    record: source.record.map(|record| ClaudeSessionInput {
+                        pid: record.pid,
+                        proc_start: record.proc_start,
+                        session_id: record.session_id,
+                    }),
+                })
+                .collect()
+        };
+        let mut source = Self::from_codex_thread(codex_thread);
+        source.claude = claude;
+        source
+    }
+
+    fn claude_record(&self) -> Option<ClaudeSessionInput> {
+        let mut previous: Option<&ClaudeProcessSource<ClaudeSessionInput>> = None;
+        for source in &self.claude {
+            if previous.is_some_and(|previous| previous.parent != source.pid) {
+                return None;
+            }
+            if let Some(record) = &source.record {
+                if same_process(record.pid, record.proc_start.as_deref(), source) {
+                    return Some(record.clone());
+                }
+            }
+            previous = Some(source);
+        }
+        None
+    }
+
+    fn session(&self) -> Option<SessionId> {
+        self.codex_thread
+            .as_deref()
+            .and_then(|raw| raw.parse().ok())
+            .or_else(|| self.claude_record()?.session_id.parse().ok())
+    }
+}
+
 fn process_registration(
     machine: &MachineName,
+    source: &CapturedCallerSource,
 ) -> Result<relay_core::Registration, enrollment::EnrollmentError> {
-    let session = if let Ok(session) = std::env::var("CODEX_THREAD_ID") {
-        session.parse()?
+    let session = if let Some(session) = &source.codex_thread {
+        session
+            .parse::<SessionId>()
+            .map_err(|_| "caller harness session identity is invalid")?
     } else {
-        caller_claude_session().ok_or("caller has no genuine harness session identity")?
+        source
+            .claude_record()
+            .and_then(|record| record.session_id.parse().ok())
+            .ok_or("caller has no genuine harness session identity")?
     };
     enrollment::current(machine, &session, SESSION_START_HERDR_BUDGET)
 }
@@ -94,6 +197,30 @@ fn process_registration(
 /// record and start time; inherited pane variables never establish ownership.
 #[implements("FR-074-AC-1")]
 fn caller_claude_record() -> Option<claude_wire::SessionRecord> {
+    read_claude_processes().into_iter().find_map(|source| {
+        source
+            .record
+            .as_ref()
+            .filter(|record| same_process(record.pid, record.proc_start.as_deref(), &source))?;
+        source.record
+    })
+}
+
+fn same_process<R>(
+    pid: u32,
+    recorded_start: Option<&str>,
+    source: &ClaudeProcessSource<R>,
+) -> bool {
+    #[cfg(target_os = "macos")]
+    let same_start = recorded_start.is_some_and(|start| {
+        Some(start.split_whitespace().collect::<Vec<_>>().join(" ")) == source.process_start
+    });
+    #[cfg(not(target_os = "macos"))]
+    let same_start = recorded_start == source.process_start.as_deref();
+    pid == source.pid && same_start
+}
+
+fn read_claude_processes() -> Vec<ClaudeProcessSource<claude_wire::SessionRecord>> {
     use herdr_cli::ProcessRunner;
     let output = herdr_cli::RealProcessRunner
         .run(
@@ -101,11 +228,16 @@ fn caller_claude_record() -> Option<claude_wire::SessionRecord> {
             &["LC_ALL=C", "TZ=UTC", "ps", "-axo", "pid=,ppid=,lstart="],
             Duration::from_secs(1),
         )
-        .ok()?;
+        .ok();
+    let Some(output) = output else {
+        return Vec::new();
+    };
     if !output.success {
-        return None;
+        return Vec::new();
     }
-    let text = String::from_utf8(output.stdout).ok()?;
+    let Ok(text) = String::from_utf8(output.stdout) else {
+        return Vec::new();
+    };
     let processes: std::collections::HashMap<u32, (u32, String)> = text
         .lines()
         .filter_map(|line| {
@@ -119,38 +251,47 @@ fn caller_claude_record() -> Option<claude_wire::SessionRecord> {
         .map(std::path::PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".claude"))
-        })?
-        .join("sessions");
+        });
+    let Some(directory) = directory else {
+        return Vec::new();
+    };
+    let directory = directory.join("sessions");
     let mut pid = std::process::id();
+    let mut sources = Vec::new();
     for _ in 0..32 {
-        let (parent, _mac_start) = processes.get(&pid)?;
-        if let Ok(file) = std::fs::File::open(directory.join(format!("{pid}.json"))) {
+        let Some((parent, _mac_start)) = processes.get(&pid) else {
+            break;
+        };
+        let record = if let Ok(file) = std::fs::File::open(directory.join(format!("{pid}.json"))) {
             use std::io::Read;
-            if let Ok(record) =
-                serde_json::from_reader::<_, claude_wire::SessionRecord>(file.take(64 * 1024))
-            {
-                #[cfg(target_os = "macos")]
-                let same_start = record.proc_start.as_deref().is_some_and(|s| {
-                    s.split_whitespace().collect::<Vec<_>>().join(" ") == *_mac_start
-                });
-                #[cfg(not(target_os = "macos"))]
-                let same_start =
-                    record.proc_start == relay_core::socket_status::proc_start_time(pid);
-                if record.pid == pid && same_start {
-                    return Some(record);
-                }
-            }
+            serde_json::from_reader::<_, claude_wire::SessionRecord>(file.take(64 * 1024)).ok()
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
+        let process_start = Some(_mac_start.clone());
+        #[cfg(not(target_os = "macos"))]
+        let process_start = relay_core::socket_status::proc_start_time(pid);
+        let source = ClaudeProcessSource {
+            pid,
+            parent: *parent,
+            process_start,
+            record,
+        };
+        let matched = source
+            .record
+            .as_ref()
+            .is_some_and(|record| same_process(record.pid, record.proc_start.as_deref(), &source));
+        sources.push(source);
+        if matched {
+            break;
         }
         if *parent == 0 || *parent == pid {
             break;
         }
         pid = *parent;
     }
-    None
-}
-
-fn caller_claude_session() -> Option<SessionId> {
-    caller_claude_record()?.session_id.parse().ok()
+    sources
 }
 
 /// Verify the explicit placement recovery from the caller's own live socket
@@ -236,10 +377,16 @@ fn caller_socket_is_private(record: &claude_wire::SessionRecord) -> bool {
 
 /// Interactive commands heal their own enrollment from live session evidence.
 pub fn derive(relay: &mut Relay, machine: &MachineName) -> Result<Option<Identity>, IdentityError> {
-    let session = std::env::var("CODEX_THREAD_ID")
-        .ok()
-        .and_then(|value| value.parse::<SessionId>().ok())
-        .or_else(caller_claude_session);
+    derive_with_source(relay, machine, &CallerSource::default())
+}
+
+pub(crate) fn derive_with_source(
+    relay: &mut Relay,
+    machine: &MachineName,
+    caller: &CallerSource,
+) -> Result<Option<Identity>, IdentityError> {
+    let source = caller.get();
+    let session = source.session();
     if let Some(session) = session
         && let Some(registration) = relay.directory_session(machine, &session)?
     {
@@ -250,7 +397,7 @@ pub fn derive(relay: &mut Relay, machine: &MachineName) -> Result<Option<Identit
             source: Source::Location,
         }));
     }
-    match process_registration(machine) {
+    match process_registration(machine, source) {
         Ok(registration) => {
             enrollment::enroll(relay, &registration)?;
             Ok(Some(Identity {

@@ -3,6 +3,9 @@
 //! Pure M16 registration authority (FR-1576). The pinned operating table selects
 //! every move; source records establish guards and adapters commit exact effects.
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixture;
+
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

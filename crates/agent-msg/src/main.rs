@@ -679,7 +679,15 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             });
         }
     };
-    dispatch(cli, settings, body, relay, out, redial)
+    dispatch(
+        cli,
+        settings,
+        body,
+        relay,
+        out,
+        redial,
+        identity::CallerSource::default(),
+    )
 }
 
 #[implements("FR-039-AC-5", "FR-081-AC-1")]
@@ -690,6 +698,7 @@ fn dispatch(
     mut relay: Relay,
     mut out: impl Write,
     redial: retry::Redial,
+    caller: identity::CallerSource,
 ) -> Result<(), BoxError> {
     match cli.cmd {
         Cmd::DeliveryStatus {
@@ -765,13 +774,14 @@ fn dispatch(
                 )?;
                 return Ok(());
             }
-            let mut resolved = resolve_send_target(&mut relay, &settings.machine.value, &to)
-                .map_err(|error| send_result::failure(send_result::Stage::Resolve, error))?;
+            let mut resolved =
+                resolve_send_target(&mut relay, &settings.machine.value, &to, &caller)
+                    .map_err(|error| send_result::failure(send_result::Stage::Resolve, error))?;
             let broadcast = matches!(resolved.target, relay_core::Target::All);
             let unreadable = resolved.unreadable;
             let mut msg = Message {
                 from: (|| -> Result<AgentName, BoxError> {
-                    let id = me(None, &mut relay, &settings.machine.value)?;
+                    let id = me(None, &mut relay, &settings.machine.value, &caller)?;
                     let address = relay
                         .agent(&id)?
                         .and_then(|r| r.full_address())
@@ -866,6 +876,7 @@ fn dispatch(
                 &redial,
                 as_address.as_ref(),
                 &settings.machine.value,
+                &caller,
             )?;
             let peeked = relay.peek_inbox(&name, max)?;
             if json {
@@ -930,7 +941,7 @@ fn dispatch(
         Cmd::Inbox {
             dead: true, max, ..
         } => {
-            let name = me(None, &mut relay, &settings.machine.value)?;
+            let name = me(None, &mut relay, &settings.machine.value, &caller)?;
             let found = relay.dead_letters(&name, max)?;
             if found.messages.is_empty() && found.rejected.is_empty() {
                 writeln!(out, "no dead letters")?;
@@ -948,7 +959,7 @@ fn dispatch(
             }
         }
         Cmd::Inbox { count: true, .. } => {
-            let name = me(None, &mut relay, &settings.machine.value)?;
+            let name = me(None, &mut relay, &settings.machine.value, &caller)?;
             let n = relay.inbox_len(&name)?;
             writeln!(out, "{n}")?;
         }
@@ -966,7 +977,7 @@ fn dispatch(
             peek: false,
             as_address: None,
         } => {
-            let name = me(None, &mut relay, &settings.machine.value)?;
+            let name = me(None, &mut relay, &settings.machine.value, &caller)?;
             let popped = relay.pop_inbox(&name, max)?;
             if json {
                 let report = InboxReport::new(&popped, &display_book(&mut relay, &redial));
@@ -1333,7 +1344,7 @@ fn dispatch(
                 return Ok(());
             }
             let _ = kind;
-            let name = me(None, &mut relay, &settings.machine.value)?;
+            let name = me(None, &mut relay, &settings.machine.value, &caller)?;
             let address = display_book(&mut relay, &redial).label(&name);
             writeln!(out, "registered {address}")?;
         }
@@ -1410,7 +1421,7 @@ fn dispatch(
             option,
             recommend,
         } => {
-            let name = me(None, &mut relay, &settings.machine.value)?;
+            let name = me(None, &mut relay, &settings.machine.value, &caller)?;
             let outcome = escalate::run_escalate(
                 &mut relay,
                 &name,
@@ -1485,7 +1496,7 @@ fn dispatch(
             // `derive` propagates as a real error here (via `?`), not a
             // silently-swallowed "not a lead".
             let identity = retry::read(&mut relay, &redial, |r| {
-                derive_or_hint(r, &settings.machine.value)
+                derive_or_hint(r, &settings.machine.value, &caller)
             })?;
             let address = identity.as_ref().and_then(|id| {
                 display_book(&mut relay, &redial)
@@ -1536,8 +1547,9 @@ fn require_interactive_claim(
 fn derive_or_hint(
     relay: &mut Relay,
     machine: &MachineName,
+    caller: &identity::CallerSource,
 ) -> Result<Option<identity::Identity>, BoxError> {
-    identity::derive(relay, machine).map_err(|e| match e {
+    identity::derive_with_source(relay, machine, caller).map_err(|e| match e {
         identity::IdentityError::Relay(e) => e.into(),
     })
 }
@@ -1549,13 +1561,14 @@ fn me(
     explicit_name: Option<&str>,
     relay: &mut Relay,
     machine: &MachineName,
+    caller: &identity::CallerSource,
 ) -> Result<AgentName, BoxError> {
     let _ = explicit_name; // Preserved environment metadata, never a routing identity.
     // AGE-2018 PR review, finding 11: a genuine Redis failure inside
     // `derive` must surface as itself, not get relabeled "set
     // AGENT_MSG_NAME" — that message is only for the real "not a lead" case
     // (`Ok(None)`).
-    match derive_or_hint(relay, machine)? {
+    match derive_or_hint(relay, machine, caller)? {
         Some(id) => Ok(id.name),
         None => Err(
             "no verified lead location; run the genuine terminal session in Herdr (Codex requires --no-daemon)"
@@ -1572,9 +1585,10 @@ fn inbox_peek_target(
     redial: &retry::Redial,
     address: Option<&relay_core::Address>,
     machine: &MachineName,
+    caller: &identity::CallerSource,
 ) -> Result<AgentName, BoxError> {
     let Some(address) = address else {
-        return me(None, relay, machine);
+        return me(None, relay, machine, caller);
     };
     match retry::read(relay, redial, |r| Ok(r.directory_recipient(address)?))? {
         relay_core::DirectoryRead::Unique(recipient) => Ok(recipient.registration.name),
@@ -1691,6 +1705,7 @@ fn resolve_send_target(
     relay: &mut Relay,
     machine: &MachineName,
     input: &str,
+    caller: &identity::CallerSource,
 ) -> Result<SendTarget, BoxError> {
     if input == "all" {
         if !relay.directory_available(machine)? {
@@ -1705,7 +1720,7 @@ fn resolve_send_target(
         });
     }
     let address = if let Some(relative) = input.strip_prefix(':') {
-        let identity = identity::derive(relay, machine)?
+        let identity = identity::derive_with_source(relay, machine, caller)?
             .ok_or("relative addresses require this session's verified Herdr location")?;
         let sender = relay
             .agent(&identity.name)?
