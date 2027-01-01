@@ -158,6 +158,7 @@ fn registration_signals_field(host: &MachineName) -> Result<String> {
     field("registration-signals", host)
 }
 
+#[implements("FR-1575-AC-1")]
 pub(super) fn directory_registration_change(
     record: &OutboxRecord,
 ) -> Option<(directory::InputKind, RegistrationBindingRef)> {
@@ -1153,6 +1154,7 @@ impl Snapshot<'_> {
         Ok(())
     }
 
+    #[implements("FR-1575-AC-1", "FR-1575-AC-4")]
     fn acknowledge_directory_schedule(
         &mut self,
         event: &directory::Event,
@@ -2498,6 +2500,7 @@ impl Relay {
         self.apply_directory_inner(event, source, policy, None)
     }
 
+    #[implements("FR-1575-AC-1")]
     pub(super) fn registration_directory_signals(
         &mut self,
         host: &MachineName,
@@ -2519,6 +2522,7 @@ impl Relay {
         Ok(records)
     }
 
+    #[implements("FR-1575-AC-1", "FR-1575-AC-4")]
     pub(super) fn apply_directory_registration_signal(
         &mut self,
         event: &directory::Event,
@@ -2530,6 +2534,7 @@ impl Relay {
         self.apply_directory_inner(event, source, policy, Some((host, signal)))
     }
 
+    #[implements("FR-1575-AC-1", "FR-1575-AC-2", "FR-1575-AC-4")]
     fn apply_directory_inner(
         &mut self,
         event: &directory::Event,
