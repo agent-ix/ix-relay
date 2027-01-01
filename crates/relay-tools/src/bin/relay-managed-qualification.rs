@@ -15,7 +15,7 @@ use std::{
     net::{SocketAddr, TcpListener},
     num::NonZeroUsize,
     os::unix::{
-        fs::{OpenOptionsExt, PermissionsExt},
+        fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -177,6 +177,50 @@ fn pinned_image(value: &str) -> bool {
 
 fn native_namespace_filter(gateway: &str) -> String {
     format!("label={NATIVE_NAMESPACE_LABEL}={gateway}")
+}
+
+#[implements("FR-19430-AC-2", "FR-19430-AC-7")]
+fn native_cleanup_complete(
+    bytes: &[u8],
+    name: &str,
+    id: Option<&str>,
+    elapsed: Duration,
+    bound: Duration,
+) -> Result<bool> {
+    if elapsed >= bound {
+        return Err(Error::Timeout("exact sandbox cleanup".into()));
+    }
+    let value: Value = serde_json::from_slice(bytes)?;
+    if value["next_page_token"] != "" {
+        return Err(Error::Assertion("sandbox cleanup list is incomplete"));
+    }
+    let sandboxes = value["sandboxes"]
+        .as_array()
+        .ok_or(Error::Input("sandbox cleanup list omitted sandboxes"))?;
+    let mut pending = false;
+    for sandbox in sandboxes {
+        let current_name = sandbox["name"]
+            .as_str()
+            .ok_or(Error::Input("sandbox cleanup name missing"))?;
+        let current_id = sandbox["id"]
+            .as_str()
+            .ok_or(Error::Input("sandbox cleanup immutable ID missing"))?;
+        if current_name == name || id == Some(current_id) {
+            if pending || current_name != name || id.is_some_and(|id| id != current_id) {
+                return Err(Error::Assertion(
+                    "sandbox cleanup identity changed or duplicated",
+                ));
+            }
+            if !matches!(
+                sandbox["phase"].as_str(),
+                Some("Deleting" | "Ready" | "Stopped" | "Error")
+            ) {
+                return Err(Error::Assertion("unknown sandbox cleanup phase"));
+            }
+            pending = true;
+        }
+    }
+    Ok(!pending)
 }
 
 #[implements("FR-19430-AC-2")]
@@ -505,6 +549,10 @@ impl Lab {
     }
 
     fn shell(&mut self, name: &str, args: &[String]) -> Result<Vec<u8>> {
+        self.shell_bounded(name, args, Duration::from_secs(300))
+    }
+
+    fn shell_bounded(&mut self, name: &str, args: &[String], bound: Duration) -> Result<Vec<u8>> {
         let mut scoped = vec![
             "--gateway".into(),
             self.config.gateway.clone(),
@@ -512,12 +560,7 @@ impl Lab {
             "default".into(),
         ];
         scoped.extend_from_slice(args);
-        self.execute(
-            name,
-            &self.config.openshell.clone(),
-            &scoped,
-            Duration::from_secs(300),
-        )
+        self.execute(name, &self.config.openshell.clone(), &scoped, bound)
     }
 
     fn agent(&mut self, name: &str, args: &[String]) -> Result<Vec<u8>> {
@@ -862,7 +905,7 @@ impl Lab {
         let uid = nix::unistd::geteuid().as_raw();
         let gid = nix::unistd::getegid().as_raw();
         let dockerfile = format!(
-            "FROM {}\nUSER 0\nRUN [\"apt-get\", \"update\"]\nRUN [\"apt-get\", \"install\", \"--yes\", \"--no-install-recommends\", \"bash\", \"ca-certificates\", \"git\", \"openssl\", \"libgcc-s1\", \"libstdc++6\", \"libssl3t64\"]\nCOPY --chmod=0755 relay-managed-qualification /opt/relay-fixture/runner\nCOPY codex-package/ /usr/local/\nCOPY --chmod=0755 agent-msg relay-watcher herdr codex-herdr-launcher /usr/local/bin/\nCOPY --chmod=0755 codex-herdr-launcher /opt/relay-launcher/codex\nCOPY --chown={uid}:{gid} sandbox /sandbox\nUSER {uid}:{gid}\nWORKDIR /sandbox/work\nENTRYPOINT [\"/opt/relay-fixture/runner\"]\n",
+            "FROM {}\nUSER 0\nRUN [\"apt-get\", \"update\"]\nRUN [\"apt-get\", \"install\", \"--yes\", \"--no-install-recommends\", \"bash\", \"ca-certificates\", \"git\", \"openssl\", \"python3\", \"libgcc-s1\", \"libstdc++6\", \"libssl3t64\"]\nCOPY --chmod=0755 relay-managed-qualification /opt/relay-fixture/runner\nCOPY codex-package/ /usr/local/\nCOPY --chmod=0755 agent-msg relay-watcher herdr codex-herdr-launcher /usr/local/bin/\nCOPY --chmod=0755 codex-herdr-launcher /opt/relay-launcher/codex\nCOPY --chown={uid}:{gid} sandbox /sandbox\nUSER {uid}:{gid}\nWORKDIR /sandbox/work\nENTRYPOINT [\"/opt/relay-fixture/runner\"]\n",
             self.config.base_image
         );
         private_write(&context.join("Dockerfile"), dockerfile.as_bytes())?;
@@ -1157,6 +1200,8 @@ impl Lab {
                 format!("aidlc.run={}", self.config.run_id),
                 "--env".into(),
                 "HOME=/sandbox/home".into(),
+                "--env".into(),
+                "IX_RELAY_CONTROL_FIXTURE=1".into(),
                 "--env".into(),
                 "PATH=/opt/relay-launcher:/usr/local/bin:/usr/bin:/bin".into(),
                 "--env".into(),
@@ -1657,10 +1702,40 @@ impl Lab {
 
     fn cleanup(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
+        let cleanup_started = Instant::now();
         if let Err(error) = self.stop_watcher() {
             errors.push(error.to_string());
         }
         if self.control_created {
+            // A failed actor has already retained its diagnostics; a live actor must do so now.
+            let running = self.docker(
+                "control-running",
+                &[
+                    "inspect".into(),
+                    "--format".into(),
+                    "{{.State.Running}}".into(),
+                    self.control(),
+                ],
+            );
+            match running {
+                Ok(bytes) if bytes == b"true\n" => {
+                    if let Err(error) = self.docker(
+                        "control-retain-diagnostics",
+                        &[
+                            "exec".into(),
+                            self.control(),
+                            format!("{FIXTURE_ROOT}/runner"),
+                            "control-diagnostics".into(),
+                            self.config.run_id.clone(),
+                        ],
+                    ) {
+                        errors.push(format!("source diagnostic retention failed: {error}"));
+                    }
+                }
+                Ok(bytes) if bytes == b"false\n" => {}
+                Ok(_) => errors.push("unknown source container running state".into()),
+                Err(error) => errors.push(error.to_string()),
+            }
             for (name, args) in [
                 ("control-final-logs", vec!["logs".into(), self.control()]),
                 (
@@ -1701,22 +1776,37 @@ impl Lab {
             if let Err(error) = self.retain_fixture_diagnostics() {
                 errors.push(format!("native diagnostic retention failed: {error}"));
             }
-            if let Err(error) = self.shell(
-                "cleanup-sandbox",
-                &["sandbox".into(), "delete".into(), self.sandbox()],
-            ) {
-                errors.push(error.to_string());
-            }
-            match self.shell(
-                "cleanup-sandbox-list",
-                &["sandbox".into(), "list".into(), "-o".into(), "json".into()],
-            ) {
-                Ok(bytes) => {
-                    if String::from_utf8_lossy(&bytes).contains(&self.sandbox()) {
-                        errors.push("exact sandbox still present after cleanup".into());
+            let cleaned = (|| {
+                let remaining = || {
+                    WAIT.checked_sub(cleanup_started.elapsed())
+                        .filter(|left| !left.is_zero())
+                        .ok_or_else(|| Error::Timeout("exact sandbox cleanup".into()))
+                };
+                self.shell_bounded(
+                    "cleanup-sandbox",
+                    &["sandbox".into(), "delete".into(), self.sandbox()],
+                    remaining()?,
+                )?;
+                loop {
+                    let bytes = self.shell_bounded(
+                        "cleanup-sandbox-list",
+                        &["sandbox".into(), "list".into(), "-o".into(), "json".into()],
+                        remaining()?,
+                    )?;
+                    if native_cleanup_complete(
+                        &bytes,
+                        &self.sandbox(),
+                        self.sandbox_id.as_deref(),
+                        cleanup_started.elapsed(),
+                        WAIT,
+                    )? {
+                        return Ok::<(), Error>(());
                     }
+                    thread::sleep(Duration::from_millis(100).min(remaining()?));
                 }
-                Err(error) => errors.push(error.to_string()),
+            })();
+            if let Err(error) = cleaned {
+                errors.push(error.to_string());
             }
         }
         if let Some(mut child) = self.gateway_process.take()
@@ -1779,6 +1869,17 @@ impl Lab {
                 }
                 Err(error) => errors.push(error.to_string()),
             }
+        }
+        match std::net::TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], self.config.gateway_port)),
+            Duration::from_millis(100),
+        ) {
+            Ok(_) => errors.push("run-owned gateway listener remains after cleanup".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
+            Err(error) => errors.push(format!("gateway listener absence is uncertain: {error}")),
+        }
+        if cleanup_started.elapsed() >= WAIT {
+            errors.push("original cleanup deadline exceeded".into());
         }
         if errors.is_empty() {
             for directory in [
@@ -2102,7 +2203,41 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
+#[implements("FR-19430-AC-3", "FR-19430-AC-4")]
+fn fixture_title_reply(request: &Value) -> Result<Option<String>> {
+    let Some(format) = request.pointer("/text/format") else {
+        return Ok(None);
+    };
+    if format["type"] == "text" {
+        return Ok(None);
+    }
+    let observed_schema = json!({
+        "additionalProperties":false,
+        "properties":{"title":{"maxLength":36,"minLength":1,"type":"string"}},
+        "required":["title"],"type":"object"
+    });
+    if format["type"] != "json_schema"
+        || format["name"] != "codex_output_schema"
+        || format["strict"] != true
+        || format["schema"] != observed_schema
+        || request["tools"]
+            .as_array()
+            .is_none_or(|tools| !tools.is_empty())
+    {
+        return Err(Error::Input(
+            "unobserved auxiliary response schema or tools",
+        ));
+    }
+    // Title generation can quote a send prompt, but cannot drive its tool call.
+    Ok(Some(serde_json::to_string(
+        &json!({"title":"Validate Relay smoke"}),
+    )?))
+}
+
 fn fixture_action(request: &Value, run_id: &str) -> Result<Option<FixtureAction>> {
+    if fixture_title_reply(request)?.is_some() {
+        return Ok(None);
+    }
     let Some((index, text)) = latest_user_text(request) else {
         return Ok(None);
     };
@@ -2197,6 +2332,22 @@ fn write_tool_response(
 }
 
 fn control_command(run_id: &str, name: &str, args: &[&str]) -> Result<Vec<u8>> {
+    scoped_control_command(run_id, name, args, WAIT)
+}
+
+fn scoped_control_command(
+    run_id: &str,
+    name: &str,
+    args: &[&str],
+    bound: Duration,
+) -> Result<Vec<u8>> {
+    let session = format!("relay-{run_id}");
+    let mut scoped = vec!["--session", session.as_str()];
+    scoped.extend_from_slice(args);
+    actor_command(name, Path::new("/usr/local/bin/herdr"), &scoped, bound)
+}
+
+fn actor_command(name: &str, program: &Path, args: &[&str], bound: Duration) -> Result<Vec<u8>> {
     let stem = format!(
         "{name}-{}",
         SystemTime::now()
@@ -2206,9 +2357,12 @@ fn control_command(run_id: &str, name: &str, args: &[&str]) -> Result<Vec<u8>> {
     );
     let output = Path::new("/sandbox/control-evidence").join(format!("{stem}.stdout"));
     let error = Path::new("/sandbox/control-evidence").join(format!("{stem}.stderr"));
-    let mut command = Command::new("/usr/local/bin/herdr");
+    save_json(
+        &Path::new("/sandbox/control-evidence").join(format!("{stem}.command.json")),
+        &json!({"program":program,"args":args,"bound_ms":bound.as_millis()}),
+    )?;
+    let mut command = Command::new(program);
     command
-        .args(["--session", &format!("relay-{run_id}")])
         .args(args)
         .stdin(Stdio::null())
         .stdout(
@@ -2226,9 +2380,14 @@ fn control_command(run_id: &str, name: &str, args: &[&str]) -> Result<Vec<u8>> {
                 .open(error)?,
         );
     let mut child = command.spawn()?;
-    let deadline = Instant::now() + WAIT;
+    let started = Instant::now();
+    let deadline = started + bound;
     loop {
         if let Some(status) = child.try_wait()? {
+            save_json(
+                &Path::new("/sandbox/control-evidence").join(format!("{stem}.status.json")),
+                &json!({"exit_code":status.code(),"elapsed_ms":started.elapsed().as_millis(),"timed_out":false}),
+            )?;
             if !status.success() {
                 return Err(Error::Command {
                     name: name.into(),
@@ -2239,13 +2398,263 @@ fn control_command(run_id: &str, name: &str, args: &[&str]) -> Result<Vec<u8>> {
         }
         if Instant::now() >= deadline {
             child.kill()?;
-            child.wait()?;
+            let status = child.wait()?;
+            save_json(
+                &Path::new("/sandbox/control-evidence").join(format!("{stem}.status.json")),
+                &json!({"exit_code":status.code(),"elapsed_ms":started.elapsed().as_millis(),"timed_out":true}),
+            )?;
             return Err(Error::Timeout(name.into()));
         }
         thread::sleep(Duration::from_millis(50));
     }
 }
 
+// The installed protocol22 API owns this response; no shared readiness type exists in this tree.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateHerdrSnapshotReply {
+    id: String,
+    result: PrivateHerdrSnapshotResult,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum PrivateHerdrSnapshotResult {
+    SessionSnapshot { snapshot: PrivateHerdrSnapshot },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateHerdrSnapshot {
+    protocol: u32,
+    version: String,
+    agents: Vec<Value>,
+    workspaces: Vec<Value>,
+    tabs: Vec<Value>,
+    panes: Vec<Value>,
+    layouts: Vec<Value>,
+    focused_pane_id: Option<String>,
+    focused_tab_id: Option<String>,
+    focused_workspace_id: Option<String>,
+}
+
+#[implements("FR-19430-AC-7")]
+fn private_herdr_snapshot(bytes: &[u8]) -> Result<PrivateHerdrSnapshotReply> {
+    let value: PrivateHerdrSnapshotReply = serde_json::from_slice(bytes)?;
+    let PrivateHerdrSnapshotResult::SessionSnapshot { snapshot } = &value.result;
+    if value.error.is_some()
+        || value.id != "cli:api:snapshot"
+        || snapshot.protocol != 22
+        || snapshot.version.is_empty()
+        || [
+            &snapshot.agents,
+            &snapshot.workspaces,
+            &snapshot.tabs,
+            &snapshot.panes,
+            &snapshot.layouts,
+        ]
+        .iter()
+        .any(|items| items.len() > 1024)
+    {
+        return Err(Error::Input(
+            "private Herdr API did not return a protocol22 session snapshot",
+        ));
+    }
+    Ok(value)
+}
+#[implements("FR-19430-AC-7")]
+fn wait_private_herdr(run_id: &str, child: &mut Child, name: &str) -> Result<()> {
+    let started = Instant::now();
+    let bound = Duration::from_secs(15);
+    loop {
+        let left = bound
+            .checked_sub(started.elapsed())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| Error::Timeout("private Herdr API readiness".into()))?;
+        if let Ok(bytes) = scoped_control_command(
+            run_id,
+            name,
+            &["api", "snapshot"],
+            left.min(Duration::from_secs(2)),
+        ) && let Ok(snapshot) = private_herdr_snapshot(&bytes)
+        {
+            let socket = PathBuf::from(format!(
+                "/sandbox/home/.config/herdr/sessions/relay-{run_id}/herdr.sock"
+            ));
+            if !fs::symlink_metadata(&socket)?.file_type().is_socket() {
+                return Err(Error::Assertion(
+                    "private Herdr API endpoint is not its exact session socket",
+                ));
+            }
+            save_json(
+                &Path::new("/sandbox/control-evidence").join(format!("{name}.ready.json")),
+                &json!({"session_selector":format!("relay-{run_id}"),"socket":socket,"api":snapshot}),
+            )?;
+            return Ok(());
+        }
+        if child.try_wait()?.is_some() {
+            return Err(Error::Assertion(
+                "private Herdr exited before API readiness",
+            ));
+        }
+        thread::sleep(Duration::from_millis(50).min(left));
+    }
+}
+
+#[implements("FR-19430-AC-3", "FR-19430-AC-7")]
+fn control_preflight() -> Result<()> {
+    let helper = Path::new("/sandbox/.aidlc/codex/herdr-agent-state.sh");
+    let metadata = fs::symlink_metadata(helper)?;
+    if !metadata.is_file() || metadata.len() > 64 * 1024 {
+        return Err(Error::Input(
+            "official Herdr helper is absent, linked or oversized",
+        ));
+    }
+    private_write(
+        Path::new("/sandbox/control-evidence/official-herdr-helper.observed"),
+        &fs::read(helper)?,
+    )?;
+    for (name, program) in [
+        ("python3", "/usr/bin/python3"),
+        ("bash", "/usr/bin/bash"),
+        ("herdr", "/usr/local/bin/herdr"),
+        ("codex", "/usr/local/bin/codex"),
+        ("launcher", "/opt/relay-launcher/codex"),
+        ("agent-msg", "/usr/local/bin/agent-msg"),
+    ] {
+        let path = Path::new(program);
+        let resolved = actor_executable(path)?;
+        save_json(
+            &Path::new("/sandbox/control-evidence").join(format!("{name}.executable.json")),
+            &json!({"requested_path":path,"resolved_path":resolved}),
+        )?;
+        actor_command(
+            &format!("preflight-{name}"),
+            path,
+            &["--version"],
+            Duration::from_secs(5),
+        )?;
+    }
+    actor_command(
+        "official-helper-identity",
+        Path::new("/usr/bin/sha256sum"),
+        &["/sandbox/.aidlc/codex/herdr-agent-state.sh"],
+        Duration::from_secs(5),
+    )?;
+    Ok(())
+}
+
+#[implements("FR-19430-AC-3")]
+fn actor_executable(path: &Path) -> Result<PathBuf> {
+    let resolved = path.canonicalize()?;
+    if !resolved.is_file() || fs::metadata(&resolved)?.permissions().mode() & 0o111 == 0 {
+        return Err(Error::Input(
+            "official helper runtime or candidate executable is unavailable",
+        ));
+    }
+    Ok(resolved)
+}
+
+fn retain_actor_diagnostics(run_id: &str, homes: &[PathBuf]) -> Result<()> {
+    if !safe_name(run_id, 12) || std::env::var("HOME").ok().as_deref() != Some("/sandbox/home") {
+        return Err(Error::Input(
+            "diagnostic capture requires the exact private actor",
+        ));
+    }
+    fn copy(
+        source: &Path,
+        target: &Path,
+        count: &mut usize,
+        bytes: &mut u64,
+        depth: usize,
+    ) -> Result<()> {
+        let metadata = fs::symlink_metadata(source)?;
+        if metadata.file_type().is_symlink() || depth > 12 || *count >= 256 {
+            return Err(Error::Input(
+                "source diagnostic tree is linked or exceeds its bound",
+            ));
+        }
+        *count += 1;
+        if metadata.is_dir() {
+            fs::create_dir(target)?;
+            for entry in fs::read_dir(source)? {
+                let entry = entry?;
+                copy(
+                    &entry.path(),
+                    &target.join(entry.file_name()),
+                    count,
+                    bytes,
+                    depth + 1,
+                )?;
+            }
+        } else if metadata.is_file() {
+            let mut content = Vec::new();
+            File::open(source)?
+                .take(16 * 1024 * 1024 + 1)
+                .read_to_end(&mut content)?;
+            let length = u64::try_from(content.len())
+                .map_err(|_| Error::Input("source diagnostic size overflow"))?;
+            *bytes = bytes
+                .checked_add(length)
+                .ok_or(Error::Input("source diagnostic size overflow"))?;
+            if length > 16 * 1024 * 1024 || *bytes > 64 * 1024 * 1024 {
+                return Err(Error::Input("source diagnostic bytes exceed their bound"));
+            }
+            private_write(target, &content)?;
+        } else {
+            return Err(Error::Input("source diagnostic is not an ordinary file"));
+        }
+        Ok(())
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Input("invalid diagnostic clock"))?
+        .as_nanos();
+    let root = Path::new("/sandbox/control-evidence").join(format!("diagnostics-{stamp}"));
+    fs::create_dir(&root)?;
+    let mut sources = vec![
+        PathBuf::from("/sandbox/fixture-http.jsonl"),
+        PathBuf::from(format!(
+            "/sandbox/home/.config/herdr/sessions/relay-{run_id}/herdr-server.log"
+        )),
+        PathBuf::from("/sandbox/.aidlc/codex/herdr-agent-state.sh"),
+    ];
+    for home in homes {
+        if !home.starts_with("/sandbox") {
+            return Err(Error::Input(
+                "source transcript home is outside its private actor",
+            ));
+        }
+        let sessions = home.join("sessions");
+        if !sources.contains(&sessions) {
+            sources.push(sessions);
+        }
+    }
+    let mut count = 0;
+    let mut bytes = 0;
+    let mut retained = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        let present = source.try_exists()?;
+        retained.push(json!({"source":source,"present":present,"artifact":index}));
+        if present {
+            copy(
+                source,
+                &root.join(format!("artifact-{index}")),
+                &mut count,
+                &mut bytes,
+                0,
+            )?;
+        }
+    }
+    save_json(
+        &root.join("manifest.json"),
+        &json!({"run_id":run_id,"sources":retained,"entries":count,"bytes":bytes}),
+    )
+}
+
+#[implements("FR-19430-AC-7")]
 fn merge_control_hooks(consume_on_stop: bool) -> Result<()> {
     let path = Path::new("/sandbox/.aidlc/codex/hooks.json");
     let mut hooks: Value = serde_json::from_slice(&fs::read(path)?)?;
@@ -2264,14 +2673,31 @@ fn merge_control_hooks(consume_on_stop: bool) -> Result<()> {
             "installed startup hook is not Herdr's association producer",
         ));
     }
+    fs::copy(path, "/sandbox/control-evidence/installed-herdr-hooks.json")?;
+    let mut helper_hooks = 0;
+    for group in session.iter_mut() {
+        for hook in group["hooks"]
+            .as_array_mut()
+            .ok_or(Error::Input("invalid installed Herdr hook group"))?
+        {
+            if hook["command"] == "bash '/sandbox/.aidlc/codex/herdr-agent-state.sh' session" {
+                hook["command"] = json!("/opt/relay-fixture/runner capture-herdr-session");
+                helper_hooks += 1;
+            }
+        }
+    }
+    if helper_hooks != 1 {
+        return Err(Error::Input(
+            "unobserved official Herdr SessionStart helper invocation",
+        ));
+    }
     session.insert(0, json!({"matcher":"*","hooks":[{"type":"command","command":"/opt/relay-fixture/runner capture-session-start","timeout":5}]}));
-    session.push(json!({"matcher":"*","hooks":[{"type":"command","command":"/usr/local/bin/agent-msg hook codex","timeout":5}]}));
+    session.push(json!({"matcher":"*","hooks":[{"type":"command","command":"/opt/relay-fixture/runner capture-relay-hook","timeout":5}]}));
     if consume_on_stop {
         groups.entry("Stop").or_insert_with(|| json!([])).as_array_mut().ok_or(Error::Input("invalid Stop hooks"))?
-            .push(json!({"hooks":[{"type":"command","command":"/usr/local/bin/agent-msg hook codex","timeout":5}]}));
+            .push(json!({"hooks":[{"type":"command","command":"/opt/relay-fixture/runner capture-relay-hook","timeout":5}]}));
     }
     // Replace only the new container's just-installed hook file, after retaining it.
-    fs::copy(path, "/sandbox/control-evidence/installed-herdr-hooks.json")?;
     fs::write(path, serde_json::to_vec_pretty(&hooks)?)?;
     fs::copy(path, "/sandbox/control-evidence/qualified-hooks.json")?;
     Ok(())
@@ -2286,6 +2712,35 @@ fn control(run_id: &str) -> Result<()> {
     }
     fs::create_dir_all("/sandbox/home")?;
     fs::create_dir_all("/sandbox/control-evidence")?;
+    let result = control_inner(run_id);
+    if result.is_err() {
+        for (name, args) in [
+            ("failure-agent-get", vec!["agent", "get", "relay-origin"]),
+            (
+                "failure-agent-read",
+                vec![
+                    "agent",
+                    "read",
+                    "relay-origin",
+                    "--source",
+                    "recent-unwrapped",
+                    "--lines",
+                    "120",
+                ],
+            ),
+            ("failure-api-snapshot", vec!["api", "snapshot"]),
+        ] {
+            let _ = scoped_control_command(run_id, name, &args, Duration::from_secs(2));
+        }
+    }
+    let diagnostic = retain_actor_diagnostics(run_id, &[PathBuf::from("/sandbox/.aidlc/codex")]);
+    if let Err(error) = &diagnostic {
+        eprintln!("source diagnostic retention failed: {error}");
+    }
+    result.and(diagnostic)
+}
+
+fn control_inner(run_id: &str) -> Result<()> {
     private_write(
         Path::new("/sandbox/relay.toml"),
         b"[watcher]\ndelivery = \"herdr\"\n",
@@ -2317,27 +2772,14 @@ fn control(run_id: &str) -> Result<()> {
         &["integration", "install", "codex"],
     )?;
     merge_control_hooks(true)?;
+    control_preflight()?;
     let mut server = Command::new("/usr/local/bin/herdr")
         .args(["--session", &format!("relay-{run_id}"), "server"])
         .stdin(Stdio::null())
         .stdout(File::create("/sandbox/control-evidence/server.stdout")?)
         .stderr(File::create("/sandbox/control-evidence/server.stderr")?)
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if control_command(run_id, "server-ready", &["status", "server"]).is_ok() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            return Err(Error::Timeout("private Herdr server readiness".into()));
-        }
-        if server.try_wait()?.is_some() {
-            return Err(Error::Assertion(
-                "private Herdr server exited during startup",
-            ));
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
+    wait_private_herdr(run_id, &mut server, "server-ready")?;
     let workspace: Value = serde_json::from_slice(&control_command(
         run_id,
         "workspace-create",
@@ -2480,6 +2922,7 @@ fn capture_session_start() -> Result<()> {
         "HERDR_ENV",
         "HERDR_SESSION",
         "HERDR_SESSION_NAME",
+        "HERDR_SOCKET_PATH",
         "HERDR_WORKSPACE_ID",
         "HERDR_TAB_ID",
         "HERDR_PANE_ID",
@@ -2754,7 +3197,10 @@ fn serve_fixture_http(
             return write_http_status(stream, 400, "Bad Request", false);
         }
     };
-    let reply = if latest_user_text(&request)
+    let title = fixture_title_reply(&request);
+    let reply = if let Ok(Some(title)) = &title {
+        title.clone()
+    } else if latest_user_text(&request)
         .is_some_and(|(_, text)| text == format!("RELAY_HISTORY_LARGE:{run_id}"))
     {
         format!("RELAY_HISTORY:{run_id}:{}", "x".repeat(1_500_000))
@@ -2767,13 +3213,15 @@ fn serve_fixture_http(
         format!("RELAY_READY:{run_id}")
     };
     let mut response = Vec::new();
-    let prepared = fixture_action(&request, run_id).and_then(|action| {
-        if let Some(action) = action {
-            write_tool_response(&mut response, run_id, number, &request, &action)
-        } else {
-            write_response(&mut response, run_id, number, &reply)
-        }
-    });
+    let prepared = title
+        .and_then(|_| fixture_action(&request, run_id))
+        .and_then(|action| {
+            if let Some(action) = action {
+                write_tool_response(&mut response, run_id, number, &request, &action)
+            } else {
+                write_response(&mut response, run_id, number, &reply)
+            }
+        });
     if let Err(error) = prepared {
         observation.status = Some(500);
         observation.disposition = FixtureHttpDisposition::ResponseError;
@@ -2945,6 +3393,10 @@ fn main() -> ExitCode {
         [mode, config] if mode == "run" => run(Path::new(config)),
         [mode, config] if mode == "native-matrix" => native_matrix::run(Path::new(config)),
         [mode] if mode == "native-matrix-hook" => native_matrix::hook_capture().map(|()| true),
+        [mode] if mode == "capture-relay-hook" => native_matrix::hook_capture().map(|()| true),
+        [mode] if mode == "capture-herdr-session" => {
+            native_matrix::herdr_hook_capture().map(|()| true)
+        }
         [mode, run_id, tuple] if mode == "native-matrix-row" => run_id
             .to_str()
             .zip(tuple.to_str())
@@ -2958,6 +3410,13 @@ fn main() -> ExitCode {
             .to_str()
             .ok_or(Error::Input("control run ID is not UTF-8"))
             .and_then(|run_id| control(run_id).map(|()| true)),
+        [mode, run_id] if mode == "control-diagnostics" => run_id
+            .to_str()
+            .ok_or(Error::Input("control diagnostics ID is not UTF-8"))
+            .and_then(|run_id| {
+                retain_actor_diagnostics(run_id, &[PathBuf::from("/sandbox/.aidlc/codex")])
+                    .map(|()| true)
+            }),
         [mode, run_id, prompt] if mode == "control-prompt" => run_id
             .to_str()
             .zip(prompt.to_str())
@@ -3045,6 +3504,216 @@ mod tests {
         serve_fixture_http(&mut connection, "q1", number, requests, http)
             .expect("bounded fixture exchange");
         connection.output
+    }
+
+    fn title_request() -> Value {
+        json!({"input":[{"role":"user","content":"RELAY_SEND:relay-q1:qualification:recipient"}],
+            "tools":[],"text":{"format":{"name":"codex_output_schema","type":"json_schema","strict":true,
+                "schema":{"additionalProperties":false,"properties":{"title":{"maxLength":36,"minLength":1,"type":"string"}},
+                    "required":["title"],"type":"object"}}}})
+    }
+
+    fn snapshot_reply() -> Value {
+        json!({"id":"cli:api:snapshot","result":{"type":"session_snapshot","snapshot":{
+            "version":"0.9.1","protocol":22,"agents":[],"workspaces":[],"tabs":[],"panes":[],"layouts":[],
+            "focused_pane_id":null,"focused_tab_id":null,"focused_workspace_id":null}}})
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-3", "FR-19430-AC-4")]
+    fn title_schema_interleaving_never_emits_or_settles_the_main_send() {
+        let mut main = json!({"input":[{"role":"user","content":"RELAY_SEND:relay-q1:qualification:recipient"}],
+            "tools":[{"type":"function","name":"exec_command"}]});
+        let original = fixture_action(&main, "q1")
+            .expect("main action")
+            .expect("send tool");
+        let title = title_request();
+        assert!(
+            fixture_action(&title, "q1")
+                .expect("title is auxiliary")
+                .is_none()
+        );
+        let mut requests = Vec::new();
+        let mut http = Vec::new();
+        let reply = http_exchange(
+            request_bytes("/v1/responses", "Bearer synthetic-relay-q1", &title),
+            2,
+            &mut requests,
+            &mut http,
+        );
+        let text = String::from_utf8(reply).expect("SSE UTF-8");
+        let completed: Value = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|line| serde_json::from_str::<Value>(line).expect("SSE event"))
+            .find(|event| event["type"] == "response.completed")
+            .expect("completed title response");
+        let title_text = completed["response"]["output"][0]["content"][0]["text"]
+            .as_str()
+            .expect("title JSON text");
+        let title_value: Value = serde_json::from_str(title_text).expect("valid title object");
+        assert_eq!(title_value.as_object().expect("title object").len(), 1);
+        let title = title_value["title"].as_str().expect("bounded title");
+        assert!(!title.is_empty() && title.chars().count() <= 36);
+        assert!(!text.contains("function_call"));
+        let after = fixture_action(&main, "q1")
+            .expect("main remains eligible")
+            .expect("send tool");
+        assert_eq!(after.call_id, original.call_id);
+        assert_eq!(after.command, original.command);
+        main["input"]
+            .as_array_mut()
+            .expect("main input")
+            .push(json!({"type":"function_call_output",
+            "call_id":original.call_id,"output":"actual CLI error retained in native input"}));
+        assert!(
+            fixture_action(&main, "q1")
+                .expect("completed native tool call")
+                .is_none()
+        );
+        let observed: Value = serde_json::from_slice(
+            requests
+                .split(|byte| *byte == b'\n')
+                .next()
+                .expect("request trace"),
+        )
+        .expect("trace JSON");
+        assert_eq!(
+            observed["request"]["text"]["format"]["schema"],
+            title_request()["text"]["format"]["schema"]
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-3", "FR-19430-AC-4")]
+    fn unobserved_auxiliary_schema_or_tools_cannot_fall_through_to_a_send() {
+        let mut wrong_schema = title_request();
+        wrong_schema["text"]["format"]["schema"]["properties"]["title"]["maxLength"] = json!(37);
+        let mut with_tools = title_request();
+        with_tools["tools"] = json!([{"type":"function","name":"exec_command"}]);
+        let mut requests = Vec::new();
+        let mut http = Vec::new();
+        for (index, request) in [wrong_schema, with_tools].iter().enumerate() {
+            assert!(fixture_action(request, "q1").is_err());
+            let reply = http_exchange(
+                request_bytes("/v1/responses", "Bearer synthetic-relay-q1", request),
+                u64::try_from(index).expect("bounded index") + 1,
+                &mut requests,
+                &mut http,
+            );
+            assert!(reply.starts_with(b"HTTP/1.1 500 Internal Server Error\r\n"));
+        }
+        assert!(requests.is_empty());
+        let main = json!({"input":[{"role":"user","content":"RELAY_SEND:relay-q1:qualification:recipient"}],
+            "tools":[{"type":"function","name":"exec_command"}]});
+        let reply = http_exchange(
+            request_bytes("/v1/responses", "Bearer synthetic-relay-q1", &main),
+            3,
+            &mut requests,
+            &mut http,
+        );
+        assert!(reply.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(
+            String::from_utf8(reply)
+                .expect("tool JSONL")
+                .contains("function_call")
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-7")]
+    fn private_readiness_requires_the_typed_live_api_snapshot() {
+        assert!(
+            private_herdr_snapshot(b"status: not running\nsocket: /private/herdr.sock\n").is_err()
+        );
+        let bytes = serde_json::to_vec(&snapshot_reply()).expect("observed snapshot shape");
+        assert!(private_herdr_snapshot(&bytes).is_ok());
+        let mut value = snapshot_reply();
+        value["error"] = Value::Null;
+        assert!(private_herdr_snapshot(&serde_json::to_vec(&value).expect("null error")).is_ok());
+        value["error"] = json!({"code":"not_running","message":"not running"});
+        assert!(
+            private_herdr_snapshot(&serde_json::to_vec(&value).expect("error envelope")).is_err()
+        );
+        value = snapshot_reply();
+        value["result"]["type"] = json!("status");
+        assert!(
+            private_herdr_snapshot(&serde_json::to_vec(&value).expect("wrong result")).is_err()
+        );
+        value = snapshot_reply();
+        value["result"]["snapshot"]["protocol"] = json!(23);
+        assert!(
+            private_herdr_snapshot(&serde_json::to_vec(&value).expect("unknown protocol")).is_err()
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-2", "FR-19430-AC-7")]
+    fn accepted_deletion_waits_for_exact_authoritative_absence() {
+        let pending = json!({"next_page_token":"","sandboxes":[{"name":"relay-q1","id":"original","phase":"Deleting"}]});
+        assert!(
+            !native_cleanup_complete(
+                &serde_json::to_vec(&pending).expect("Deleting"),
+                "relay-q1",
+                Some("original"),
+                Duration::from_secs(1),
+                Duration::from_secs(3)
+            )
+            .expect("accepted pending")
+        );
+        let absent = br#"{"next_page_token":"","sandboxes":[]}"#;
+        assert!(
+            native_cleanup_complete(
+                absent,
+                "relay-q1",
+                Some("original"),
+                Duration::from_secs(2),
+                Duration::from_secs(3)
+            )
+            .expect("authoritative absence")
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-2", "FR-19430-AC-7")]
+    fn cleanup_unknown_identity_and_original_deadline_cannot_become_success() {
+        let absent = br#"{"next_page_token":"","sandboxes":[]}"#;
+        assert!(matches!(
+            native_cleanup_complete(absent, "relay-q1", Some("original"), WAIT, WAIT),
+            Err(Error::Timeout(_))
+        ));
+        for observation in [
+            json!({"next_page_token":"more","sandboxes":[]}),
+            json!({"next_page_token":"","sandboxes":[{"name":"relay-q1","id":"replacement","phase":"Deleting"}]}),
+            json!({"next_page_token":"","sandboxes":[{"name":"relay-q1","id":"original","phase":"future-phase"}]}),
+            json!({"next_page_token":""}),
+        ] {
+            assert!(
+                native_cleanup_complete(
+                    &serde_json::to_vec(&observation).expect("readback"),
+                    "relay-q1",
+                    Some("original"),
+                    Duration::ZERO,
+                    WAIT
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-3")]
+    fn actor_preflight_rejects_missing_and_nonexecutable_dependencies() {
+        let directory = tempfile::tempdir().expect("private dependency fixture");
+        assert!(actor_executable(&directory.path().join("missing-python3")).is_err());
+        let file = directory.path().join("not-executable");
+        private_write(&file, b"dependency observation").expect("ordinary private file");
+        assert!(actor_executable(&file).is_err());
+        let native = std::env::current_exe().expect("real test executable");
+        assert_eq!(
+            actor_executable(&native).expect("actual executable"),
+            native.canonicalize().expect("canonical executable")
+        );
     }
 
     #[test]

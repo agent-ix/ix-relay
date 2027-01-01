@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ix_trace_rs::implements;
 use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
@@ -754,7 +755,7 @@ fn install_hooks(run_id: &str, source_home: &Path) -> Result<()> {
             .as_array_mut()
             .ok_or(Error::Input("invalid qualified SessionStart hook group"))?
         {
-            if hook["command"] == "/usr/local/bin/agent-msg hook codex" {
+            if hook["command"] == "/opt/relay-fixture/runner capture-relay-hook" {
                 hook["command"] = json!("/opt/relay-fixture/runner native-matrix-hook");
                 changed += 1;
             }
@@ -771,6 +772,7 @@ fn install_hooks(run_id: &str, source_home: &Path) -> Result<()> {
         "/sandbox/.aidlc/codex/hooks.json",
         source_home.join("hooks.json"),
     )?;
+    super::control_preflight()?;
     Ok(())
 }
 
@@ -903,22 +905,11 @@ fn launch_herdr(run_id: &str, name: &str) -> Result<Child> {
     let mut command = Command::new("/usr/local/bin/herdr");
     command.args(["--session", &format!("relay-{run_id}"), "server"]);
     let mut child = spawn_logged(name, command)?;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if super::control_command(run_id, "matrix-herdr-ready", &["status", "server"]).is_ok() {
-            return Ok(child);
-        }
-        if child.try_wait()?.is_some() {
-            return Err(Error::Assertion(
-                "private matrix Herdr exited before readiness",
-            ));
-        }
-        if Instant::now() >= deadline {
-            stop_child(&mut child)?;
-            return Err(Error::Timeout("matrix Herdr startup".into()));
-        }
-        thread::sleep(Duration::from_millis(50));
+    if let Err(error) = super::wait_private_herdr(run_id, &mut child, &format!("{name}-ready")) {
+        stop_child(&mut child)?;
+        return Err(error);
     }
+    Ok(child)
 }
 
 /// Execute one tuple inside the newly owned fixture container, never on the host.
@@ -938,6 +929,23 @@ pub(super) fn row(run_id: &str, tuple_json: &str) -> Result<()> {
     let mut processes = Processes::new();
     let observed = row_inner(run_id, &mut result, &mut processes);
     result.cleanup_errors = processes.cleanup();
+    let homes: Vec<_> = result
+        .source_home
+        .iter()
+        .chain(result.watcher_home.iter())
+        .chain(
+            result
+                .final_registration
+                .as_ref()
+                .and_then(|registration| registration.codex_home.as_ref()),
+        )
+        .cloned()
+        .collect();
+    if let Err(error) = super::retain_actor_diagnostics(run_id, &homes) {
+        result
+            .cleanup_errors
+            .push(format!("source diagnostic retention: {error}"));
+    }
     for name in ["fixture-http.jsonl", "fixture-requests.jsonl"] {
         let source = Path::new("/sandbox").join(name);
         if source.exists()
@@ -971,12 +979,29 @@ struct HookObservation {
 }
 
 /// Preserve a genuine source hook's actual output while forwarding its unchanged native payload.
+#[implements("FR-19430-AC-7")]
 pub(super) fn hook_capture() -> Result<()> {
-    if std::env::var("IX_RELAY_NATIVE_MATRIX").ok().as_deref() != Some("1")
+    capture_hook("relay", "/usr/local/bin/agent-msg", &["hook", "codex"])
+}
+
+/// Observe the installed, unmodified Herdr association helper on the actual SessionStart input.
+#[implements("FR-19430-AC-7")]
+pub(super) fn herdr_hook_capture() -> Result<()> {
+    capture_hook(
+        "herdr",
+        "/usr/bin/bash",
+        &["/sandbox/.aidlc/codex/herdr-agent-state.sh", "session"],
+    )
+}
+
+fn capture_hook(kind: &str, program: &str, args: &[&str]) -> Result<()> {
+    if (std::env::var("IX_RELAY_NATIVE_MATRIX").ok().as_deref() != Some("1")
+        && std::env::var("IX_RELAY_CONTROL_FIXTURE").ok().as_deref() != Some("1"))
+        || std::env::var_os("HOME").is_none_or(|home| !Path::new(&home).starts_with("/sandbox"))
         || !Path::new(ROOT).is_dir()
     {
         return Err(Error::Input(
-            "hook capture requires the owned native matrix actor",
+            "hook capture requires the owned native fixture actor",
         ));
     }
     let mut input = Vec::new();
@@ -985,7 +1010,7 @@ pub(super) fn hook_capture() -> Result<()> {
         .read_to_end(&mut input)?;
     if input.len() > 64 * 1024 {
         return Err(Error::Input(
-            "genuine matrix hook exceeds capture input bound",
+            "genuine fixture hook exceeds capture input bound",
         ));
     }
     let event: Value = serde_json::from_slice(&input)?;
@@ -993,10 +1018,10 @@ pub(super) fn hook_capture() -> Result<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| Error::Input("hook capture clock predates Unix epoch"))?
         .as_nanos();
-    let (stdout, stdout_path) = private_output(&format!("hook-{stamp}.stdout"))?;
-    let (stderr, stderr_path) = private_output(&format!("hook-{stamp}.stderr"))?;
-    let mut child = Command::new("/usr/local/bin/agent-msg")
-        .args(["hook", "codex"])
+    let (stdout, stdout_path) = private_output(&format!("{kind}-hook-{stamp}.stdout"))?;
+    let (stderr, stderr_path) = private_output(&format!("{kind}-hook-{stamp}.stderr"))?;
+    let mut child = Command::new(program)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(stdout)
         .stderr(stderr)
@@ -1004,7 +1029,7 @@ pub(super) fn hook_capture() -> Result<()> {
     let mut stdin = child
         .stdin
         .take()
-        .ok_or(Error::Assertion("real Relay hook stdin absent"))?;
+        .ok_or(Error::Assertion("real fixture hook stdin absent"))?;
     stdin.write_all(&input)?;
     drop(stdin);
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -1022,7 +1047,7 @@ pub(super) fn hook_capture() -> Result<()> {
         || fs::metadata(&stderr_path)?.len() > 512 * 1024
     {
         return Err(Error::Assertion(
-            "real Relay hook exceeds bounded output capture",
+            "real fixture hook exceeds bounded output capture",
         ));
     }
     let stdout = fs::read(stdout_path)?;
@@ -1040,18 +1065,18 @@ pub(super) fn hook_capture() -> Result<()> {
         .append(true)
         .create(true)
         .mode(0o600)
-        .open(Path::new(ROOT).join("actual-relay-hooks.jsonl"))?;
+        .open(Path::new(ROOT).join(format!("actual-{kind}-hooks.jsonl")))?;
     serde_json::to_writer(&mut log, &observation)?;
     log.write_all(b"\n")?;
     log.flush()?;
     std::io::stdout().write_all(&stdout)?;
     std::io::stderr().write_all(&stderr)?;
     if timed_out {
-        return Err(Error::Timeout("real matrix Relay hook".into()));
+        return Err(Error::Timeout(format!("real fixture {kind} hook")));
     }
     if !status.success() {
         return Err(Error::Command {
-            name: "real matrix Relay hook".into(),
+            name: format!("real fixture {kind} hook"),
             status: status.code(),
         });
     }
