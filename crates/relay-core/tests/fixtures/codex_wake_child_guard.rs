@@ -130,23 +130,41 @@ fn exercise_guarded_wake(version_two: bool) {
     let journal = serde_json::json!({
         "schema": 2,
         "revision": 1,
-        "coverage": { "program": "SWM", "binding": &recipient },
-        "attempts": [],
-        "children": [],
+        "coverage": { "program": "SWM", "binding": &recipient,
+            "hook_digest": "a".repeat(64), "established_at_ms": 1 },
+        "calls": [],
+        "repairs": [],
+        "conflicting": false,
     });
-    let exact = journal.to_string();
+    let exact = serde_json::to_string_pretty(&journal).unwrap();
     let guard = CodexWakeChildGuard {
         journal_json: &exact,
         scope: &scope,
     };
+    let scoped = bus.relay.scoped_codex_wake_prefix("SWM").unwrap();
+    let inbox = format!("{scoped}inbox:{}", registration.name);
     assert!(lease.rebind(&mut bus.relay, &replacement, guard).is_none());
+    assert_eq!(
+        lease.recover(&mut bus.relay, &recovery, guard),
+        RecoveryOutcome::Refused
+    );
     let mut wrong_version = journal.clone();
     wrong_version["schema"] = serde_json::json!(3);
     let mut foreign = journal.clone();
     foreign["coverage"]["binding"]["session"] = serde_json::json!("another-thread");
+    let mut wrong_program = journal.clone();
+    wrong_program["coverage"]["program"] = serde_json::json!("OTHER");
+    let mut wrong_address = journal.clone();
+    wrong_address["coverage"]["binding"]["address"] = serde_json::json!("host-c:swm:foreign");
     let mut malformed = journal.clone();
-    malformed["children"] = serde_json::Value::Null;
-    for invalid in [wrong_version, foreign, malformed] {
+    malformed["calls"] = serde_json::Value::Null;
+    for invalid in [
+        wrong_version,
+        foreign,
+        wrong_program,
+        wrong_address,
+        malformed,
+    ] {
         let stored = invalid.to_string();
         bus.raw.set::<_, _, ()>(&journal_key, &stored).unwrap();
         let guard = CodexWakeChildGuard {
@@ -154,11 +172,34 @@ fn exercise_guarded_wake(version_two: bool) {
             scope: &scope,
         };
         assert!(lease.rebind(&mut bus.relay, &replacement, guard).is_none());
+        assert_eq!(
+            lease.recover(&mut bus.relay, &recovery, guard),
+            RecoveryOutcome::Refused
+        );
+        assert_eq!(
+            bus.raw.get::<_, String>(&lease_key).unwrap(),
+            original_lease
+        );
+        assert!(bus.relay.recovery_spent(LANE).unwrap().is_empty());
+        assert_eq!(bus.raw.llen::<_, usize>(&inbox).unwrap(), 0);
     }
-    bus.raw
-        .set::<_, _, ()>(&journal_key, format!("{exact} "))
-        .unwrap();
-    assert!(lease.rebind(&mut bus.relay, &replacement, guard).is_none());
+    for stored in [
+        format!("{exact} "),
+        format!("{exact}{}", " ".repeat(2 * 1024 * 1024)),
+    ] {
+        bus.raw.set::<_, _, ()>(&journal_key, stored).unwrap();
+        assert!(lease.rebind(&mut bus.relay, &replacement, guard).is_none());
+        assert_eq!(
+            lease.recover(&mut bus.relay, &recovery, guard),
+            RecoveryOutcome::Refused
+        );
+        assert_eq!(
+            bus.raw.get::<_, String>(&lease_key).unwrap(),
+            original_lease
+        );
+        assert!(bus.relay.recovery_spent(LANE).unwrap().is_empty());
+        assert_eq!(bus.raw.llen::<_, usize>(&inbox).unwrap(), 0);
+    }
     bus.raw.set::<_, _, ()>(&journal_key, &exact).unwrap();
     assert!(
         lease
@@ -175,14 +216,16 @@ fn exercise_guarded_wake(version_two: bool) {
     let mut changed = journal;
     changed["revision"] = serde_json::json!(2);
     let changed = changed.to_string();
-    let scoped = bus.relay.scoped_codex_wake_prefix("SWM").unwrap();
-    let inbox = format!("{scoped}inbox:{}", registration.name);
     exercise_invalid_assignment(&mut bus, &lease, &replacement, &recovery, guard, &inbox);
 
     // These changes keep the old comparison valid until the production EXEC.
     let updated_epochs = serde_json::to_string(&new_epochs).unwrap();
-    for change in [(&journal_key, &changed), (&epoch_key, &updated_epochs)] {
-        let (mut connection, proxy) = intercept_change(&bus, change.0, change.1, &epoch_key);
+    for (key, value, restore) in [
+        (&journal_key, &changed, None),
+        (&epoch_key, &updated_epochs, None),
+        (&journal_key, &changed, Some(exact.as_str())),
+    ] {
+        let (mut connection, proxy) = intercept_change(&bus, key, value, &epoch_key, restore);
         let refused = lease.rebind(&mut connection, &replacement, guard);
         drop(connection);
         proxy.join().unwrap();
@@ -191,7 +234,7 @@ fn exercise_guarded_wake(version_two: bool) {
             bus.raw.get::<_, String>(&lease_key).unwrap(),
             original_lease
         );
-        assert_preserved_change(&mut bus, change.0, change.1, &epoch_key);
+        assert_preserved_change(&mut bus, key, restore.unwrap_or(value), &epoch_key);
         bus.raw.set::<_, _, ()>(&journal_key, &exact).unwrap();
         bus.raw
             .hset::<_, _, _, ()>(&epoch_key, "epoch:host-c:swm:code", &raw_scope)
@@ -207,15 +250,19 @@ fn exercise_guarded_wake(version_two: bool) {
 
     recovery.process_id = replacement.process_id;
     recovery.observed_at_ms = bus.relay.relay_now_ms().unwrap();
-    for change in [(&journal_key, &changed), (&epoch_key, &updated_epochs)] {
-        let (mut connection, proxy) = intercept_change(&bus, change.0, change.1, &epoch_key);
+    for (key, value, restore) in [
+        (&journal_key, &changed, None),
+        (&epoch_key, &updated_epochs, None),
+        (&journal_key, &changed, Some(exact.as_str())),
+    ] {
+        let (mut connection, proxy) = intercept_change(&bus, key, value, &epoch_key, restore);
         let refused = rebound.recover(&mut connection, &recovery, guard);
         drop(connection);
         proxy.join().unwrap();
         assert_eq!(refused, RecoveryOutcome::Refused);
         assert!(bus.relay.recovery_spent(LANE).unwrap().is_empty());
         assert_eq!(bus.raw.llen::<_, usize>(&inbox).unwrap(), 0);
-        assert_preserved_change(&mut bus, change.0, change.1, &epoch_key);
+        assert_preserved_change(&mut bus, key, restore.unwrap_or(value), &epoch_key);
         bus.raw.set::<_, _, ()>(&journal_key, &exact).unwrap();
         bus.raw
             .hset::<_, _, _, ()>(&epoch_key, "epoch:host-c:swm:code", &raw_scope)
@@ -346,6 +393,7 @@ fn intercept_change(
     key: &str,
     value: &str,
     epoch_key: &str,
+    restore: Option<&str>,
 ) -> (Relay, std::thread::JoinHandle<()>) {
     let mut writer = redis::Client::open(bus.url.as_str())
         .unwrap()
@@ -353,13 +401,22 @@ fn intercept_change(
         .unwrap();
     let is_epoch = key == epoch_key;
     let (key, value) = (key.to_owned(), value.to_owned());
+    let restore = restore.map(str::to_owned);
     redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", move || {
         if is_epoch {
             writer
-                .hset::<_, _, _, ()>(key, "epoch:host-c:swm:code", value)
+                .hset::<_, _, _, ()>(&key, "epoch:host-c:swm:code", &value)
                 .unwrap();
+            if let Some(restore) = restore {
+                writer
+                    .hset::<_, _, _, ()>(&key, "epoch:host-c:swm:code", restore)
+                    .unwrap();
+            }
         } else {
-            writer.set::<_, _, ()>(key, value).unwrap();
+            writer.set::<_, _, ()>(&key, value).unwrap();
+            if let Some(restore) = restore {
+                writer.set::<_, _, ()>(&key, restore).unwrap();
+            }
         }
         false
     })
