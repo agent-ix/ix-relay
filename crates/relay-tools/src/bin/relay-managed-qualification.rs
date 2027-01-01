@@ -5352,7 +5352,8 @@ mod tests {
     #[trace("FR-19430-AC-2", "FR-19430-AC-4")]
     fn watcher_capture_binding_requires_the_saved_original_and_recipient() {
         use relay_core::native_operation::NativeOriginal;
-        let recipient = native_capture_binding().recipient;
+        let mut recipient = native_capture_binding().recipient;
+        recipient.thread_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into();
         let machine = recipient.validate().unwrap().server().parse().unwrap();
         let session = recipient.thread_id.parse().unwrap();
         let message = Message {

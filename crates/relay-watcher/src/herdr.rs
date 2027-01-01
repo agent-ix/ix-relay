@@ -1621,7 +1621,7 @@ mod tests {
                 &runner,
                 &openshell_recipient(),
                 &[],
-                &mut || Ok(Some("original".into())),
+                &mut || Ok(Some("original".to_owned().into())),
                 &mut |delivery| {
                     recorded.push(delivery.reply.clone());
                     Ok(())
@@ -1714,7 +1714,7 @@ mod tests {
                 &runner,
                 &openshell_recipient(),
                 &[],
-                &mut || Ok(Some("original".into())),
+                &mut || Ok(Some("original".to_owned().into())),
                 &mut |_| panic!("refused completion cannot record or settle the original"),
                 &mut |_| Ok(()),
                 &mut |_| observations += 1,
