@@ -939,19 +939,29 @@ fn and(left: Truth, right: impl FnOnce() -> Truth) -> Truth {
 }
 
 fn same_subject(left: &RegistrationBindingRef, right: &RegistrationBindingRef) -> bool {
-    left.identity == right.identity && left.native == right.native
-        && left.address == right.address && left.queue == right.queue
+    left.identity == right.identity
+        && left.native == right.native
+        && left.address == right.address
+        && left.queue == right.queue
 }
 
-fn binding_reference(reference: &EvidenceRef, binding: &RegistrationBindingRef, owner: &IdentityRef) -> bool {
-    reference.identity.validate().is_ok() && reference.identity.issuer == owner.id
-        && reference.subject == binding.identity && reference.revision == binding.revision
+fn binding_reference(
+    reference: &EvidenceRef,
+    binding: &RegistrationBindingRef,
+    owner: &IdentityRef,
+) -> bool {
+    reference.identity.validate().is_ok()
+        && reference.identity.issuer == owner.id
+        && reference.subject == binding.identity
+        && reference.revision == binding.revision
         && reference.generation.as_ref() == Some(&binding.native)
 }
 
 fn intent_final(intent: &ReplacementIntent) -> bool {
-    matches!(intent.phase, ReplacementPhase::Cancelled | ReplacementPhase::Completed | ReplacementPhase::Finalized)
-        && intent.finality.is_some()
+    matches!(
+        intent.phase,
+        ReplacementPhase::Cancelled | ReplacementPhase::Completed | ReplacementPhase::Finalized
+    ) && intent.finality.is_some()
 }
 
 struct Context<'a> {
@@ -1290,8 +1300,10 @@ impl Context<'_> {
                         && recorded.disposition.revision == deadline.start_revision
                 }
                 ClockPurpose::Registration => {
-                    matches!(recorded.disposition.source.as_str(), "M16-T05" | "M16-T06" | "M16-T08" | "M16-T10" | "M16-T12" | "M16-T16")
-                        && recorded.disposition.revision == deadline.start_revision
+                    matches!(
+                        recorded.disposition.source.as_str(),
+                        "M16-T05" | "M16-T06" | "M16-T08" | "M16-T10" | "M16-T12" | "M16-T16"
+                    ) && recorded.disposition.revision == deadline.start_revision
                 }
                 _ => false,
             });
@@ -1412,8 +1424,7 @@ impl Context<'_> {
                             && hold.intent.cancellation.is_some()
                             && index.revoked.contains(&original.successor.native);
                         Truth::known(
-                            (candidate && hold.intent.phase == ReplacementPhase::Held)
-                                || reclaim,
+                            (candidate && hold.intent.phase == ReplacementPhase::Held) || reclaim,
                         )
                     }),
                 })
@@ -1425,21 +1436,36 @@ impl Context<'_> {
         let Some(cut) = &self.evidence.replacement else {
             return Err(unknown("replacement_obligations_unreadable", "M16"));
         };
-        match check_reference(&cut.reference, self.policy.registration_owner.as_ref(), self.state, true) {
+        match check_reference(
+            &cut.reference,
+            self.policy.registration_owner.as_ref(),
+            self.state,
+            true,
+        ) {
             Truth::True => Ok(cut),
             other => Err(other),
         }
     }
 
     fn no_related_active_intent(&self) -> Truth {
-        let cut = match self.replacement_cut() { Ok(cut) => cut, Err(value) => return value };
+        let cut = match self.replacement_cut() {
+            Ok(cut) => cut,
+            Err(value) => return value,
+        };
         Truth::known(cut.pending.is_empty() && cut.intents.iter().all(intent_final))
     }
 
     fn hold_current(&self, hold: &ReplacementAdmissionHold) -> Truth {
-        let cut = match self.replacement_cut() { Ok(cut) => cut, Err(value) => return value };
+        let cut = match self.replacement_cut() {
+            Ok(cut) => cut,
+            Err(value) => return value,
+        };
         Truth::known(
-            cut.intents.iter().filter(|intent| intent.request.identity == hold.intent.request.identity).count() == 1
+            cut.intents
+                .iter()
+                .filter(|intent| intent.request.identity == hold.intent.request.identity)
+                .count()
+                == 1
                 && cut.intents.contains(&hold.intent)
                 && cut.old.as_ref() == Some(&hold.old)
                 && cut.old_fence.as_ref() == Some(&hold.old_fence)
@@ -1453,139 +1479,271 @@ impl Context<'_> {
     }
 
     fn replacement_observed(&self) -> Truth {
-        let (Some(request), Some(observation)) = (&self.event.replacement, &self.evidence.replacement_observation) else {
+        let (Some(request), Some(observation)) = (
+            &self.event.replacement,
+            &self.evidence.replacement_observation,
+        ) else {
             return unknown("replacement_observation_missing", "M26_M16_topology");
         };
-        let Some(native_owner) = &self.policy.native_owner else { return unknown("replacement_native_owner_missing", "M26"); };
-        let Some(topology_owner) = &self.policy.topology_owner else { return unknown("replacement_topology_owner_missing", "topology"); };
+        let Some(native_owner) = &self.policy.native_owner else {
+            return unknown("replacement_native_owner_missing", "M26");
+        };
+        let Some(topology_owner) = &self.policy.topology_owner else {
+            return unknown("replacement_topology_owner_missing", "topology");
+        };
         let candidate = &request.successor;
         let native = &observation.native;
         let topology = &observation.topology;
-        let qualified = and(check_reference(&observation.reference, self.policy.registration_owner.as_ref(), self.state, true), || {
-            Truth::known(
-                observation.request == *request
-                    && request.old == self.state.binding
-                    && request.identity.validate().is_ok()
-                    && request.cause.validate().is_ok()
-                    && request.old.address == candidate.address
-                    && candidate.native != self.state.binding.native
-                    && candidate.identity != self.state.binding.identity
-                    && !matches!(candidate.status, RegistrationStatus::Live | RegistrationStatus::Replaced | RegistrationStatus::Retired | RegistrationStatus::Pruned)
-                    && binding_reference(&native.reference, candidate, native_owner)
-                    && native.current == candidate.native
-                    && native.current.generation.issuer == native_owner.id
-                    && native.ended.is_none()
-                    && native.process.validate().is_ok()
-                    && native.thread.validate().is_ok()
-                    && binding_reference(&topology.reference, candidate, topology_owner),
-            )
-        });
+        let qualified = and(
+            check_reference(
+                &observation.reference,
+                self.policy.registration_owner.as_ref(),
+                self.state,
+                true,
+            ),
+            || {
+                Truth::known(
+                    observation.request == *request
+                        && request.old == self.state.binding
+                        && request.identity.validate().is_ok()
+                        && request.cause.validate().is_ok()
+                        && request.old.address == candidate.address
+                        && candidate.native != self.state.binding.native
+                        && candidate.identity != self.state.binding.identity
+                        && !matches!(
+                            candidate.status,
+                            RegistrationStatus::Live
+                                | RegistrationStatus::Replaced
+                                | RegistrationStatus::Retired
+                                | RegistrationStatus::Pruned
+                        )
+                        && binding_reference(&native.reference, candidate, native_owner)
+                        && native.current == candidate.native
+                        && native.current.generation.issuer == native_owner.id
+                        && native.ended.is_none()
+                        && native.process.validate().is_ok()
+                        && native.thread.validate().is_ok()
+                        && binding_reference(&topology.reference, candidate, topology_owner),
+                )
+            },
+        );
         and(qualified, || {
-            if topology.coverage != Coverage::Complete { return unknown("replacement_topology_partial", "topology"); }
-            let holders: Vec<_> = topology.holders.iter().filter(|holder| holder.address == candidate.address).collect();
+            if topology.coverage != Coverage::Complete {
+                return unknown("replacement_topology_partial", "topology");
+            }
+            let holders: Vec<_> = topology
+                .holders
+                .iter()
+                .filter(|holder| holder.address == candidate.address)
+                .collect();
             Truth::known(matches!(holders.as_slice(), [holder]
                 if holder.native == candidate.native && holder.process == native.process && holder.thread == native.thread))
         })
     }
 
     fn no_active_replacement(&self) -> Truth {
-        let Some(index) = &self.evidence.address_index else { return unknown("replacement_address_index_missing", "M16"); };
-        and(check_reference(&index.reference, self.policy.registration_owner.as_ref(), self.state, true), || {
-            and(self.no_related_active_intent(), || Truth::known(
-                index.address == self.state.binding.address
-                    && index.hold.is_none()
-                    && index.live.len() <= 1
-                    && index.live.iter().all(|binding| binding == &self.state.binding)
-                    && self.state.fence.is_none()
-                    && self.state.replacement.as_ref().is_none_or(intent_final),
-            ))
-        })
+        let Some(index) = &self.evidence.address_index else {
+            return unknown("replacement_address_index_missing", "M16");
+        };
+        and(
+            check_reference(
+                &index.reference,
+                self.policy.registration_owner.as_ref(),
+                self.state,
+                true,
+            ),
+            || {
+                and(self.no_related_active_intent(), || {
+                    Truth::known(
+                        index.address == self.state.binding.address
+                            && index.hold.is_none()
+                            && index.live.len() <= 1
+                            && index
+                                .live
+                                .iter()
+                                .all(|binding| binding == &self.state.binding)
+                            && self.state.fence.is_none()
+                            && self.state.replacement.as_ref().is_none_or(intent_final),
+                    )
+                })
+            },
+        )
     }
 
     fn replacement_current(&self) -> Truth {
-        let Some(intent) = &self.state.replacement else { return unknown("original_replacement_missing", "M16"); };
-        let Some(index) = &self.evidence.address_index else { return unknown("replacement_index_missing", "M16"); };
-        let Some(hold) = &index.hold else { return Truth::False; };
-        and(self.hold_current(hold), || Truth::known(
-            self.event.replacement.as_ref() == Some(&intent.request)
-                && hold.intent.request == intent.request
-                && hold.intent.phase == ReplacementPhase::Admitted
-                && self.state.fence.as_ref() == Some(&hold.intent.fence)
-                && same_subject(&self.state.binding, &hold.intent.request.old)
-                && index.live.len() == 1
-                && self.evidence.successor.as_ref().is_some_and(|successor| {
-                    same_subject(&successor.binding, &intent.request.successor)
-                        && index.live.first() == Some(&successor.binding)
-                        && self.evidence.replacement.as_ref().and_then(|cut| cut.candidate.as_ref()) == Some(&successor.binding)
-                }),
-        ))
+        let Some(intent) = &self.state.replacement else {
+            return unknown("original_replacement_missing", "M16");
+        };
+        let Some(index) = &self.evidence.address_index else {
+            return unknown("replacement_index_missing", "M16");
+        };
+        let Some(hold) = &index.hold else {
+            return Truth::False;
+        };
+        and(self.hold_current(hold), || {
+            Truth::known(
+                self.event.replacement.as_ref() == Some(&intent.request)
+                    && hold.intent.request == intent.request
+                    && hold.intent.phase == ReplacementPhase::Admitted
+                    && self.state.fence.as_ref() == Some(&hold.intent.fence)
+                    && same_subject(&self.state.binding, &hold.intent.request.old)
+                    && index.live.len() == 1
+                    && self.evidence.successor.as_ref().is_some_and(|successor| {
+                        same_subject(&successor.binding, &intent.request.successor)
+                            && index.live.first() == Some(&successor.binding)
+                            && self
+                                .evidence
+                                .replacement
+                                .as_ref()
+                                .and_then(|cut| cut.candidate.as_ref())
+                                == Some(&successor.binding)
+                    }),
+            )
+        })
     }
 
     fn replacement_cancel(&self) -> Truth {
-        let Some(intent) = &self.state.replacement else { return unknown("original_replacement_missing", "M16"); };
-        let Some(decision) = &self.evidence.replacement_cancellation else { return unknown("replacement_cancellation_missing", "operator"); };
-        let Some(index) = &self.evidence.address_index else { return unknown("replacement_index_missing", "M16"); };
-        let Some(hold) = &index.hold else { return Truth::False; };
-        and(check_reference(&decision.reference, self.policy.operator_owner.as_ref(), self.state, true), || {
-            and(self.hold_current(hold), || Truth::known(
-                self.event.replacement.as_ref() == Some(&intent.request)
-                    && hold.intent.request == intent.request
-                    && hold.intent.phase == ReplacementPhase::Held
-                    && decision.intent == intent.request.identity
-                    && decision.token == intent.token
-                    && index.live.is_empty()
-                    && self.evidence.replacement.as_ref().is_some_and(|cut| cut.candidate.as_ref().is_none_or(|candidate| {
-                        same_subject(candidate, &intent.request.successor) && candidate.status != RegistrationStatus::Live
-                    })),
-            ))
-        })
+        let Some(intent) = &self.state.replacement else {
+            return unknown("original_replacement_missing", "M16");
+        };
+        let Some(decision) = &self.evidence.replacement_cancellation else {
+            return unknown("replacement_cancellation_missing", "operator");
+        };
+        let Some(index) = &self.evidence.address_index else {
+            return unknown("replacement_index_missing", "M16");
+        };
+        let Some(hold) = &index.hold else {
+            return Truth::False;
+        };
+        and(
+            check_reference(
+                &decision.reference,
+                self.policy.operator_owner.as_ref(),
+                self.state,
+                true,
+            ),
+            || {
+                and(self.hold_current(hold), || {
+                    Truth::known(
+                        self.event.replacement.as_ref() == Some(&intent.request)
+                            && hold.intent.request == intent.request
+                            && hold.intent.phase == ReplacementPhase::Held
+                            && decision.intent == intent.request.identity
+                            && decision.token == intent.token
+                            && index.live.is_empty()
+                            && self.evidence.replacement.as_ref().is_some_and(|cut| {
+                                cut.candidate.as_ref().is_none_or(|candidate| {
+                                    same_subject(candidate, &intent.request.successor)
+                                        && candidate.status != RegistrationStatus::Live
+                                })
+                            }),
+                    )
+                })
+            },
+        )
     }
 
     fn replacement_reclaim(&self) -> Truth {
-        let Some(index) = &self.evidence.address_index else { return unknown("replacement_index_missing", "M16"); };
-        let Some(hold) = &index.hold else { return Truth::False; };
-        and(self.hold_current(hold), || Truth::known(
-            same_subject(&hold.intent.request.old, &self.state.binding)
-                && self.state.fence.as_ref() == Some(&hold.intent.fence)
-                && hold.intent.phase == ReplacementPhase::CancelAuthorized
-                && hold.intent.cancellation.is_some()
-                && index.revoked.contains(&hold.intent.request.successor.native)
-                && index.live.is_empty(),
-        ))
+        let Some(index) = &self.evidence.address_index else {
+            return unknown("replacement_index_missing", "M16");
+        };
+        let Some(hold) = &index.hold else {
+            return Truth::False;
+        };
+        and(self.hold_current(hold), || {
+            Truth::known(
+                same_subject(&hold.intent.request.old, &self.state.binding)
+                    && self.state.fence.as_ref() == Some(&hold.intent.fence)
+                    && hold.intent.phase == ReplacementPhase::CancelAuthorized
+                    && hold.intent.cancellation.is_some()
+                    && index
+                        .revoked
+                        .contains(&hold.intent.request.successor.native)
+                    && index.live.is_empty(),
+            )
+        })
     }
 
     fn replacement_finality(&self, retirement: bool) -> Truth {
-        let cut = match self.replacement_cut() { Ok(cut) => cut, Err(value) => return value };
-        let Some(index) = &self.evidence.address_index else { return unknown("replacement_index_missing", "M16"); };
-        and(check_reference(&index.reference, self.policy.registration_owner.as_ref(), self.state, true), || {
-            if !cut.pending.is_empty() { return Truth::False; }
-            if cut.intents.is_empty() { return Truth::known(index.hold.is_none() && self.state.replacement.is_none()); }
-            if !retirement { return Truth::known(index.hold.is_none() && cut.intents.iter().all(intent_final)); }
-            if index.hold.is_none() { return Truth::known(cut.intents.iter().all(intent_final)); }
-            let Some(hold) = &index.hold else { return Truth::False; };
-            and(self.hold_current(hold), || {
-                if cut.intents.iter().any(|other| other.request.identity != hold.intent.request.identity && !intent_final(other)) { return Truth::False; }
-                let original = &hold.intent.request;
-                let admitted = hold.intent.phase == ReplacementPhase::Admitted
-                    && cut.candidate.as_ref().is_some_and(|candidate| same_subject(candidate, &original.successor)
-                        && candidate.status == RegistrationStatus::Live
-                        && index.live.as_slice() == [candidate.clone()]);
-                let cancelled = hold.intent.phase == ReplacementPhase::CancelAuthorized
-                    && hold.intent.cancellation.is_some()
-                    && index.revoked.contains(&original.successor.native)
-                    && cut.candidate.as_ref().is_none_or(|candidate| same_subject(candidate, &original.successor) && candidate.status != RegistrationStatus::Live)
-                    && index.live.is_empty();
-                Truth::known(same_subject(&self.state.binding, &original.old) && (admitted || cancelled))
-            })
-        })
+        let cut = match self.replacement_cut() {
+            Ok(cut) => cut,
+            Err(value) => return value,
+        };
+        let Some(index) = &self.evidence.address_index else {
+            return unknown("replacement_index_missing", "M16");
+        };
+        and(
+            check_reference(
+                &index.reference,
+                self.policy.registration_owner.as_ref(),
+                self.state,
+                true,
+            ),
+            || {
+                if !cut.pending.is_empty() {
+                    return Truth::False;
+                }
+                if cut.intents.is_empty() {
+                    return Truth::known(index.hold.is_none() && self.state.replacement.is_none());
+                }
+                if !retirement {
+                    return Truth::known(
+                        index.hold.is_none() && cut.intents.iter().all(intent_final),
+                    );
+                }
+                if index.hold.is_none() {
+                    return Truth::known(cut.intents.iter().all(intent_final));
+                }
+                let Some(hold) = &index.hold else {
+                    return Truth::False;
+                };
+                and(self.hold_current(hold), || {
+                    if cut.intents.iter().any(|other| {
+                        other.request.identity != hold.intent.request.identity
+                            && !intent_final(other)
+                    }) {
+                        return Truth::False;
+                    }
+                    let original = &hold.intent.request;
+                    let admitted = hold.intent.phase == ReplacementPhase::Admitted
+                        && cut.candidate.as_ref().is_some_and(|candidate| {
+                            same_subject(candidate, &original.successor)
+                                && candidate.status == RegistrationStatus::Live
+                                && index.live.as_slice() == [candidate.clone()]
+                        });
+                    let cancelled = hold.intent.phase == ReplacementPhase::CancelAuthorized
+                        && hold.intent.cancellation.is_some()
+                        && index.revoked.contains(&original.successor.native)
+                        && cut.candidate.as_ref().is_none_or(|candidate| {
+                            same_subject(candidate, &original.successor)
+                                && candidate.status != RegistrationStatus::Live
+                        })
+                        && index.live.is_empty();
+                    Truth::known(
+                        same_subject(&self.state.binding, &original.old) && (admitted || cancelled),
+                    )
+                })
+            },
+        )
     }
 
     fn evaluate(&self, guard: &Guard) -> Truth {
         match guard {
             Guard::ActorAuthorized => self.authority(),
             Guard::LiveAdmissionAvailable => self.live_admission(&self.state.binding.address),
-            Guard::UnfencedRegistration => and(self.no_related_active_intent(), || Truth::known(self.state.fence.is_none() && self.evidence.address_index.as_ref().is_some_and(|index| index.hold.is_none()))),
-            Guard::ClaimSuccessorQualified => and(self.replacement_observed(), || self.no_active_replacement()),
+            Guard::UnfencedRegistration => and(self.no_related_active_intent(), || {
+                Truth::known(
+                    self.state.fence.is_none()
+                        && self
+                            .evidence
+                            .address_index
+                            .as_ref()
+                            .is_some_and(|index| index.hold.is_none()),
+                )
+            }),
+            Guard::ClaimSuccessorQualified => {
+                and(self.replacement_observed(), || self.no_active_replacement())
+            }
             Guard::ReplacementObservationVerified => self.replacement_observed(),
             Guard::NoActiveReplacement => self.no_active_replacement(),
             Guard::ReplacementIntentCurrent => self.replacement_current(),
@@ -1906,12 +2064,17 @@ fn validate(state: &State, event: &Event, policy: &Policy) -> Result<(), Rejecti
             | Kind::RelinkDeadlineElapsed
             | Kind::DisplacedDeadlineElapsed
     );
-    let replacement_input = matches!(event.kind, Kind::ReplacementObserved | Kind::ReplacementCancelled | Kind::RegistrationReplaced);
+    let replacement_input = matches!(
+        event.kind,
+        Kind::ReplacementObserved | Kind::ReplacementCancelled | Kind::RegistrationReplaced
+    );
     if event.request.is_some() != request_input
         || event.deadline.is_some() != clock_input
         || event.resolution.is_some() != (event.kind == Kind::PolicyResolved)
         || (replacement_input && event.replacement.is_none())
-        || (event.replacement.is_some() && !replacement_input && event.kind != Kind::RegistrationClaimed)
+        || (event.replacement.is_some()
+            && !replacement_input
+            && event.kind != Kind::RegistrationClaimed)
     {
         return Err(Rejection::new(
             RejectionCode::InvalidInput,
@@ -1919,9 +2082,16 @@ fn validate(state: &State, event: &Event, policy: &Policy) -> Result<(), Rejecti
         ));
     }
     if let Some(request) = &event.replacement {
-        for identity in [&request.identity, &request.cause, &request.old.identity, &request.successor.identity,
-            &request.old.native.subject, &request.old.native.generation, &request.successor.native.subject,
-            &request.successor.native.generation] {
+        for identity in [
+            &request.identity,
+            &request.cause,
+            &request.old.identity,
+            &request.successor.identity,
+            &request.old.native.subject,
+            &request.old.native.generation,
+            &request.successor.native.subject,
+            &request.successor.native.generation,
+        ] {
             identity.validate()?;
         }
     }
@@ -1988,11 +2158,28 @@ pub fn unresolved_admission(
     {
         reject_truth(context.authority(), "replacement actor is unverified")?;
         if original.request != *request {
-            return Err(Rejection::new(RejectionCode::IdentityConflict, "replacement business identity changed its original payload"));
+            return Err(Rejection::new(
+                RejectionCode::IdentityConflict,
+                "replacement business identity changed its original payload",
+            ));
         }
-        let disposition = original.disposition.clone().ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "original replacement disposition unavailable"))?;
-        return Ok(Transition { next: state.clone(), source: disposition.source.clone(), variant: disposition.variant.clone(),
-            effects: Vec::new(), emissions: Vec::new(), evidence: Vec::new(), original: state.request.clone(), disposition, replay: true });
+        let disposition = original.disposition.clone().ok_or_else(|| {
+            Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "original replacement disposition unavailable",
+            )
+        })?;
+        return Ok(Transition {
+            next: state.clone(),
+            source: disposition.source.clone(),
+            variant: disposition.variant.clone(),
+            effects: Vec::new(),
+            emissions: Vec::new(),
+            evidence: Vec::new(),
+            original: state.request.clone(),
+            disposition,
+            replay: true,
+        });
     }
     for guard in [
         Guard::ActorAuthorized,
@@ -2368,7 +2555,8 @@ pub fn transition(
                     ClockPurpose::Relink
                 };
                 if context.deadline(purpose).is_none()
-                    && !(purpose == ClockPurpose::Relink && state.binding.status != RegistrationStatus::Relinking)
+                    && !(purpose == ClockPurpose::Relink
+                        && state.binding.status != RegistrationStatus::Relinking)
                 {
                     return Err(Rejection::new(
                         RejectionCode::EvidenceUnknown,
@@ -2424,31 +2612,78 @@ pub fn transition(
                 next.fence = None;
             }
             EffectKind::ReserveReplacementAdmission => {
-                let request = event.replacement.clone().ok_or_else(|| Rejection::new(RejectionCode::InvalidInput, "replacement effect lacks original intent"))?;
-                let fence = next.fence.clone().ok_or_else(|| Rejection::new(RejectionCode::InvalidInput, "replacement reserve lacks producing fence"))?;
+                let request = event.replacement.clone().ok_or_else(|| {
+                    Rejection::new(
+                        RejectionCode::InvalidInput,
+                        "replacement effect lacks original intent",
+                    )
+                })?;
+                let fence = next.fence.clone().ok_or_else(|| {
+                    Rejection::new(
+                        RejectionCode::InvalidInput,
+                        "replacement reserve lacks producing fence",
+                    )
+                })?;
                 next.replacement = Some(ReplacementIntent {
-                    token: stable_identity(&request.identity, &state.binding.identity, "candidate-admission"),
-                    request, revision: 1, fence, phase: ReplacementPhase::Held,
-                    disposition: None, cancellation: None, finality: None,
+                    token: stable_identity(
+                        &request.identity,
+                        &state.binding.identity,
+                        "candidate-admission",
+                    ),
+                    request,
+                    revision: 1,
+                    fence,
+                    phase: ReplacementPhase::Held,
+                    disposition: None,
+                    cancellation: None,
+                    finality: None,
                 });
             }
-            EffectKind::CompleteReplacementIntent | EffectKind::CancelReplacementAdmission
-            | EffectKind::FinishReplacementCancellation | EffectKind::FinalizeReplacementAdmission => {
-                let current = evidence.address_index.as_ref().and_then(|index| index.hold.as_ref())
-                    .map(|hold| &hold.intent).or(state.replacement.as_ref());
+            EffectKind::CompleteReplacementIntent
+            | EffectKind::CancelReplacementAdmission
+            | EffectKind::FinishReplacementCancellation
+            | EffectKind::FinalizeReplacementAdmission => {
+                let current = evidence
+                    .address_index
+                    .as_ref()
+                    .and_then(|index| index.hold.as_ref())
+                    .map(|hold| &hold.intent)
+                    .or(state.replacement.as_ref());
                 if let Some(current) = current {
                     let mut intent = current.clone();
-                    intent.revision = intent.revision.checked_add(1).ok_or_else(|| Rejection::new(RejectionCode::InvalidInput, "intent revision exhausted"))?;
+                    intent.revision = intent.revision.checked_add(1).ok_or_else(|| {
+                        Rejection::new(RejectionCode::InvalidInput, "intent revision exhausted")
+                    })?;
                     match kind {
-                        EffectKind::CompleteReplacementIntent => { intent.phase = ReplacementPhase::Completed; intent.finality = Some(event.identity.clone()); }
-                        EffectKind::CancelReplacementAdmission => { intent.phase = ReplacementPhase::CancelAuthorized; intent.cancellation = Some(event.identity.clone()); }
-                        EffectKind::FinishReplacementCancellation => { intent.phase = ReplacementPhase::Cancelled; intent.finality = Some(event.identity.clone()); }
-                        EffectKind::FinalizeReplacementAdmission => { intent.phase = ReplacementPhase::Finalized; intent.finality = Some(event.identity.clone()); }
-                        _ => return Err(Rejection::new(RejectionCode::InvalidInput, "invalid replacement effect")),
+                        EffectKind::CompleteReplacementIntent => {
+                            intent.phase = ReplacementPhase::Completed;
+                            intent.finality = Some(event.identity.clone());
+                        }
+                        EffectKind::CancelReplacementAdmission => {
+                            intent.phase = ReplacementPhase::CancelAuthorized;
+                            intent.cancellation = Some(event.identity.clone());
+                        }
+                        EffectKind::FinishReplacementCancellation => {
+                            intent.phase = ReplacementPhase::Cancelled;
+                            intent.finality = Some(event.identity.clone());
+                        }
+                        EffectKind::FinalizeReplacementAdmission => {
+                            intent.phase = ReplacementPhase::Finalized;
+                            intent.finality = Some(event.identity.clone());
+                        }
+                        _ => {
+                            return Err(Rejection::new(
+                                RejectionCode::InvalidInput,
+                                "invalid replacement effect",
+                            ));
+                        }
                     }
                     next.replacement = Some(intent);
                 } else if *kind != EffectKind::FinalizeReplacementAdmission {
-                    return Err(Rejection::new(RejectionCode::EvidenceUnknown, "replacement effect lacks current original intent"));
+                    return Err(Rejection::new(
+                        RejectionCode::EvidenceUnknown,
+                        "replacement effect lacks current original intent",
+                    ));
                 }
             }
             EffectKind::CancelRegistrationDeadlines => cancel_deadlines(&mut next, event, None),
@@ -2499,11 +2734,16 @@ pub fn transition(
         effect.fence = next.fence.clone();
         effect.replacement = next.replacement.clone();
         if effect.kind == EffectKind::AdmitLive
-            && let Some(hold) = evidence.address_index.as_ref().and_then(|index| index.hold.as_ref())
+            && let Some(hold) = evidence
+                .address_index
+                .as_ref()
+                .and_then(|index| index.hold.as_ref())
             && same_subject(&hold.intent.request.successor, &state.binding)
         {
             let mut admitted = hold.intent.clone();
-            admitted.revision = admitted.revision.checked_add(1).ok_or_else(|| Rejection::new(RejectionCode::InvalidInput, "intent revision exhausted"))?;
+            admitted.revision = admitted.revision.checked_add(1).ok_or_else(|| {
+                Rejection::new(RejectionCode::InvalidInput, "intent revision exhausted")
+            })?;
             admitted.phase = ReplacementPhase::Admitted;
             effect.replacement = Some(admitted);
         }
@@ -2543,10 +2783,15 @@ pub fn transition(
             request.disposition = Some(disposition.clone());
         }
     }
-    if row.effects.contains(&EffectKind::ReserveReplacementAdmission)
-        && let Some(intent) = &mut next.replacement {
+    if row
+        .effects
+        .contains(&EffectKind::ReserveReplacementAdmission)
+        && let Some(intent) = &mut next.replacement
+    {
         intent.disposition = Some(disposition.clone());
-        for effect in &mut effects { effect.replacement = Some(intent.clone()); }
+        for effect in &mut effects {
+            effect.replacement = Some(intent.clone());
+        }
     }
     next.processed.push(RecordedEvent {
         event: event.clone(),
