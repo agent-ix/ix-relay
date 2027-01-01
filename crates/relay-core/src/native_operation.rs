@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Agent-IX
 //! Durable custody and original outcome of one exact OpenShell operation.
 
+use ix_trace_rs::implements;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{AgentName, Message, OpenShellRecipient};
@@ -74,6 +75,7 @@ pub struct NativeFailureDiagnostic {
     pub stderr: Option<NativeDiagnosticOutput>,
 }
 
+#[implements("FR-19430-AC-4")]
 fn required_nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
@@ -93,6 +95,7 @@ pub struct NativeDeliveryDiagnostic {
 }
 
 impl NativeDeliveryDiagnostic {
+    #[implements("FR-19430-AC-4")]
     fn bounded(&self) -> bool {
         !self.operation.is_empty()
             && self.operation.len() <= 1024
@@ -109,6 +112,7 @@ impl NativeDeliveryDiagnostic {
     }
 
     /// Encode the existing log shape; no state or receipt is changed.
+    #[implements("FR-19430-AC-4")]
     pub fn to_log_line(&self) -> Result<String, serde_json::Error> {
         if !self.bounded() {
             return Err(serde::ser::Error::custom("unbounded native diagnostic"));
@@ -121,6 +125,7 @@ impl NativeDeliveryDiagnostic {
 
     /// Decode only a current native diagnostic, with the watcher's optional timestamp.
     /// Other log lines are absent, rather than interpreted as another format.
+    #[implements("FR-19430-AC-4")]
     pub fn from_log_line(line: &str) -> Result<Option<Self>, serde_json::Error> {
         let line = line.trim_end_matches(['\r', '\n']);
         let payload = line.strip_prefix(NATIVE_DIAGNOSTIC_PREFIX).or_else(|| {

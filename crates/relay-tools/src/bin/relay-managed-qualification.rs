@@ -318,6 +318,7 @@ struct WatcherDiagnosticCapture {
     withheld_records: u64,
 }
 
+#[implements("FR-19430-AC-2", "FR-19430-AC-4")]
 fn watcher_diagnostic_bindings(
     operations: &[NativeOperation],
     recipient: &OpenShellRecipient,
@@ -350,6 +351,7 @@ fn watcher_diagnostic_bindings(
     Ok(bindings)
 }
 
+#[implements("FR-19430-AC-4")]
 fn capture_watcher_diagnostics(
     run_id: &str,
     paths: &[PathBuf],
@@ -434,6 +436,7 @@ fn capture_watcher_diagnostics(
     Ok(capture)
 }
 
+#[implements("FR-19430-AC-4")]
 fn cleanup_with_diagnostics<T>(
     state: &mut T,
     stop: impl FnOnce(&mut T) -> Result<()>,
@@ -1985,6 +1988,7 @@ impl Lab {
         Ok((recipient, name))
     }
 
+    #[implements("FR-19430-AC-4")]
     fn start_watcher(&mut self, suffix: &str) -> Result<()> {
         self.watcher_process = Some(self.start(
             &format!("watcher-{suffix}"),
@@ -2685,6 +2689,7 @@ impl Lab {
         Ok(())
     }
 
+    #[implements("FR-19430-AC-4")]
     fn retain_watcher_diagnostics(&mut self, watcher_stopped: bool) -> Result<()> {
         let captured = (|| {
             if !watcher_stopped {
@@ -2724,6 +2729,7 @@ impl Lab {
         Ok(())
     }
 
+    #[implements("FR-19430-AC-4")]
     fn cleanup(&mut self) -> Vec<String> {
         let cleanup_started = Instant::now();
         cleanup_with_diagnostics(

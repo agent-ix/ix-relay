@@ -930,7 +930,7 @@ pub(super) fn deliver_openshell_recorded_with_runner(
     Ok(delivery)
 }
 
-#[implements("FR-19430-AC-4")]
+#[implements("FR-19430-AC-4", "FR-19430-AC-9")]
 fn parse_completed_codex_turn(output: &[u8], thread_id: &str) -> Result<String, DeliverError> {
     #[derive(PartialEq, Eq)]
     enum Stage {
