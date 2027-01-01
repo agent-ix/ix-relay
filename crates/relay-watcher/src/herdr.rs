@@ -33,7 +33,6 @@ use relay_ops::{
     herdr_check::HerdrCheck,
     work::WorkObservation,
 };
-use serde::Serialize;
 
 use crate::deliver::{DeliverError, Deliverer};
 
@@ -1658,6 +1657,13 @@ mod tests {
             base.replace("\"turn.completed\"", "\"error\"").into_bytes(),
             base.replace("\"turn.started\"", "\"unknown\"").into_bytes(),
             base.replace(&thread, "different-thread").into_bytes(),
+            base.replace(&format!("\"thread_id\":\"{thread}\""), "\"thread_id\":null")
+                .into_bytes(),
+            base.replace(
+                "\"text\":\"reply\"",
+                "\"text\":\"reply\",\"thread_id\":\"different-thread\"",
+            )
+            .into_bytes(),
             format!("{base}{{\"type\":\"turn.started\"}}\n").into_bytes(),
             base.lines()
                 .filter(|line| !line.contains("turn.completed"))

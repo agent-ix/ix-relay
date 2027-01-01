@@ -433,6 +433,9 @@ fn capture_watcher_diagnostics(
     } else {
         NativeCaptureStatus::Captured
     };
+    if serde_json::to_vec(&capture)?.len() > MAX_NATIVE_OUTPUT_BYTES {
+        return Err(Error::Input("retained watcher diagnostic bound exceeded"));
+    }
     Ok(capture)
 }
 
@@ -2716,12 +2719,12 @@ impl Lab {
             records: Vec::new(),
             withheld_records: 0,
         });
-        save_json(
+        private_write(
             &self
                 .config
                 .evidence_dir
                 .join("watcher-native-diagnostics.json"),
-            &capture,
+            &serde_json::to_vec(&capture)?,
         )?;
         if failed {
             return Err(Error::Assertion("watcher diagnostic capture refused"));
@@ -5255,24 +5258,29 @@ mod tests {
     #[trace("FR-19430-AC-2", "FR-19430-AC-4")]
     fn watcher_capture_keeps_only_exact_operation_and_redacts_sensitive_records() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("watcher-first.stderr");
+        let canonical = root.path().canonicalize().unwrap();
+        let path = canonical.join("watcher-first.stderr");
         let safe = watcher_observation();
         let mut other = safe.clone();
         other.operation = "different/1/7".into();
+        let mut other_attempt = safe.clone();
+        other_attempt.operation = "recipient/1/8".into();
+        other_attempt.attempt_id = 8;
         let mut sensitive = safe.clone();
         sensitive.diagnostic.detail.text = "AUTH_TOKEN=opaque-value".into();
         private_write(
             &path,
             format!(
-                "unrelated log\n{}\n{}\n{}\n",
+                "unrelated log\n{}\n{}\n{}\n{}\n",
                 other.to_log_line().unwrap(),
+                other_attempt.to_log_line().unwrap(),
                 safe.to_log_line().unwrap(),
                 sensitive.to_log_line().unwrap()
             )
             .as_bytes(),
         )
         .unwrap();
-        let ignored = root.path().join("not-started-by-runner.stderr");
+        let ignored = canonical.join("not-started-by-runner.stderr");
         private_write(&ignored, b"never read this unrelated file").unwrap();
         let captured =
             capture_watcher_diagnostics("q-test", &[path], vec![watcher_binding()]).unwrap();
@@ -5292,7 +5300,8 @@ mod tests {
     #[trace("FR-19430-AC-4")]
     fn watcher_capture_refuses_links_modes_partial_records_and_bounds() {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("watcher-first.stderr");
+        let canonical = root.path().canonicalize().unwrap();
+        let path = canonical.join("watcher-first.stderr");
         let safe = watcher_observation().to_log_line().unwrap();
         for bytes in [
             safe.as_bytes().to_vec(),
@@ -5323,16 +5332,15 @@ mod tests {
             .is_err()
         );
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let linked = root.path().join("linked.stderr");
+        let linked = canonical.join("linked.stderr");
         std::os::unix::fs::symlink(&path, &linked).unwrap();
         assert!(capture_watcher_diagnostics("q-test", &[linked], vec![watcher_binding()]).is_err());
         assert!(
-            capture_watcher_diagnostics("q-test", &[root.path().into()], vec![watcher_binding()])
+            capture_watcher_diagnostics("q-test", &[canonical.clone()], vec![watcher_binding()])
                 .is_err()
         );
         let absent =
-            capture_watcher_diagnostics("q-test", &[root.path().join("absent")], Vec::new())
-                .unwrap();
+            capture_watcher_diagnostics("q-test", &[canonical.join("absent")], Vec::new()).unwrap();
         assert_eq!(
             absent.status,
             NativeCaptureStatus::Absent,
