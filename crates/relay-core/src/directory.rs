@@ -599,8 +599,10 @@ fn lease_live(deadline: &Deadline, evidence: &Evidence, policy: &Policy) -> Trut
     let (Some(clock), Some(owner)) = (evidence.clock.as_ref(), policy.clock.as_ref()) else {
         return Truth::unknown("relay_clock_unavailable", "Relay clock");
     };
-    if clock.authority != *owner || deadline.started.authority != *owner
-        || policy.clock_domain.as_deref() != Some(clock.domain.as_str()) {
+    if clock.authority != *owner
+        || deadline.started.authority != *owner
+        || policy.clock_domain.as_deref() != Some(clock.domain.as_str())
+    {
         return Truth::unknown("relay_clock_authority_mismatch", "Relay clock");
     }
     if deadline.started.domain != clock.domain || clock.now_ms < deadline.started.now_ms {
@@ -917,12 +919,16 @@ fn evaluate(
                     let Some(host) = &evidence.publication_owner else {
                         return Truth::unknown("owning_publication_unavailable", "M15");
                     };
-                    policy.watcher.as_ref().is_some_and(|watcher|
+                    policy.watcher.as_ref().is_some_and(|watcher| {
                         host.subject == publication_subject(&lookup.host, watcher)
                             && host.refresh.is_none()
                             && host.publication == record.publication
-                            && record.publication.as_ref().is_none_or(|publication| publication.host == lookup.host))
-                },
+                            && record
+                                .publication
+                                .as_ref()
+                                .is_none_or(|publication| publication.host == lookup.host)
+                    })
+                }
                 _ => false,
             };
             Truth::known(record.refresh.is_none() && scoped)
@@ -1072,8 +1078,12 @@ pub fn transition(
         ));
     }
     if let Input::LookupRequested(lookup) = &event.input
-        && lookup.identity != record.subject {
-        return Err(Rejection::new(RejectionCode::InvalidIdentity, "lookup names another individual subject"));
+        && lookup.identity != record.subject
+    {
+        return Err(Rejection::new(
+            RejectionCode::InvalidIdentity,
+            "lookup names another individual subject",
+        ));
     }
     if policy.model_revision.as_deref() != Some(machine::SPEC_REVISION)
         || event.model_revision != machine::SPEC_REVISION
@@ -1233,13 +1243,26 @@ pub fn transition(
         }
     }
     let publication_update = if row.effects.contains(&EffectKind::RequestRefresh)
-        && matches!(event.input, Input::LookupRequested(_)) {
-        let mut host = evidence.publication_owner.clone().ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "owning publication unavailable"))?;
-        host.revision = host.revision.checked_add(1).ok_or_else(|| Rejection::new(RejectionCode::InvalidInput, "owning publication revision exhausted"))?;
+        && matches!(event.input, Input::LookupRequested(_))
+    {
+        let mut host = evidence.publication_owner.clone().ok_or_else(|| {
+            Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "owning publication unavailable",
+            )
+        })?;
+        host.revision = host.revision.checked_add(1).ok_or_else(|| {
+            Rejection::new(
+                RejectionCode::InvalidInput,
+                "owning publication revision exhausted",
+            )
+        })?;
         host.state = State::RefreshRequested;
         host.refresh = next.refresh.clone();
         Some(host)
-    } else { None };
+    } else {
+        None
+    };
     let effects = row
         .effects
         .iter()
@@ -1248,7 +1271,11 @@ pub fn transition(
             input: event.input.clone(),
             resolved: next.resolved.clone(),
             refresh: next.refresh.clone().or_else(|| record.refresh.clone()),
-            publication_update: if *kind == EffectKind::RequestRefresh { publication_update.clone() } else { None },
+            publication_update: if *kind == EffectKind::RequestRefresh {
+                publication_update.clone()
+            } else {
+                None
+            },
         })
         .collect();
     let emitted_events = row

@@ -338,7 +338,6 @@ pub use codex_wake::{
 mod commit;
 mod delivery;
 mod directory;
-mod registration;
 mod fleet;
 mod fleet_delivery;
 mod handoff;
@@ -355,6 +354,7 @@ mod orders;
 mod pop_budget_tests;
 mod program;
 mod recovery;
+mod registration;
 mod validity;
 pub use recovery::{RecoveryMode, RecoveryOutcome, RecoveryRequest};
 pub(crate) mod receipts;

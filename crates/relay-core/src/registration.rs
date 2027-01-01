@@ -1732,12 +1732,22 @@ impl Context<'_> {
             Guard::ActorAuthorized => self.authority(),
             Guard::LiveAdmissionAvailable => {
                 let address = if self.event.kind == Kind::RegistrationRelinked {
-                    self.evidence.topology.as_ref().and_then(|topology|
-                        topology.holders.iter().find(|holder| holder.native == self.state.binding.native))
-                        .map(|holder| &holder.address).unwrap_or(&self.state.binding.address)
-                } else { &self.state.binding.address };
+                    self.evidence
+                        .topology
+                        .as_ref()
+                        .and_then(|topology| {
+                            topology
+                                .holders
+                                .iter()
+                                .find(|holder| holder.native == self.state.binding.native)
+                        })
+                        .map(|holder| &holder.address)
+                        .unwrap_or(&self.state.binding.address)
+                } else {
+                    &self.state.binding.address
+                };
                 self.live_admission(address)
-            },
+            }
             Guard::UnfencedRegistration => and(self.no_related_active_intent(), || {
                 Truth::known(
                     self.state.fence.is_none()
@@ -2394,14 +2404,28 @@ pub fn transition(
     {
         reject_truth(context.authority(), "replacement actor is unverified")?;
         if original.request != *request {
-            return Err(Rejection::new(RejectionCode::IdentityConflict,
-                "replacement business identity changed its original payload"));
+            return Err(Rejection::new(
+                RejectionCode::IdentityConflict,
+                "replacement business identity changed its original payload",
+            ));
         }
-        let disposition = original.disposition.clone().ok_or_else(||
-            Rejection::new(RejectionCode::EvidenceUnknown, "original replacement disposition unavailable"))?;
-        return Ok(Transition { next: state.clone(), source: disposition.source.clone(),
-            variant: disposition.variant.clone(), effects: Vec::new(), emissions: Vec::new(),
-            evidence: Vec::new(), original: state.request.clone(), disposition, replay: true });
+        let disposition = original.disposition.clone().ok_or_else(|| {
+            Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "original replacement disposition unavailable",
+            )
+        })?;
+        return Ok(Transition {
+            next: state.clone(),
+            source: disposition.source.clone(),
+            variant: disposition.variant.clone(),
+            effects: Vec::new(),
+            emissions: Vec::new(),
+            evidence: Vec::new(),
+            original: state.request.clone(),
+            disposition,
+            replay: true,
+        });
     }
     if let (Some(original), Some(request)) = (&state.request, &event.request) {
         reject_truth(context.authority(), "request actor is unverified")?;

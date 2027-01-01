@@ -325,7 +325,12 @@ pub struct Committed<T> {
 
 /// Shared typed payload retained in the M15/M16 durable outbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum Output {
     /// Exact selected M15 effect.
     DirectoryEffect(crate::directory::AuthorizedEffect),
