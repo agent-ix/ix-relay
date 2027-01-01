@@ -154,6 +154,20 @@ pub struct EvidenceRef {
     pub generation: Option<GenerationRef>,
 }
 
+/// Exact role/scope authentication result shared by M15 and M16 adapters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityEvidence {
+    /// Authentication record issued by the configured role owner.
+    pub reference: EvidenceRef,
+    /// Producer authenticated by that record.
+    pub actor: IdentityRef,
+    /// Role actually granted, not merely claimed by the envelope.
+    pub role: Actor,
+    /// Exact scope of that authority.
+    pub scope: IdentityRef,
+}
+
 /// Named missing evidence with its resolving authority and exact subject.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -7,7 +7,7 @@ use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
 use crate::machine::{
-    Actor, ClockEvidence, ClockPurpose, Deadline, DurationPolicy, EvidenceGap, EvidenceRef,
+    Actor, AuthorityEvidence, ClockEvidence, ClockPurpose, Deadline, DurationPolicy, EvidenceGap, EvidenceRef,
     IdentityRef, RegistrationBindingRef, RegistrationStatus, Rejection, RejectionCode, Truth,
 };
 use crate::{Address, MachineName, machine};
@@ -330,7 +330,7 @@ pub enum RegistrationCut {
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
     /// Attributable producer/subject authority observation.
-    pub actor: Option<EvidenceRef>,
+    pub actor: Option<AuthorityEvidence>,
     /// Authoritative current Relay time, never host wall time.
     pub clock: Option<ClockEvidence>,
     /// Current allocated observation fence, read at the store authority.
@@ -355,10 +355,25 @@ pub struct Policy {
     pub clock: Option<IdentityRef>,
     /// Exact M16 record/evidence authority instance.
     pub registration_authority: Option<IdentityRef>,
+    /// Actual complete local topology source, distinct from a display host label.
+    pub topology_owner: Option<IdentityRef>,
+    /// Exact owner of the duration policy and its approval evidence.
+    pub policy_owner: Option<IdentityRef>,
     /// Existing approved P13 policy.
     pub publication_lease: Option<DurationPolicy>,
     /// Actual approved P14, never the unapproved recommendation.
     pub refresh: Option<DurationPolicy>,
+}
+
+impl Policy {
+    /// Missing deployment authority is explicit; no actor or clock is approved.
+    pub fn unqualified() -> Self {
+        Self {
+            model_revision: None, watcher: None, resolver: None, clock: None,
+            registration_authority: None, topology_owner: None, policy_owner: None,
+            publication_lease: None, refresh: None,
+        }
+    }
 }
 
 /// M15 durable subject. Lookup state never overwrites host publication state.
@@ -556,9 +571,13 @@ fn actor_authorized(record: &Record, event: &Event, evidence: &Evidence, policy:
     };
     Truth::known(
         event.actor_identity == *expected
-            && proof.identity == *expected
-            && proof.subject == record.subject
-            && proof.revision == record.revision,
+            && proof.reference.identity.issuer == expected.id
+            && proof.actor == event.actor_identity
+            && proof.role == event.actor
+            && proof.scope == record.subject
+            && proof.reference.subject == record.subject
+            && proof.reference.revision == record.revision
+            && event.identity.issuer == event.actor_identity.id,
     )
 }
 
@@ -587,7 +606,7 @@ fn registration_cut<'a>(
         return Err(Truth::unknown("registration_authority_unavailable", "M16"));
     };
     match &evidence.registrations {
-        RegistrationCut::Complete { proof, bindings } if proof.identity == *owner => Ok(bindings),
+        RegistrationCut::Complete { proof, bindings } if proof.identity.issuer == owner.id => Ok(bindings),
         RegistrationCut::Complete { .. } => {
             Err(Truth::unknown("registration_cut_unverified", "M16"))
         }
@@ -626,14 +645,32 @@ fn current_binding(
     lease_live(lease, evidence, policy)
 }
 
-fn coverage_complete(publication: Option<&PublicationSnapshot>, lookup: Option<&Lookup>) -> Truth {
+fn duration_approved(duration: &DurationPolicy, policy: &Policy) -> Truth {
+    let Some(owner) = policy.policy_owner.as_ref() else {
+        return Truth::unknown("duration_policy_authority_unavailable", "M15 policy owner");
+    };
+    Truth::known(duration.identity.validate().is_ok()
+        && duration.approval.validate().is_ok()
+        && duration.identity.issuer == owner.id
+        && duration.approval.issuer == owner.id
+        && duration.model_revision == machine::SPEC_REVISION
+        && duration.duration_ms > 0
+        && i64::try_from(duration.duration_ms).is_ok())
+}
+
+fn coverage_complete(publication: Option<&PublicationSnapshot>, lookup: Option<&Lookup>, policy: &Policy) -> Truth {
     let Some(publication) = publication else {
         return Truth::False;
+    };
+    let Some(owner) = policy.topology_owner.as_ref() else {
+        return Truth::unknown("topology_authority_unavailable", "M15 local topology owner");
     };
     match &publication.coverage {
         Coverage::Complete { host, proof } => Truth::known(
             *host == publication.host
                 && lookup.is_none_or(|lookup| lookup.host == *host)
+                && proof.identity.validate().is_ok()
+                && proof.identity.issuer == owner.id
                 && proof.revision == publication.generation
                 && proof.subject == publication.deadline.subject,
         ),
@@ -654,20 +691,30 @@ fn genuine_topology(record: &Record, event: &Event, evidence: &Evidence, policy:
         Ok(records) => records,
         Err(unknown) => return unknown,
     };
-    let complete = coverage_complete(Some(candidate), None);
+    let complete = coverage_complete(Some(candidate), None, policy);
     let bound = candidate.watcher == *watcher
+        && publication_subject(&candidate.host, watcher) == record.subject
         && candidate.deadline.subject == record.subject
         && candidate.deadline.purpose == ClockPurpose::Publication
         && candidate.deadline.policy == *duration
+        && candidate.deadline.start_event == event.identity
+        && record.revision.checked_add(1) == Some(candidate.deadline.start_revision)
+        && candidate.deadline.generation.is_none()
         && candidate.bindings.iter().all(|binding| {
             binding.address.server() == candidate.host.as_str()
                 && binding.native.subject.kind == "native_session"
-                && binding.native.generation.kind == "native_session_generation"
+                && binding.native.generation.validate().is_ok()
                 && records.iter().any(|current| current == binding)
         });
+    let refresh_scope = record.refresh.as_ref().is_none_or(|refresh| {
+        refresh.host == candidate.host
+            && refresh.publication_generation == record.publication.as_ref().map(|previous| previous.generation)
+    });
     conjunction([
         Truth::known(bound),
+        Truth::known(refresh_scope),
         complete,
+        duration_approved(duration, policy),
         lease_live(&candidate.deadline, evidence, policy),
     ])
 }
@@ -693,7 +740,7 @@ fn deadline_for<'a>(record: &'a Record, event: &Event) -> Option<&'a Deadline> {
     }
 }
 
-fn refresh_current(record: &Record, event: &Event) -> Truth {
+fn refresh_current(record: &Record, event: &Event, evidence: &Evidence, policy: &Policy) -> Truth {
     let scope = record
         .publication
         .as_ref()
@@ -705,7 +752,8 @@ fn refresh_current(record: &Record, event: &Event) -> Truth {
                     && refresh.publication_generation == request.publication_generation
             }))
         }
-        Input::DirectoryRefreshFailed(failure) => Truth::known(
+        Input::DirectoryRefreshFailed(failure) => {
+            let scope_current = Truth::known(
             failure.publication_generation == scope
                 && record
                     .publication
@@ -718,7 +766,20 @@ fn refresh_current(record: &Record, event: &Event) -> Truth {
                     (None, None) => record.state == State::Fresh,
                     _ => false,
                 },
-        ),
+            );
+            let timeout = if failure.deadline.is_some() {
+                match (deadline_for(record, event), evidence.clock.as_ref(), policy.clock.as_ref()) {
+                    (Some(deadline), Some(clock), Some(owner)) if clock.authority == *owner => {
+                        deadline.elapsed(clock)
+                    }
+                    (None, _, _) => Truth::False,
+                    _ => Truth::unknown("refresh_timeout_clock_unverified", "Relay clock"),
+                }
+            } else {
+                Truth::known(event.actor == Actor::Watcher)
+            };
+            conjunction([scope_current, timeout])
+        },
         Input::LookupRequested(lookup) => {
             Truth::known(record.refresh.as_ref().is_some_and(|refresh| {
                 refresh.host == lookup.host && refresh.publication_generation == scope
@@ -740,6 +801,7 @@ fn refresh_policy(record: &Record, event: &Event, evidence: &Evidence, policy: &
         return Truth::unknown("caller_deadline_unavailable", "lookup caller");
     };
     conjunction([
+        duration_approved(duration, policy),
         Truth::known(
             deadline.policy.identity == duration.identity
                 && deadline.policy.approval == duration.approval
@@ -749,6 +811,11 @@ fn refresh_policy(record: &Record, event: &Event, evidence: &Evidence, policy: &
                     deadline.purpose,
                     ClockPurpose::Refresh | ClockPurpose::Lookup
                 ),
+        ),
+        Truth::known(
+            deadline.start_event == event.identity
+                && record.revision.checked_add(1) == Some(deadline.start_revision)
+                && deadline.generation.is_none(),
         ),
         lease_live(deadline, evidence, policy),
     ])
@@ -802,9 +869,20 @@ fn evaluate(
             (None, _) => Truth::False,
             (_, None) => Truth::unknown("relay_clock_unavailable", "Relay clock"),
         },
-        Guard::RefreshAllowed => Truth::known(record.refresh.is_none()),
+        Guard::RefreshAllowed => {
+            let scoped = match &event.input {
+                Input::DirectoryRefreshRequested(refresh) => policy.watcher.as_ref().is_some_and(|watcher| {
+                    publication_subject(&refresh.host, watcher) == record.subject
+                        && refresh.publication_generation == record.publication.as_ref().map(|publication| publication.generation)
+                        && refresh.deadline.subject == record.subject
+                }),
+                Input::LookupRequested(lookup) => record.publication.as_ref().is_none_or(|publication| publication.host == lookup.host),
+                _ => false,
+            };
+            Truth::known(record.refresh.is_none() && scoped)
+        },
         Guard::RefreshPolicy => refresh_policy(record, event, evidence, policy),
-        Guard::RefreshCurrent => refresh_current(record, event),
+        Guard::RefreshCurrent => refresh_current(record, event, evidence, policy),
         Guard::HadPublication => Truth::known(record.publication.is_some()),
         Guard::RegistrationChangeCurrent => {
             let Input::RegistrationChanged { binding, .. } = &event.input else {
@@ -828,7 +906,7 @@ fn evaluate(
                 lease_live(&publication.deadline, evidence, policy),
             ])
         }),
-        Guard::CoverageComplete => coverage_complete(publication, lookup),
+        Guard::CoverageComplete => coverage_complete(publication, lookup, policy),
         Guard::OneMatch => Truth::known(matches(publication, address.as_ref()).len() == 1),
         Guard::ZeroMatches => Truth::known(matches(publication, address.as_ref()).is_empty()),
         Guard::SeveralMatches => Truth::known(matches(publication, address.as_ref()).len() > 1),
@@ -853,7 +931,7 @@ fn evaluate(
                 },
             ]),
             Input::DirectoryRefreshFailed(failure) => conjunction([
-                refresh_current(record, event),
+                refresh_current(record, event, evidence, policy),
                 Truth::known(lookup.is_some_and(|lookup| {
                     lookup.refresh == failure.refresh && lookup.host == failure.host
                 })),
