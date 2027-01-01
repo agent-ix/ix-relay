@@ -37,9 +37,9 @@ use relay_core::{
     registration::{
         BusinessRequest, ClaimEvidence, Coverage, DisplacedWaitEvidence, EffectKind as F,
         EmissionKind as O, Event, Evidence, HeartbeatEvidence, Holder, HomeEvidence, Kind,
-        NativeEvidence, Policy, ReplacementObservationEvidence, ReplacementPhase,
-        ReplacementRequest, RetirementEvidence, RetirementReason, RoleOwner, StartEvidence, State,
-        TopologyEvidence, TopologyLossEvidence,
+        NativeEvidence, PaneLocationEvidence, PaneLocator, Policy, ReplacementObservationEvidence,
+        ReplacementPhase, ReplacementRequest, RetirementEvidence, RetirementReason, RoleOwner,
+        StartEvidence, State, TopologyEvidence, TopologyLossEvidence,
     },
 };
 use uuid::Uuid;
@@ -142,6 +142,7 @@ struct NativeRecord {
     process: IdentityRef,
     thread: IdentityRef,
     target: Option<OpenShellRecipient>,
+    pane: Option<PaneLocator>,
 }
 impl NativeRecord {
     fn new(now: i64, tab: &str, openshell: bool) -> Self {
@@ -220,6 +221,12 @@ impl NativeRecord {
             process: id("process", "native-owner", &Uuid::new_v4().to_string()),
             thread: id("thread", "native-owner", &Uuid::new_v4().to_string()),
             target,
+            pane: (!openshell).then(|| PaneLocator {
+                machine: "fixture-host".parse().expect("independent topology host"),
+                workspace: "w1".parse().expect("source workspace ID"),
+                tab: "w1:t1".parse().expect("source tab ID"),
+                pane: "w1:p1".parse().expect("source pane ID"),
+            }),
         }
     }
     fn absent(&self) -> State {
@@ -239,6 +246,7 @@ impl NativeRecord {
             processed: Vec::new(),
             home: None,
             replacement: None,
+            pane: None,
         }
     }
 
@@ -284,6 +292,7 @@ struct NativeEndSource {
 struct TopologySource {
     identity: IdentityRef,
     holders: Vec<Holder>,
+    pane: Option<PaneLocator>,
 }
 #[derive(Clone)]
 struct OperatorSource {
@@ -361,6 +370,7 @@ impl FixtureOwner {
                             .full_address()
                             .expect("observed native place"),
                     }],
+                    pane: record.pane.clone(),
                 },
             );
     }
@@ -461,8 +471,12 @@ impl RegistrationOwnerPort for FixtureOwner {
             .cloned();
         let moved = topology_source.as_ref().is_some_and(|source| {
             matches!(source.holders.as_slice(), [holder]
-                if holder.native == record.native && holder.address != state.binding.address)
+                if holder.native == record.native && (holder.address != state.binding.address
+                    || source.pane.as_ref().is_some_and(|current| state.pane.as_ref() != Some(current))))
         });
+        let current_pane = topology_source
+            .as_ref()
+            .map_or_else(|| record.pane.clone(), |source| source.pane.clone());
         let end_source = self
             .ends
             .lock()
@@ -664,12 +678,33 @@ impl RegistrationOwnerPort for FixtureOwner {
         }
         if !matches!(
             kind,
-            Kind::RegistrationVerified | Kind::DirectoryPublished | Kind::RegistrationRelinked
+            Kind::RegistrationVerified
+                | Kind::NativeSessionStarted
+                | Kind::RegistrationRenewed
+                | Kind::DirectoryPublished
+                | Kind::RegistrationRelinked
         ) {
             evidence.topology = None;
         }
         if kind != Kind::RegistrationVerified {
             evidence.home = None;
+        }
+        if matches!(
+            kind,
+            Kind::RegistrationVerified
+                | Kind::NativeSessionStarted
+                | Kind::RegistrationRenewed
+                | Kind::DirectoryPublished
+                | Kind::RegistrationRelinked
+        ) {
+            evidence.pane = current_pane.map(|current| PaneLocationEvidence {
+                reference: reference(state, "topology-owner", &event.identity),
+                native: record.native.clone(),
+                process: record.process.clone(),
+                thread: record.thread.clone(),
+                previous: state.pane.clone(),
+                current,
+            });
         }
         if !matches!(
             kind,
@@ -903,6 +938,7 @@ impl Bus {
         assert!(initial.contains(&F::StartVerificationDeadline));
         let verified = self.qualify_observation(record, Purpose::Topology);
         assert_eq!(verified.next.binding.status, Status::Verified);
+        assert_eq!(verified.next.pane, record.pane);
         assert_eq!(
             verified
                 .effects
@@ -937,6 +973,7 @@ impl Bus {
             .expect("normal hook commit first native presence");
         let live = self.state(record);
         assert_eq!(live.binding.status, Status::Live);
+        assert_eq!(live.pane, record.pane);
         assert_eq!(live.binding.revision, 3);
         assert_eq!(live.binding.native, record.native);
         assert_eq!(live.binding.queue, record.registration.name);
@@ -1674,6 +1711,10 @@ fn independently_issued_new_native_generation_invalidates_the_old_queue_proof() 
         .expect("owner proves a separately issued new generation");
     let pending = bus.state(&next);
     assert_eq!(pending.binding.status, Status::Pending);
+    assert!(
+        pending.pane.is_none(),
+        "new generation cannot inherit the old committed locator before qualification"
+    );
     assert_eq!(pending.binding.native, next.native);
     assert_eq!(pending.binding.queue, old.binding.queue);
     assert_eq!(
@@ -2414,6 +2455,647 @@ fn stored_field<T: serde::de::DeserializeOwned>(
         serde_json::from_str(fields.get(name).expect("actual committed field"))
             .expect("stored machine schema");
     serde_json::from_value(stored["value"].clone()).expect("shared typed original")
+}
+
+fn relocated(original: &NativeRecord, workspace: &str, tab: &str, pane: &str) -> NativeRecord {
+    let mut moved = original.clone();
+    // These coordinates are a separately issued topology source record. The
+    // metadata below is only the candidate projection checked by production.
+    moved.pane = Some(PaneLocator {
+        machine: "fixture-host".parse().expect("source host"),
+        workspace: workspace.parse().expect("source workspace ID"),
+        tab: tab.parse().expect("source tab ID"),
+        pane: pane.parse().expect("source pane ID"),
+    });
+    moved.registration.herdr_pane = Some(pane.parse().expect("candidate pane"));
+    let ids = moved
+        .registration
+        .place
+        .as_mut()
+        .expect("candidate place")
+        .herdr_ids
+        .as_mut()
+        .expect("candidate association");
+    ids.workspace = workspace.parse().expect("candidate workspace ID");
+    ids.tab = tab.parse().expect("candidate tab ID");
+    ids.pane = pane.parse().expect("candidate pane ID");
+    assert_eq!(moved.request, original.request);
+    assert_eq!(
+        moved.registration.full_address(),
+        original.registration.full_address()
+    );
+    moved
+}
+
+fn indexed_live_bindings(bus: &mut Bus) -> Vec<RegistrationBindingRef> {
+    bus.hash()
+        .iter()
+        .filter(|(field, _)| field.starts_with("address/"))
+        .flat_map(|(_, raw)| {
+            let stored: serde_json::Value = serde_json::from_str(raw).expect("actual index schema");
+            serde_json::from_value::<Vec<RegistrationBindingRef>>(stored["value"]["live"].clone())
+                .expect("shared actual indexed binding refs")
+        })
+        .collect()
+}
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4", "FR-043-AC-3", "FR-043-AC-4")]
+fn normal_same_label_locator_move_commits_one_original_relink_and_fences_old_m15_proof() {
+    for (workspace, tab, pane) in [("w1", "w1:t1", "w1:p2"), ("w2", "w2:t3", "w1:p1")] {
+        let configured = policies(60_000);
+        let mut bus = Bus::new("same-label-locator", configured.clone(), false);
+        let original = NativeRecord::new(
+            bus.relay.relay_now_ms().expect("Redis TIME"),
+            "same-label",
+            false,
+        );
+        let live = bus.live(&original);
+        assert_eq!(live.pane, original.pane);
+        let proof = bus.publish(&original);
+        queue_original(&mut bus, &original);
+        let mail = originals(&mut bus, &original);
+        let moved = relocated(&original, workspace, tab, pane);
+        assert_ne!(moved.pane, original.pane);
+        assert!(
+            !relay_core::registration::same_location_projection(
+                &original.registration,
+                &moved.registration
+            )
+            .expect("complete candidates")
+        );
+        bus.owner.add(&moved);
+        bus.owner.observe_topology(&moved);
+        let place = moved
+            .registration
+            .place
+            .as_ref()
+            .expect("observed candidate place");
+        let pane_changed = moved.registration.herdr_pane != original.registration.herdr_pane;
+        if pane_changed {
+            assert!(
+                bus.relay
+                    .relink_pane(
+                        &original.registration,
+                        moved
+                            .registration
+                            .herdr_pane
+                            .as_ref()
+                            .expect("candidate pane"),
+                        place,
+                        i64::MAX
+                    )
+                    .expect("actual T11 producer")
+                    .is_none()
+            );
+        } else {
+            assert_eq!(
+                bus.relay
+                    .refresh_place(&original.registration.name, place, i64::MAX, true)
+                    .expect("source coordinate T11 producer"),
+                PlaceRefresh::Unchanged
+            );
+        }
+        let observed = bus.owner.last();
+        let moving = bus.state(&original);
+        assert_eq!(moving.binding.status, Status::Relinking);
+        assert_eq!(moving.binding.revision, 4);
+        assert_eq!(moving.binding.address, live.binding.address);
+        assert_eq!(moving.binding.native, live.binding.native);
+        assert_eq!(moving.binding.queue, live.binding.queue);
+        assert_eq!(moving.pane, live.pane);
+        assert!(
+            indexed_live_bindings(&mut bus).is_empty(),
+            "held location is not an eligible Live address holder"
+        );
+        assert_eq!(moving.request, live.request);
+        assert_eq!(moving.deadlines[..live.deadlines.len()], live.deadlines);
+        let deadline = moving
+            .deadlines
+            .last()
+            .expect("actual original P17")
+            .clone();
+        assert_eq!(deadline.start_event, observed.identity);
+        assert_eq!(deadline.purpose, ClockPurpose::Relink);
+        assert_eq!(
+            deadline.policy,
+            configured
+                .registration
+                .as_ref()
+                .expect("policy")
+                .relink
+                .clone()
+                .expect("approved synthetic P17")
+        );
+        registration_outputs(
+            &mut bus,
+            &observed.identity,
+            &moving.binding,
+            &[F::HoldNewAttempts, F::StartRelinkDeadline],
+            &[],
+        );
+        assert_eq!(
+            bus.relay
+                .registration_observations(&original.registration.machine)
+                .expect("checked owning metadata"),
+            [original.registration.clone()]
+        );
+        assert!(
+            bus.relay
+                .recent_moves(10)
+                .expect("no premature diagnostics")
+                .entries
+                .is_empty()
+        );
+        assert_stale_send(&mut bus, &original, &proof);
+        let fields = bus.hash();
+        let outputs = bus.outboxes();
+        let url = std::env::var("IX_RELAY_TEST_URL").expect("explicit disposable test service");
+        let mut restarted = Relay::connect(&url, Duration::from_secs(3))
+            .expect("new actual adapter")
+            .with_prefix(bus.prefix.clone())
+            .with_machine_policies(configured)
+            .with_registration_owner(bus.owner.clone());
+        let replay = restarted
+            .observe_native_registration(&observed)
+            .expect("exact original T11 retry after restart");
+        assert!(replay.replay);
+        assert_eq!(
+            replay.result.expect("original T11 disposition").next,
+            moving
+        );
+        assert_eq!(bus.hash(), fields);
+        assert_eq!(bus.outboxes(), outputs);
+        if pane_changed {
+            assert!(
+                restarted
+                    .relink_pane(
+                        &original.registration,
+                        moved
+                            .registration
+                            .herdr_pane
+                            .as_ref()
+                            .expect("candidate pane"),
+                        place,
+                        0
+                    )
+                    .expect("actual T12 producer")
+                    .is_some()
+            );
+        } else {
+            assert_eq!(
+                restarted
+                    .refresh_place(&original.registration.name, place, 0, true)
+                    .expect("source ID T12 producer"),
+                PlaceRefresh::Refreshed
+            );
+        }
+        let finished = bus.owner.last();
+        let current = bus.state(&original);
+        assert_eq!(current.binding.status, Status::Live);
+        assert_eq!(current.binding.revision, 5);
+        assert_eq!(current.binding.address, live.binding.address);
+        assert_eq!(current.binding.native, original.native);
+        assert_eq!(current.binding.queue, original.registration.name);
+        assert_eq!(current.pane, moved.pane);
+        assert_eq!(indexed_live_bindings(&mut bus), [current.binding.clone()]);
+        assert_eq!(current.request, live.request);
+        assert_eq!(
+            bus.relay
+                .current_registration(&original.registration.name)
+                .expect("eligible exact current read")
+                .expect("sole Live holder")
+                .metadata,
+            moved.registration
+        );
+        let mut ended = deadline.clone();
+        ended.ended_by = Some(finished.identity.clone());
+        assert!(current.deadlines.contains(&ended));
+        registration_outputs(
+            &mut bus,
+            &finished.identity,
+            &current.binding,
+            &[
+                F::UpdatePlace,
+                F::CancelRelinkDeadline,
+                F::AdmitLive,
+                F::RenewRegistrationLease,
+            ],
+            &[O::RegistrationRelinked],
+        );
+        let diagnostic = MoveEvent {
+            lead: original.registration.name.clone(),
+            machine: original.registration.machine.clone(),
+            kind: if pane_changed {
+                MoveKind::Relink
+            } else {
+                MoveKind::Rename
+            },
+            session_id: original.registration.session_id.clone(),
+            previous_pane: pane_changed
+                .then(|| original.registration.herdr_pane.clone())
+                .flatten(),
+            pane: moved.registration.herdr_pane.clone(),
+            old_place: original.registration.place.clone(),
+            new_place: moved.registration.place.clone(),
+            at_ms: current
+                .binding
+                .lease
+                .as_ref()
+                .expect("new approved P15")
+                .started
+                .now_ms,
+        };
+        assert_eq!(
+            bus.relay
+                .recent_moves(10)
+                .expect("one actual committed diagnostic")
+                .entries,
+            [diagnostic.clone()]
+        );
+        let fields = bus.hash();
+        let history: Vec<(IdentityRef, MoveEvent)> = stored_field(&fields, "move-history");
+        assert_eq!(history, [(finished.identity.clone(), diagnostic.clone())]);
+        let follow_field = format!(
+            "scope-follow/{}",
+            serde_json::to_string(&finished.identity).expect("source identity")
+        );
+        assert_eq!(
+            stored_field::<MoveEvent>(&fields, &follow_field),
+            diagnostic
+        );
+        assert_eq!(
+            stored_field::<Vec<IdentityRef>>(&fields, "scope-follow-pending"),
+            [finished.identity.clone()]
+        );
+        assert!(!bus.outboxes().iter().any(|item| matches!(&item.output, Output::RegistrationEvent(event) if event.kind == O::RegistrationRetired)));
+        assert_stale_send(&mut bus, &original, &proof);
+        let outputs = bus.outboxes();
+        let fields = bus.hash();
+        let replay = restarted
+            .observe_native_registration(&finished)
+            .expect("exact original T12 retry");
+        assert!(replay.replay);
+        assert_eq!(
+            replay.result.expect("original T12 disposition").next,
+            current
+        );
+        assert_eq!(bus.outboxes(), outputs);
+        assert_eq!(bus.hash(), fields);
+        let new_proof = bus.publish(&moved);
+        assert_eq!(new_proof.proof.binding.as_ref(), Some(&current.binding));
+        let fields = bus.hash();
+        assert_eq!(
+            restarted
+                .refresh_place(&original.registration.name, place, i64::MAX, true)
+                .expect("unchanged exact candidate after restart"),
+            PlaceRefresh::Unchanged
+        );
+        assert_eq!(bus.hash(), fields);
+        assert_eq!(bus.state(&original), current);
+        assert_eq!(originals(&mut bus, &original), mail);
+    }
+}
+
+#[test]
+#[trace("FR-1576-AC-4", "FR-043-AC-4")]
+fn diagnostic_timestamps_do_not_move_a_locator_and_only_qualified_presence_renews_p15() {
+    let mut bus = Bus::new("locator-timestamp-noop", policies(60_000), false);
+    let original = NativeRecord::new(
+        bus.relay.relay_now_ms().expect("Redis TIME"),
+        "same-label",
+        false,
+    );
+    let live = bus.live(&original);
+    let mut diagnostic = original.clone();
+    diagnostic.registration.last_seen_ms += 100_000;
+    diagnostic
+        .registration
+        .place
+        .as_mut()
+        .expect("place")
+        .herdr_ids
+        .as_mut()
+        .expect("source IDs")
+        .verified_at_ms += 200_000;
+    assert!(
+        relay_core::registration::same_location_projection(
+            &original.registration,
+            &diagnostic.registration
+        )
+        .expect("complete same physical projection")
+    );
+    bus.owner.add(&diagnostic);
+    bus.owner.observe_topology(&diagnostic);
+    let calls = bus
+        .owner
+        .observations
+        .lock()
+        .expect("actual owner calls")
+        .len();
+    let fields = bus.hash();
+    assert_eq!(
+        bus.relay
+            .refresh_place(
+                &original.registration.name,
+                diagnostic
+                    .registration
+                    .place
+                    .as_ref()
+                    .expect("candidate diagnostic place"),
+                i64::MAX,
+                true
+            )
+            .expect("diagnostic-only observation"),
+        PlaceRefresh::Unchanged
+    );
+    assert_eq!(bus.hash(), fields);
+    assert_eq!(bus.state(&original), live);
+    assert_eq!(
+        bus.owner
+            .observations
+            .lock()
+            .expect("no topology move dispatch")
+            .len(),
+        calls
+    );
+    let renewed = bus.qualify_observation(&diagnostic, Purpose::NativePresence);
+    assert_eq!(
+        renewed
+            .effects
+            .iter()
+            .map(|effect| effect.kind)
+            .collect::<Vec<_>>(),
+        [F::RenewRegistrationLease]
+    );
+    assert!(renewed.emissions.is_empty());
+    assert_eq!(renewed.next.pane, live.pane);
+    assert_eq!(renewed.next.binding.native, live.binding.native);
+    assert_eq!(renewed.next.binding.queue, live.binding.queue);
+    assert_eq!(renewed.next.binding.revision, live.binding.revision + 1);
+    assert_ne!(renewed.next.binding.lease, live.binding.lease);
+    let renewed_clock = renewed
+        .next
+        .binding
+        .lease
+        .as_ref()
+        .expect("actual approved current P15");
+    assert!(renewed_clock.started.now_ms <= bus.relay.relay_now_ms().expect("actual Redis TIME"));
+    assert_eq!(
+        renewed_clock.ends_at_ms - renewed_clock.started.now_ms,
+        60_000
+    );
+    assert!(
+        renewed_clock.started.now_ms < diagnostic.registration.last_seen_ms,
+        "diagnostic future time supplies no clock authority"
+    );
+    assert!(
+        bus.relay
+            .recent_moves(10)
+            .expect("no false timestamp move diagnostic")
+            .entries
+            .is_empty()
+    );
+    let fields = bus.hash();
+    assert!(!fields.contains_key("move-history") && !fields.contains_key("scope-follow-pending"));
+    let url = std::env::var("IX_RELAY_TEST_URL").expect("explicit test URL");
+    let mut unavailable = Relay::connect(&url, Duration::from_secs(3))
+        .expect("default native v1 client")
+        .with_prefix(bus.prefix.clone())
+        .with_machine_policies(policies(60_000));
+    let observation = RegistrationObservation::without_generation(
+        Purpose::NativePresence,
+        &diagnostic.registration,
+    );
+    let refused = unavailable
+        .observe_native_registration(&observation)
+        .expect("retained unqualified observation");
+    assert_eq!(
+        refused
+            .result
+            .expect_err("equal projection/time does not authorize native presence")
+            .code,
+        RejectionCode::EvidenceUnknown
+    );
+    assert_eq!(bus.state(&original), renewed.next);
+    let mut missing = policies(60_000);
+    missing.registration.as_mut().expect("policy").heartbeat = None;
+    let mut unapproved = Relay::connect(&url, Duration::from_secs(3))
+        .expect("missing-P15 client")
+        .with_prefix(bus.prefix.clone())
+        .with_machine_policies(missing)
+        .with_registration_owner(bus.owner.clone());
+    let mut observation = RegistrationObservation::without_generation(
+        Purpose::NativePresence,
+        &diagnostic.registration,
+    );
+    observation.admission = Some(
+        bus.owner
+            .qualify(&observation, Some(&renewed.next))
+            .expect("independent actual presence records"),
+    );
+    let refused = unapproved
+        .observe_native_registration(&observation)
+        .expect("retained policy refusal");
+    assert_eq!(
+        refused
+            .result
+            .expect_err("new diagnostic timestamp does not approve P15")
+            .code,
+        RejectionCode::EvidenceUnknown
+    );
+    assert_eq!(bus.state(&original), renewed.next);
+    assert!(
+        bus.relay
+            .recent_moves(10)
+            .expect("still no invented diagnostic")
+            .entries
+            .is_empty()
+    );
+    let mut partial = diagnostic.registration.clone();
+    partial.place.as_mut().expect("place").herdr_ids = None;
+    assert_eq!(
+        relay_core::registration::pane_projection(&partial)
+            .expect_err("partial association is unknown, not absent")
+            .code,
+        RejectionCode::EvidenceUnknown
+    );
+    let mut foreign = diagnostic.registration.clone();
+    foreign
+        .place
+        .as_mut()
+        .expect("place")
+        .herdr_ids
+        .as_mut()
+        .expect("IDs")
+        .session_id = Uuid::new_v4()
+        .to_string()
+        .parse()
+        .expect("foreign native session");
+    assert_eq!(
+        relay_core::registration::pane_projection(&foreign)
+            .expect_err("foreign session candidate is unknown")
+            .code,
+        RejectionCode::EvidenceUnknown
+    );
+}
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4", "FR-043-AC-4")]
+fn same_label_locator_cas_loses_to_an_actual_qualified_second_move_without_partial_writes() {
+    let mut bus = Bus::new("locator-cas-race", policies(60_000), false);
+    let original = NativeRecord::new(
+        bus.relay.relay_now_ms().expect("Redis TIME"),
+        "same-label",
+        false,
+    );
+    let live = bus.live(&original);
+    let attempted = relocated(&original, "w1", "w1:t1", "w1:p2");
+    let winning = relocated(&original, "w2", "w2:t4", "w2:p3");
+    queue_original(&mut bus, &original);
+    let mail = originals(&mut bus, &original);
+    bus.owner.add(&attempted);
+    bus.owner.observe_topology(&attempted);
+    assert!(
+        bus.relay
+            .relink_pane(
+                &original.registration,
+                attempted
+                    .registration
+                    .herdr_pane
+                    .as_ref()
+                    .expect("attempt pane"),
+                attempted
+                    .registration
+                    .place
+                    .as_ref()
+                    .expect("attempt place"),
+                0
+            )
+            .expect("normal T11")
+            .is_none()
+    );
+    let moving = bus.state(&original);
+    assert_eq!(moving.pane, live.pane);
+    let deadline = moving.deadlines.last().expect("original P17").clone();
+    let url = std::env::var("IX_RELAY_TEST_URL").expect("explicit test service");
+    let (guarded, fault) =
+        machine_fault::intercept(&url, &bus.prefix, machine_fault::Fault::PauseBeforeForward);
+    let mut guarded = guarded
+        .with_machine_policies(policies(60_000))
+        .with_registration_owner(bus.owner.clone());
+    let (result, winner_fields, failed_identity) = std::thread::scope(|threads| {
+        let old = &original.registration;
+        let attempted = &attempted.registration;
+        let pending = threads.spawn(move || {
+            let result = guarded.relink_pane(
+                old,
+                attempted.herdr_pane.as_ref().expect("attempt pane"),
+                attempted.place.as_ref().expect("attempt place"),
+                i64::MAX,
+            );
+            drop(guarded);
+            result
+        });
+        fault.wait_paused();
+        let failed_identity = bus.owner.last().identity;
+        assert_eq!(bus.state(&original), moving);
+        assert!(
+            bus.relay
+                .recent_moves(10)
+                .expect("nothing before actual CAS")
+                .entries
+                .is_empty()
+        );
+        bus.owner.add(&winning);
+        bus.owner.observe_topology(&winning);
+        assert!(
+            bus.relay
+                .relink_pane(
+                    &original.registration,
+                    winning
+                        .registration
+                        .herdr_pane
+                        .as_ref()
+                        .expect("winner pane"),
+                    winning.registration.place.as_ref().expect("winner place"),
+                    0
+                )
+                .expect("second actual qualified T12 winner")
+                .is_some()
+        );
+        let winner_fields = bus.hash();
+        fault.release();
+        (
+            pending.join().expect("bounded owned locator CAS thread"),
+            winner_fields,
+            failed_identity,
+        )
+    });
+    let report = fault.finish();
+    assert_eq!(report.commits, 1);
+    assert_eq!(report.reply, 0);
+    assert!(!report.dropped);
+    assert!(
+        matches!(result, Err(Error::Machine(ref refusal)) if refusal.code == RejectionCode::StaleRevision)
+    );
+    assert_eq!(
+        bus.hash(),
+        winner_fields,
+        "losing CAS creates no partial State, metadata, index, receipt or diagnostic"
+    );
+    assert!(
+        bus.relay
+            .machine_input_context(&failed_identity)
+            .expect("failed attempt receipt read")
+            .is_none()
+    );
+    let current = bus.state(&original);
+    assert_eq!(current.pane, winning.pane);
+    assert_eq!(indexed_live_bindings(&mut bus), [current.binding.clone()]);
+    assert_eq!(current.binding.status, Status::Live);
+    assert_eq!(current.binding.revision, 5);
+    assert_eq!(current.binding.native, original.native);
+    assert_eq!(current.binding.queue, original.registration.name);
+    assert_eq!(current.binding.address, live.binding.address);
+    assert_eq!(
+        bus.relay
+            .current_registration(&original.registration.name)
+            .expect("exact winner eligibility")
+            .expect("sole Live winner")
+            .metadata,
+        winning.registration
+    );
+    let finished = bus.owner.last();
+    let mut ended = deadline;
+    ended.ended_by = Some(finished.identity.clone());
+    assert!(current.deadlines.contains(&ended));
+    registration_outputs(
+        &mut bus,
+        &finished.identity,
+        &current.binding,
+        &[
+            F::UpdatePlace,
+            F::CancelRelinkDeadline,
+            F::AdmitLive,
+            F::RenewRegistrationLease,
+        ],
+        &[O::RegistrationRelinked],
+    );
+    assert!(
+        !bus.outboxes()
+            .iter()
+            .any(|record| record.causation == failed_identity)
+    );
+    assert_eq!(
+        bus.relay
+            .recent_moves(10)
+            .expect("exactly one winner diagnostic")
+            .entries
+            .len(),
+        1
+    );
+    assert_eq!(originals(&mut bus, &original), mail);
 }
 
 fn provider(record: &NativeRecord, state: OpenShellLifecycleState) -> OpenShellLifecycleProof {

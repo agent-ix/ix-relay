@@ -1631,7 +1631,31 @@ mod tests {
             diagnostics
         );
         for original in retained {
-            assert!(world.outboxes().contains(&original));
+            let mut current = world
+                .bus
+                .relay
+                .machine_outbox(&original.identity)
+                .unwrap()
+                .unwrap();
+            if original.acknowledgement.is_none()
+                && let Some(acknowledgement) = &current.acknowledgement
+            {
+                assert!(
+                    matches!(&original.output,
+                    MachineOutput::RegistrationEffect(effect) if effect.kind == relay_core::registration::EffectKind::MarkPublicationDirty)
+                        || matches!(&original.output, MachineOutput::DirectoryEffect(effect) if matches!(effect.kind,
+                        relay_core::directory::EffectKind::MarkPublicationDirty | relay_core::directory::EffectKind::RequestRefresh))
+                );
+                assert_eq!(
+                    original.consumer.as_ref().unwrap().id,
+                    acknowledgement.identity.issuer
+                );
+                current.acknowledgement = None;
+            }
+            assert_eq!(
+                current, original,
+                "publication acknowledgment preserves the immutable original"
+            );
         }
         assert_eq!(custody(&mut world), originals);
     }

@@ -19,9 +19,10 @@ use relay_core::{
         self, AddressIndexEvidence, AuthorityEvidence, BusinessRequest, ClaimEvidence, Coverage,
         CustodyEvidence, DisplacedWaitEvidence, EffectKind as F, EmissionKind as O, Event,
         Evidence, FenceEvidence, HeartbeatEvidence, Holder, HomeEvidence, Kind, NativeEvidence,
-        Policy, ReplacementAdmissionHold, ReplacementCancellationEvidence, ReplacementIntent,
-        ReplacementObservationEvidence, ReplacementPhase, ReplacementReadback, ReplacementRequest,
-        ResolutionEvidence, RetirementEvidence, RetirementReason, RoleOwner, StartEvidence, State,
+        PaneLocationEvidence, PaneLocator, Policy, ReplacementAdmissionHold,
+        ReplacementCancellationEvidence, ReplacementIntent, ReplacementObservationEvidence,
+        ReplacementPhase, ReplacementReadback, ReplacementRequest, ResolutionEvidence,
+        RetirementEvidence, RetirementReason, RoleOwner, StartEvidence, State,
         SuccessorAbsenceEvidence, SuccessorEvidence, TopologyEvidence, TopologyLossEvidence,
         Transition,
     },
@@ -124,6 +125,7 @@ fn absent() -> State {
         processed: Vec::new(),
         home: None,
         replacement: None,
+        pane: None,
     }
 }
 
@@ -335,6 +337,7 @@ fn inputs(state: &State, kind: Kind, actor: Actor, id: &str) -> (Event, Evidence
         }),
         replacement_observation: None,
         replacement_cancellation: None,
+        pane: None,
     };
     (event, evidence, policy)
 }
@@ -386,6 +389,437 @@ fn final_custody(evidence: &mut Evidence) {
         "custody-owner",
         "actual-synthetic-final-ack",
     ));
+}
+
+fn pane_locator(workspace: &str, tab: &str, pane: &str) -> PaneLocator {
+    PaneLocator {
+        machine: "test-host".parse().expect("source host"),
+        workspace: workspace.parse().expect("source workspace ID"),
+        tab: tab.parse().expect("source tab ID"),
+        pane: pane.parse().expect("source pane ID"),
+    }
+}
+fn qualify_pane(state: &State, evidence: &mut Evidence, current: &PaneLocator) {
+    let native = evidence
+        .native
+        .as_ref()
+        .expect("independently qualified native source");
+    evidence.pane = Some(PaneLocationEvidence {
+        reference: reference(state, "topology-owner", "independent-pane-source"),
+        native: native.current.clone(),
+        process: native.process.clone(),
+        thread: native.thread.clone(),
+        previous: state.pane.clone(),
+        current: current.clone(),
+    });
+}
+fn pane_bound() -> (State, State, PaneLocator) {
+    let pending = at(Status::Pending);
+    assert!(pending.pane.is_none());
+    let initial = pane_locator("w1", "w1:t1", "w1:p1");
+    let (event, mut evidence, policy) = inputs(
+        &pending,
+        Kind::RegistrationVerified,
+        Actor::Watcher,
+        "qualified-initial-pane",
+    );
+    qualify_pane(&pending, &mut evidence, &initial);
+    let verified = registration::transition(&pending, &event, &evidence, &policy)
+        .expect("T03 binds independently qualified first pane");
+    assert_move(
+        &verified,
+        Status::Verified,
+        &[F::BindRegistration, F::CancelVerificationDeadline],
+        &[O::RegistrationVerified],
+    );
+    assert_eq!(verified.next.pane.as_ref(), Some(&initial));
+    let (event, mut evidence, policy) = inputs(
+        &verified.next,
+        Kind::NativeSessionStarted,
+        Actor::NativeOwner,
+        "qualified-initial-presence",
+    );
+    qualify_pane(&verified.next, &mut evidence, &initial);
+    let live = registration::transition(&verified.next, &event, &evidence, &policy)
+        .expect("T05 retains exact initial pane");
+    assert_move(
+        &live,
+        Status::Live,
+        &[
+            F::AdmitLive,
+            F::RenewRegistrationLease,
+            F::MarkPublicationDirty,
+        ],
+        &[],
+    );
+    assert_eq!(live.next.pane.as_ref(), Some(&initial));
+    (verified.next, live.next, initial)
+}
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4", "FR-043-AC-4")]
+fn same_address_different_source_locator_uses_original_t11_t12_and_exact_replay() {
+    for destination in [
+        pane_locator("w1", "w1:t1", "w1:p2"),
+        pane_locator("w2", "w2:t3", "w1:p1"),
+    ] {
+        let (_, live, original) = pane_bound();
+        let (event, mut evidence, policy) = inputs(
+            &live,
+            Kind::DirectoryPublished,
+            Actor::Watcher,
+            "same-label-current-source-moved",
+        );
+        qualify_pane(&live, &mut evidence, &destination);
+        let moving = registration::transition(&live, &event, &evidence, &policy)
+            .expect("distinct source coordinates move without changing labels");
+        assert_move(
+            &moving,
+            Status::Relinking,
+            &[F::HoldNewAttempts, F::StartRelinkDeadline],
+            &[],
+        );
+        assert_eq!(moving.next.pane.as_ref(), Some(&original));
+        assert_eq!(moving.next.binding.address, live.binding.address);
+        assert_eq!(moving.next.binding.native, live.binding.native);
+        assert_eq!(moving.next.binding.queue, live.binding.queue);
+        let deadline = moving
+            .next
+            .deadlines
+            .last()
+            .expect("original approved P17")
+            .clone();
+        assert_eq!(deadline.start_event, event.identity);
+        assert_eq!(deadline.purpose, ClockPurpose::Relink);
+        let (finished, mut evidence, policy) = inputs(
+            &moving.next,
+            Kind::RegistrationRelinked,
+            Actor::Watcher,
+            "same-label-final-current-pane",
+        );
+        qualify_pane(&moving.next, &mut evidence, &destination);
+        let moved = registration::transition(&moving.next, &finished, &evidence, &policy)
+            .expect("T12 commits current qualified destination");
+        assert_move(
+            &moved,
+            Status::Live,
+            &[
+                F::UpdatePlace,
+                F::CancelRelinkDeadline,
+                F::AdmitLive,
+                F::RenewRegistrationLease,
+            ],
+            &[O::RegistrationRelinked],
+        );
+        assert_eq!(moved.next.pane.as_ref(), Some(&destination));
+        assert_eq!(moved.next.binding.native, live.binding.native);
+        assert_eq!(moved.next.binding.queue, live.binding.queue);
+        assert_eq!(moved.next.binding.address, live.binding.address);
+        let mut cancelled = deadline;
+        cancelled.ended_by = Some(finished.identity.clone());
+        assert!(moved.next.deadlines.contains(&cancelled));
+        assert_eq!(moved.evidence, references(&evidence));
+        let replay = registration::transition(&moved.next, &finished, &evidence, &policy)
+            .expect("exact original final replay");
+        assert!(replay.replay);
+        assert_eq!(replay.next, moved.next);
+        assert!(replay.effects.is_empty() && replay.emissions.is_empty());
+    }
+}
+
+#[test]
+#[trace("FR-1576-AC-4", "FR-043-AC-4")]
+fn pane_movement_refuses_equal_missing_foreign_stale_and_partial_source_records() {
+    let (_, live, original) = pane_bound();
+    let target = pane_locator("w1", "w1:t2", "w1:p2");
+    let (event, mut source, policy) = inputs(
+        &live,
+        Kind::DirectoryPublished,
+        Actor::Watcher,
+        "pane-negative-source",
+    );
+    qualify_pane(&live, &mut source, &target);
+    let moving = registration::transition(&live, &event, &source, &policy)
+        .expect("actual T11 for T12 refusal oracles")
+        .next;
+    for (base, kind) in [
+        (&live, Kind::DirectoryPublished),
+        (&moving, Kind::RegistrationRelinked),
+    ] {
+        let (event, mut source, policy) =
+            inputs(base, kind, Actor::Watcher, "current-pane-guard-negative");
+        qualify_pane(base, &mut source, &target);
+        for case in [
+            "equal",
+            "missing",
+            "old-missing",
+            "machine",
+            "subject",
+            "revision",
+            "generation-ref",
+            "native",
+            "native-missing",
+            "topology-missing",
+            "process",
+            "thread",
+            "issuer",
+            "previous",
+            "partial",
+            "ambiguous",
+        ] {
+            let mut state = base.clone();
+            let mut evidence = source.clone();
+            let expected = match case {
+                "equal" => {
+                    evidence.pane.as_mut().expect("pane").current = original.clone();
+                    RejectionCode::Blocked
+                }
+                "missing" => {
+                    evidence.pane = None;
+                    RejectionCode::EvidenceUnknown
+                }
+                "old-missing" => {
+                    state.pane = None;
+                    evidence.pane.as_mut().expect("pane").previous = None;
+                    RejectionCode::EvidenceUnknown
+                }
+                "machine" => {
+                    evidence.pane.as_mut().expect("pane").current.machine =
+                        "foreign-host".parse().expect("host");
+                    RejectionCode::Blocked
+                }
+                "subject" => {
+                    evidence.pane.as_mut().expect("pane").reference.subject.id =
+                        "foreign-subject".into();
+                    RejectionCode::EvidenceUnknown
+                }
+                "revision" => {
+                    evidence.pane.as_mut().expect("pane").reference.revision -= 1;
+                    RejectionCode::EvidenceUnknown
+                }
+                "generation-ref" => {
+                    evidence.pane.as_mut().expect("pane").reference.generation =
+                        Some(native("foreign-generation"));
+                    RejectionCode::EvidenceUnknown
+                }
+                "native" => {
+                    evidence.pane.as_mut().expect("pane").native = native("foreign-generation");
+                    RejectionCode::Blocked
+                }
+                "native-missing" => {
+                    evidence.native = None;
+                    RejectionCode::EvidenceUnknown
+                }
+                "topology-missing" => {
+                    evidence.topology = None;
+                    RejectionCode::EvidenceUnknown
+                }
+                "process" => {
+                    evidence.pane.as_mut().expect("pane").process.id = "foreign-process".into();
+                    RejectionCode::Blocked
+                }
+                "thread" => {
+                    evidence.pane.as_mut().expect("pane").thread.id = "foreign-thread".into();
+                    RejectionCode::Blocked
+                }
+                "issuer" => {
+                    evidence
+                        .pane
+                        .as_mut()
+                        .expect("pane")
+                        .reference
+                        .identity
+                        .issuer = "foreign-topology".into();
+                    RejectionCode::EvidenceUnknown
+                }
+                "previous" => {
+                    evidence.pane.as_mut().expect("pane").previous = Some(target.clone());
+                    RejectionCode::Blocked
+                }
+                "partial" => {
+                    evidence.topology.as_mut().expect("topology").coverage = Coverage::Partial;
+                    RejectionCode::EvidenceUnknown
+                }
+                "ambiguous" => {
+                    let duplicate =
+                        evidence.topology.as_ref().expect("topology").holders[0].clone();
+                    evidence
+                        .topology
+                        .as_mut()
+                        .expect("topology")
+                        .holders
+                        .push(duplicate);
+                    RejectionCode::Blocked
+                }
+                _ => unreachable!("closed oracle cases"),
+            };
+            assert_eq!(
+                registration::transition(&state, &event, &evidence, &policy)
+                    .expect_err(case)
+                    .code,
+                expected,
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+#[trace("FR-1576-AC-4", "FR-043-AC-4")]
+fn native_start_and_heartbeat_never_relocate_an_already_bound_pane() {
+    let (verified, live, original) = pane_bound();
+    let native_only = at(Status::Verified);
+    assert!(native_only.pane.is_none());
+    let (event, mut evidence, policy) = inputs(
+        &native_only,
+        Kind::NativeSessionStarted,
+        Actor::NativeOwner,
+        "separately-qualified-first-pane-at-T05",
+    );
+    qualify_pane(&native_only, &mut evidence, &original);
+    let first = registration::transition(&native_only, &event, &evidence, &policy)
+        .expect("T05 may establish an independently qualified initial pane");
+    assert_move(
+        &first,
+        Status::Live,
+        &[
+            F::AdmitLive,
+            F::RenewRegistrationLease,
+            F::MarkPublicationDirty,
+        ],
+        &[],
+    );
+    assert_eq!(first.next.pane.as_ref(), Some(&original));
+    assert_eq!(first.next.binding.native, native_only.binding.native);
+    let changed = pane_locator("w1", "w1:t1", "w1:p2");
+    for (state, kind, actor) in [
+        (&verified, Kind::NativeSessionStarted, Actor::NativeOwner),
+        (&live, Kind::RegistrationRenewed, Actor::Watcher),
+    ] {
+        let (event, mut evidence, policy) = inputs(state, kind, actor, "non-moving-native-input");
+        qualify_pane(state, &mut evidence, &changed);
+        assert_eq!(
+            registration::transition(state, &event, &evidence, &policy)
+                .expect_err("only admitted location transitions may move the bound locator")
+                .code,
+            RejectionCode::Blocked
+        );
+        qualify_pane(state, &mut evidence, &original);
+        let unchanged = registration::transition(state, &event, &evidence, &policy)
+            .expect("independent same-pane current presence");
+        assert_eq!(unchanged.next.pane.as_ref(), Some(&original));
+    }
+}
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4", "FR-043-AC-4")]
+fn held_reverification_and_cancelled_claim_bind_only_the_qualified_current_pane() {
+    let (_, live, original) = pane_bound();
+    let changed = pane_locator("w2", "w2:t3", "w2:p2");
+    let unverified = step(
+        &live,
+        Kind::DirectoryRefreshFailed,
+        Actor::Watcher,
+        "actual-topology-loss",
+    );
+    assert_eq!(unverified.pane.as_ref(), Some(&original));
+    let (event, mut evidence, policy) = inputs(
+        &unverified,
+        Kind::RegistrationRenewed,
+        Actor::Watcher,
+        "qualified-held-readmission",
+    );
+    qualify_pane(&unverified, &mut evidence, &changed);
+    let mut missing = evidence.clone();
+    missing.pane = None;
+    assert_eq!(
+        registration::transition(&unverified, &event, &missing, &policy)
+            .expect_err("T08 cannot call a bound pane absent")
+            .code,
+        RejectionCode::EvidenceUnknown
+    );
+    let admitted = registration::transition(&unverified, &event, &evidence, &policy)
+        .expect("T08 qualified new same-native pane");
+    assert_move(
+        &admitted,
+        Status::Live,
+        &[F::AdmitLive, F::RenewRegistrationLease],
+        &[O::RegistrationVerified],
+    );
+    assert_eq!(admitted.next.pane.as_ref(), Some(&changed));
+    let (mut expiry, mut evidence, policy) = inputs(
+        &live,
+        Kind::RegistrationDeadlineElapsed,
+        Actor::Clock,
+        "actual-original-p15-expiry",
+    );
+    let lease = live.binding.lease.as_ref().expect("actual original P15");
+    expiry.deadline = Some(lease.identity.clone());
+    evidence.clock.as_mut().expect("actual clock").now_ms = lease.ends_at_ms;
+    let stale = registration::transition(&live, &expiry, &evidence, &policy)
+        .expect("T09 preserves committed pane")
+        .next;
+    assert_eq!(stale.pane.as_ref(), Some(&original));
+    let (event, mut evidence, policy) = inputs(
+        &stale,
+        Kind::RegistrationVerified,
+        Actor::Watcher,
+        "qualified-stale-pane-reverification",
+    );
+    qualify_pane(&stale, &mut evidence, &changed);
+    evidence.clock.as_mut().expect("current clock").now_ms = lease.ends_at_ms;
+    let mut missing = evidence.clone();
+    missing.pane = None;
+    assert_eq!(
+        registration::transition(&stale, &event, &missing, &policy)
+            .expect_err("T10 requires actual current pane evidence")
+            .code,
+        RejectionCode::EvidenceUnknown
+    );
+    let admitted = registration::transition(&stale, &event, &evidence, &policy)
+        .expect("T10 binds only qualified current pane");
+    assert_move(
+        &admitted,
+        Status::Live,
+        &[F::AdmitLive, F::RenewRegistrationLease],
+        &[O::RegistrationVerified],
+    );
+    assert_eq!(admitted.next.pane.as_ref(), Some(&changed));
+    let mut world = ReplacementWorld::new(live);
+    world.observe(true);
+    world.cancel();
+    assert_eq!(world.old.pane.as_ref(), Some(&original));
+    let (event, mut evidence, policy) = world.inputs(
+        false,
+        Kind::RegistrationClaimed,
+        Actor::Operator,
+        "qualified-cancelled-claim-pane",
+    );
+    qualify_pane(&world.old, &mut evidence, &changed);
+    let mut missing = evidence.clone();
+    missing.pane = None;
+    assert_eq!(
+        registration::transition(&world.old, &event, &missing, &policy)
+            .expect_err("T16 cancellation does not supply current pane authority")
+            .code,
+        RejectionCode::EvidenceUnknown
+    );
+    let restored = registration::transition(&world.old, &event, &evidence, &policy)
+        .expect("T16 needs actual cancellation plus qualified current original pane");
+    assert_move(
+        &restored,
+        Status::Live,
+        &[
+            F::RemoveFence,
+            F::AdmitLive,
+            F::RenewRegistrationLease,
+            F::FinishReplacementCancellation,
+        ],
+        &[O::RegistrationClaimed],
+    );
+    assert_eq!(restored.next.pane.as_ref(), Some(&changed));
+    assert_eq!(restored.next.binding.native, world.old.binding.native);
+    assert_eq!(restored.next.binding.queue, world.old.binding.queue);
 }
 
 /// Controlled owner readbacks are materialized only from the preceding real
@@ -1311,6 +1745,9 @@ fn references(evidence: &Evidence) -> Vec<EvidenceRef> {
     }
     if let Some(proof) = &evidence.replacement_cancellation {
         result.push(proof.reference.clone());
+    }
+    if let Some(proof) = &evidence.pane {
+        result.insert(4, proof.reference.clone());
     }
     result
 }
