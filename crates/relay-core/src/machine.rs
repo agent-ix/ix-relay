@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 /// Immutable common-contract revision used by the two Relay machines.
 pub const COMMON_REVISION: &str = "aba3ce767b18eb268c1bbbb18876d9297d0da7a9";
 /// Immutable normalized owning-spec revision preceding this implementation.
-pub const SPEC_REVISION: &str = "e56077666559b0deafd500abd610856705e5295b";
+pub const SPEC_REVISION: &str = "f989e1d7f10f3dfffb6d6d0cbb50b2dbd2bdec10";
 
 /// Role named by the operating table; identity and authority are separate facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

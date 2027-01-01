@@ -360,6 +360,7 @@ struct Receipt<E, R> {
     envelope: E,
     committed: R,
     registration: Option<registration::RecordedEvent>,
+    directory: Option<crate::directory_observation::DirectoryObservation>,
 }
 
 #[derive(Serialize)]
@@ -413,6 +414,7 @@ struct Snapshot<'a> {
     eligibility_since: Option<i64>,
     receipt_context: Option<machine::ReceiptContext>,
     last_read: Option<String>,
+    directory_observation: Option<crate::directory_observation::DirectoryObservation>,
 }
 
 impl<'a> Snapshot<'a> {
@@ -428,6 +430,7 @@ impl<'a> Snapshot<'a> {
             eligibility_since: None,
             receipt_context: None,
             last_read: None,
+            directory_observation: None,
         }
     }
 
@@ -704,6 +707,7 @@ impl<'a> Snapshot<'a> {
                 envelope,
                 committed,
                 registration: None,
+                directory: self.directory_observation.clone(),
             },
         )
     }
@@ -762,6 +766,7 @@ impl<'a> Snapshot<'a> {
                         disposition: result.disposition.clone(),
                     }
                 }),
+                directory: None,
             },
         )
     }
@@ -1103,6 +1108,141 @@ impl Snapshot<'_> {
         signal_host: Option<&MachineName>,
     ) -> Result<directory::Evidence> {
         let mut evidence = source.clone();
+        evidence.observation = None;
+        if event.actor == machine::Actor::Watcher
+            && matches!(
+                event.input,
+                directory::Input::DirectoryPublished(_)
+                    | directory::Input::DirectoryRefreshFailed(_)
+            )
+        {
+            let request = &source
+                .observation
+                .as_ref()
+                .ok_or_else(|| {
+                    Rejection::new(
+                        RejectionCode::EvidenceUnknown,
+                        "actual owning acquisition source was not supplied",
+                    )
+                })?
+                .request;
+            let local = self.relay.directory_owner.local_binding().map_err(|gap| {
+                let mut rejection = Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "actual local source binding unavailable",
+                );
+                rejection.gaps.push(gap);
+                rejection
+            })?;
+            if local != request.attempt.local {
+                return Err(Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "acquisition belongs to another local source instance",
+                )
+                .into());
+            }
+            let qualified = self.relay.directory_owner.qualify(request).map_err(|gap| {
+                let mut rejection = Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "actual owning acquisition unavailable",
+                );
+                rejection.gaps.push(gap);
+                rejection
+            })?;
+            if qualified.request != *request {
+                return Err(Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "source returned another observation request",
+                )
+                .into());
+            }
+            match &event.input {
+                directory::Input::DirectoryPublished(publication) => {
+                    qualified.validate_publication(event, policy)?;
+                    let crate::directory_observation::ObservationResult::Complete {
+                        domains,
+                        associations,
+                    } = &qualified.result
+                    else {
+                        return Err(Rejection::new(
+                            RejectionCode::EvidenceUnknown,
+                            "complete source coverage unavailable",
+                        )
+                        .into());
+                    };
+                    let native_owner = self
+                        .relay
+                        .machine_policies
+                        .registration
+                        .as_ref()
+                        .and_then(|policy| policy.native_owner.as_ref())
+                        .ok_or_else(|| {
+                            Rejection::new(
+                                RejectionCode::EvidenceUnknown,
+                                "native provider coverage owner binding unavailable",
+                            )
+                        })?;
+                    if !domains.iter().any(|domain| {
+                        domain.domain == crate::directory_observation::SourceDomain::Native
+                            && domain.reference.identity.issuer == native_owner.id
+                    }) {
+                        return Err(Rejection::new(
+                            RejectionCode::EvidenceUnknown,
+                            "actual native provider coverage is unqualified",
+                        )
+                        .into());
+                    }
+                    for association in associations {
+                        let binding = publication
+                            .bindings
+                            .iter()
+                            .find(|binding| {
+                                binding.native.subject.id == association.session.as_str()
+                                    && binding.address == association.address
+                            })
+                            .ok_or_else(|| {
+                                Rejection::new(
+                                    RejectionCode::EvidenceUnknown,
+                                    "source association lacks its exact M16 binding",
+                                )
+                            })?;
+                        let state: registration::State = self
+                            .read(&registration_field(&binding.identity)?)?
+                            .ok_or_else(|| {
+                                Rejection::new(
+                                    RejectionCode::EvidenceUnknown,
+                                    "source association has no current M16 owner",
+                                )
+                            })?;
+                        if state.binding != *binding
+                            || state.pane != association.pane
+                            || self.metadata_for(binding)?.is_none()
+                        {
+                            return Err(Rejection::new(
+                                RejectionCode::EvidenceUnknown,
+                                "source location and current M16/metadata cut disagree",
+                            )
+                            .into());
+                        }
+                    }
+                }
+                directory::Input::DirectoryRefreshFailed(_) => {
+                    qualified.validate_failure(event, policy)?;
+                    if qualified.request.attempt.refresh != record.refresh {
+                        return Err(Rejection::new(
+                            RejectionCode::EvidenceUnknown,
+                            "failed acquisition names another admitted refresh",
+                        )
+                        .into());
+                    }
+                }
+                _ => {}
+            }
+            evidence.actor = Some(qualified.authority.clone());
+            evidence.references.push(qualified.reference.clone());
+            self.directory_observation = Some(qualified.clone());
+            evidence.observation = Some(qualified);
+        }
         evidence.refresh_failure = None;
         if event.actor == machine::Actor::Resolver
             && let directory::Input::DirectoryRefreshFailed(failure) = &event.input
@@ -1116,6 +1256,9 @@ impl Snapshot<'_> {
             let valid = receipt.as_ref().is_some_and(|receipt| {
                 receipt.envelope == original.event
                     && receipt.committed.result.as_ref().ok() == Some(&original.transition)
+                    && receipt.directory.as_ref().is_some_and(|source| {
+                        source.validate_failure(&original.event, policy).is_ok()
+                    })
             });
             let emission =
                 original.transition.emitted_events.iter().find(|emission| {
@@ -2581,6 +2724,15 @@ impl Relay {
         Ok(())
     }
 
+    pub(super) fn directory_original_source(
+        &mut self,
+        identity: &IdentityRef,
+    ) -> Result<Option<crate::directory_observation::DirectoryObservation>> {
+        let receipt: Option<Receipt<directory::Event, Committed<directory::Transition>>> =
+            Snapshot::new(self).read(&event_field(identity)?)?;
+        Ok(receipt.and_then(|receipt| receipt.directory))
+    }
+
     pub(super) fn directory_original_event(
         &mut self,
         identity: &IdentityRef,
@@ -3104,6 +3256,7 @@ impl Relay {
                     envelope: event,
                     committed: &committed,
                     registration: None,
+                    directory: None,
                 },
             )?;
         } else {

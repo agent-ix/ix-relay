@@ -196,6 +196,19 @@ impl<H> Routed<H> {
 }
 
 impl<H: Herdr> Herdr for Routed<H> {
+    fn directory_owner(
+        &self,
+        policy: &relay_core::directory::Policy,
+    ) -> Option<std::sync::Arc<dyn relay_core::directory_observation::DirectoryObservationOwner>>
+    {
+        self.herdr.directory_owner(policy)
+    }
+    fn acquire_directory(
+        &self,
+        attempt: &relay_core::directory_observation::ObservationAttempt,
+    ) -> crate::directory_source::Acquisition {
+        self.herdr.acquire_directory(attempt)
+    }
     fn directory_observations(&self) -> bool {
         self.herdr.directory_observations()
     }

@@ -130,6 +130,23 @@ pub(crate) fn read_layout(
 
 /// The herdr operations `relay-watcher` needs.
 pub trait Herdr {
+    /// Actual local source capability, absent for layout-only adapters.
+    fn directory_owner(
+        &self,
+        _policy: &relay_core::directory::Policy,
+    ) -> Option<Arc<dyn relay_core::directory_observation::DirectoryObservationOwner>> {
+        None
+    }
+    /// One exact source read for this admitted observation attempt.
+    fn acquire_directory(
+        &self,
+        attempt: &relay_core::directory_observation::ObservationAttempt,
+    ) -> crate::directory_source::Acquisition {
+        crate::directory_source::Acquisition {
+            layout: self.layout(&attempt.local.host),
+            source: None,
+        }
+    }
     /// Whether this adapter supplies complete topology for directory publication.
     /// Delivery-only adapters must not allocate observation fences or renew leases.
     fn directory_observations(&self) -> bool {
@@ -253,6 +270,7 @@ const CHECK_BUDGET: Duration = Duration::from_secs(10);
 /// noticed: the watcher's delivery side and its check side are one herdr.
 #[derive(Debug, Clone, Default)]
 pub struct RealHerdr {
+    source: Arc<crate::directory_source::LocalDirectorySource>,
     /// Set when a call's output did not decode; read by [`Herdr::take_decode_failure`].
     decode_failed: Arc<AtomicBool>,
     /// The entries the last layout listing dropped; read by [`Herdr::dropped_entries`].
@@ -292,6 +310,26 @@ impl RealHerdr {
 const AGENT_NOT_FOUND: &str = "agent_not_found";
 
 impl Herdr for RealHerdr {
+    fn directory_owner(
+        &self,
+        policy: &relay_core::directory::Policy,
+    ) -> Option<Arc<dyn relay_core::directory_observation::DirectoryObservationOwner>> {
+        self.source.bind(policy);
+        Some(self.source.clone())
+    }
+    fn acquire_directory(
+        &self,
+        attempt: &relay_core::directory_observation::ObservationAttempt,
+    ) -> crate::directory_source::Acquisition {
+        let result = self.layout(&attempt.local.host);
+        self.source.capture(
+            attempt,
+            result,
+            Err(crate::directory_source::native_coverage_unknown(
+                &attempt.subject,
+            )),
+        )
+    }
     fn directory_observations(&self) -> bool {
         true
     }

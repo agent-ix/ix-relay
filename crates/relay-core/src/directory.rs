@@ -328,6 +328,8 @@ pub enum RegistrationCut {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
+    /// Actual immutable frame qualified by the installed local acquisition owner.
+    pub observation: Option<crate::directory_observation::DirectoryObservation>,
     /// Actual T07 original read from the owning commit, not a caller assertion.
     #[serde(default)]
     pub refresh_failure: Option<Box<CommittedFailure>>,
@@ -724,6 +726,18 @@ fn genuine_topology(record: &Record, event: &Event, evidence: &Evidence, policy:
     let Input::DirectoryPublished(candidate) = &event.input else {
         return Truth::False;
     };
+    let Some(observation) = &evidence.observation else {
+        return Truth::unknown(
+            "genuine_source_observation_unavailable",
+            "owning watcher/local topology source",
+        );
+    };
+    if observation.validate_publication(event, policy).is_err() {
+        return Truth::unknown(
+            "genuine_source_scope_incomplete",
+            "owning watcher/local topology source",
+        );
+    }
     let (Some(watcher), Some(duration)) =
         (policy.watcher.as_ref(), policy.publication_lease.as_ref())
     else {
@@ -881,7 +895,18 @@ fn refresh_current(record: &Record, event: &Event, evidence: &Evidence, policy: 
                 if event.actor == Actor::Resolver {
                     committed_watcher_failure(record, event, failure, evidence, policy)
                 } else {
-                    Truth::known(event.actor == Actor::Watcher)
+                    match &evidence.observation {
+                        Some(source)
+                            if source.validate_failure(event, policy).is_ok()
+                                && source.request.attempt.refresh == record.refresh =>
+                        {
+                            Truth::True
+                        }
+                        _ => Truth::unknown(
+                            "qualified_failed_acquisition_unavailable",
+                            "owning watcher/local topology source",
+                        ),
+                    }
                 }
             };
             conjunction([scope_current, timeout])

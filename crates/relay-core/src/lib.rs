@@ -15,6 +15,7 @@ pub mod config;
 pub mod delivery;
 pub mod delivery_observation;
 pub mod directory;
+pub mod directory_observation;
 mod env;
 mod error;
 mod escalation;

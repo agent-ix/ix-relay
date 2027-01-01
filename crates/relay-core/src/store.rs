@@ -165,6 +165,7 @@ type Connection = crate::test_support::ObservedConnection;
 pub struct Relay {
     machine_policies: crate::config::MachinePolicies,
     registration_owner: std::sync::Arc<dyn crate::native_start::RegistrationOwnerPort>,
+    directory_owner: std::sync::Arc<dyn crate::directory_observation::DirectoryObservationOwner>,
     delivery_observer: Option<crate::delivery_observation::DeliveryObserver>,
     conn: Connection,
     keys: Keys,
@@ -179,6 +180,21 @@ pub struct Relay {
 }
 
 impl Relay {
+    /// Install the actual local acquisition owner; configuration never supplies a frame.
+    pub fn with_directory_owner(
+        mut self,
+        owner: std::sync::Arc<dyn crate::directory_observation::DirectoryObservationOwner>,
+    ) -> Self {
+        self.directory_owner = owner;
+        self
+    }
+    /// Install the actual reader capability on an existing watcher connection.
+    pub fn install_directory_owner(
+        &mut self,
+        owner: std::sync::Arc<dyn crate::directory_observation::DirectoryObservationOwner>,
+    ) {
+        self.directory_owner = owner;
+    }
     /// Install the actual native/registration owning input port. All normal
     /// admission, observation, claim and retention adapters invoke this port.
     pub fn with_registration_owner(
@@ -237,6 +253,9 @@ impl Relay {
         Ok(Self {
             machine_policies: Default::default(),
             registration_owner: std::sync::Arc::new(crate::native_start::NativeV1RegistrationPort),
+            directory_owner: std::sync::Arc::new(
+                crate::directory_observation::UnavailableDirectoryOwner,
+            ),
             delivery_observer: None,
             conn,
             keys: Keys::new(DEFAULT_PREFIX),

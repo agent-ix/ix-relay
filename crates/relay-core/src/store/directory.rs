@@ -4,6 +4,7 @@
 use super::{PublicationFence, Relay, registration::directory_registration_change};
 use crate::{
     Address, AgentName, Error, MachineName, Message, Registration, Result, Target, directory,
+    directory_observation::{ObservationAttempt, ObservationRequest, ObservationResult},
     machine::{
         self, Actor, AuthorityEvidence, ClockPurpose, Deadline, EvidenceRef, IdentityRef,
         Rejection, RejectionCode,
@@ -51,52 +52,72 @@ fn unknown(reason: &'static str) -> Error {
 }
 
 impl Relay {
+    /// Read expected bindings only; this does not qualify a local source.
+    pub fn directory_observation_policy(&self) -> Result<directory::Policy> {
+        self.directory_policy()
+    }
     /// Retain an attributable local watcher failure without manufacturing
     /// partial coverage or extending an earlier publication lease.
     #[implements("FR-1575-AC-1", "FR-1575-AC-2", "FR-1575-AC-4")]
-    pub fn fail_directory_observation(&mut self, host: &MachineName) -> Result<()> {
+    pub fn fail_directory_observation(
+        &mut self,
+        attempt: &ObservationAttempt,
+        source: &IdentityRef,
+    ) -> Result<()> {
         let policy = self.directory_policy()?;
-        let (_, record) = self.directory_subject_record(host, &policy)?;
-        let Some(record) = record else {
-            return Ok(());
+        let request = ObservationRequest {
+            attempt: attempt.clone(),
+            source: source.clone(),
         };
-        if !matches!(
-            record.state,
-            directory::State::Fresh | directory::State::RefreshRequested
-        ) {
-            return Ok(());
+        if let Some(original) = self.directory_original_source(&attempt.event)? {
+            if original.request != request {
+                return Err(Rejection::new(
+                    RejectionCode::IdentityConflict,
+                    "failed acquisition changed its original source scope",
+                )
+                .into());
+            }
+            let event = self
+                .directory_original_event(&attempt.event)?
+                .ok_or_else(|| unknown("failed acquisition original input is missing"))?;
+            self.apply_directory(&event, &evidence(&event), &policy)?
+                .result?;
+            return self.maintain_directory(&attempt.local.host);
         }
-        let original = record
-            .refresh
-            .as_ref()
-            .map(|refresh| &refresh.identity)
-            .or_else(|| {
-                record
-                    .publication
-                    .as_ref()
-                    .map(|publication| &publication.deadline.start_event)
-            })
-            .ok_or_else(|| unknown("failed observation lacks original publication scope"))?
-            .clone();
+        let observation = self
+            .directory_owner
+            .qualify(&request)
+            .map_err(source_unknown)?;
+        let ObservationResult::Failed { gap } = &observation.result else {
+            return Err(unknown(
+                "source did not report an actual failed acquisition",
+            ));
+        };
         let input = directory::Input::DirectoryRefreshFailed(directory::RefreshFailure {
-            host: host.clone(),
-            refresh: record
+            host: attempt.local.host.clone(),
+            refresh: attempt
                 .refresh
                 .as_ref()
                 .map(|refresh| refresh.identity.clone()),
-            publication_generation: record
-                .publication
-                .as_ref()
-                .map(|publication| publication.generation),
+            publication_generation: attempt.publication_generation,
             deadline: None,
-            gap: machine::EvidenceGap {
-                cause: "local_topology_observation_unavailable".into(),
-                owner: "local Herdr topology owner".into(),
-                subject: Some(record.subject.clone()),
-            },
+            gap: gap.clone(),
         });
-        self.directory_observed_input(&record, input, Actor::Watcher, &original, &policy)?;
-        self.maintain_directory(host)
+        let event = directory::Event {
+            identity: attempt.event.clone(),
+            actor: Actor::Watcher,
+            actor_identity: attempt.local.watcher.clone(),
+            subject: attempt.subject.clone(),
+            expected_revision: attempt.expected_revision,
+            model_revision: attempt.model_revision.clone(),
+            input,
+        };
+        observation.validate_failure(&event, &policy)?;
+        let mut source = evidence(&event);
+        source.actor = Some(observation.authority.clone());
+        source.observation = Some(observation);
+        self.apply_directory(&event, &source, &policy)?.result?;
+        self.maintain_directory(&attempt.local.host)
     }
 
     fn directory_observed_input(
@@ -302,26 +323,48 @@ impl Relay {
     #[implements("FR-036-AC-9", "FR-1575-AC-1", "FR-1575-AC-4")]
     pub fn publish_directory(
         &mut self,
-        machine: &MachineName,
-        revision: u64,
+        attempt: &ObservationAttempt,
+        source: &IdentityRef,
         registrations: &[Registration],
     ) -> Result<bool> {
+        let machine = &attempt.local.host;
+        let revision = attempt.generation;
         let policy = self.directory_policy()?;
         let watcher = policy
             .watcher
             .as_ref()
             .ok_or_else(|| unknown("watcher authority unavailable"))?;
-        let topology = policy
-            .topology_owner
-            .as_ref()
-            .ok_or_else(|| unknown("complete topology authority unavailable"))?;
         let (subject, current) = self.directory_subject_record(machine, &policy)?;
-        let event_identity = identity(
-            watcher,
-            "directory_publication",
-            format!("{machine}/{revision}"),
-        );
+        let event_identity = attempt.event.clone();
+        let request = ObservationRequest {
+            attempt: attempt.clone(),
+            source: source.clone(),
+        };
         let original = self.directory_original_event(&event_identity)?;
+        let observation = if original.is_some() {
+            let retained = self
+                .directory_original_source(&event_identity)?
+                .ok_or_else(|| unknown("publication has no canonical owning source"))?;
+            if retained.request != request {
+                return Err(Rejection::new(
+                    RejectionCode::IdentityConflict,
+                    "publication changed its original source scope",
+                )
+                .into());
+            }
+            retained
+        } else {
+            if current.as_ref().map_or(0, |record| record.revision) != attempt.expected_revision {
+                return Err(Rejection::new(
+                    RejectionCode::StaleRevision,
+                    "publication attempt owning revision changed",
+                )
+                .into());
+            }
+            self.directory_owner
+                .qualify(&request)
+                .map_err(source_unknown)?
+        };
         if original.is_none() {
             if self.machine_policies.registration.is_none() {
                 return Err(unknown("current M16 policy/readback binding unavailable"));
@@ -398,7 +441,7 @@ impl Relay {
             }
             original
         } else {
-            let expected_revision = current.as_ref().map_or(0, |record| record.revision);
+            let expected_revision = attempt.expected_revision;
             let next_revision = expected_revision
                 .checked_add(1)
                 .ok_or_else(|| unknown("publication revision exhausted"))?;
@@ -430,16 +473,7 @@ impl Relay {
                         watcher: watcher.clone(),
                         coverage: directory::Coverage::Complete {
                             host: machine.clone(),
-                            proof: EvidenceRef {
-                                identity: identity(
-                                    topology,
-                                    "complete_topology",
-                                    format!("{machine}/{revision}"),
-                                ),
-                                subject,
-                                revision,
-                                generation: None,
-                            },
+                            proof: observation.reference.clone(),
                         },
                         bindings,
                         deadline,
@@ -447,9 +481,11 @@ impl Relay {
                 )),
             }
         };
-        let result = self
-            .apply_directory(&event, &evidence(&event), &policy)?
-            .result?;
+        observation.validate_publication(&event, &policy)?;
+        let mut source = evidence(&event);
+        source.actor = Some(observation.authority.clone());
+        source.observation = Some(observation);
+        let result = self.apply_directory(&event, &source, &policy)?.result?;
         let written = result
             .effects
             .iter()
@@ -609,6 +645,7 @@ fn evidence(event: &directory::Event) -> directory::Evidence {
         generation: None,
     };
     directory::Evidence {
+        observation: None,
         refresh_failure: None,
         publication_owner: None,
         actor: Some(AuthorityEvidence {
@@ -817,10 +854,53 @@ impl Relay {
         )))
     }
     /// Allocate the shared monotonic fence before querying local Herdr.
-    pub fn begin_directory_observation(&mut self, machine: &MachineName) -> Result<u64> {
-        self.directory_policy()?;
-        Ok(self
+    pub fn begin_directory_observation(
+        &mut self,
+        machine: &MachineName,
+    ) -> Result<ObservationAttempt> {
+        let policy = self.directory_policy()?;
+        let local = self
+            .directory_owner
+            .local_binding()
+            .map_err(source_unknown)?;
+        if local.host != *machine
+            || policy.watcher.as_ref() != Some(&local.watcher)
+            || policy.topology_owner.as_ref() != Some(&local.topology_owner)
+            || local.source_instance.validate().is_err()
+        {
+            return Err(unknown(
+                "local watcher/source binding does not qualify the requested host",
+            ));
+        }
+        let (subject, current) = self.directory_subject_record(machine, &policy)?;
+        let generation: u64 = self
             .conn
-            .incr(self.keys.directory_sequence_key(machine), 1)?)
+            .incr(self.keys.directory_sequence_key(machine), 1)?;
+        Ok(ObservationAttempt {
+            event: identity(
+                &local.watcher,
+                "directory_observation",
+                format!("{machine}/{generation}"),
+            ),
+            local,
+            subject,
+            generation,
+            expected_revision: current.as_ref().map_or(0, |record| record.revision),
+            model_revision: machine::SPEC_REVISION.into(),
+            refresh: current.as_ref().and_then(|record| record.refresh.clone()),
+            publication_generation: current
+                .as_ref()
+                .and_then(|record| record.publication.as_ref())
+                .map(|publication| publication.generation),
+        })
     }
+}
+
+fn source_unknown(gap: machine::EvidenceGap) -> Error {
+    let mut rejection = Rejection::new(
+        RejectionCode::EvidenceUnknown,
+        "genuine owning observation unavailable",
+    );
+    rejection.gaps.push(gap);
+    rejection.into()
 }

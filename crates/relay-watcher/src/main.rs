@@ -38,6 +38,7 @@ mod codex;
 #[cfg(test)]
 mod codex_lane_tests;
 mod deliver;
+mod directory_source;
 mod episodes;
 mod fleet;
 mod herdr;
@@ -1212,7 +1213,7 @@ fn refresh_places(
         let Some(owning) = relay.registration_for_queue(&registration.name)? else {
             continue;
         };
-        let stale_due = owning.deadlines.iter().any(|deadline| {
+        let stale_due = owning.deadlines().any(|deadline| {
             deadline.ended_by.is_none()
                 && deadline.purpose == relay_core::machine::ClockPurpose::Stale
                 && deadline.ends_at_ms <= clock_now
@@ -1235,7 +1236,18 @@ fn refresh_places(
         }
     }
     let observes_directory = herdr.directory_observations();
-    let requested = observes_directory && relay.take_directory_refresh(machine)?;
+    let requested = if observes_directory {
+        match relay.take_directory_refresh(machine) {
+            Ok(requested) => requested,
+            Err(error) if error.is_connection() => return Err(error),
+            Err(error) => {
+                log(format!("owning directory scheduling unavailable: {error}"));
+                false
+            }
+        }
+    } else {
+        false
+    };
     if !requested
         && state
             .last_place_refresh
@@ -1246,8 +1258,22 @@ fn refresh_places(
     state.last_place_refresh = Some(Instant::now());
     // Allocate the observation fence before asking herdr so a delayed complete
     // snapshot cannot be overtaken by a later failed-layout fallback.
-    let directory_revision = if observes_directory {
-        Some(relay.begin_directory_observation(machine)?)
+    let directory_attempt = if observes_directory {
+        if let Ok(policy) = relay.directory_observation_policy()
+            && let Some(owner) = herdr.directory_owner(&policy)
+        {
+            relay.install_directory_owner(owner);
+        }
+        match relay.begin_directory_observation(machine) {
+            Ok(attempt) => Some(attempt),
+            Err(error) if error.is_connection() => return Err(error),
+            Err(error) => {
+                log(format!(
+                    "genuine local directory observation unavailable: {error}"
+                ));
+                None
+            }
+        }
     } else {
         None
     };
@@ -1259,7 +1285,15 @@ fn refresh_places(
         *regs = fresh;
         state.refused = refused;
     }
-    let layout = match herdr.layout(machine) {
+    let acquisition = directory_attempt.as_ref().map_or_else(
+        || directory_source::Acquisition {
+            layout: herdr.layout(machine),
+            source: None,
+        },
+        |attempt| herdr.acquire_directory(attempt),
+    );
+    let source_identity = acquisition.source;
+    let layout = match acquisition.layout {
         Ok(layout) => {
             if let Some(collector) = &mut state.fleet {
                 collector.set_herdr(fleet::health::Outcome::Ok, log);
@@ -1284,8 +1318,15 @@ fn refresh_places(
                      panes: {e}"
                 ));
             }
-            if directory_revision.is_some() {
-                relay.fail_directory_observation(machine)?;
+            if let (Some(attempt), Some(source)) = (&directory_attempt, &source_identity)
+                && let Err(error) = relay.fail_directory_observation(attempt, source)
+            {
+                if error.is_connection() {
+                    return Err(error);
+                }
+                log(format!(
+                    "owning directory failure observation unavailable: {error}"
+                ));
             }
             return Ok(HashSet::new());
         }
@@ -1407,7 +1448,7 @@ fn refresh_places(
                         }
                     }
                 }
-                if let Some(revision) = directory_revision {
+                if let (Some(attempt), Some(source)) = (&directory_attempt, &source_identity) {
                     let native_current = relay.current_openshell_names()?;
                     recover_native_places(relay, regs, &native_current, machine)?;
                     let mut publication = live;
@@ -1428,9 +1469,9 @@ fn refresh_places(
                         })
                     });
                     if complete {
-                        publication_candidate = Some((revision, publication));
+                        publication_candidate =
+                            Some((attempt.clone(), source.clone(), publication));
                     } else {
-                        relay.fail_directory_observation(machine)?;
                         log("local topology has unqualified native associations; complete publication refused".into());
                     }
                 }
@@ -1534,8 +1575,15 @@ fn refresh_places(
     state
         .rename_gap_reported
         .retain(|name| regs.iter().any(|r| r.name == *name));
-    if let Some((revision, publication)) = publication_candidate {
-        relay.publish_directory(machine, revision, &publication)?;
+    if let Some((attempt, source, publication)) = publication_candidate
+        && let Err(error) = relay.publish_directory(&attempt, &source, &publication)
+    {
+        if error.is_connection() {
+            return Err(error);
+        }
+        log(format!(
+            "genuine complete directory publication unavailable: {error}"
+        ));
     }
     // Last, with the places as just refreshed: a new holder of an address has its
     // own by now.
