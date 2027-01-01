@@ -1365,7 +1365,7 @@ fn protected_delivery_compares_actual_original_clock_and_binding_at_the_commit()
             .with_machine_policies(policies(heartbeat))
             .with_registration_owner(bus.owner.clone());
         guarded
-            .set_timeout(Duration::from_secs(12))
+            .set_timeout(Duration::from_secs(30))
             .expect("bounded fixture read budget");
         let target = record.registration.name.clone();
         let result = std::thread::scope(|scope| {

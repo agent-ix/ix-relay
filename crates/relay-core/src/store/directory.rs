@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 //! Watcher/resolver adapters for the sole M15 authority.
-use super::{PublicationFence, Relay};
+use super::{PublicationFence, Relay, registration::directory_registration_change};
 use crate::{
     Address, AgentName, Error, MachineName, Message, Registration, Result, Target, directory,
     machine::{
@@ -231,6 +231,66 @@ impl Relay {
                     &publication.deadline.start_event,
                     &policy,
                 )?;
+            }
+        }
+        self.consume_directory_registration_signals(host, &policy)?;
+        Ok(())
+    }
+
+    #[implements("FR-1575-AC-1", "FR-1575-AC-4")]
+    fn consume_directory_registration_signals(
+        &mut self,
+        host: &MachineName,
+        policy: &directory::Policy,
+    ) -> Result<()> {
+        let watcher = policy
+            .watcher
+            .as_ref()
+            .ok_or_else(|| unknown("M15 registration signal watcher unavailable"))?;
+        for signal in self.registration_directory_signals(host)? {
+            let Some((change, binding)) = directory_registration_change(&signal) else {
+                continue;
+            };
+            let (subject, record) = self.directory_subject_record(host, policy)?;
+            // Each Unknown attempt remains an immutable refusal. A later
+            // qualified cut therefore needs a distinct attributable envelope.
+            let event = directory::Event {
+                identity: identity(
+                    watcher,
+                    "directory_registration_signal",
+                    uuid::Uuid::new_v4().to_string(),
+                ),
+                actor: Actor::Watcher,
+                actor_identity: watcher.clone(),
+                subject,
+                expected_revision: record.as_ref().map_or(0, |record| record.revision),
+                model_revision: machine::SPEC_REVISION.into(),
+                input: directory::Input::RegistrationChanged {
+                    change,
+                    binding: binding.clone(),
+                },
+            };
+            let mut source = evidence(&event);
+            source.references.push(EvidenceRef {
+                identity: signal.identity.clone(),
+                subject: binding.identity.clone(),
+                revision: binding.revision,
+                generation: Some(binding.native.clone()),
+            });
+            let committed = self.apply_directory_registration_signal(
+                &event,
+                &source,
+                policy,
+                host,
+                &signal.identity,
+            )?;
+            if let Err(refusal) = committed.result
+                && !matches!(
+                    refusal.code,
+                    RejectionCode::Blocked | RejectionCode::NoApplicableTransition
+                )
+            {
+                return Err(refusal.into());
             }
         }
         Ok(())
@@ -620,12 +680,21 @@ impl Relay {
             .result?;
         Ok(())
     }
-    /// Read pending original refresh without clearing it before watcher success.
+    /// Read pending refresh/dirty work without clearing it before complete
+    /// watcher publication acknowledges the exact original scheduling effect.
+    #[implements("FR-033-AC-5", "FR-1575-AC-1", "FR-1575-AC-4")]
     pub fn take_directory_refresh(&mut self, machine: &MachineName) -> Result<bool> {
         self.maintain_directory(machine)?;
         let policy = self.directory_policy()?;
         let (_, record) = self.directory_subject_record(machine, &policy)?;
-        Ok(record.and_then(|record| record.refresh).is_some())
+        let dirty_signal = self
+            .registration_directory_signals(machine)?
+            .iter()
+            .any(|record| {
+                matches!(&record.output, machine::Output::RegistrationEffect(effect)
+                if effect.kind == crate::registration::EffectKind::MarkPublicationDirty)
+            });
+        Ok(dirty_signal || record.is_some_and(|record| record.dirty || record.refresh.is_some()))
     }
     /// Broadcast with the union of exact M15/M16 enqueue fences.
     #[implements("FR-081-AC-2")]
