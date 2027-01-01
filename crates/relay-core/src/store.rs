@@ -1056,12 +1056,6 @@ return added
                 reason: "native reply must target one agent".into(),
             });
         };
-        if !self
-            .conn
-            .hexists::<_, _, bool>(self.keys.agents_key(), sender.as_str())?
-        {
-            return Err(Error::UnknownAgent(sender.clone()));
-        }
         if idempotency_key.is_empty()
             || idempotency_key.len() > 512
             || idempotency_key.chars().any(char::is_control)
@@ -1079,49 +1073,23 @@ return added
         let machine: MachineName = address.server().parse()?;
         let session: SessionId = recipient.thread_id.parse()?;
         let name = AgentName::for_session(&machine, &session);
-        let agents_key = self.keys.agents_key();
-        let recipients_key = self.keys.openshell_recipients_key();
-        let lanes_key = self.keys.openshell_lanes_key();
-        let reg_raw: Option<String> = self.conn.hget(&agents_key, name.as_str())?;
-        let target_raw: Option<String> = self.conn.hget(&recipients_key, name.as_str())?;
-        let lane_owner: Option<String> = self.conn.hget(&lanes_key, address.to_string())?;
-        let (Some(reg_raw), Some(target_raw)) = (reg_raw, target_raw) else {
+        let crate::DirectoryRead::Unique(source) = self.directory_recipient(&address)? else {
             return Ok(None);
         };
-        let registration: Registration = decode(&agents_key, &reg_raw)?;
-        let target: crate::OpenShellRegistration = decode(&recipients_key, &target_raw)?;
-        if lane_owner.as_deref() != Some(name.as_str())
-            || registration.name != name
-            || registration.machine != machine
-            || registration.kind != crate::OPENSHELL_KIND
-            || registration.session_id.as_ref() != Some(&session)
-            || target.recipient != *recipient
+        if source.registration.name != name
+            || source.registration.machine != machine
+            || source.registration.session_id.as_ref() != Some(&session)
+            || self.openshell_recipient(&name)?.as_ref() != Some(recipient)
         {
             return Ok(None);
         }
-        let publications = [
-            (
-                agents_key,
-                PublicationFence::HashFieldEquals {
-                    field: name.to_string(),
-                    value: reg_raw,
-                },
-            ),
-            (
-                recipients_key,
-                PublicationFence::HashFieldEquals {
-                    field: name.to_string(),
-                    value: target_raw,
-                },
-            ),
-            (
-                lanes_key,
-                PublicationFence::HashFieldEquals {
-                    field: address.to_string(),
-                    value: name.to_string(),
-                },
-            ),
-        ];
+        let destination = self.current_registration(sender)?.ok_or_else(|| Error::UnknownAgent(sender.clone()))?;
+        let crate::DirectoryRead::Unique(destination) = self.directory_recipient(&destination.binding.address)? else {
+            return Err(Error::DirectoryChanged);
+        };
+        if destination.registration.name != *sender { return Err(Error::DirectoryChanged); }
+        let mut publications = source.fences;
+        publications.extend(destination.fences);
         if self.enqueue_receipted(
             msg,
             std::slice::from_ref(sender),
