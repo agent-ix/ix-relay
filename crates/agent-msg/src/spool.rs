@@ -687,6 +687,7 @@ fn compact_bytes(bytes: &[u8], target: u64) -> Vec<u8> {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
+    use ix_trace_rs::trace;
     use proptest::prelude::*;
 
     use super::*;
@@ -1058,6 +1059,7 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-1575-AC-4", "FR-1576-AC-4", "FR-030-AC-1")]
     fn every_relay_error_has_a_code() {
         let timed_out = relay_core::Error::Redis(redis::RedisError::from(std::io::Error::from(
             std::io::ErrorKind::TimedOut,
@@ -1069,6 +1071,20 @@ mod tests {
         assert_eq!(ErrorKind::of(&timed_out), ErrorKind::Timeout);
         assert_eq!(ErrorKind::of(&refused), ErrorKind::Connection);
         assert_eq!(ErrorKind::of(&bad_name), ErrorKind::InvalidName);
+        let unknown = relay_core::Error::MachineOutcomeUnknown {
+            event: relay_core::machine::IdentityRef {
+                kind: "event".into(),
+                issuer: "fixture-owner".into(),
+                id: "original".into(),
+            },
+            cause: Box::new(timed_out),
+        };
+        assert_eq!(ErrorKind::of(&unknown), ErrorKind::OutcomeUnknown);
+        let refused = relay_core::Error::Machine(relay_core::machine::Rejection::new(
+            relay_core::machine::RejectionCode::EvidenceUnknown,
+            "fixture owner evidence missing",
+        ));
+        assert_eq!(ErrorKind::of(&refused), ErrorKind::Rejected);
     }
 
     /// One step of the spool model.
