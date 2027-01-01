@@ -716,18 +716,12 @@ fn start_source(
             thread_id,
         ],
     )?;
-    super::control_command(
+    super::submit_native_prompt(
         run_id,
         &format!("matrix-{suffix}-warmup"),
-        &[
-            "agent",
-            "prompt",
-            "relay-origin",
-            &format!("RELAY_MATRIX_WARMUP:{run_id}"),
-            "--wait",
-            "--timeout",
-            "90000",
-        ],
+        home,
+        &format!("RELAY_MATRIX_WARMUP:{run_id}:{suffix}"),
+        Instant::now() + WAIT,
     )?;
     Ok(())
 }
@@ -755,8 +749,7 @@ fn install_hooks(run_id: &str, source_home: &Path) -> Result<()> {
             .as_array_mut()
             .ok_or(Error::Input("invalid qualified SessionStart hook group"))?
         {
-            if hook["command"] == "/opt/relay-fixture/runner capture-relay-hook" {
-                hook["command"] = json!("/opt/relay-fixture/runner native-matrix-hook");
+            if hook["command"] == "/opt/relay-fixture/runner capture-session-start" {
                 changed += 1;
             }
         }
@@ -972,6 +965,10 @@ struct HookObservation {
     event: Option<String>,
     session: Option<String>,
     codex_home: Option<String>,
+    input: Value,
+    context: BTreeMap<String, String>,
+    started_ms: i64,
+    completed_ms: i64,
     stdout: String,
     stderr: String,
     status: Option<i32>,
@@ -981,20 +978,131 @@ struct HookObservation {
 /// Preserve a genuine source hook's actual output while forwarding its unchanged native payload.
 #[implements("FR-19430-AC-7")]
 pub(super) fn hook_capture() -> Result<()> {
-    capture_hook("relay", "/usr/local/bin/agent-msg", &["hook", "codex"])
-}
-
-/// Observe the installed, unmodified Herdr association helper on the actual SessionStart input.
-#[implements("FR-19430-AC-7")]
-pub(super) fn herdr_hook_capture() -> Result<()> {
+    let input = hook_input()?;
+    let event: Value = serde_json::from_slice(&input)?;
+    if event["hook_event_name"] == "Stop" {
+        let session = event["session_id"]
+            .as_str()
+            .ok_or(Error::Input("actual Stop session missing"))?;
+        let pane =
+            std::env::var("HERDR_PANE_ID").map_err(|_| Error::Input("actual Stop pane missing"))?;
+        let path = Path::new(ROOT).join("session-start-qualified.jsonl");
+        let records: Vec<super::QualifiedSession> = if path.try_exists()? {
+            super::read_bounded(&path, super::MAX_BODY)?
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(serde_json::from_slice)
+                .collect::<std::result::Result<_, _>>()?
+        } else {
+            Vec::new()
+        };
+        if !super::startup_qualified(session, &pane, &records)
+            || Path::new(ROOT)
+                .join("session-start-active.lock")
+                .try_exists()?
+        {
+            let mut held = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(Path::new(ROOT).join("withheld-stop-hooks.jsonl"))?;
+            super::write_jsonl(
+                &mut held,
+                &json!({"event":event,"pane":pane,"invoked":false,
+                "reason":"exact SessionStart qualification is still absent"}),
+            )?;
+            return Err(Error::Assertion(
+                "fixture Stop cannot supply missing SessionStart enrollment",
+            ));
+        }
+    }
     capture_hook(
-        "herdr",
-        "/usr/bin/bash",
-        &["/sandbox/.aidlc/codex/herdr-agent-state.sh", "session"],
+        "relay",
+        "/usr/local/bin/agent-msg",
+        &["hook", "codex"],
+        &input,
     )
 }
 
-fn capture_hook(kind: &str, program: &str, args: &[&str]) -> Result<()> {
+/// Run actual startup producers sequentially on the same native event and inherited context.
+#[implements("FR-19430-AC-7")]
+pub(super) fn session_start_capture() -> Result<()> {
+    let input = hook_input()?;
+    super::record_session_start(&input)?;
+    let active = Path::new(ROOT).join("session-start-active.lock");
+    private_write(&active, &input)?;
+    let started = now_ms()?;
+    super::ordered_session_hooks(&input, |stage, bytes| match stage {
+        super::SessionHook::Herdr => capture_hook(
+            "herdr",
+            "/usr/bin/bash",
+            &["/sandbox/.aidlc/codex/herdr-agent-state.sh", "session"],
+            bytes,
+        ),
+        super::SessionHook::Relay => {
+            capture_hook(
+                "relay",
+                "/usr/local/bin/agent-msg",
+                &["hook", "codex"],
+                bytes,
+            )?;
+            let event: Value = serde_json::from_slice(bytes)?;
+            let session: relay_core::SessionId = event["session_id"]
+                .as_str()
+                .ok_or(Error::Input("actual startup session missing"))?
+                .parse()?;
+            let machine: relay_core::MachineName = std::env::var("IX_RELAY_MACHINE")
+                .map_err(|_| Error::Input("actual startup machine missing"))?
+                .parse()?;
+            let url =
+                std::env::var("IX_RELAY_URL").map_err(|_| Error::Input("startup Redis missing"))?;
+            let prefix = std::env::var("IX_RELAY_PREFIX")
+                .map_err(|_| Error::Input("startup prefix missing"))?;
+            let mut relay = Relay::connect(&url, Duration::from_secs(2))?.with_prefix(prefix);
+            let registration = relay
+                .agent(&relay_core::AgentName::for_session(&machine, &session))?
+                .ok_or(Error::Assertion(
+                    "actual Relay SessionStart did not enroll its source",
+                ))?;
+            let pane =
+                std::env::var("HERDR_PANE_ID").map_err(|_| Error::Input("startup pane missing"))?;
+            if registration.kind != "codex"
+                || registration.session_id.as_ref() != Some(&session)
+                || registration.herdr_pane.as_ref().map(|id| id.as_str()) != Some(pane.as_str())
+                || registration.full_address().is_none()
+                || registration.last_seen_ms < started
+            {
+                return Err(Error::Assertion(
+                    "actual startup enrollment is stale or belongs to another source",
+                ));
+            }
+            let mut log = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(Path::new(ROOT).join("session-start-qualified.jsonl"))?;
+            super::write_jsonl(
+                &mut log,
+                &super::QualifiedSession {
+                    session_id: session,
+                    pane: pane.parse()?,
+                    transcript_path: PathBuf::from(
+                        event["transcript_path"]
+                            .as_str()
+                            .ok_or(Error::Input("actual startup transcript missing"))?,
+                    ),
+                    registration,
+                    started_ms: started,
+                    completed_ms: now_ms()?,
+                },
+            )
+        }
+    })?;
+    fs::remove_file(active)?;
+    Ok(())
+}
+
+fn hook_input() -> Result<Vec<u8>> {
     if (std::env::var("IX_RELAY_NATIVE_MATRIX").ok().as_deref() != Some("1")
         && std::env::var("IX_RELAY_CONTROL_FIXTURE").ok().as_deref() != Some("1"))
         || std::env::var_os("HOME").is_none_or(|home| !Path::new(&home).starts_with("/sandbox"))
@@ -1013,7 +1121,12 @@ fn capture_hook(kind: &str, program: &str, args: &[&str]) -> Result<()> {
             "genuine fixture hook exceeds capture input bound",
         ));
     }
-    let event: Value = serde_json::from_slice(&input)?;
+    Ok(input)
+}
+
+fn capture_hook(kind: &str, program: &str, args: &[&str], input: &[u8]) -> Result<()> {
+    let event: Value = serde_json::from_slice(input)?;
+    let started_ms = now_ms()?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| Error::Input("hook capture clock predates Unix epoch"))?
@@ -1030,7 +1143,7 @@ fn capture_hook(kind: &str, program: &str, args: &[&str]) -> Result<()> {
         .stdin
         .take()
         .ok_or(Error::Assertion("real fixture hook stdin absent"))?;
-    stdin.write_all(&input)?;
+    stdin.write_all(input)?;
     drop(stdin);
     let deadline = Instant::now() + Duration::from_secs(4);
     let (status, timed_out) = loop {
@@ -1052,10 +1165,29 @@ fn capture_hook(kind: &str, program: &str, args: &[&str]) -> Result<()> {
     }
     let stdout = fs::read(stdout_path)?;
     let stderr = fs::read(stderr_path)?;
+    let context = [
+        "HOME",
+        "CODEX_HOME",
+        "HERDR_ENV",
+        "HERDR_SESSION",
+        "HERDR_SOCKET_PATH",
+        "HERDR_PANE_ID",
+    ]
+    .into_iter()
+    .filter_map(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|value| (name.to_owned(), value))
+    })
+    .collect();
     let observation = HookObservation {
         event: event["hook_event_name"].as_str().map(str::to_owned),
         session: event["session_id"].as_str().map(str::to_owned),
         codex_home: std::env::var("CODEX_HOME").ok(),
+        input: event.clone(),
+        context,
+        started_ms,
+        completed_ms: now_ms()?,
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
         status: status.code(),
@@ -1172,18 +1304,12 @@ fn row_inner(run_id: &str, observed: &mut NativeRow, processes: &mut Processes) 
         .ok_or(Error::Assertion("matrix source lost verified address"))?
         .to_string();
     let since = now_ms()?;
-    super::control_command(
+    super::submit_native_prompt(
         run_id,
         "matrix-ordinary-cli-send",
-        &[
-            "agent",
-            "prompt",
-            "relay-origin",
-            &format!("RELAY_SEND:{lane}"),
-            "--wait",
-            "--timeout",
-            "90000",
-        ],
+        &source_home,
+        &format!("RELAY_SEND:{lane}"),
+        Instant::now() + WAIT,
     )?;
     let pending = relay.peek_inbox(
         &registration.name,

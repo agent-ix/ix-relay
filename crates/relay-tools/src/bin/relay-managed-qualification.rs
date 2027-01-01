@@ -15,7 +15,7 @@ use std::{
     net::{SocketAddr, TcpListener},
     num::NonZeroUsize,
     os::unix::{
-        fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
+        fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -1254,9 +1254,15 @@ impl Lab {
                     registration,
                 )?;
                 // Readiness includes the first settled native turn, not registration alone.
-                self.control_prompt(
+                self.docker(
                     "control-initial-settle",
-                    &format!("RELAY_INITIALIZE:{}", self.config.run_id),
+                    &[
+                        "exec".into(),
+                        self.control(),
+                        format!("{FIXTURE_ROOT}/runner"),
+                        "control-ready".into(),
+                        self.config.run_id.clone(),
+                    ],
                 )?;
                 let live: Value = serde_json::from_slice(&self.docker(
                     "genuine-source-agent",
@@ -2675,13 +2681,12 @@ fn merge_control_hooks(consume_on_stop: bool) -> Result<()> {
     }
     fs::copy(path, "/sandbox/control-evidence/installed-herdr-hooks.json")?;
     let mut helper_hooks = 0;
-    for group in session.iter_mut() {
+    for group in session.iter() {
         for hook in group["hooks"]
-            .as_array_mut()
+            .as_array()
             .ok_or(Error::Input("invalid installed Herdr hook group"))?
         {
             if hook["command"] == "bash '/sandbox/.aidlc/codex/herdr-agent-state.sh' session" {
-                hook["command"] = json!("/opt/relay-fixture/runner capture-herdr-session");
                 helper_hooks += 1;
             }
         }
@@ -2691,8 +2696,8 @@ fn merge_control_hooks(consume_on_stop: bool) -> Result<()> {
             "unobserved official Herdr SessionStart helper invocation",
         ));
     }
-    session.insert(0, json!({"matcher":"*","hooks":[{"type":"command","command":"/opt/relay-fixture/runner capture-session-start","timeout":5}]}));
-    session.push(json!({"matcher":"*","hooks":[{"type":"command","command":"/opt/relay-fixture/runner capture-relay-hook","timeout":5}]}));
+    *session = vec![json!({"matcher":"*","hooks":[{"type":"command",
+        "command":"/opt/relay-fixture/runner capture-session-start","timeout":12}]})];
     if consume_on_stop {
         groups.entry("Stop").or_insert_with(|| json!([])).as_array_mut().ok_or(Error::Input("invalid Stop hooks"))?
             .push(json!({"hooks":[{"type":"command","command":"/opt/relay-fixture/runner capture-relay-hook","timeout":5}]}));
@@ -2828,18 +2833,12 @@ fn control_inner(run_id: &str) -> Result<()> {
         ],
     )?;
     // The first real prompt produces the real SessionStart payload and association.
-    control_command(
+    submit_native_prompt(
         run_id,
         "first-prompt",
-        &[
-            "agent",
-            "prompt",
-            "relay-origin",
-            &format!("RELAY_INITIALIZE:{run_id}"),
-            "--wait",
-            "--timeout",
-            "90000",
-        ],
+        Path::new("/sandbox/.aidlc/codex"),
+        &format!("RELAY_INITIALIZE:{run_id}"),
+        Instant::now() + WAIT,
     )?;
     control_command(
         run_id,
@@ -2863,29 +2862,579 @@ fn control_inner(run_id: &str) -> Result<()> {
     }
 }
 
-fn control_prompt(run_id: &str, prompt: &str) -> Result<()> {
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PromptRequest {
+    pane: String,
+    prompt: String,
+}
+
+#[implements("FR-19430-AC-4")]
+fn reserve_prompt(root: &Path, pane: &str, prompt: &str) -> Result<usize> {
+    private_write(
+        &root.join("prompt-submission.lock"),
+        b"one native prompt outstanding",
+    )?;
+    let path = root.join("prompt-submissions.jsonl");
+    let previous = if path.try_exists()? {
+        read_bounded(&path, MAX_BODY)?
+    } else {
+        Vec::new()
+    };
+    if previous.len() > MAX_BODY || prompt.len() > 4096 {
+        return Err(Error::Input("prompt submission history exceeded its bound"));
+    }
+    let entries: Vec<PromptRequest> = previous
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(serde_json::from_slice)
+        .collect::<std::result::Result<_, _>>()?;
+    if entries.len() >= 128
+        || entries
+            .iter()
+            .any(|entry| entry.pane == pane && entry.prompt == prompt)
+    {
+        return Err(Error::Assertion(
+            "duplicate native prompt submission refused",
+        ));
+    }
+    let mut log = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)?;
+    write_jsonl(
+        &mut log,
+        &PromptRequest {
+            pane: pane.into(),
+            prompt: prompt.into(),
+        },
+    )?;
+    Ok(entries.len())
+}
+
+fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(u64::try_from(limit).map_err(|_| Error::Input("file limit overflow"))? + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(Error::Input("private evidence file exceeded its bound"));
+    }
+    Ok(bytes)
+}
+
+fn prompt_remaining(deadline: Instant, now: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(now)
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| Error::Timeout("exact native prompt completion".into()))
+}
+
+#[derive(Clone, Serialize)]
+struct TranscriptBoundary {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    length: usize,
+    last_ordinal: Option<u64>,
+    #[serde(skip)]
+    prefix: Vec<u8>,
+}
+
+#[implements("FR-19430-AC-4")]
+fn verify_transcript_boundaries(
+    before: &[TranscriptBoundary],
+    current: &[TranscriptBoundary],
+) -> Result<()> {
+    for old in before {
+        let file = current
+            .iter()
+            .find(|file| file.path == old.path)
+            .ok_or(Error::Assertion("observed native transcript disappeared"))?;
+        if old.device != file.device
+            || old.inode != file.inode
+            || !file.prefix.starts_with(&old.prefix)
+        {
+            return Err(Error::Assertion(
+                "native transcript rotated, truncated or rewrote its boundary",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn transcript_inventory(home: &Path) -> Result<Vec<TranscriptBoundary>> {
+    fn collect(path: &Path, paths: &mut Vec<PathBuf>, depth: usize) -> Result<()> {
+        if depth > 8 || paths.len() >= 128 {
+            return Err(Error::Input("native transcript inventory bound exceeded"));
+        }
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                return Err(Error::Input("native transcript path is linked"));
+            }
+            if kind.is_dir() {
+                collect(&entry.path(), paths, depth + 1)?;
+            } else if kind.is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "jsonl")
+            {
+                if paths.len() >= 128 {
+                    return Err(Error::Input("native transcript inventory bound exceeded"));
+                }
+                paths.push(entry.path());
+            }
+        }
+        Ok(())
+    }
+    let root = home.join("sessions");
+    let mut paths = Vec::new();
+    if root.try_exists()? {
+        if fs::symlink_metadata(&root)?.file_type().is_symlink() {
+            return Err(Error::Input("native transcript root is linked"));
+        }
+        collect(&root, &mut paths, 0)?;
+    }
+    paths.sort();
+    let mut total = 0usize;
+    let mut files = Vec::new();
+    for path in paths {
+        let metadata = fs::symlink_metadata(&path)?;
+        let mut bytes = Vec::new();
+        File::open(&path)?
+            .take(16 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        total = total
+            .checked_add(bytes.len())
+            .ok_or(Error::Input("native inventory bytes overflow"))?;
+        if bytes.len() > 16 * 1024 * 1024 || total > 64 * 1024 * 1024 {
+            return Err(Error::Input("native transcript inventory bytes exceeded"));
+        }
+        let records = transcript_records(&bytes)?;
+        let last_ordinal = records.last().and_then(|record| record["ordinal"].as_u64());
+        files.push(TranscriptBoundary {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: bytes.len(),
+            last_ordinal,
+            prefix: bytes,
+        });
+    }
+    Ok(files)
+}
+
+fn transcript_records(bytes: &[u8]) -> Result<Vec<Value>> {
+    let complete = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(&[][..], |end| &bytes[..=end]);
+    let records: Vec<Value> = complete
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(serde_json::from_slice)
+        .collect::<std::result::Result<_, _>>()?;
+    let mut last = None;
+    for record in &records {
+        let ordinal = record["ordinal"]
+            .as_u64()
+            .ok_or(Error::Input("native transcript ordinal missing"))?;
+        if last.is_some_and(|last| ordinal <= last) {
+            return Err(Error::Assertion("native transcript ordinals conflict"));
+        }
+        last = Some(ordinal);
+    }
+    Ok(records)
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct NativePromptCompletion {
+    session: String,
+    turn: String,
+    user_item: String,
+    client_id: String,
+    start_ordinal: u64,
+    user_ordinal: u64,
+    complete_ordinal: u64,
+}
+
+#[implements("FR-19430-AC-4", "FR-19430-AC-7")]
+fn native_prompt_completion(
+    records: &[Value],
+    session: &str,
+    prompt: &str,
+    after: Option<u64>,
+) -> Result<Option<NativePromptCompletion>> {
+    let Some(meta) = records.first() else {
+        return Ok(None);
+    };
+    if meta["type"] != "session_meta"
+        || meta["payload"]["id"] != session
+        || meta["payload"]["session_id"] != session
+    {
+        return Err(Error::Assertion(
+            "native transcript does not belong to the genuine source session",
+        ));
+    }
+    let mut last = None;
+    for (index, record) in records.iter().enumerate() {
+        let ordinal = record["ordinal"]
+            .as_u64()
+            .ok_or(Error::Input("native transcript ordinal missing"))?;
+        if last.is_some_and(|last| ordinal <= last)
+            || (index > 0 && record["type"] == "session_meta")
+        {
+            return Err(Error::Assertion(
+                "native transcript identity or ordinal conflicts",
+            ));
+        }
+        last = Some(ordinal);
+    }
+    let mut turn: Option<(String, u64)> = None;
+    let mut user: Option<(String, String, u64)> = None;
+    for record in records.iter().filter(|record| {
+        after.is_none_or(|after| {
+            record["ordinal"]
+                .as_u64()
+                .is_some_and(|ordinal| ordinal > after)
+        })
+    }) {
+        if record["type"] != "event_msg" {
+            continue;
+        }
+        let payload = &record["payload"];
+        let ordinal = record["ordinal"]
+            .as_u64()
+            .ok_or(Error::Input("new native ordinal missing"))?;
+        match payload["type"].as_str() {
+            Some("task_started") => {
+                let id = payload["turn_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or(Error::Input("native started turn missing"))?;
+                if turn.is_some()
+                    || payload["root_turn_id"] != id
+                    || payload["turn_attribution"]["turn_id"] != id
+                    || payload["turn_attribution"]["root_turn_id"] != id
+                    || payload["turn_attribution"]["turn_trigger"] != "user"
+                {
+                    return Err(Error::Assertion(
+                        "new native turn has conflicting or auxiliary attribution",
+                    ));
+                }
+                turn = Some((id.to_owned(), ordinal));
+            }
+            Some("item_completed") if payload["item"]["type"] == "UserMessage" => {
+                let Some((id, _)) = &turn else {
+                    return Err(Error::Assertion(
+                        "native user input has no new started turn",
+                    ));
+                };
+                let content = payload["item"]["content"]
+                    .as_array()
+                    .ok_or(Error::Input("native user content missing"))?;
+                if user.is_some()
+                    || payload["thread_id"] != session
+                    || payload["turn_id"] != id.as_str()
+                    || !matches!(content.as_slice(), [part] if part["type"] == "text" && part["text"] == prompt)
+                {
+                    return Err(Error::Assertion(
+                        "native input belongs to a different session, turn or prompt",
+                    ));
+                }
+                let item = payload["item"]["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or(Error::Input("native user item ID missing"))?;
+                let client = payload["item"]["client_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or(Error::Input("native client input ID missing"))?;
+                user = Some((item.to_owned(), client.to_owned(), ordinal));
+            }
+            Some("task_complete") => {
+                let (Some((turn, start_ordinal)), Some((user_item, client_id, user_ordinal))) =
+                    (turn, user)
+                else {
+                    return Err(Error::Assertion(
+                        "native completion has no attributable new user input",
+                    ));
+                };
+                if payload["turn_id"] != turn || payload["root_turn_id"] != turn {
+                    return Err(Error::Assertion("native completion is from another turn"));
+                }
+                return Ok(Some(NativePromptCompletion {
+                    session: session.into(),
+                    turn,
+                    user_item,
+                    client_id,
+                    start_ordinal,
+                    user_ordinal,
+                    complete_ordinal: ordinal,
+                }));
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+fn source_identity(bytes: &[u8]) -> Result<(String, Option<String>)> {
+    let value: Value = serde_json::from_slice(bytes)?;
+    let agent = &value["result"]["agent"];
+    let pane = agent["pane_id"]
+        .as_str()
+        .filter(|pane| !pane.is_empty())
+        .ok_or(Error::Input("actual Herdr source pane missing"))?;
+    if agent["agent"] != "codex" {
+        return Err(Error::Assertion("private source is not actual Codex"));
+    }
+    let session = match agent.get("agent_session").filter(|value| !value.is_null()) {
+        Some(session) if session["kind"] == "id" && session["agent"] == "codex" => Some(
+            session["value"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or(Error::Input("actual native session ID missing"))?
+                .to_owned(),
+        ),
+        Some(_) => {
+            return Err(Error::Assertion(
+                "actual Herdr source session kind is unsupported",
+            ));
+        }
+        None => None,
+    };
+    Ok((pane.into(), session))
+}
+
+#[implements("FR-19430-AC-4", "FR-19430-AC-7")]
+fn submit_native_prompt(
+    run_id: &str,
+    name: &str,
+    home: &Path,
+    prompt: &str,
+    deadline: Instant,
+) -> Result<()> {
+    let remaining = || prompt_remaining(deadline, Instant::now());
+    let before_identity = scoped_control_command(
+        run_id,
+        &format!("{name}-before"),
+        &["agent", "get", "relay-origin"],
+        remaining()?.min(Duration::from_secs(2)),
+    )?;
+    let (pane, known_session) = source_identity(&before_identity)?;
+    let root = Path::new("/sandbox/control-evidence");
+    let sequence = reserve_prompt(root, &pane, prompt)?;
+    let before = transcript_inventory(home)?;
+    if before
+        .iter()
+        .any(|file| !file.prefix.is_empty() && !file.prefix.ends_with(b"\n"))
+    {
+        return Err(Error::Assertion(
+            "native record was incomplete before prompt submission",
+        ));
+    }
+    let qualified_path = root.join("session-start-qualified.jsonl");
+    let (qualified_before, mut qualified_identity, mut qualified_prefix) =
+        if qualified_path.try_exists()? {
+            let metadata = fs::symlink_metadata(&qualified_path)?;
+            let bytes = read_bounded(&qualified_path, MAX_BODY)?;
+            (
+                metadata.len(),
+                Some((metadata.dev(), metadata.ino())),
+                bytes,
+            )
+        } else {
+            (0, None, Vec::new())
+        };
+    let mut seen = before.clone();
+    save_json(
+        &root.join(format!("prompt-{sequence}.boundary.json")),
+        &json!({"pane":pane,"known_session":known_session,
+        "prompt":prompt,"transcripts":before,"qualified_bytes":qualified_before,"submission_count":1}),
+    )?;
+    scoped_control_command(
+        run_id,
+        name,
+        &["agent", "prompt", "relay-origin", prompt],
+        remaining()?,
+    )?;
+    loop {
+        remaining()?;
+        if root.join("session-start-active.lock").try_exists()? {
+            thread::sleep(Duration::from_millis(50).min(remaining()?));
+            continue;
+        }
+        if qualified_path.try_exists()? {
+            let bytes = read_bounded(&qualified_path, MAX_BODY)?;
+            let metadata = fs::symlink_metadata(&qualified_path)?;
+            let identity = (metadata.dev(), metadata.ino());
+            if !metadata.is_file()
+                || qualified_identity.is_some_and(|old| old != identity)
+                || !bytes.starts_with(&qualified_prefix)
+            {
+                return Err(Error::Assertion(
+                    "qualified startup evidence rotated or rewrote its boundary",
+                ));
+            }
+            if bytes.len() > MAX_BODY {
+                return Err(Error::Input(
+                    "qualified startup evidence exceeded its bound",
+                ));
+            }
+            qualified_identity = Some(identity);
+            qualified_prefix = bytes.clone();
+            let mut position = 0usize;
+            let mut matching = Vec::new();
+            for line in bytes
+                .split_inclusive(|byte| *byte == b'\n')
+                .filter(|line| line.ends_with(b"\n"))
+            {
+                let qualified: QualifiedSession = serde_json::from_slice(line)?;
+                let fresh = u64::try_from(position)
+                    .map_err(|_| Error::Input("qualified evidence offset overflow"))?
+                    >= qualified_before;
+                if qualified.pane.as_str() == pane
+                    && known_session
+                        .as_ref()
+                        .is_none_or(|session| qualified.session_id.as_str() == session)
+                    && (known_session.is_some() || fresh)
+                {
+                    matching.push(qualified);
+                }
+                position += line.len();
+            }
+            if matching.iter().any(|record| {
+                matching
+                    .first()
+                    .is_some_and(|first| record.session_id != first.session_id)
+            }) {
+                return Err(Error::Assertion(
+                    "genuine startup source identity is ambiguous",
+                ));
+            }
+            matching.sort_by_key(|record| record.completed_ms);
+            if matching
+                .windows(2)
+                .any(|pair| pair[0].completed_ms == pair[1].completed_ms)
+            {
+                return Err(Error::Assertion(
+                    "genuine startup qualification order is ambiguous",
+                ));
+            }
+            if let Some(qualified) = matching.last() {
+                if !startup_qualified(
+                    qualified.session_id.as_str(),
+                    &pane,
+                    std::slice::from_ref(qualified),
+                ) {
+                    return Err(Error::Assertion(
+                        "retained startup qualifier does not prove its exact enrollment",
+                    ));
+                }
+                if !qualified.transcript_path.starts_with(home.join("sessions")) {
+                    return Err(Error::Assertion(
+                        "genuine transcript is outside its source home",
+                    ));
+                }
+                if qualified.registration.codex_home.as_deref() != Some(home) {
+                    return Err(Error::Assertion(
+                        "genuine startup qualification belongs to another native home",
+                    ));
+                }
+                let files = transcript_inventory(home)?;
+                verify_transcript_boundaries(&seen, &files)?;
+                seen = files.clone();
+                let mut same_session_files = 0;
+                for file in &files {
+                    if transcript_records(&file.prefix)?
+                        .first()
+                        .is_some_and(|meta| {
+                            meta["payload"]["session_id"] == qualified.session_id.as_str()
+                        })
+                    {
+                        same_session_files += 1;
+                    }
+                }
+                if same_session_files > 1 {
+                    return Err(Error::Assertion(
+                        "native session has conflicting transcript paths",
+                    ));
+                }
+                if let Some(file) = files
+                    .iter()
+                    .find(|file| file.path == qualified.transcript_path)
+                {
+                    let after = before
+                        .iter()
+                        .find(|old| old.path == file.path)
+                        .and_then(|old| old.last_ordinal);
+                    if let Some(completion) = native_prompt_completion(
+                        &transcript_records(&file.prefix)?,
+                        qualified.session_id.as_str(),
+                        prompt,
+                        after,
+                    )? {
+                        let live = scoped_control_command(
+                            run_id,
+                            &format!("{name}-after"),
+                            &["agent", "get", "relay-origin"],
+                            remaining()?.min(Duration::from_secs(2)),
+                        )?;
+                        if source_identity(&live)?
+                            != (pane.clone(), Some(qualified.session_id.to_string()))
+                        {
+                            return Err(Error::Assertion(
+                                "genuine source changed before native completion readback",
+                            ));
+                        }
+                        remaining()?;
+                        save_json(
+                            &root.join(format!("prompt-{sequence}.completion.json")),
+                            &completion,
+                        )?;
+                        fs::remove_file(root.join("prompt-submission.lock"))?;
+                        return Ok(());
+                    }
+                }
+            }
+        } else if qualified_identity.is_some() {
+            return Err(Error::Assertion("qualified startup evidence disappeared"));
+        }
+        thread::sleep(Duration::from_millis(50).min(remaining()?));
+    }
+}
+
+fn wait_control_ready(run_id: &str, deadline: Instant) -> Result<()> {
     if !safe_name(run_id, 12) {
         return Err(Error::Input("invalid private Herdr run"));
     }
-    let deadline = Instant::now() + WAIT;
     while !Path::new("/sandbox/control-ready").is_file() {
         if Instant::now() >= deadline {
             return Err(Error::Timeout("private Herdr source readiness".into()));
         }
         thread::sleep(Duration::from_millis(50));
     }
-    control_command(
+    if fs::read("/sandbox/control-ready")? != run_id.as_bytes() {
+        return Err(Error::Assertion("source readiness belongs to another run"));
+    }
+    Ok(())
+}
+
+#[implements("FR-19430-AC-7")]
+fn control_prompt(run_id: &str, prompt: &str) -> Result<()> {
+    let deadline = Instant::now() + WAIT;
+    wait_control_ready(run_id, deadline)?;
+    submit_native_prompt(
         run_id,
         "prompt",
-        &[
-            "agent",
-            "prompt",
-            "relay-origin",
-            prompt,
-            "--wait",
-            "--timeout",
-            "90000",
-        ],
+        Path::new("/sandbox/.aidlc/codex"),
+        prompt,
+        deadline,
     )?;
     control_command(
         run_id,
@@ -2903,17 +3452,52 @@ fn control_prompt(run_id: &str, prompt: &str) -> Result<()> {
     Ok(())
 }
 
-fn capture_session_start() -> Result<()> {
-    let mut bytes = Vec::new();
-    std::io::stdin()
-        .take(64 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > 64 * 1024 {
-        return Err(Error::Input("SessionStart input exceeds capture bound"));
-    }
-    let event: Value = serde_json::from_slice(&bytes)?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionHook {
+    Herdr,
+    Relay,
+}
+
+#[implements("FR-19430-AC-7")]
+fn ordered_session_hooks(
+    input: &[u8],
+    mut invoke: impl FnMut(SessionHook, &[u8]) -> Result<()>,
+) -> Result<()> {
+    invoke(SessionHook::Herdr, input)?;
+    invoke(SessionHook::Relay, input)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct QualifiedSession {
+    session_id: relay_core::SessionId,
+    pane: relay_core::PaneId,
+    transcript_path: PathBuf,
+    registration: Registration,
+    started_ms: i64,
+    completed_ms: i64,
+}
+
+#[implements("FR-19430-AC-7")]
+fn startup_qualified(session: &str, pane: &str, records: &[QualifiedSession]) -> bool {
+    records.iter().any(|record| {
+        record.session_id.as_str() == session
+            && record.pane.as_str() == pane
+            && record.registration.kind == "codex"
+            && record.registration.session_id.as_ref() == Some(&record.session_id)
+            && record.registration.herdr_pane.as_ref() == Some(&record.pane)
+            && record.registration.full_address().is_some()
+            && record.registration.last_seen_ms >= record.started_ms
+            && record.completed_ms >= record.started_ms
+    })
+}
+
+#[implements("FR-19430-AC-7")]
+fn record_session_start(bytes: &[u8]) -> Result<()> {
+    let event: Value = serde_json::from_slice(bytes)?;
     if event["hook_event_name"] != "SessionStart"
         || event.get("agent_id").is_some_and(|value| !value.is_null())
+        || std::env::var("HERDR_ENV").ok().as_deref() != Some("1")
     {
         return Err(Error::Input("capture requires a genuine lead SessionStart"));
     }
@@ -3394,9 +3978,6 @@ fn main() -> ExitCode {
         [mode, config] if mode == "native-matrix" => native_matrix::run(Path::new(config)),
         [mode] if mode == "native-matrix-hook" => native_matrix::hook_capture().map(|()| true),
         [mode] if mode == "capture-relay-hook" => native_matrix::hook_capture().map(|()| true),
-        [mode] if mode == "capture-herdr-session" => {
-            native_matrix::herdr_hook_capture().map(|()| true)
-        }
         [mode, run_id, tuple] if mode == "native-matrix-row" => run_id
             .to_str()
             .zip(tuple.to_str())
@@ -3422,7 +4003,13 @@ fn main() -> ExitCode {
             .zip(prompt.to_str())
             .ok_or(Error::Input("control prompt is not UTF-8"))
             .and_then(|(run_id, prompt)| control_prompt(run_id, prompt).map(|()| true)),
-        [mode] if mode == "capture-session-start" => capture_session_start().map(|()| true),
+        [mode, run_id] if mode == "control-ready" => run_id
+            .to_str()
+            .ok_or(Error::Input("source readiness ID is not UTF-8"))
+            .and_then(|run_id| wait_control_ready(run_id, Instant::now() + WAIT).map(|()| true)),
+        [mode] if mode == "capture-session-start" => {
+            native_matrix::session_start_capture().map(|()| true)
+        }
         _ => Err(Error::Input(
             "usage: relay-managed-qualification run CONFIG.json | fixture RUN_ID",
         )),
@@ -3517,6 +4104,246 @@ mod tests {
         json!({"id":"cli:api:snapshot","result":{"type":"session_snapshot","snapshot":{
             "version":"0.9.1","protocol":22,"agents":[],"workspaces":[],"tabs":[],"panes":[],"layouts":[],
             "focused_pane_id":null,"focused_tab_id":null,"focused_workspace_id":null}}})
+    }
+
+    fn native_prompt_records() -> Vec<Value> {
+        vec![
+            json!({"ordinal":0,"type":"session_meta","payload":{"id":"source","session_id":"source"}}),
+            json!({"ordinal":1,"type":"event_msg","timestamp":"2027-01-01T01:31:11.834Z","payload":{
+                "type":"task_started","turn_id":"new","root_turn_id":"new",
+                "turn_attribution":{"turn_id":"new","root_turn_id":"new","turn_trigger":"user"}}}),
+            json!({"ordinal":8,"type":"event_msg","payload":{"type":"item_completed","thread_id":"source","turn_id":"new",
+                "item":{"type":"UserMessage","id":"user-item","client_id":"native-client","content":[{"type":"text","text":"probe","text_elements":[]}]}}}),
+            json!({"ordinal":13,"type":"event_msg","timestamp":"2027-01-01T01:31:11.976Z","payload":{
+                "type":"task_complete","turn_id":"new","root_turn_id":"new","last_agent_message":"not the completion oracle"}}),
+        ]
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-7")]
+    fn stop_cannot_supply_missing_stale_or_different_startup_qualification() {
+        assert!(!startup_qualified("source", "w1:p1", &[]));
+        let machine: relay_core::MachineName = "private".parse().expect("private machine");
+        let session: relay_core::SessionId = "source".parse().expect("native session");
+        let pane: relay_core::PaneId = "w1:p1".parse().expect("actual pane shape");
+        let registration = Registration {
+            name: AgentName::for_session(&machine, &session),
+            machine,
+            kind: "codex".into(),
+            session_id: Some(session.clone()),
+            cwd: None,
+            codex_home: None,
+            herdr_pane: Some(pane.clone()),
+            place: Some(relay_core::Place {
+                workspace: "fixture".into(),
+                tab: "origin".into(),
+                herdr_ids: Some(relay_core::HerdrPlaceIds {
+                    workspace: "w1".parse().expect("workspace"),
+                    tab: "w1:t1".parse().expect("tab"),
+                    pane: pane.clone(),
+                    session_id: session.clone(),
+                    verified_at_ms: 2,
+                }),
+            }),
+            last_seen_ms: 2,
+        };
+        let mut qualified = QualifiedSession {
+            session_id: session,
+            pane,
+            transcript_path: "/sandbox/source.jsonl".into(),
+            registration,
+            started_ms: 1,
+            completed_ms: 3,
+        };
+        assert!(startup_qualified(
+            "source",
+            "w1:p1",
+            std::slice::from_ref(&qualified)
+        ));
+        assert!(!startup_qualified(
+            "other-session",
+            "w1:p1",
+            std::slice::from_ref(&qualified)
+        ));
+        assert!(!startup_qualified(
+            "source",
+            "w2:p2",
+            std::slice::from_ref(&qualified)
+        ));
+        qualified.registration.last_seen_ms = 0;
+        assert!(!startup_qualified("source", "w1:p1", &[qualified]));
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-7")]
+    fn startup_producers_run_in_order_on_identical_actual_payload_bytes() {
+        let input = br#"{"hook_event_name":"SessionStart","session_id":"native"}"#;
+        let mut calls = Vec::new();
+        ordered_session_hooks(input, |stage, bytes| {
+            calls.push((stage, bytes.to_vec()));
+            Ok(())
+        })
+        .expect("ordered real invocation port");
+        assert_eq!(
+            calls,
+            vec![
+                (SessionHook::Herdr, input.to_vec()),
+                (SessionHook::Relay, input.to_vec())
+            ]
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-7")]
+    fn failed_startup_producer_cannot_be_replaced_by_a_later_or_successful_stage() {
+        let mut calls = Vec::new();
+        assert!(
+            ordered_session_hooks(b"same native payload", |stage, _| {
+                calls.push(stage);
+                Err(Error::Assertion("actual helper refused"))
+            })
+            .is_err()
+        );
+        assert_eq!(calls, vec![SessionHook::Herdr]);
+        calls.clear();
+        assert!(
+            ordered_session_hooks(b"same native payload", |stage, _| {
+                calls.push(stage);
+                match stage {
+                    SessionHook::Herdr => Ok(()),
+                    SessionHook::Relay => Err(Error::Assertion("actual Relay refused")),
+                }
+            })
+            .is_err()
+        );
+        assert_eq!(calls, vec![SessionHook::Herdr, SessionHook::Relay]);
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4", "FR-19430-AC-7")]
+    fn exact_fast_native_user_turn_completes_without_a_ui_busy_edge() {
+        let completion =
+            native_prompt_completion(&native_prompt_records(), "source", "probe", Some(0))
+                .expect("actual observed event shapes")
+                .expect("exact 142ms native completion");
+        assert_eq!(completion.turn, "new");
+        assert_eq!(completion.client_id, "native-client");
+        assert_eq!(
+            (
+                completion.start_ordinal,
+                completion.user_ordinal,
+                completion.complete_ordinal
+            ),
+            (1, 8, 13)
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4", "FR-19430-AC-7")]
+    fn stale_wrong_auxiliary_and_missing_native_completion_never_authorize_progress() {
+        let records = native_prompt_records();
+        assert!(
+            native_prompt_completion(&records, "source", "probe", Some(13))
+                .expect("stale history")
+                .is_none()
+        );
+        assert!(
+            native_prompt_completion(&records[..3], "source", "probe", Some(0))
+                .expect("still running")
+                .is_none()
+        );
+        let mut adversarial = Vec::new();
+        let mut value = records.clone();
+        value[0]["payload"]["session_id"] = json!("other");
+        adversarial.push(value);
+        let mut value = records.clone();
+        value[2]["payload"]["thread_id"] = json!("title-session");
+        adversarial.push(value);
+        let mut value = records.clone();
+        value[2]["payload"]["item"]["content"][0]["text"] = json!("old prompt");
+        adversarial.push(value);
+        let mut value = records.clone();
+        value[1]["payload"]["turn_attribution"]["turn_trigger"] = json!("thread_title");
+        adversarial.push(value);
+        let mut value = records.clone();
+        value[3]["payload"]["turn_id"] = json!("old-turn");
+        adversarial.push(value);
+        let mut value = records.clone();
+        value[2]["payload"]["item"]["type"] = json!("AgentMessage");
+        adversarial.push(value);
+        let mut value = records.clone();
+        value[3]["ordinal"] = json!(8);
+        adversarial.push(value);
+        let mut value = records.clone();
+        value.remove(1);
+        adversarial.push(value);
+        for value in adversarial {
+            assert!(native_prompt_completion(&value, "source", "probe", Some(0)).is_err());
+        }
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn native_rotation_truncation_and_rewritten_prefix_keep_the_original_boundary() {
+        let before = TranscriptBoundary {
+            path: "owned.jsonl".into(),
+            device: 1,
+            inode: 2,
+            length: 4,
+            last_ordinal: Some(0),
+            prefix: b"old\n".to_vec(),
+        };
+        let mut append = before.clone();
+        append.prefix.extend_from_slice(b"next\n");
+        append.length = append.prefix.len();
+        assert!(verify_transcript_boundaries(std::slice::from_ref(&before), &[append]).is_ok());
+        let mut rotated = before.clone();
+        rotated.inode = 3;
+        let mut truncated = before.clone();
+        truncated.prefix.clear();
+        let mut rewritten = before.clone();
+        rewritten.prefix = b"new\n".to_vec();
+        for current in [rotated, truncated, rewritten] {
+            assert!(
+                verify_transcript_boundaries(std::slice::from_ref(&before), &[current]).is_err()
+            );
+        }
+        assert!(verify_transcript_boundaries(&[before], &[]).is_err());
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4", "FR-19430-AC-7")]
+    fn duplicate_prompt_guard_survives_ambiguous_submission_and_completed_lock_release() {
+        let root = tempfile::tempdir().expect("private actor guard");
+        assert_eq!(
+            reserve_prompt(root.path(), "actual-pane", "one prompt").expect("first reservation"),
+            0
+        );
+        assert!(reserve_prompt(root.path(), "actual-pane", "one prompt").is_err());
+        assert!(
+            reserve_prompt(
+                root.path(),
+                "actual-pane",
+                "different prompt while uncertain"
+            )
+            .is_err()
+        );
+        fs::remove_file(root.path().join("prompt-submission.lock"))
+            .expect("simulate only an observed completion");
+        assert!(reserve_prompt(root.path(), "actual-pane", "one prompt").is_err());
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn native_prompt_deadline_is_fixed_even_if_completion_is_late() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(3);
+        assert_eq!(
+            prompt_remaining(deadline, start + Duration::from_secs(1)).expect("same deadline"),
+            Duration::from_secs(2)
+        );
+        assert!(prompt_remaining(deadline, deadline).is_err());
+        assert!(prompt_remaining(deadline, deadline + Duration::from_millis(1)).is_err());
     }
 
     #[test]
