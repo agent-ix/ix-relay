@@ -1750,6 +1750,7 @@ fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+#[implements("FR-19430-AC-3")]
 fn openshell_exec_env_from_manifest(
     manifest_path: &std::path::Path,
     handle_path: &std::path::Path,
@@ -1766,57 +1767,40 @@ fn openshell_exec_env_from_manifest(
     if manifest_bytes.len() > 64 * 1024 {
         return Err("OpenShell launch manifest is too large".into());
     }
-    let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
+    let manifest: UniqueLaunchObject = serde_json::from_slice(&manifest_bytes)?;
+    let string = |key: &str| -> Result<String, BoxError> {
+        let value = manifest
+            .0
+            .get(key)
+            .ok_or("OpenShell launch manifest field missing")?;
+        Ok(serde_json::from_str(value.get())?)
+    };
     for (key, expected) in [
         ("gateway", target.gateway.as_str()),
         ("workspace", target.workspace.as_str()),
         ("sandbox_name", target.sandbox_name.as_str()),
         ("lane", target.lane.as_str()),
     ] {
-        if manifest.get(key).and_then(serde_json::Value::as_str) != Some(expected) {
+        if string(key)? != expected {
             return Err(
                 format!("OpenShell launch manifest {key} does not match the spawn handle").into(),
             );
         }
     }
-    if let Some(path) = manifest
-        .get("handle_file")
-        .and_then(serde_json::Value::as_str)
+    if std::path::Path::new(&string("handle_file")?).canonicalize()?
+        != handle_path.canonicalize()?
     {
-        if std::path::Path::new(path).canonicalize()? != handle_path.canonicalize()? {
-            return Err(
-                "OpenShell launch manifest handle_file does not name the supplied handle".into(),
-            );
-        }
-    } else {
-        return Err("OpenShell launch manifest has no handle_file".into());
+        return Err(
+            "OpenShell launch manifest handle_file does not name the supplied handle".into(),
+        );
     }
 
-    let Some(fixture) = manifest.get("fixture") else {
+    let Some(fixture) = manifest.0.get("fixture") else {
         return Ok(Vec::new());
     };
-    let ca_file = fixture
-        .get("ca_file")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("fixture launch manifest has no ca_file")?;
-    let token_env = fixture
-        .get("token_env")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("fixture launch manifest has no token_env")?;
-    let synthetic_token = fixture
-        .get("synthetic_token")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("fixture launch manifest has no synthetic_token")?;
-    let endpoint = manifest
-        .get("model_endpoint")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("fixture launch manifest has no model_endpoint")?;
-    if !token_env.starts_with("SWM")
-        || !token_env.contains("FIXTURE")
-        || !token_env.ends_with("_TOKEN")
-        || !(endpoint.starts_with("https://127.0.0.1:")
-            || endpoint.starts_with("https://localhost:"))
-    {
+    let fixture: relay_core::OpenShellFixtureLaunch = serde_json::from_str(fixture.get())?;
+    let endpoint = string("model_endpoint")?;
+    if !(endpoint.starts_with("https://127.0.0.1:") || endpoint.starts_with("https://localhost:")) {
         return Err(
             "fixture launch manifest is outside the approved loopback fixture shape".into(),
         );
@@ -1837,35 +1821,38 @@ fn openshell_exec_env_from_manifest(
     if env_bytes.len() > 16 * 1024 {
         return Err("OpenShell fixture exec environment is too large".into());
     }
-    let values: serde_json::Value = serde_json::from_slice(&env_bytes)?;
-    let object = values
-        .as_object()
-        .ok_or("OpenShell fixture exec environment must be a JSON object")?;
-    if object.len() != 4
-        || object
-            .get("SSL_CERT_FILE")
-            .and_then(serde_json::Value::as_str)
-            != Some(ca_file)
-        || object.get(token_env).and_then(serde_json::Value::as_str) != Some(synthetic_token)
-        || object.get("NO_PROXY").and_then(serde_json::Value::as_str) != Some("127.0.0.1,localhost")
-        || object.get("no_proxy").and_then(serde_json::Value::as_str) != Some("127.0.0.1,localhost")
-    {
-        return Err("OpenShell fixture exec environment does not match its launch manifest".into());
+    Ok(fixture.approved_exec_env(&env_bytes)?)
+}
+
+struct UniqueLaunchObject(std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>);
+
+impl<'de> serde::Deserialize<'de> for UniqueLaunchObject {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor;
+        impl<'de> serde::de::Visitor<'de> for ObjectVisitor {
+            type Value = UniqueLaunchObject;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a launch object with distinct fields")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = std::collections::BTreeMap::new();
+                while let Some((name, value)) =
+                    map.next_entry::<String, Box<serde_json::value::RawValue>>()?
+                {
+                    if values.insert(name, value).is_some() {
+                        return Err(serde::de::Error::custom("duplicate launch manifest field"));
+                    }
+                }
+                Ok(UniqueLaunchObject(values))
+            }
+        }
+        deserializer.deserialize_map(ObjectVisitor)
     }
-    let mut env = object
-        .iter()
-        .map(|(name, value)| {
-            Ok(relay_core::OpenShellExecEnv {
-                name: name.clone(),
-                value: value
-                    .as_str()
-                    .ok_or("OpenShell fixture environment values must be strings")?
-                    .to_owned(),
-            })
-        })
-        .collect::<Result<Vec<_>, BoxError>>()?;
-    env.sort_by(|left, right| left.name.cmp(&right.name));
-    Ok(env)
 }
 
 fn read_openshell_handle(
@@ -2345,6 +2332,159 @@ mod claim_terminal_tests {
             require_interactive_claim(true, false),
             Err("--claim is available only from an interactive terminal")
         );
+    }
+}
+
+#[cfg(test)]
+mod fixture_manifest_tests {
+    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+
+    use ix_trace_rs::trace;
+    use relay_core::{OpenShellFixtureLaunch, OpenShellRecipient};
+    use serde_json::json;
+
+    use super::openshell_exec_env_from_manifest;
+
+    fn fixture() -> (
+        tempfile::TempDir,
+        OpenShellRecipient,
+        PathBuf,
+        PathBuf,
+        OpenShellFixtureLaunch,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let target = OpenShellRecipient {
+            gateway: "fixture-gateway".into(),
+            workspace: "default".into(),
+            sandbox_name: "fixture-actor".into(),
+            sandbox_id: "fixture-id".into(),
+            thread_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+            lane: "lab:fixture:recipient".into(),
+        };
+        let handle = root.path().join("handle.json");
+        fs::write(&handle, serde_json::to_vec(&target).unwrap()).unwrap();
+        fs::set_permissions(&handle, fs::Permissions::from_mode(0o600)).unwrap();
+        let manifest = root.path().join("launch.json");
+        let declaration = OpenShellFixtureLaunch {
+            ca_file: "/sandbox/fixture-tls/ca.crt".into(),
+            token_env: "SWM1465_FIXTURE_TOKEN".into(),
+            synthetic_token: "synthetic-test-only".into(),
+            temp_dir: Some(OpenShellFixtureLaunch::TEMP_DIR.into()),
+        };
+        write_manifest(&manifest, &handle, &target, &declaration);
+        (root, target, manifest, handle, declaration)
+    }
+
+    fn write_manifest(
+        path: &std::path::Path,
+        handle: &std::path::Path,
+        target: &OpenShellRecipient,
+        declaration: &OpenShellFixtureLaunch,
+    ) {
+        let manifest = json!({"gateway":target.gateway,"workspace":target.workspace,"sandbox_name":target.sandbox_name,
+            "lane":target.lane,"handle_file":handle,"model_endpoint":"https://127.0.0.1:18465/v1","fixture":declaration});
+        fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        let sidecar = path.with_file_name("native-exec-fixture-env.json");
+        fs::write(
+            &sidecar,
+            serde_json::to_vec(&declaration.environment().unwrap()).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(sidecar, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-3")]
+    fn fixture_manifest_keeps_one_contract_for_absent_and_declared_temp() {
+        let (_root, target, manifest, handle, mut declaration) = fixture();
+        let six = openshell_exec_env_from_manifest(&manifest, &handle, &target).unwrap();
+        assert_eq!(six.len(), 6);
+        for name in ["SQLITE_TMPDIR", "TMPDIR"] {
+            assert_eq!(
+                six.iter().find(|value| value.name == name).unwrap().value,
+                OpenShellFixtureLaunch::TEMP_DIR
+            );
+        }
+        declaration.temp_dir = None;
+        write_manifest(&manifest, &handle, &target, &declaration);
+        assert_eq!(
+            openshell_exec_env_from_manifest(&manifest, &handle, &target)
+                .unwrap()
+                .len(),
+            4
+        );
+        let mut ordinary: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        ordinary.as_object_mut().unwrap().remove("fixture");
+        fs::write(&manifest, serde_json::to_vec(&ordinary).unwrap()).unwrap();
+        assert!(
+            openshell_exec_env_from_manifest(&manifest, &handle, &target)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-3")]
+    fn fixture_manifest_refuses_partial_pair_duplicate_and_undeclared_input() {
+        let (_root, target, manifest, handle, declaration) = fixture();
+        let sidecar = manifest.with_file_name("native-exec-fixture-env.json");
+        let original = fs::read(&sidecar).unwrap();
+        let mut partial: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        partial.as_object_mut().unwrap().remove("TMPDIR");
+        fs::write(&sidecar, serde_json::to_vec(&partial).unwrap()).unwrap();
+        assert!(openshell_exec_env_from_manifest(&manifest, &handle, &target).is_err());
+        fs::write(&sidecar, &original).unwrap();
+        let original_manifest = fs::read_to_string(&manifest).unwrap();
+        let duplicate = format!(
+            "{},\"fixture\":{} }}",
+            &original_manifest[..original_manifest.len() - 1],
+            serde_json::to_string(&declaration).unwrap()
+        );
+        fs::write(&manifest, duplicate).unwrap();
+        assert!(openshell_exec_env_from_manifest(&manifest, &handle, &target).is_err());
+        for replacement in [json!(null), json!("/tmp"), json!(true)] {
+            let mut changed: serde_json::Value = serde_json::from_str(&original_manifest).unwrap();
+            changed["fixture"]["temp_dir"] = replacement;
+            fs::write(&manifest, serde_json::to_vec(&changed).unwrap()).unwrap();
+            assert!(openshell_exec_env_from_manifest(&manifest, &handle, &target).is_err());
+        }
+        let mut absent = declaration;
+        absent.temp_dir = None;
+        write_manifest(&manifest, &handle, &target, &absent);
+        fs::write(&sidecar, original).unwrap();
+        assert!(openshell_exec_env_from_manifest(&manifest, &handle, &target).is_err());
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-3")]
+    fn fixture_manifest_preserves_file_handle_endpoint_and_size_authority() {
+        let (_root, target, manifest, handle, declaration) = fixture();
+        let sidecar = manifest.with_file_name("native-exec-fixture-env.json");
+        for path in [&manifest, &sidecar] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(openshell_exec_env_from_manifest(&manifest, &handle, &target).is_err());
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let original = fs::read(&manifest).unwrap();
+        for (key, value) in [
+            ("gateway", "other-gateway"),
+            ("model_endpoint", "https://provider.invalid/v1"),
+        ] {
+            let mut changed: serde_json::Value = serde_json::from_slice(&original).unwrap();
+            changed[key] = json!(value);
+            fs::write(&manifest, serde_json::to_vec(&changed).unwrap()).unwrap();
+            assert!(openshell_exec_env_from_manifest(&manifest, &handle, &target).is_err());
+        }
+        write_manifest(&manifest, &handle, &target, &declaration);
+        let other = handle.with_file_name("other.json");
+        fs::write(&other, b"{}").unwrap();
+        assert!(openshell_exec_env_from_manifest(&manifest, &other, &target).is_err());
+        fs::write(&sidecar, vec![b' '; 16 * 1024 + 1]).unwrap();
+        assert!(openshell_exec_env_from_manifest(&manifest, &handle, &target).is_err());
+        fs::write(&manifest, vec![b' '; 64 * 1024 + 1]).unwrap();
+        assert!(openshell_exec_env_from_manifest(&manifest, &handle, &target).is_err());
     }
 }
 
