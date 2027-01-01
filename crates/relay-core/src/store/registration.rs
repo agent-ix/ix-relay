@@ -22,6 +22,7 @@ use crate::{
 
 const SCHEMA: u32 = 2;
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
+const DISPATCH_BATCH: usize = 64;
 const CUT_BOUNDS: &str = r#"
 local function bounded(key, bytes, items)
   local kind = redis.call('TYPE', key).ok
@@ -152,6 +153,37 @@ fn intent_field(intent: &IdentityRef) -> Result<String> {
 }
 fn outbox_field(identity: &IdentityRef) -> Result<String> {
     field("outbox", identity)
+}
+fn registration_signals_field(host: &MachineName) -> Result<String> {
+    field("registration-signals", host)
+}
+
+pub(super) fn directory_registration_change(
+    record: &OutboxRecord,
+) -> Option<(directory::InputKind, RegistrationBindingRef)> {
+    let Output::RegistrationEvent(emission) = &record.output else {
+        return None;
+    };
+    let kind = match emission.kind {
+        registration::EmissionKind::RegistrationVerified => {
+            directory::InputKind::RegistrationVerified
+        }
+        registration::EmissionKind::RegistrationExpired => {
+            directory::InputKind::RegistrationExpired
+        }
+        registration::EmissionKind::RegistrationRelinked => {
+            directory::InputKind::RegistrationRelinked
+        }
+        registration::EmissionKind::RegistrationReplaced => {
+            directory::InputKind::RegistrationReplaced
+        }
+        registration::EmissionKind::RegistrationRetired => {
+            directory::InputKind::RegistrationRetired
+        }
+        registration::EmissionKind::RegistrationPruned => directory::InputKind::RegistrationPruned,
+        registration::EmissionKind::RegistrationClaimed => return None,
+    };
+    Some((kind, emission.binding.clone()))
 }
 fn refresh_failure_field(identity: &IdentityRef) -> Result<String> {
     field("refresh-failure", identity)
@@ -325,6 +357,22 @@ impl<'a> Snapshot<'a> {
     fn write<T: Serialize>(&mut self, field: String, value: &T) -> Result<()> {
         self.raw(&field)?;
         self.writes.insert(field, stored(value)?);
+        Ok(())
+    }
+
+    fn queue_identifier(&mut self, index: String, identity: &IdentityRef) -> Result<()> {
+        let mut pending: Vec<IdentityRef> = self.read(&index)?.unwrap_or_default();
+        if !pending.contains(identity) {
+            if pending.len() >= super::BACKLOG_SCAN_BOUND {
+                return Err(Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "machine dispatch index is full; original work retained",
+                )
+                .into());
+            }
+            pending.push(identity.clone());
+            self.write(index, &pending)?;
+        }
         Ok(())
     }
 
@@ -875,6 +923,15 @@ impl Snapshot<'_> {
                     bindings.push(state.binding);
                 }
             }
+            if let directory::Input::RegistrationChanged { binding, .. } = &event.input {
+                let current: Option<registration::State> =
+                    self.read(&registration_field(&binding.identity)?)?;
+                if let Some(current) = current
+                    && !bindings.contains(&current.binding)
+                {
+                    bindings.push(current.binding);
+                }
+            }
             evidence.registrations = match &policy.registration_authority {
                 Some(owner) => {
                     let mut identity =
@@ -898,6 +955,38 @@ impl Snapshot<'_> {
                     },
                 },
             };
+            if let directory::Input::RegistrationChanged { change, binding } = &event.input {
+                let mut committed = None;
+                for reference in &source.references {
+                    if let Some(outbox) =
+                        self.read::<OutboxRecord>(&outbox_field(&reference.identity)?)?
+                        && directory_registration_change(&outbox).as_ref()
+                            == Some(&(*change, binding.clone()))
+                        && reference.subject == binding.identity
+                        && reference.revision == binding.revision
+                        && reference.generation.as_ref() == Some(&binding.native)
+                    {
+                        if committed.is_some() {
+                            committed = None;
+                            break;
+                        }
+                        committed = Some(reference.clone());
+                    }
+                }
+                if let Some(reference) = committed {
+                    if !evidence.references.contains(&reference) {
+                        evidence.references.push(reference);
+                    }
+                } else {
+                    evidence.registrations = directory::RegistrationCut::Unavailable {
+                        gap: machine::EvidenceGap {
+                            cause: "committed_M16_registration_change_unavailable".into(),
+                            owner: "M16 registration outbox".into(),
+                            subject: Some(binding.identity.clone()),
+                        },
+                    };
+                }
+            }
         }
         if let Some(actor) = &evidence.actor
             && !evidence.references.contains(&actor.reference)
@@ -968,13 +1057,31 @@ impl Snapshot<'_> {
             let context = self.context()?;
             self.outbox(&OutboxRecord {
                 context,
-                identity,
+                identity: identity.clone(),
                 causation: event.identity.clone(),
                 subject: event.subject.clone(),
                 output: Output::DirectoryEffect(Box::new(effect.clone())),
                 consumer,
                 acknowledgement,
             })?;
+            if external {
+                let subject = if let Some(refresh) = &effect.refresh {
+                    let watcher = policy.watcher.as_ref().ok_or_else(|| {
+                        Rejection::new(
+                            RejectionCode::EvidenceUnknown,
+                            "directory scheduling owner is unavailable",
+                        )
+                    })?;
+                    directory::publication_subject(&refresh.host, watcher)
+                } else {
+                    effect
+                        .publication_update
+                        .as_ref()
+                        .map(|host| host.subject.clone())
+                        .unwrap_or_else(|| event.subject.clone())
+                };
+                self.queue_identifier(field("directory-schedule", &subject)?, &identity)?;
+            }
         }
         for emission in &transition.emitted_events {
             if event.actor == machine::Actor::Watcher
@@ -1033,6 +1140,124 @@ impl Snapshot<'_> {
             .and_then(|lookup| lookup.deadline.as_ref())
         {
             self.before(deadline.ends_at_ms);
+        }
+        self.acknowledge_directory_schedule(event, transition, policy)?;
+        Ok(())
+    }
+
+    fn acknowledge_directory_schedule(
+        &mut self,
+        event: &directory::Event,
+        transition: &directory::Transition,
+        policy: &directory::Policy,
+    ) -> Result<()> {
+        if event.actor != machine::Actor::Watcher {
+            return Ok(());
+        }
+        let published = transition
+            .effects
+            .iter()
+            .any(|effect| effect.kind == directory::EffectKind::WritePublication);
+        let completed: Vec<_> = transition
+            .effects
+            .iter()
+            .filter(|effect| {
+                matches!(
+                    effect.kind,
+                    directory::EffectKind::CompleteRefresh | directory::EffectKind::FinishRefresh
+                )
+            })
+            .filter_map(|effect| effect.refresh.as_ref())
+            .collect();
+        if !published && completed.is_empty() {
+            return Ok(());
+        }
+        let index = field("directory-schedule", &event.subject)?;
+        if let Some(mut pending) = self.read::<Vec<IdentityRef>>(&index)? {
+            let mut consumed = Vec::new();
+            for identity in pending.iter().take(DISPATCH_BATCH) {
+                let mut record: OutboxRecord =
+                    self.read(&outbox_field(identity)?)?.ok_or_else(|| {
+                        Rejection::new(
+                            RejectionCode::EvidenceUnknown,
+                            "original directory scheduling effect is missing",
+                        )
+                    })?;
+                let Output::DirectoryEffect(effect) = &record.output else {
+                    continue;
+                };
+                let settled = match effect.kind {
+                    directory::EffectKind::MarkPublicationDirty => published,
+                    directory::EffectKind::RequestRefresh => {
+                        published
+                            || effect.refresh.as_ref().is_some_and(|refresh| {
+                                completed
+                                    .iter()
+                                    .any(|current| current.identity == refresh.identity)
+                            })
+                    }
+                    _ => false,
+                };
+                if settled
+                    && record.consumer.as_ref() == policy.watcher.as_ref()
+                    && record.consumer.is_some()
+                {
+                    record.acknowledgement = Some(EvidenceRef {
+                        identity: event.identity.clone(),
+                        subject: event.subject.clone(),
+                        revision: transition.next_state.revision,
+                        generation: None,
+                    });
+                    self.write(outbox_field(identity)?, &record)?;
+                    consumed.push(identity.clone());
+                }
+            }
+            pending.retain(|identity| !consumed.contains(identity));
+            if !consumed.is_empty() {
+                self.write(index, &pending)?;
+            }
+        }
+        if published && let Some(publication) = &transition.next_state.publication {
+            let index = registration_signals_field(&publication.host)?;
+            if let Some(mut pending) = self.read::<Vec<IdentityRef>>(&index)? {
+                let mut consumed = Vec::new();
+                for identity in pending.iter().take(DISPATCH_BATCH) {
+                    let mut record: OutboxRecord =
+                        self.read(&outbox_field(identity)?)?.ok_or_else(|| {
+                            Rejection::new(
+                                RejectionCode::EvidenceUnknown,
+                                "original M16 scheduling effect is missing",
+                            )
+                        })?;
+                    let Output::RegistrationEffect(effect) = &record.output else {
+                        continue;
+                    };
+                    let directory::Coverage::Complete { proof, .. } = &publication.coverage else {
+                        continue;
+                    };
+                    if effect.kind == registration::EffectKind::MarkPublicationDirty
+                        && record
+                            .consumer
+                            .as_ref()
+                            .is_some_and(|owner| owner.id == proof.identity.issuer)
+                    {
+                        self.write(field("registration-schedule-ack", &(&publication.host, identity))?, proof)?;
+                        let remaining_field = field("registration-schedule-hosts", identity)?;
+                        let mut remaining: Vec<MachineName> = self.read(&remaining_field)?.ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "original scheduling host set is missing"))?;
+                        remaining.retain(|host| host != &publication.host);
+                        self.write(remaining_field, &remaining)?;
+                        if remaining.is_empty() && record.acknowledgement.is_none() {
+                            record.acknowledgement = Some(proof.clone());
+                            self.write(outbox_field(identity)?, &record)?;
+                        }
+                        consumed.push(identity.clone());
+                    }
+                }
+                pending.retain(|identity| !consumed.contains(identity));
+                if !consumed.is_empty() {
+                    self.write(index, &pending)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1501,6 +1726,21 @@ impl Snapshot<'_> {
                 consumer,
                 acknowledgement,
             })?;
+            if effect.kind == registration::EffectKind::MarkPublicationDirty {
+                let mut hosts = Vec::new();
+                for host in [
+                    old.binding.address.server(),
+                    transition.next.binding.address.server(),
+                ] {
+                    let host: MachineName = host.parse()?;
+                    self.queue_identifier(
+                        registration_signals_field(&host)?,
+                        &effect.identity,
+                    )?;
+                    if !hosts.contains(&host) { hosts.push(host); }
+                }
+                self.write(field("registration-schedule-hosts", &effect.identity)?, &hosts)?;
+            }
             if let Some(deadline) = &effect.deadline
                 && deadline.ended_by.is_none()
                 && deadline.start_revision == transition.next.binding.revision
@@ -1555,6 +1795,17 @@ impl Snapshot<'_> {
                 consumer: None,
                 acknowledgement: None,
             })?;
+            if emission.kind != registration::EmissionKind::RegistrationClaimed {
+                for host in [
+                    old.binding.address.server(),
+                    transition.next.binding.address.server(),
+                ] {
+                    self.queue_identifier(
+                        registration_signals_field(&host.parse()?)?,
+                        &emission.identity,
+                    )?;
+                }
+            }
         }
         self.update_host(old, &transition.next)?;
         Ok(())
@@ -2225,9 +2476,105 @@ impl Relay {
         source: &directory::Evidence,
         policy: &directory::Policy,
     ) -> Result<Committed<directory::Transition>> {
+        self.apply_directory_inner(event, source, policy, None)
+    }
+
+    pub(super) fn registration_directory_signals(
+        &mut self,
+        host: &MachineName,
+    ) -> Result<Vec<OutboxRecord>> {
+        let mut snapshot = Snapshot::new(self);
+        let pending: Vec<IdentityRef> = snapshot
+            .read(&registration_signals_field(host)?)?
+            .unwrap_or_default();
+        let mut records = Vec::new();
+        for identity in pending.iter().take(DISPATCH_BATCH) {
+            let record = snapshot.read(&outbox_field(identity)?)?.ok_or_else(|| {
+                Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "original M16 directory signal is missing",
+                )
+            })?;
+            records.push(record);
+        }
+        Ok(records)
+    }
+
+    pub(super) fn apply_directory_registration_signal(
+        &mut self,
+        event: &directory::Event,
+        source: &directory::Evidence,
+        policy: &directory::Policy,
+        host: &MachineName,
+        signal: &IdentityRef,
+    ) -> Result<Committed<directory::Transition>> {
+        self.apply_directory_inner(event, source, policy, Some((host, signal)))
+    }
+
+    fn apply_directory_inner(
+        &mut self,
+        event: &directory::Event,
+        source: &directory::Evidence,
+        policy: &directory::Policy,
+        signal: Option<(&MachineName, &IdentityRef)>,
+    ) -> Result<Committed<directory::Transition>> {
         event.identity.validate()?;
         event.subject.validate()?;
         let mut snapshot = Snapshot::new(self);
+        if let Some((host, signal)) = signal {
+            let consumed = field("registration-signal-consumed", &(host, signal))?;
+            if let Some(original) = snapshot.read::<IdentityRef>(&consumed)? {
+                let receipt: Receipt<directory::Event, Committed<directory::Transition>> =
+                    snapshot.read(&event_field(&original)?)?.ok_or_else(|| {
+                        Rejection::new(
+                            RejectionCode::EvidenceUnknown,
+                            "original M15 signal disposition is missing",
+                        )
+                    })?;
+                receipt.context.validate()?;
+                let mut committed = receipt.committed;
+                committed.replay = true;
+                return Ok(committed);
+            }
+            let record: OutboxRecord = snapshot.read(&outbox_field(signal)?)?.ok_or_else(|| {
+                Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "committed M16 signal is missing",
+                )
+            })?;
+            let (change, binding) = directory_registration_change(&record).ok_or_else(|| {
+                Rejection::new(
+                    RejectionCode::InvalidInput,
+                    "M16 signal is not a catalogue registration change",
+                )
+            })?;
+            let watcher = policy.watcher.as_ref().ok_or_else(|| {
+                Rejection::new(RejectionCode::EvidenceUnknown, "M15 watcher is unavailable")
+            })?;
+            let pending: Vec<IdentityRef> = snapshot
+                .read(&registration_signals_field(host)?)?
+                .unwrap_or_default();
+            if !pending.contains(signal)
+                || event.subject != directory::publication_subject(host, watcher)
+                || event.input
+                    != (directory::Input::RegistrationChanged {
+                        change,
+                        binding: binding.clone(),
+                    })
+                || !source.references.iter().any(|reference| {
+                    reference.identity == *signal
+                        && reference.subject == binding.identity
+                        && reference.revision == binding.revision
+                        && reference.generation.as_ref() == Some(&binding.native)
+                })
+            {
+                return Err(Rejection::new(
+                    RejectionCode::IdentityConflict,
+                    "M15 signal changed its committed source or destination",
+                )
+                .into());
+            }
+        }
         if let Some(original) = snapshot.original(&event.identity, event)? {
             return Ok(original);
         }
@@ -2305,6 +2652,24 @@ impl Relay {
             result,
             replay: false,
         };
+        if let Some((host, signal)) = signal
+            && (committed.result.is_ok()
+                || committed.result.as_ref().is_err_and(|refusal| {
+                    matches!(
+                        refusal.code,
+                        RejectionCode::Blocked | RejectionCode::NoApplicableTransition
+                    )
+                }))
+        {
+            snapshot.write(
+                field("registration-signal-consumed", &(host, signal))?,
+                &event.identity,
+            )?;
+            let index = registration_signals_field(host)?;
+            let mut pending: Vec<IdentityRef> = snapshot.read(&index)?.unwrap_or_default();
+            pending.retain(|identity| identity != signal);
+            snapshot.write(index, &pending)?;
+        }
         snapshot.finish(event, &committed)?;
         snapshot.commit(&event.identity)?;
         Ok(committed)

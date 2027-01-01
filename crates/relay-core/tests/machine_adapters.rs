@@ -2312,13 +2312,14 @@ fn normal_move_reserves_one_diagnostic_and_scope_follow_at_the_same_registration
     let follow: MoveEvent = stored_field(&fields, &follow_field);
     let pending: Vec<IdentityRef> = stored_field(&fields, "scope-follow-pending");
     assert_eq!(follow, expected_diagnostic);
-    assert_eq!(pending, [t12.identity.clone()]);
+    assert_eq!(pending.as_slice(), std::slice::from_ref(&t12.identity));
     assert_eq!(
         bus.relay
             .recent_moves(10)
             .expect("owning diagnostic readback")
-            .entries,
-        [expected_diagnostic.clone()]
+            .entries
+            .as_slice(),
+        std::slice::from_ref(&expected_diagnostic)
     );
     let legacy: usize = bus
         .raw
