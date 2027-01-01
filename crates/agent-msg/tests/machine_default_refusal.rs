@@ -21,7 +21,13 @@ fn custody(bus: &mut Bus) -> BTreeMap<String, Vec<u8>> {
 }
 
 #[test]
-#[trace("FR-1575-AC-1", "FR-1575-AC-4", "FR-1576-AC-1", "FR-1576-AC-4")]
+#[trace(
+    "FR-1575-AC-1",
+    "FR-1575-AC-4",
+    "FR-1576-AC-1",
+    "FR-1576-AC-4",
+    "FR-010-AC-9"
+)]
 fn default_subprocess_refuses_unqualified_registration_and_send_without_promoting_custody() {
     std::env::var("IX_RELAY_TEST_URL").expect("explicit disposable Redis is required");
     let mut bus = Bus::connect("machine-default-cli").expect("isolated Redis connection");
@@ -51,9 +57,13 @@ fn default_subprocess_refuses_unqualified_registration_and_send_without_promotin
         1
     );
     let originals = custody(&mut bus);
-    for args in [
-        vec!["register"],
-        vec!["send", "hub:EA:code", "must not queue"],
+    for (args, warning) in [
+        (vec!["register"], false),
+        (vec!["send", "hub:EA:code", "must not queue"], false),
+        (
+            vec!["send", "hub:EA:code", "check [cut and `unfinished"],
+            true,
+        ),
     ] {
         let mut command = support::base_cmd(&args, Some("hub:EA:code"));
         command
@@ -66,6 +76,13 @@ fn default_subprocess_refuses_unqualified_registration_and_send_without_promotin
             "{}",
             result.stderr
         );
+        if warning {
+            assert!(
+                result.stderr.contains("warning") && result.stderr.contains("--file"),
+                "{}",
+                result.stderr
+            );
+        }
         assert!(!result.stdout.contains("queued for"));
         assert_eq!(custody(&mut bus), originals);
         assert!(bus.relay.agent(&queue).expect("current M16 read").is_none());

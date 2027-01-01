@@ -203,6 +203,7 @@ fn queued_request_reconciles_admission_and_wakes_once_after_rebind() {
         );
         false
     });
+    guarded = guarded.with_machine_policies(policies());
     assert!(
         guarded
             .bind_codex_wake_admission_v2(&registered, &admission)
@@ -524,6 +525,7 @@ fn v2_expiry_during_renewal_does_not_recreate_the_accepted_wait() {
         assert!(redis::Commands::pexpire_at::<_, bool>(&mut writer, &key, 0).unwrap());
         false
     });
+    guarded = guarded.with_machine_policies(policies());
     assert!(
         guarded
             .renew_scoped_codex_wake_lease_v2(&registered, &next)
