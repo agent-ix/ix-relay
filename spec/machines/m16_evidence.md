@@ -33,7 +33,7 @@ This factors the existing M16 Evidence input to [FR-1576](FR-1576.md). It is a r
 | replacement | JsonObject | 0..1 |  |
 | replacement_observation | JsonObject | 0..1 |  |
 | replacement_cancellation | JsonObject | 0..1 |  |
-| original | JsonObject | 1 | Exact Present/proven-Absent/Unknown original-event ledger lookup |
+| original | JsonObject | 1 | Exact accepted Present/refused Rejected/proven-Absent/Unknown original-event ledger lookup |
 | admission | JsonObject | 0..1 | Matching canonical BusinessRequestRecord, not a copied State |
 | producers | JsonObject | 0..5 | Exact current clock-producing RecordedEvents from canonical receipts |
 | replacement_original | JsonObject | 0..1 | Exact canonical original for the matching replacement kind/actor phase |
