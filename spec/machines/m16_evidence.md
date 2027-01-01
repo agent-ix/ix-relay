@@ -16,6 +16,7 @@ This factors the existing M16 Evidence input to [FR-1576](FR-1576.md). It is a r
 | start | JsonObject | 0..1 |  |
 | native | JsonObject | 0..1 |  |
 | topology | JsonObject | 0..1 |  |
+| pane | m16_pane_evidence | 0..1 |  |
 | home | JsonObject | 0..1 |  |
 | heartbeat | JsonObject | 0..1 |  |
 | topology_loss | JsonObject | 0..1 |  |
@@ -36,4 +37,6 @@ This factors the existing M16 Evidence input to [FR-1576](FR-1576.md). It is a r
 ## Source binding
 
 Each optional field is the existing named source record: authenticated role, original start/native process and thread, complete topology/home, heartbeat/loss, operator claim, successor/fence, retirement/custody, original policy resolution, current address index, displaced original deadline or replacement intent/observation/cancellation. The guard contracts in FR-1576 select and qualify these records; an omitted record never means false or empty. An independently persisted displaced-wait record is bound to its exact native-end observation and current binding, not manufactured from State.
+
+`pane` supplies qualified old/current pane coordinates for the exact native generation, process/thread and M16 revision. The prior coordinate is compared with M16's committed `State.pane`; the current coordinate is independently qualified by the actual topology owner and compared with the metadata projection at CAS. It is not a source of native generation, policy approval, heartbeat or custody authority. A same-address pane move cannot substitute metadata for this record.
 

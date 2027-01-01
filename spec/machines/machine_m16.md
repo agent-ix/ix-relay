@@ -1310,6 +1310,8 @@ heartbeat_policy(self.subject, self.event, self.evidence, self.policy)
 
 Source `M16-T11`, normalized variant `move_observed`; exact source record requirements remain in [FR-1576](FR-1576.md). A missing source or policy remains unknown before any protected effect.
 
+`same_session_moved` compares the exact current native holder's canonical address and qualified [pane locator](m16_pane_locator.md) with committed M16 State. Equal labels/address do not prevent a move when independently qualified locator ids differ. Missing old/current [pane evidence](m16_pane_evidence.md) is unknown for that same-address branch. T11 retains the prior locator and original approved deadline.
+
 ```filament
 actor_authorized(self.subject, self.event, self.evidence, self.policy) and
 same_session_moved(self.subject, self.event, self.evidence, self.policy) and
@@ -1320,6 +1322,8 @@ relink_policy(self.subject, self.event, self.evidence, self.policy)
 ### relink_guard
 
 Source `M16-T12`, normalized variant `relink`; exact source record requirements remain in [FR-1576](FR-1576.md). A missing source or policy remains unknown before any protected effect.
+
+The same qualified location relation is rechecked against the committed old locator/revision, native generation, sole-Live address index and exact metadata at the actual CAS. T12 commits the qualified current locator with UpdatePlace, preserving original queue/generation and consuming the original relink deadline. Labels, diagnostic timestamps and stored metadata do not independently satisfy the location guard.
 
 ```filament
 actor_authorized(self.subject, self.event, self.evidence, self.policy) and

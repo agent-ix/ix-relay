@@ -20,6 +20,7 @@ The owning M15/M16 specification binds these fields to exact issuing authorities
 | original_request | JsonObject | 1..1 | |
 | revision | Integer | 1..1 | |
 | deadlines | JsonObject | 1..1 | |
+| pane | m16_pane_locator | 0..1 | |
 
 ## Property meanings
 
@@ -33,3 +34,4 @@ The owning M15/M16 specification binds these fields to exact issuing authorities
 | original_request | Stable original business request and immutable payload |
 | revision | Current committed registration revision |
 | deadlines | Purpose-scoped original deadlines and cancellation/consumption |
+| pane | Optional M16-committed qualified machine/workspace/tab/pane coordinate; never inferred from display labels or diagnostic timestamps |
