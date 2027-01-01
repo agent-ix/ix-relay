@@ -31,7 +31,7 @@ The owning M15/M16 specification binds these fields to exact issuing authorities
 | session_generation | M26-issued generation; not a location epoch |
 | address | Exact canonical lane |
 | home | Canonical declaration and native proof |
-| original_request | Stable original business request and immutable payload |
+| admission | Exact AdmissionRef to the existing canonical original business record and accepted Pending producer |
 | revision | Current committed registration revision |
-| deadlines | Purpose-scoped original deadlines and cancellation/consumption |
+| clocks | Three optional current verification/relink/stale slots; binding.lease is the sole current registration deadline; creation/closure history stays in canonical receipts |
 | pane | Optional M16-committed qualified machine/workspace/tab/pane coordinate; never inferred from display labels or diagnostic timestamps |
