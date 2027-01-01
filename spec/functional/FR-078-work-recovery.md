@@ -121,6 +121,20 @@ bytes before the effect commits.
 
 [FR-1576](../machines/FR-1576.md) owns registration and [FR-1575](../machines/FR-1575.md) owns directory publication. Native challenge, scoped lease and kernel readbacks remain required evidence; none substitutes for M26-issued generation or approved clock/home policy. Work recovery does not own a second registration writer.
 
+For AC-9, submitting the exact existing canonical proof at an unchanged location
+is a read-only qualification, not a new registration move or heartbeat. Require
+the exact current eligible M16 revision, native subject/generation, address,
+pane and qualified home; independently qualify current native process/thread
+and complete topology through the owning source. Reuse M16's existing actor,
+generation, topology and pane guards. Compare the exact state, metadata, sole
+ownership and original unexpired lease at the final watched/CAS cut, using the
+actual Relay clock. Missing, foreign, stale or changed proof refuses. An
+unchanged qualification creates no row, event, effect, eligibility, deadline
+renewal or publication authority; a generic NoApplicable result is not success.
+Moved or unverified observations still use the existing T11/T12/T08 producers.
+Only the owning watcher may subsequently publish the independently acquired
+complete M15 source cut; protected wake/delivery reads still require that proof.
+
 ## Dependencies
 
 - [FR-057](./FR-057-lane-scope-is-explicit-and-visible.md) supplies explicit lane scope.
