@@ -2598,7 +2598,7 @@ fn normal_same_label_locator_move_commits_one_original_relink_and_fences_old_m15
             bus.relay
                 .registration_observations(&original.registration.machine)
                 .expect("checked owning metadata"),
-            [original.registration.clone()]
+            std::slice::from_ref(&original.registration)
         );
         assert!(
             bus.relay
@@ -2658,7 +2658,10 @@ fn normal_same_label_locator_move_commits_one_original_relink_and_fences_old_m15
         assert_eq!(current.binding.native, original.native);
         assert_eq!(current.binding.queue, original.registration.name);
         assert_eq!(current.pane, moved.pane);
-        assert_eq!(indexed_live_bindings(&mut bus), [current.binding.clone()]);
+        assert_eq!(
+            indexed_live_bindings(&mut bus),
+            std::slice::from_ref(&current.binding)
+        );
         assert_eq!(current.request, live.request);
         assert_eq!(
             bus.relay
@@ -2711,7 +2714,7 @@ fn normal_same_label_locator_move_commits_one_original_relink_and_fences_old_m15
                 .recent_moves(10)
                 .expect("one actual committed diagnostic")
                 .entries,
-            [diagnostic.clone()]
+            std::slice::from_ref(&diagnostic)
         );
         let fields = bus.hash();
         let history: Vec<(IdentityRef, MoveEvent)> = stored_field(&fields, "move-history");
@@ -2726,7 +2729,7 @@ fn normal_same_label_locator_move_commits_one_original_relink_and_fences_old_m15
         );
         assert_eq!(
             stored_field::<Vec<IdentityRef>>(&fields, "scope-follow-pending"),
-            [finished.identity.clone()]
+            std::slice::from_ref(&finished.identity)
         );
         assert!(!bus.outboxes().iter().any(|item| matches!(&item.output, Output::RegistrationEvent(event) if event.kind == O::RegistrationRetired)));
         assert_stale_send(&mut bus, &original, &proof);
@@ -3052,7 +3055,10 @@ fn same_label_locator_cas_loses_to_an_actual_qualified_second_move_without_parti
     );
     let current = bus.state(&original);
     assert_eq!(current.pane, winning.pane);
-    assert_eq!(indexed_live_bindings(&mut bus), [current.binding.clone()]);
+    assert_eq!(
+        indexed_live_bindings(&mut bus),
+        std::slice::from_ref(&current.binding)
+    );
     assert_eq!(current.binding.status, Status::Live);
     assert_eq!(current.binding.revision, 5);
     assert_eq!(current.binding.native, original.native);
