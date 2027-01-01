@@ -4,10 +4,10 @@
 use std::{collections::BTreeMap, fmt};
 
 use super::{Relay, Result, WorkBinding, revision_key};
-use crate::{Address, LaneScope, ScopeRefKind, SessionId, scope};
+use crate::{Address, LaneScope, ScopeRefKind, scope};
 use ix_trace_rs::implements;
 use redis::Commands;
-use relay_work_wire::AssignmentEpochs;
+use relay_work_wire::{AssignmentEpochs, Binding};
 use serde::{
     Deserialize, Deserializer,
     de::{self, IgnoredAny, MapAccess, Visitor},
@@ -34,26 +34,28 @@ pub struct CodexWakeChildGuard<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Journal {
     schema: u64,
     revision: u64,
     coverage: Coverage,
-    #[serde(rename = "attempts")]
-    _attempts: Vec<IgnoredAny>,
-    #[serde(rename = "children")]
-    _children: Vec<IgnoredAny>,
+    #[serde(rename = "calls")]
+    _calls: Vec<IgnoredAny>,
+    #[serde(default, rename = "repairs")]
+    _repairs: Vec<IgnoredAny>,
+    #[serde(default, rename = "conflicting")]
+    _conflicting: bool,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Coverage {
     program: String,
-    binding: Parent,
-}
-
-#[derive(Deserialize)]
-struct Parent {
-    address: String,
-    session: SessionId,
+    binding: Binding,
+    #[serde(rename = "hook_digest")]
+    _hook_digest: String,
+    #[serde(rename = "established_at_ms")]
+    _established_at_ms: i64,
 }
 
 #[derive(Deserialize)]
@@ -218,6 +220,7 @@ impl Relay {
     }
 }
 
+#[implements("FR-078-AC-14")]
 fn valid_cut(guard: &CodexWakeChildGuard<'_>, program: &str, recipient: &WorkBinding) -> bool {
     if guard.journal_json.len() > MAX_JOURNAL_BYTES
         || !crate::program::is_program_name(program)
@@ -235,6 +238,165 @@ fn valid_cut(guard: &CodexWakeChildGuard<'_>, program: &str, recipient: &WorkBin
                 .binding
                 .address
                 .eq_ignore_ascii_case(&recipient.address)
-            && journal.coverage.binding.session == recipient.session
+            && journal.coverage.binding.session == recipient.session.as_str()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use ix_trace_rs::trace;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn fixture() -> (Value, WorkBinding, AssignmentEpochs) {
+        let binding = Binding {
+            machine: "titan".into(),
+            pane: "w1:p1".into(),
+            session: "01a2b3c4-d5e6-47f8-9012-3456789abcdf".into(),
+            process_id: 7,
+            kind: "codex".into(),
+            address: "titan:factory:fixture".into(),
+        };
+        let recipient = serde_json::from_value(serde_json::to_value(&binding).unwrap()).unwrap();
+        let scope = AssignmentEpochs {
+            revision: "1".into(),
+            set_at_ms: 1,
+            tickets: [("SWM-1389".into(), 1)].into(),
+        };
+        let journal = json!({"schema":2,"revision":1,
+            "coverage":{"program":"FACTORY","binding":binding,"hook_digest":"a".repeat(64),"established_at_ms":1},
+            "calls":[],"repairs":[],"conflicting":false});
+        (journal, recipient, scope)
+    }
+
+    fn accepts(journal: &Value, recipient: &WorkBinding, scope: &AssignmentEpochs) -> bool {
+        valid_cut(
+            &CodexWakeChildGuard {
+                journal_json: &journal.to_string(),
+                scope,
+            },
+            "FACTORY",
+            recipient,
+        )
+    }
+
+    #[test]
+    #[trace("FR-078-AC-14")]
+    fn paired_frame_accepts_shared_binding_and_producer_defaults() {
+        let (mut journal, recipient, scope) = fixture();
+        assert!(accepts(&journal, &recipient, &scope));
+        journal.as_object_mut().unwrap().remove("repairs");
+        journal.as_object_mut().unwrap().remove("conflicting");
+        assert!(accepts(&journal, &recipient, &scope));
+        journal["revision"] = json!(2);
+        journal["repairs"] = json!([{"schema":1,
+            "parent":{"program":"FACTORY","binding":journal["coverage"]["binding"],"assignment":scope},
+            "child_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","kind":"delivery","tickets":["SWM-1389"],
+            "source":"declared_repair","call":null,"envelope_sha256":"b".repeat(64),"committed_at_ms":2}]);
+        assert!(accepts(&journal, &recipient, &scope));
+    }
+
+    #[test]
+    #[trace("FR-078-AC-14")]
+    fn pending_and_recovered_receipts_are_opaque_wire_evidence() {
+        let (mut journal, recipient, scope) = fixture();
+        let observation = json!({"outcome":{"outcome":"spawned","child":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},"observed_at_ms":3});
+        let parent = json!({"program":"FACTORY","binding":journal["coverage"]["binding"],"assignment":scope});
+        for recovered in [false, true] {
+            journal["revision"] = json!(if recovered { 4 } else { 3 });
+            journal["calls"] = json!([{"parent":parent,
+                "call":{"session_id":recipient.session,"turn_id":"turn-1","tool_use_id":"spawn-1"},
+                "operation":{"operation":"spawn","dispatch":{"kind":"delivery","tickets":["SWM-1389"]},"envelope_digest":"b".repeat(64)},
+                "reserved_at_ms":2,"result":if recovered { observation.clone() } else { Value::Null },
+                "process_generation":7,"provider_outcome":observation,"recovered":recovered}]);
+            // Frame acceptance supplies neither a Board occupancy result nor an effect.
+            assert!(accepts(&journal, &recipient, &scope));
+        }
+    }
+
+    #[test]
+    #[trace("FR-078-AC-14")]
+    fn paired_frame_refuses_legacy_malformed_and_wrong_parent_headers() {
+        let (journal, recipient, scope) = fixture();
+        let mut invalid = Vec::new();
+        for (field, value) in [
+            ("schema", json!(3)),
+            ("revision", json!(0)),
+            ("calls", Value::Null),
+            ("repairs", Value::Null),
+            ("conflicting", json!("false")),
+        ] {
+            let mut changed = journal.clone();
+            changed[field] = value;
+            invalid.push(changed);
+        }
+        for (field, value) in [
+            ("program", json!("OTHER")),
+            ("hook_digest", json!(3)),
+            ("established_at_ms", json!("one")),
+        ] {
+            let mut changed = journal.clone();
+            changed["coverage"][field] = value;
+            invalid.push(changed);
+        }
+        for (field, value) in [
+            ("address", json!("titan:factory:foreign")),
+            ("session", json!("another-thread")),
+            ("process_id", json!(-1)),
+        ] {
+            let mut changed = journal.clone();
+            changed["coverage"]["binding"][field] = value;
+            invalid.push(changed);
+        }
+        for field in ["calls", "coverage"] {
+            let mut changed = journal.clone();
+            changed.as_object_mut().unwrap().remove(field);
+            invalid.push(changed);
+        }
+        let mut legacy = journal.clone();
+        legacy.as_object_mut().unwrap().remove("calls");
+        legacy["attempts"] = json!([]);
+        legacy["children"] = json!([]);
+        invalid.push(legacy);
+        let mut ambiguous = journal.clone();
+        ambiguous["attempts"] = json!([]);
+        invalid.push(ambiguous);
+        let mut wrong_binding = journal.clone();
+        wrong_binding["coverage"]["binding"]["unknown"] = json!(true);
+        invalid.push(wrong_binding);
+        for changed in invalid {
+            assert!(
+                !accepts(&changed, &recipient, &scope),
+                "invalid frame accepted: {changed}"
+            );
+        }
+        let encoded = journal.to_string();
+        let duplicate = encoded.replacen("\"revision\":1", "\"revision\":1,\"revision\":1", 1);
+        assert_ne!(duplicate, encoded);
+        for raw in [
+            duplicate,
+            "{partial".into(),
+            format!("{}{}", " ".repeat(MAX_JOURNAL_BYTES), encoded),
+        ] {
+            assert!(!valid_cut(
+                &CodexWakeChildGuard {
+                    journal_json: &raw,
+                    scope: &scope
+                },
+                "FACTORY",
+                &recipient
+            ));
+        }
+    }
+
+    #[test]
+    #[trace("FR-078-AC-8", "FR-078-AC-14")]
+    fn original_coverage_pid_does_not_replace_successor_identity_guards() {
+        let (journal, mut successor, scope) = fixture();
+        successor.process_id += 1;
+        assert!(accepts(&journal, &successor, &scope));
+        successor.session = "another-thread".parse().unwrap();
+        assert!(!accepts(&journal, &successor, &scope));
+    }
 }
