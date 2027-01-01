@@ -75,6 +75,55 @@ pub struct GenerationRef {
     pub generation: IdentityRef,
 }
 
+/// M16 lifecycle vocabulary shared by current registration proof and M15.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationStatus {
+    /// Creation input only; never a persisted admitted registration.
+    Absent,
+    /// Original request and verification deadline committed together.
+    Pending,
+    /// Exact native identity/home/topology verified before first heartbeat.
+    Verified,
+    /// Current only holder eligible for new delivery attempts.
+    Live,
+    /// Current topology cannot justify new attempts.
+    Unverified,
+    /// Approved exact registration lease elapsed.
+    Stale,
+    /// Same session/generation is moving under a distinct deadline.
+    Relinking,
+    /// Operator claim fenced the original generation.
+    Displaced,
+    /// Independently verified successor replaced this generation.
+    Replaced,
+    /// Provider/lane proof retired this generation.
+    Retired,
+    /// Request or fully accounted stale binding was removed.
+    Pruned,
+}
+
+/// Exact M16 binding projection referenced by a publication and enqueue proof.
+/// The full owning record remains M16's authority; this is not another writer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationBindingRef {
+    /// Issuer-qualified M16 registration subject.
+    pub identity: IdentityRef,
+    /// Exact current owning-record revision.
+    pub revision: u64,
+    /// Canonical three-part lane address.
+    pub address: crate::Address,
+    /// Exact issuer-qualified native session/generation.
+    pub native: GenerationRef,
+    /// Immutable native-session queue identity.
+    pub queue: crate::AgentName,
+    /// Current M16 lifecycle outcome.
+    pub status: RegistrationStatus,
+    /// Original current registration lease, if one has been admitted.
+    pub lease: Option<Deadline>,
+}
+
 /// Attributable source used by one decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
