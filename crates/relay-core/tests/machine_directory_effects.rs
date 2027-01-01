@@ -744,7 +744,7 @@ impl Drop for Bus {
 }
 fn value(raw: &str) -> serde_json::Value {
     let stored: serde_json::Value = serde_json::from_str(raw).expect("stored schema");
-    assert_eq!(stored["schema"], 2);
+    assert_eq!(stored["schema"], 3);
     assert_eq!(stored["model_revision"], SPEC_REVISION);
     stored["value"].clone()
 }

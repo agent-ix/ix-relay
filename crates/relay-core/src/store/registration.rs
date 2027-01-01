@@ -112,7 +112,10 @@ fn read_stored<T: DeserializeOwned>(key: &str, raw: &str) -> Result<T> {
         )
         .into());
     }
-    let stored: Stored<T> = decode(key, raw)?;
+    // Keep the bounded JSON value on the heap while checking its owner header.
+    // Decoding the nested typed receipt separately avoids retaining two large
+    // generated deserializer frames. RawValue preserves duplicate-field errors.
+    let stored: Stored<Box<serde_json::value::RawValue>> = decode(key, raw)?;
     if stored.schema != SCHEMA || stored.model_revision != machine::SPEC_REVISION {
         return Err(Rejection::new(
             RejectionCode::ModelUnavailable,
@@ -120,7 +123,7 @@ fn read_stored<T: DeserializeOwned>(key: &str, raw: &str) -> Result<T> {
         )
         .into());
     }
-    Ok(stored.value)
+    decode(key, stored.value.get())
 }
 
 fn field<T: Serialize>(kind: &str, identity: &T) -> Result<String> {

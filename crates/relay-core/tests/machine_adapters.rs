@@ -1264,7 +1264,16 @@ impl Bus {
         else {
             panic!("qualified complete one-Live cut must resolve Unique");
         };
-        assert_eq!(recipient.registration, record.registration);
+        let mut expected_metadata = record.registration.clone();
+        expected_metadata.last_seen_ms = self
+            .state(record)
+            .binding
+            .lease
+            .as_ref()
+            .expect("actual current P15")
+            .started
+            .now_ms;
+        assert_eq!(recipient.registration, expected_metadata);
         assert_eq!(recipient.revision(), revision.generation);
         assert_eq!(recipient.proof.cardinality, 1);
         assert_eq!(
@@ -3360,6 +3369,60 @@ fn corrupt_current_records_are_reported_without_hiding_healthy_registrations() {
             "diagnostic and failed authority reads never write: {corruption}"
         );
     }
+}
+
+#[test]
+#[trace("FR-1575-AC-1", "FR-1575-AC-4", "FR-036-AC-9")]
+fn socket_only_fallback_cannot_replace_an_actual_qualified_complete_publication() {
+    let mut bus = Bus::new(
+        "qualified-publication-socket-refusal",
+        policies(60_000),
+        false,
+    );
+    let record = NativeRecord::new(bus.relay.relay_now_ms().unwrap(), "lead", false);
+    bus.live(&record);
+    let recipient = bus.publish(&record);
+    queue_original(&mut bus, &record);
+    let mail = originals(&mut bus, &record);
+    let before = bus.hash();
+    assert!(
+        matches!(bus.relay.publish_directory_if_absent(&record.registration.machine, recipient.revision() + 1, &[]), Err(Error::Machine(ref refusal)) if refusal.code == RejectionCode::EvidenceUnknown)
+    );
+    assert_eq!(bus.hash(), before);
+    assert_eq!(originals(&mut bus, &record), mail);
+    let DirectoryRead::Unique(current) = bus
+        .relay
+        .directory_recipient(&record.request.address)
+        .unwrap()
+    else {
+        panic!("qualified complete publication survives an unqualified supplement");
+    };
+    assert_eq!(current.revision(), recipient.revision());
+    assert_eq!(current.proof.binding, recipient.proof.binding);
+}
+
+#[test]
+#[trace("FR-1575-AC-4", "FR-1576-AC-4")]
+fn qualified_directory_send_with_a_wrong_log_type_leaves_no_partial_enqueue() {
+    let mut bus = Bus::new("qualified-wrong-log-atomicity", policies(60_000), false);
+    let record = NativeRecord::new(bus.relay.relay_now_ms().unwrap(), "lead", false);
+    bus.live(&record);
+    let recipient = bus.publish(&record);
+    let before = bus.hash();
+    let _: () = bus
+        .raw
+        .set(format!("{}log", bus.prefix), "wrong-type")
+        .unwrap();
+    let message = message(&record, bus.relay.relay_now_ms().unwrap());
+    assert!(bus.relay.send_directory(&message, &recipient).is_err());
+    assert_eq!(bus.relay.inbox_len(&record.registration.name).unwrap(), 0);
+    assert_eq!(bus.hash(), before);
+    assert_eq!(
+        bus.raw
+            .get::<_, String>(format!("{}log", bus.prefix))
+            .unwrap(),
+        "wrong-type"
+    );
 }
 
 #[test]
