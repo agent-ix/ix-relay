@@ -46,9 +46,9 @@ pub enum Kind {
     RegistrationRelinked,
     /// Original relink clock elapsed.
     RelinkDeadlineElapsed,
-    /// E116 exact operator claim/reclaim.
+    /// E118 exact operator claim/reclaim.
     RegistrationClaimed,
-    /// E118 independently verified successor.
+    /// E116 independently verified successor.
     RegistrationReplaced,
     /// Current unique native replacement observation, before successor admission.
     ReplacementObserved,
@@ -816,9 +816,9 @@ pub enum EmissionKind {
     RegistrationExpired,
     /// E117 same-session move committed.
     RegistrationRelinked,
-    /// E116 operator claim/reclaim committed.
+    /// E118 operator claim/reclaim committed.
     RegistrationClaimed,
-    /// E118 replacement committed.
+    /// E116 replacement committed.
     RegistrationReplaced,
     /// E119 retirement committed.
     RegistrationRetired,
@@ -1730,7 +1730,14 @@ impl Context<'_> {
     fn evaluate(&self, guard: &Guard) -> Truth {
         match guard {
             Guard::ActorAuthorized => self.authority(),
-            Guard::LiveAdmissionAvailable => self.live_admission(&self.state.binding.address),
+            Guard::LiveAdmissionAvailable => {
+                let address = if self.event.kind == Kind::RegistrationRelinked {
+                    self.evidence.topology.as_ref().and_then(|topology|
+                        topology.holders.iter().find(|holder| holder.native == self.state.binding.native))
+                        .map(|holder| &holder.address).unwrap_or(&self.state.binding.address)
+                } else { &self.state.binding.address };
+                self.live_admission(address)
+            },
             Guard::UnfencedRegistration => and(self.no_related_active_intent(), || {
                 Truth::known(
                     self.state.fence.is_none()
@@ -2152,35 +2159,6 @@ pub fn unresolved_admission(
         evidence,
         policy,
     };
-    if event.kind == Kind::ReplacementObserved
-        && let (Some(original), Some(request)) = (&state.replacement, &event.replacement)
-        && original.request.identity == request.identity
-    {
-        reject_truth(context.authority(), "replacement actor is unverified")?;
-        if original.request != *request {
-            return Err(Rejection::new(
-                RejectionCode::IdentityConflict,
-                "replacement business identity changed its original payload",
-            ));
-        }
-        let disposition = original.disposition.clone().ok_or_else(|| {
-            Rejection::new(
-                RejectionCode::EvidenceUnknown,
-                "original replacement disposition unavailable",
-            )
-        })?;
-        return Ok(Transition {
-            next: state.clone(),
-            source: disposition.source.clone(),
-            variant: disposition.variant.clone(),
-            effects: Vec::new(),
-            emissions: Vec::new(),
-            evidence: Vec::new(),
-            original: state.request.clone(),
-            disposition,
-            replay: true,
-        });
-    }
     for guard in [
         Guard::ActorAuthorized,
         Guard::GenuineStart,
@@ -2410,6 +2388,21 @@ pub fn transition(
         evidence,
         policy,
     };
+    if event.kind == Kind::ReplacementObserved
+        && let (Some(original), Some(request)) = (&state.replacement, &event.replacement)
+        && original.request.identity == request.identity
+    {
+        reject_truth(context.authority(), "replacement actor is unverified")?;
+        if original.request != *request {
+            return Err(Rejection::new(RejectionCode::IdentityConflict,
+                "replacement business identity changed its original payload"));
+        }
+        let disposition = original.disposition.clone().ok_or_else(||
+            Rejection::new(RejectionCode::EvidenceUnknown, "original replacement disposition unavailable"))?;
+        return Ok(Transition { next: state.clone(), source: disposition.source.clone(),
+            variant: disposition.variant.clone(), effects: Vec::new(), emissions: Vec::new(),
+            evidence: Vec::new(), original: state.request.clone(), disposition, replay: true });
+    }
     if let (Some(original), Some(request)) = (&state.request, &event.request) {
         reject_truth(context.authority(), "request actor is unverified")?;
         if request.scope == original.request.scope
@@ -2602,11 +2595,13 @@ pub fn transition(
                 next.binding.address = holder.address.clone();
             }
             EffectKind::FenceGeneration => {
-                next.fence = Some(stable_identity(
-                    &event.identity,
-                    &state.binding.identity,
-                    "fence",
-                ));
+                if next.fence.is_none() {
+                    next.fence = Some(stable_identity(
+                        &event.identity,
+                        &state.binding.identity,
+                        "fence",
+                    ));
+                }
             }
             EffectKind::RemoveFence => {
                 next.fence = None;

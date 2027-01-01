@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+//! M15/M16 persistence mechanism. Rust selects the operating rows; this adapter
+//! compares their exact read set and commits state, originals and outbox in one
+//! HSET. A lost response is recovered from that same original disposition.
+
+use std::collections::BTreeMap;
+
+use ix_trace_rs::implements;
+use redis::Commands;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use super::{Relay, decode};
+use crate::{
+    Address, AgentName, Error, MachineName, Result, SessionId, directory,
+    machine::{self, ClockEvidence, Committed, EvidenceRef, GenerationRef, IdentityRef, OutboxRecord, Output, RegistrationBindingRef, RegistrationStatus, Rejection, RejectionCode},
+    registration::{self, ReplacementAdmissionHold, ReplacementIntent, ReplacementPhase},
+};
+
+const SCHEMA: u32 = 2;
+const MAX_RECORD_BYTES: usize = 1024 * 1024;
+
+// The script has no lifecycle predicates. It checks exact bytes and clock
+// bounds before its single mutating command, so a provider command error cannot
+// leave a partial state/effect/disposition sequence for another input to pass.
+const COMMIT: &str = r#"
+local kind = redis.call('TYPE', KEYS[1]).ok
+if kind ~= 'none' and kind ~= 'hash' then return -2 end
+local plan = cjson.decode(ARGV[1])
+for _, check in ipairs(plan.external) do
+  local dump = redis.call('DUMP', KEYS[check.key])
+  local digest = dump and redis.sha1hex(dump) or cjson.null
+  if digest ~= check.digest then return 0 end
+end
+for _, check in ipairs(plan.checks) do
+  local current = redis.call('HGET', KEYS[1], check.field)
+  if check.value == cjson.null then
+    if current then return 0 end
+  elseif current ~= check.value then return 0 end
+end
+local time = redis.call('TIME')
+local now = time[1] .. string.format('%03d', math.floor(tonumber(time[2]) / 1000))
+local function less(a, b)
+  if string.len(a) ~= string.len(b) then return string.len(a) < string.len(b) end
+  return a < b
+end
+if plan.not_before ~= cjson.null and less(now, plan.not_before) then return -3 end
+if plan.before ~= cjson.null and not less(now, plan.before) then return -3 end
+local args = {}
+for _, write in ipairs(plan.writes) do
+  table.insert(args, write.field)
+  table.insert(args, write.value)
+end
+if #args == 0 then return -2 end
+redis.call('HSET', KEYS[1], unpack(args))
+return 1
+"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Stored<T> {
+    schema: u32,
+    model_revision: String,
+    pub(super) value: T,
+}
+
+fn stored<T: Serialize>(value: &T) -> Result<String> {
+    let raw = serde_json::to_string(&Stored { schema: SCHEMA, model_revision: machine::SPEC_REVISION.into(), value })
+        .map_err(|_| Rejection::new(RejectionCode::InvalidInput, "machine record could not be encoded"))?;
+    if raw.len() > MAX_RECORD_BYTES {
+        return Err(Rejection::new(RejectionCode::InvalidInput, "machine record exceeds its bounded storage format").into());
+    }
+    Ok(raw)
+}
+
+fn read_stored<T: DeserializeOwned>(key: &str, raw: &str) -> Result<T> {
+    if raw.len() > MAX_RECORD_BYTES {
+        return Err(Rejection::new(RejectionCode::EvidenceUnknown, "stored machine record exceeds its bounded format").into());
+    }
+    let stored: Stored<T> = decode(key, raw)?;
+    if stored.schema != SCHEMA || stored.model_revision != machine::SPEC_REVISION {
+        return Err(Rejection::new(RejectionCode::ModelUnavailable, "stored machine schema/model revision is unsupported").into());
+    }
+    Ok(stored.value)
+}
+
+fn field<T: Serialize>(kind: &str, identity: &T) -> Result<String> {
+    let encoded = serde_json::to_string(identity)
+        .map_err(|_| Rejection::new(RejectionCode::InvalidIdentity, "machine field identity could not be encoded"))?;
+    Ok(format!("{kind}/{encoded}"))
+}
+
+pub(super) fn registration_field(subject: &IdentityRef) -> Result<String> { field("registration", subject) }
+pub(super) fn directory_field(subject: &IdentityRef) -> Result<String> { field("directory", subject) }
+pub(super) fn index_field(address: &Address) -> Result<String> { field("address", &address.to_string().to_lowercase()) }
+fn event_field(event: &IdentityRef) -> Result<String> { field("event", event) }
+fn intent_field(intent: &IdentityRef) -> Result<String> { field("intent", intent) }
+fn outbox_field(identity: &IdentityRef) -> Result<String> { field("outbox", identity) }
+fn revoked_field(native: &GenerationRef) -> Result<String> { field("revoked", native) }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AddressIndex {
+    pub(super) address: Address,
+    pub(super) revision: u64,
+    pub(super) live: Vec<RegistrationBindingRef>,
+    pub(super) hold: Option<ReplacementAdmissionHold>,
+    pub(super) revoked: Vec<GenerationRef>,
+}
+
+impl AddressIndex {
+    fn empty(address: &Address) -> Self {
+        Self { address: address.clone(), revision: 0, live: Vec::new(), hold: None, revoked: Vec::new() }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostBindings { revision: u64, subjects: Vec<IdentityRef> }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BusinessBinding { subject: IdentityRef, request: registration::BusinessRequest }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt<E, T> { envelope: E, committed: Committed<T> }
+
+#[derive(Serialize)]
+struct Check { field: String, value: Option<String> }
+#[derive(Serialize)]
+struct Write { field: String, value: String }
+#[derive(Serialize)]
+struct ExternalCheck { key: usize, digest: Option<String> }
+#[derive(Serialize)]
+struct Plan { checks: Vec<Check>, writes: Vec<Write>, external: Vec<ExternalCheck>, not_before: Option<String>, before: Option<String> }
+
+struct Snapshot<'a> {
+    relay: &'a mut Relay,
+    key: String,
+    reads: BTreeMap<String, Option<String>>,
+    writes: BTreeMap<String, String>,
+    external: BTreeMap<String, Option<String>>,
+    not_before: Option<i64>,
+    before: Option<i64>,
+}
+
+impl<'a> Snapshot<'a> {
+    fn new(relay: &'a mut Relay) -> Self {
+        Self { key: relay.keys.machine_authority_key(), relay, reads: BTreeMap::new(), writes: BTreeMap::new(), external: BTreeMap::new(), not_before: None, before: None }
+    }
+
+    fn raw(&mut self, field: &str) -> Result<Option<String>> {
+        if let Some(raw) = self.reads.get(field) { return Ok(raw.clone()); }
+        let raw: Option<String> = self.relay.conn.hget(&self.key, field)?;
+        self.reads.insert(field.into(), raw.clone());
+        Ok(raw)
+    }
+
+    fn read<T: DeserializeOwned>(&mut self, field: &str) -> Result<Option<T>> {
+        self.raw(field)?.map(|raw| read_stored(&self.key, &raw)).transpose()
+    }
+
+    fn write<T: Serialize>(&mut self, field: String, value: &T) -> Result<()> {
+        self.raw(&field)?;
+        self.writes.insert(field, stored(value)?);
+        Ok(())
+    }
+
+    fn before(&mut self, until: i64) { self.before = Some(self.before.map_or(until, |old| old.min(until))); }
+    fn not_before(&mut self, since: i64) { self.not_before = Some(self.not_before.map_or(since, |old| old.max(since))); }
+
+    fn observe(&mut self, key: String) -> Result<()> {
+        if self.external.contains_key(&key) { return Ok(()); }
+        let digest: Option<String> = redis::cmd("EVAL").arg("local raw = redis.call('DUMP', KEYS[1]); if raw then return redis.sha1hex(raw) end; return false").arg(1).arg(&key).query(&mut self.relay.conn)?;
+        self.external.insert(key, digest);
+        Ok(())
+    }
+
+    fn clock(&mut self, owner: Option<&IdentityRef>, domain: Option<&str>) -> Result<Option<ClockEvidence>> {
+        let (Some(owner), Some(domain)) = (owner, domain) else { return Ok(None); };
+        owner.validate()?;
+        if domain.is_empty() { return Ok(None); }
+        let now_ms = self.relay.relay_now_ms()?;
+        if now_ms < 0 { return Err(Rejection::new(RejectionCode::EvidenceUnknown, "durable clock is outside its admitted domain").into()); }
+        self.not_before(now_ms);
+        Ok(Some(ClockEvidence { authority: owner.clone(), domain: domain.into(), now_ms }))
+    }
+
+    fn commit(self, event: &IdentityRef) -> Result<()> {
+        let mut keys = vec![self.key.clone()];
+        let mut external = Vec::new();
+        for (key, digest) in self.external { keys.push(key); external.push(ExternalCheck { key: keys.len(), digest }); }
+        let plan = Plan {
+            checks: self.reads.into_iter().map(|(field, value)| Check { field, value }).collect(),
+            writes: self.writes.into_iter().map(|(field, value)| Write { field, value }).collect(),
+            external,
+            not_before: self.not_before.map(|value| value.to_string()), before: self.before.map(|value| value.to_string()),
+        };
+        if plan.before.as_ref().is_some_and(|value| value.starts_with('-')) {
+            return Err(Rejection::new(RejectionCode::Blocked, "original deadline already elapsed").into());
+        }
+        let encoded = serde_json::to_string(&plan)
+            .map_err(|_| Rejection::new(RejectionCode::InvalidInput, "machine CAS plan could not be encoded"))?;
+        let reply: std::result::Result<i64, redis::RedisError> = redis::cmd("EVAL").arg(COMMIT).arg(keys.len()).arg(&keys).arg(encoded).query(&mut self.relay.conn);
+        match reply {
+            Ok(1) => Ok(()),
+            Ok(0) => Err(Rejection::new(RejectionCode::StaleRevision, "current machine/evidence/index cut changed before commit").into()),
+            Ok(-3) => Err(Rejection::new(RejectionCode::StaleRevision, "original clock bound changed before commit").into()),
+            Ok(other) => Err(Error::UnexpectedScriptReply { script: "machine_commit", reply: other.to_string() }),
+            Err(cause) => Err(Error::MachineOutcomeUnknown { event: event.clone(), cause: Box::new(cause.into()) }),
+        }
+    }
+
+    fn original<E: Serialize, T: DeserializeOwned>(&mut self, event: &IdentityRef, envelope: &E) -> Result<Option<Committed<T>>> {
+        let Some(receipt): Option<Receipt<serde_json::Value, T>> = self.read(&event_field(event)?)? else { return Ok(None); };
+        let current = serde_json::to_value(envelope).map_err(|_| Rejection::new(RejectionCode::InvalidInput, "input envelope could not be encoded"))?;
+        if receipt.envelope != current { return Err(Rejection::new(RejectionCode::IdentityConflict, "event identity changed immutable envelope").into()); }
+        let mut committed = receipt.committed;
+        committed.replay = true;
+        Ok(Some(committed))
+    }
+
+    fn finish<E: Serialize, T: Serialize>(&mut self, envelope: &E, committed: &Committed<T>) -> Result<()> {
+        self.write(event_field(&committed.event)?, &Receipt { envelope, committed })
+    }
+
+    fn outbox(&mut self, record: &OutboxRecord) -> Result<()> {
+        let field = outbox_field(&record.identity)?;
+        if let Some(original): Option<OutboxRecord> = self.read(&field)? {
+            if original != *record { return Err(Rejection::new(RejectionCode::IdentityConflict, "outbox identity changed original payload").into()); }
+            return Ok(());
+        }
+        self.write(field, record)
+    }
+
+    fn intent(&mut self, identity: &IdentityRef) -> Result<Option<ReplacementIntent>> { self.read(&intent_field(identity)?) }
+}
+
+fn reference(owner: &IdentityRef, subject: &RegistrationBindingRef, purpose: &str) -> EvidenceRef {
+    let mut identity = machine::derived_identity(&subject.identity, &format!("M16/{purpose}/{}", subject.revision));
+    identity.issuer = owner.id.clone();
+    identity.kind = "machine_readback".into();
+    EvidenceRef { identity, subject: subject.identity.clone(), revision: subject.revision, generation: Some(subject.native.clone()) }
+}
+
+impl Snapshot<'_> {
+    fn directory_cut(&mut self, record: &directory::Record, event: &directory::Event, source: &directory::Evidence, policy: &directory::Policy) -> Result<directory::Evidence> {
+        let mut evidence = source.clone();
+        evidence.clock = self.clock(policy.clock.as_ref(), policy.clock_domain.as_deref())?;
+        let host = match &event.input {
+            directory::Input::DirectoryPublished(publication) => Some(publication.host.clone()),
+            directory::Input::DirectoryRefreshRequested(refresh) => Some(refresh.host.clone()),
+            directory::Input::DirectoryRefreshFailed(failure) => Some(failure.host.clone()),
+            directory::Input::LookupRequested(lookup) => Some(lookup.host.clone()),
+            _ => record.publication.as_ref().map(|publication| publication.host.clone())
+                .or_else(|| record.lookup.as_ref().map(|lookup| lookup.host.clone())),
+        };
+        if let Some(host) = host {
+            let sequence = self.relay.keys.directory_sequence_key(&host);
+            self.observe(sequence.clone())?;
+            evidence.observation_fence = self.relay.conn.get(&sequence)?;
+            let hosts: Option<HostBindings> = self.read(&field("host", &host)?)?;
+            let mut bindings = Vec::new();
+            if let Some(hosts) = hosts {
+                for subject in hosts.subjects {
+                    let state: registration::State = self.read(&registration_field(&subject)?)?.ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "current host binding index contains a missing registration"))?;
+                    if state.binding.address.server() != host.as_str() { return Err(Rejection::new(RejectionCode::EvidenceUnknown, "current host binding index contains a foreign registration").into()); }
+                    bindings.push(state.binding);
+                }
+            }
+            evidence.registrations = match &policy.registration_authority {
+                Some(owner) => {
+                    let mut identity = machine::derived_identity(&event.identity, "M15/current-M16-cut");
+                    identity.issuer = owner.id.clone();
+                    directory::RegistrationCut::Complete { proof: EvidenceRef { identity, subject: record.subject.clone(), revision: record.revision, generation: None }, bindings }
+                }
+                None => directory::RegistrationCut::Unavailable { gap: machine::EvidenceGap { cause: "registration_owner_unqualified".into(), owner: "M16".into(), subject: Some(record.subject.clone()) } },
+            };
+        }
+        if let Some(actor) = &evidence.actor && !evidence.references.contains(&actor.reference) { evidence.references.push(actor.reference.clone()); }
+        if let directory::RegistrationCut::Complete { proof, .. } = &evidence.registrations && !evidence.references.contains(proof) { evidence.references.push(proof.clone()); }
+        Ok(evidence)
+    }
+
+    fn persist_directory(&mut self, event: &directory::Event, transition: &directory::Transition, policy: &directory::Policy) -> Result<()> {
+        self.write(directory_field(&event.subject)?, &transition.next_state)?;
+        for effect in &transition.effects {
+            if let Some(host) = &effect.publication_update { self.write(directory_field(&host.subject)?, host)?; }
+            let identity = machine::derived_identity(&event.identity, &format!("M15/{}/{:?}", transition.row, effect.kind));
+            let consumer = match effect.kind { directory::EffectKind::RequestRefresh | directory::EffectKind::MarkPublicationDirty => policy.watcher.clone(), _ => None };
+            let external = matches!(effect.kind, directory::EffectKind::RequestRefresh | directory::EffectKind::MarkPublicationDirty);
+            let owner = match event.actor { machine::Actor::Resolver => policy.resolver.as_ref(), machine::Actor::Clock => policy.clock.as_ref(), _ => policy.watcher.as_ref() };
+            let acknowledgement = if external { None } else { owner.map(|owner| {
+                let mut identity = machine::derived_identity(&event.identity, "M15/committed-effect"); identity.issuer = owner.id.clone();
+                EvidenceRef { identity, subject: event.subject.clone(), revision: transition.next_state.revision, generation: None }
+            }) };
+            self.outbox(&OutboxRecord { identity, causation: event.identity.clone(), subject: event.subject.clone(), output: Output::DirectoryEffect(effect.clone()), consumer, acknowledgement })?;
+        }
+        for emission in &transition.emitted_events { self.outbox(&OutboxRecord { identity: emission.identity.clone(), causation: event.identity.clone(), subject: event.subject.clone(), output: Output::DirectoryEvent(emission.clone()), consumer: None, acknowledgement: None })?; }
+        if transition.effects.iter().any(|effect| effect.kind == directory::EffectKind::WritePublication)
+            && let Some(publication) = &transition.next_state.publication { self.before(publication.deadline.ends_at_ms); }
+        if let Some(resolved) = &transition.next_state.resolved && resolved.status != directory::ResolutionStatus::Unavailable {
+            if let Some(publication) = &transition.next_state.publication { self.before(publication.deadline.ends_at_ms); }
+            if let Some(lease) = resolved.binding.as_ref().and_then(|binding| binding.lease.as_ref()) { self.before(lease.ends_at_ms); }
+        }
+        if matches!(transition.next_state.state, directory::State::AwaitingRefresh)
+            && let Some(deadline) = transition.next_state.lookup.as_ref().and_then(|lookup| lookup.deadline.as_ref()) { self.before(deadline.ends_at_ms); }
+        Ok(())
+    }
+
+    fn hydrate_registration(&mut self, state: &mut registration::State, event: &registration::Event, evidence: &mut registration::Evidence, policy: &registration::Policy) -> Result<AddressIndex> {
+        let address = if event.kind == registration::Kind::RegistrationRelinked {
+            evidence.topology.as_ref().and_then(|topology| topology.holders.iter().find(|holder| holder.native == state.binding.native))
+                .map(|holder| &holder.address).unwrap_or(&state.binding.address)
+        } else { &state.binding.address };
+        let mut index: AddressIndex = self.read(&index_field(address)?)?.unwrap_or_else(|| AddressIndex::empty(address));
+        if index.address != *address { return Err(Rejection::new(RejectionCode::EvidenceUnknown, "stored address index names another address").into()); }
+        if self.raw(&revoked_field(&state.binding.native)?)?.is_some() && !index.revoked.contains(&state.binding.native) { index.revoked.push(state.binding.native.clone()); }
+        if let Some(intent) = &state.replacement { state.replacement = self.intent(&intent.request.identity)?; }
+        let mut intents = Vec::new();
+        if let Some(intent) = &state.replacement { intents.push(intent.clone()); }
+        if let Some(hold) = &mut index.hold {
+            let current = self.intent(&hold.intent.request.identity)?.ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "held original intent is missing"))?;
+            if current.request != hold.intent.request || current.token != hold.intent.token || current.fence != hold.intent.fence {
+                return Err(Rejection::new(RejectionCode::EvidenceUnknown, "held original intent conflicts with the address index").into());
+            }
+            hold.intent = current.clone();
+            if !intents.iter().any(|intent| intent.request.identity == current.request.identity) { intents.push(current); }
+            let old: registration::State = self.read(&registration_field(&hold.old.identity)?)?
+                .ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "held old registration is missing"))?;
+            hold.old = old.binding;
+            hold.old_fence = old.fence.ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "held old generation fence is missing"))?;
+        }
+        if let Some(owner) = &policy.registration_owner {
+            let (old, old_fence, candidate) = if let Some(intent) = intents.iter().find(|intent| !matches!(intent.phase, ReplacementPhase::Cancelled | ReplacementPhase::Completed | ReplacementPhase::Finalized)).or(intents.first()) {
+                let old: Option<registration::State> = self.read(&registration_field(&intent.request.old.identity)?)?;
+                let candidate: Option<registration::State> = self.read(&registration_field(&intent.request.successor.identity)?)?;
+                (old.as_ref().map(|old| old.binding.clone()), old.and_then(|old| old.fence), candidate.map(|candidate| candidate.binding))
+            } else { (None, None, None) };
+            evidence.address_index = Some(registration::AddressIndexEvidence { reference: reference(owner, &state.binding, &format!("address/{}", index.revision)), address: index.address.clone(), live: index.live.clone(), hold: index.hold.clone(), revoked: index.revoked.clone() });
+            evidence.replacement = Some(registration::ReplacementReadback { reference: reference(owner, &state.binding, "replacement-obligations"), intents, old, old_fence, candidate, pending: Vec::new() });
+            if let Some(fence) = &state.fence { evidence.fence = Some(registration::FenceEvidence { reference: reference(owner, &state.binding, "fence"), fence: fence.clone() }); }
+        } else { evidence.address_index = None; evidence.replacement = None; evidence.fence = None; }
+        if let Some(request) = &event.replacement {
+            if matches!(event.kind, registration::Kind::ReplacementObserved | registration::Kind::RegistrationClaimed) {
+                let candidate: Option<registration::State> = self.read(&registration_field(&request.successor.identity)?)?;
+                if candidate.as_ref().map(|candidate| &candidate.binding) != Some(&request.successor) { evidence.replacement_observation = None; }
+            }
+        }
+        if let Some(owner) = &policy.registration_owner {
+            evidence.successor = evidence.replacement.as_ref().and_then(|cut| cut.candidate.clone()).map(|binding|
+                registration::SuccessorEvidence { reference: reference(owner, &state.binding, "successor"), binding });
+            evidence.successor_absence = Some(registration::SuccessorAbsenceEvidence { reference: reference(owner, &state.binding, "successor-absence"), successors: index.live.iter().filter(|binding| binding.identity != state.binding.identity).cloned().collect() });
+        } else { evidence.successor = None; evidence.successor_absence = None; }
+        if let Some(custody) = &mut evidence.custody {
+            let queue = self.relay.keys.inbox_key(&state.binding.queue);
+            let inflight = self.relay.keys.inflight_key(&state.binding.queue);
+            let fleet = self.relay.keys.codex_fleet_key(&state.binding.queue);
+            let native = self.relay.keys.native_operations_key();
+            let wake = self.relay.keys.codex_wake_key(&state.binding.address.to_string().to_lowercase());
+            for key in [&queue, &inflight, &fleet, &native, &wake] { self.observe(key.clone())?; }
+            custody.queued = self.relay.conn.llen(&queue)?;
+            custody.in_flight = self.relay.conn.llen(&inflight)?;
+            custody.fleet = self.relay.conn.hlen(&fleet)?;
+            let operations: Vec<String> = self.relay.conn.hvals(&native)?;
+            let mut retained = 0_u64;
+            for raw in operations {
+                let operation: crate::native_operation::NativeOperation = decode(&native, &raw)?;
+                if operation.lead == state.binding.queue && !operation.settled { retained = retained.checked_add(1).ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "native custody count overflow"))?; }
+            }
+            custody.native_operations = retained;
+            let wake_exists: bool = self.relay.conn.exists(&wake)?;
+            custody.wakes = custody.wakes.max(u64::from(wake_exists));
+        }
+        evidence.clock = self.clock(policy.clock_authority.as_ref(), policy.clock_domain.as_deref())?;
+        Ok(index)
+    }
+
+    fn update_host(&mut self, old: &registration::State, next: &registration::State) -> Result<()> {
+        let mut hosts = vec![old.binding.address.server(), next.binding.address.server()];
+        hosts.sort_unstable(); hosts.dedup();
+        for host in hosts {
+            let host: MachineName = host.parse()?;
+            let field = field("host", &host)?;
+            let mut bindings: HostBindings = self.read(&field)?.unwrap_or(HostBindings { revision: 0, subjects: Vec::new() });
+            bindings.subjects.retain(|subject| subject != &next.binding.identity);
+            if next.binding.address.server() == host.as_str() && !matches!(next.binding.status, RegistrationStatus::Absent | RegistrationStatus::Pruned) { bindings.subjects.push(next.binding.identity.clone()); }
+            bindings.subjects.sort();
+            bindings.revision = bindings.revision.checked_add(1).ok_or_else(|| Rejection::new(RejectionCode::InvalidInput, "host index revision exhausted"))?;
+            self.write(field, &bindings)?;
+        }
+        Ok(())
+    }
+
+    fn registration_effects(&mut self, event: &registration::Event, old: &registration::State, transition: &registration::Transition, mut index: AddressIndex, policy: &registration::Policy) -> Result<()> {
+        index.live.retain(|binding| binding.identity != old.binding.identity);
+        if transition.next.binding.status == RegistrationStatus::Live && transition.next.binding.address == index.address { index.live.push(transition.next.binding.clone()); }
+        for effect in &transition.effects {
+            if let Some(intent) = &effect.replacement {
+                self.write(intent_field(&intent.request.identity)?, intent)?;
+                match intent.phase {
+                    ReplacementPhase::Held | ReplacementPhase::Admitted | ReplacementPhase::CancelAuthorized => {
+                        let (old_binding, old_fence) = if intent.request.old.identity == transition.next.binding.identity { (transition.next.binding.clone(), transition.next.fence.clone()) }
+                            else { let old: registration::State = self.read(&registration_field(&intent.request.old.identity)?)?.ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "replacement old record missing"))?; (old.binding, old.fence) };
+                        index.hold = Some(ReplacementAdmissionHold { intent: intent.clone(), old: old_binding, old_fence: old_fence.ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "replacement old fence missing"))? });
+                        if intent.phase == ReplacementPhase::CancelAuthorized {
+                            if !index.revoked.contains(&intent.request.successor.native) { index.revoked.push(intent.request.successor.native.clone()); }
+                            self.write(revoked_field(&intent.request.successor.native)?, intent)?;
+                        }
+                    }
+                    ReplacementPhase::Cancelled | ReplacementPhase::Completed | ReplacementPhase::Finalized => { index.hold = None; }
+                }
+            }
+            let external = matches!(effect.kind, registration::EffectKind::RequestOpenCustodyRecovery | registration::EffectKind::RequestSuccessorCustody | registration::EffectKind::RequestRetiredCustody | registration::EffectKind::MarkPublicationDirty);
+            let consumer = match effect.kind {
+                registration::EffectKind::RequestOpenCustodyRecovery | registration::EffectKind::RequestSuccessorCustody | registration::EffectKind::RequestRetiredCustody => policy.custody_owner.clone(),
+                registration::EffectKind::MarkPublicationDirty => policy.topology_owner.clone(),
+                _ => None,
+            };
+            let acknowledgement = if external { None } else { policy.registration_owner.as_ref().map(|owner| reference(owner, &transition.next.binding, "committed-effect")) };
+            self.outbox(&OutboxRecord { identity: effect.identity.clone(), causation: event.identity.clone(), subject: event.subject.clone(), output: Output::RegistrationEffect(effect.clone()), consumer, acknowledgement })?;
+            if let Some(deadline) = &effect.deadline {
+                if deadline.ended_by.is_none() && deadline.start_revision == transition.next.binding.revision { self.before(deadline.ends_at_ms); }
+            }
+        }
+        if index.live.len() > 1 { return Err(Rejection::new(RejectionCode::Ambiguous, "atomic M16 index would contain multiple Live holders").into()); }
+        index.revision = index.revision.checked_add(1).ok_or_else(|| Rejection::new(RejectionCode::InvalidInput, "address index revision exhausted"))?;
+        self.write(index_field(&index.address)?, &index)?;
+        if old.binding.address != transition.next.binding.address {
+            let mut previous: AddressIndex = self.read(&index_field(&old.binding.address)?)?.unwrap_or_else(|| AddressIndex::empty(&old.binding.address));
+            if previous.hold.is_some() { return Err(Rejection::new(RejectionCode::Blocked, "original address retains a replacement admission hold").into()); }
+            previous.live.retain(|binding| binding.identity != old.binding.identity);
+            previous.revision = previous.revision.checked_add(1).ok_or_else(|| Rejection::new(RejectionCode::InvalidInput, "address index revision exhausted"))?;
+            self.write(index_field(&previous.address)?, &previous)?;
+        }
+        for emission in &transition.emissions { self.outbox(&OutboxRecord { identity: emission.identity.clone(), causation: event.identity.clone(), subject: event.subject.clone(), output: Output::RegistrationEvent(emission.clone()), consumer: None, acknowledgement: None })?; }
+        self.update_host(old, &transition.next)?;
+        Ok(())
+    }
+}
+
+fn empty_directory(subject: &IdentityRef, lookup: bool) -> directory::Record {
+    directory::Record { subject: subject.clone(), revision: 0, state: if lookup { directory::State::LookupStarted } else { directory::State::Unknown }, publication: None, refresh: None, lookup: None, dirty: false, resolved: None, retired_deadlines: Vec::new() }
+}
+
+impl Relay {
+    /// Read one M15 owning projection, retaining expired publications for diagnosis.
+    pub fn directory_state(&mut self, subject: &IdentityRef) -> Result<Option<directory::Record>> {
+        subject.validate()?;
+        Snapshot::new(self).read(&directory_field(subject)?)
+    }
+
+    /// Apply M15 using the current owning publication, M16 cut, observation fence
+    /// and durable clock. A lookup's admitted refresh and host projection share
+    /// the same atomic original disposition/outbox commit.
+    #[implements("FR-1575-AC-1", "FR-1575-AC-2", "FR-1575-AC-4")]
+    pub fn apply_directory(&mut self, event: &directory::Event, source: &directory::Evidence, policy: &directory::Policy) -> Result<Committed<directory::Transition>> {
+        event.identity.validate()?; event.subject.validate()?;
+        let mut snapshot = Snapshot::new(self);
+        if let Some(original) = snapshot.original(&event.identity, event)? { return Ok(original); }
+        let mut record: directory::Record = snapshot.read(&directory_field(&event.subject)?)?.unwrap_or_else(|| empty_directory(&event.subject, matches!(event.input, directory::Input::LookupRequested(_))));
+        let lookup = matches!(record.state, directory::State::LookupStarted | directory::State::AwaitingRefresh);
+        let host = if lookup {
+            let host = match &event.input { directory::Input::LookupRequested(lookup) => Some(&lookup.host), directory::Input::DirectoryPublished(publication) => Some(&publication.host), _ => record.lookup.as_ref().map(|lookup| &lookup.host) };
+            match (host, policy.watcher.as_ref()) {
+                (Some(host), Some(watcher)) => {
+                    let subject = directory::publication_subject(host, watcher);
+                    let host: directory::Record = snapshot.read(&directory_field(&subject)?)?.unwrap_or_else(|| empty_directory(&subject, false));
+                    if let directory::Input::DirectoryPublished(candidate) = &event.input
+                        && host.publication.as_ref() != Some(candidate.as_ref()) { return Err(Rejection::new(RejectionCode::EvidenceUnknown, "lookup publication has not committed at its owning watcher").into()); }
+                    record.publication = host.publication.clone();
+                    if record.state == directory::State::LookupStarted { record.refresh = host.refresh.clone(); }
+                    Some(host)
+                }
+                _ => None,
+            }
+        } else { None };
+        let mut evidence = snapshot.directory_cut(&record, event, source, policy)?;
+        evidence.publication_owner = host;
+        let result = directory::transition(&record, event, &evidence, policy);
+        if let Ok(transition) = &result {
+            snapshot.persist_directory(event, transition, policy)?;
+            let deadline = match &event.input { directory::Input::PublicationDeadlineElapsed(identity) => record.publication.as_ref().map(|publication| &publication.deadline).filter(|deadline| deadline.identity == *identity), directory::Input::LookupDeadlineElapsed(identity) => record.lookup.as_ref().and_then(|lookup| lookup.deadline.as_ref()).filter(|deadline| deadline.identity == *identity), directory::Input::DirectoryRefreshFailed(failure) if failure.deadline.is_some() => record.refresh.as_ref().map(|refresh| &refresh.deadline), _ => None };
+            if let Some(deadline) = deadline { snapshot.not_before(deadline.ends_at_ms); }
+        }
+        let committed = Committed { event: event.identity.clone(), result, replay: false };
+        snapshot.finish(event, &committed)?;
+        snapshot.commit(&event.identity)?;
+        Ok(committed)
+    }
+
+    /// Read the sole M16 owning record. Legacy registry rows grant no lifecycle.
+    pub fn registration_state(&mut self, subject: &IdentityRef) -> Result<Option<registration::State>> {
+        subject.validate()?;
+        let mut snapshot = Snapshot::new(self);
+        let mut state: Option<registration::State> = snapshot.read(&registration_field(subject)?)?;
+        if let Some(state) = &mut state && let Some(intent) = &state.replacement { state.replacement = snapshot.intent(&intent.request.identity)?; }
+        Ok(state)
+    }
+
+    /// Select M16 against current durable state/index/time and atomically retain
+    /// its original disposition, clock, exact effects and outbox. Source proof is
+    /// supplied only by the named native/topology/home/operator adapters.
+    #[implements("FR-1576-AC-1", "FR-1576-AC-2", "FR-1576-AC-4")]
+    pub fn apply_registration(&mut self, event: &registration::Event, source: &registration::Evidence, policy: &registration::Policy) -> Result<Committed<registration::Transition>> {
+        event.identity.validate()?; event.subject.validate()?;
+        let mut snapshot = Snapshot::new(self);
+        if let Some(original) = snapshot.original(&event.identity, event)? { return Ok(original); }
+        let state_field = registration_field(&event.subject)?;
+        let mut state: registration::State = match snapshot.read(&state_field)? {
+            Some(state) => state,
+            None => {
+                let request = event.request.as_ref().ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "current registration/original request unavailable"))?;
+                let machine: MachineName = request.address.server().parse()?;
+                let session: SessionId = request.native.subject.id.parse()?;
+                registration::State { binding: RegistrationBindingRef { identity: event.subject.clone(), revision: 0, address: request.address.clone(), native: request.native.clone(), queue: AgentName::for_session(&machine, &session), status: RegistrationStatus::Absent, lease: None }, request: None, deadlines: Vec::new(), fence: None, processed: Vec::new(), home: None, replacement: None }
+            }
+        };
+        let business_field = field("business", &(&policy.scope, &state.binding.native))?;
+        let business: Option<BusinessBinding> = snapshot.read(&business_field)?;
+        if let Some(business) = &business && (business.subject != event.subject || event.request.as_ref().is_some_and(|request| request != &business.request)) {
+            return Err(Rejection::new(RejectionCode::IdentityConflict, "native generation already has another original business admission").into());
+        }
+        let mut evidence = source.clone();
+        let index = snapshot.hydrate_registration(&mut state, event, &mut evidence, policy)?;
+        let result = registration::transition(&state, event, &evidence, policy);
+        match &result {
+            Ok(transition) if !transition.replay => {
+                snapshot.registration_effects(event, &state, transition, index, policy)?;
+                snapshot.write(state_field, &transition.next)?;
+                if let Some(request) = &transition.next.request { snapshot.write(business_field, &BusinessBinding { subject: event.subject.clone(), request: request.request.clone() })?; }
+                if let Some(deadline) = event.deadline.as_ref().and_then(|identity| state.deadlines.iter().find(|deadline| deadline.identity == *identity)) { snapshot.not_before(deadline.ends_at_ms); }
+                if let Some(successor) = &evidence.successor && let Some(lease) = &successor.binding.lease { snapshot.before(lease.ends_at_ms); }
+            }
+            Err(rejection) => {
+                if let Ok(original) = registration::unresolved_admission(&state, event, &evidence, policy, rejection) {
+                    snapshot.write(business_field, &BusinessBinding { subject: event.subject.clone(), request: original.request.clone() })?;
+                    state.request = Some(original);
+                    snapshot.write(state_field, &state)?;
+                }
+            }
+            Ok(_) => {}
+        }
+        let committed = Committed { event: event.identity.clone(), replay: result.as_ref().is_ok_and(|result| result.replay), result };
+        snapshot.finish(event, &committed)?;
+        snapshot.commit(&event.identity)?;
+        Ok(committed)
+    }
+
+    /// Read one exact durable outbox record; no transport retry creates a new ID.
+    pub fn machine_outbox(&mut self, identity: &IdentityRef) -> Result<Option<OutboxRecord>> {
+        identity.validate()?;
+        Snapshot::new(self).read(&outbox_field(identity)?)
+    }
+}

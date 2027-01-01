@@ -338,6 +338,7 @@ pub use codex_wake::{
 mod commit;
 mod delivery;
 mod directory;
+mod registration;
 mod fleet;
 mod fleet_delivery;
 mod handoff;

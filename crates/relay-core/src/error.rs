@@ -11,6 +11,18 @@ use crate::{
 /// Everything that can go wrong talking to the bus.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// M15/M16 refused the input without an unauthorized protected effect.
+    #[error(transparent)]
+    Machine(#[from] crate::machine::Rejection),
+    /// A machine commit may have succeeded; recover its exact original input.
+    #[error("machine input {event:?} outcome unknown; recover the original before retrying")]
+    MachineOutcomeUnknown {
+        /// Exact original issuer-qualified input identity.
+        event: crate::machine::IdentityRef,
+        /// Commit/readback transport failure.
+        #[source]
+        cause: Box<Error>,
+    },
     /// Sender validity or Relay admission arithmetic was refused before enqueue.
     #[error(transparent)]
     Validity(#[from] crate::validity::ValidityError),

@@ -330,6 +330,8 @@ pub enum RegistrationCut {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
+    /// Current owning host projection, read with this lookup at the same authority.
+    pub publication_owner: Option<Record>,
     /// Attributable producer/subject authority observation.
     pub actor: Option<AuthorityEvidence>,
     /// Authoritative current Relay time, never host wall time.
@@ -354,6 +356,8 @@ pub struct Policy {
     pub resolver: Option<IdentityRef>,
     /// Actual Relay clock authority.
     pub clock: Option<IdentityRef>,
+    /// Exact durable clock domain qualified with that authority.
+    pub clock_domain: Option<String>,
     /// Exact M16 record/evidence authority instance.
     pub registration_authority: Option<IdentityRef>,
     /// Actual complete local topology source, distinct from a display host label.
@@ -374,6 +378,7 @@ impl Policy {
             watcher: None,
             resolver: None,
             clock: None,
+            clock_domain: None,
             registration_authority: None,
             topology_owner: None,
             policy_owner: None,
@@ -459,6 +464,8 @@ pub struct AuthorizedEffect {
     pub resolved: Option<Resolved>,
     /// Exact shared refresh selected before dispatch, including its original clock.
     pub refresh: Option<Refresh>,
+    /// Exact pure-computed owning-host mutation for a lookup's shared refresh.
+    pub publication_update: Option<Record>,
 }
 
 /// Catalogue emission persisted before transport publication.
@@ -592,7 +599,8 @@ fn lease_live(deadline: &Deadline, evidence: &Evidence, policy: &Policy) -> Trut
     let (Some(clock), Some(owner)) = (evidence.clock.as_ref(), policy.clock.as_ref()) else {
         return Truth::unknown("relay_clock_unavailable", "Relay clock");
     };
-    if clock.authority != *owner || deadline.started.authority != *owner {
+    if clock.authority != *owner || deadline.started.authority != *owner
+        || policy.clock_domain.as_deref() != Some(clock.domain.as_str()) {
         return Truth::unknown("relay_clock_authority_mismatch", "Relay clock");
     }
     if deadline.started.domain != clock.domain || clock.now_ms < deadline.started.now_ms {
@@ -905,10 +913,16 @@ fn evaluate(
                             && refresh.deadline.subject == record.subject
                     })
                 }
-                Input::LookupRequested(lookup) => record
-                    .publication
-                    .as_ref()
-                    .is_none_or(|publication| publication.host == lookup.host),
+                Input::LookupRequested(lookup) => {
+                    let Some(host) = &evidence.publication_owner else {
+                        return Truth::unknown("owning_publication_unavailable", "M15");
+                    };
+                    policy.watcher.as_ref().is_some_and(|watcher|
+                        host.subject == publication_subject(&lookup.host, watcher)
+                            && host.refresh.is_none()
+                            && host.publication == record.publication
+                            && record.publication.as_ref().is_none_or(|publication| publication.host == lookup.host))
+                },
                 _ => false,
             };
             Truth::known(record.refresh.is_none() && scoped)
@@ -1056,6 +1070,10 @@ pub fn transition(
             RejectionCode::StaleRevision,
             "subject or expected revision changed",
         ));
+    }
+    if let Input::LookupRequested(lookup) = &event.input
+        && lookup.identity != record.subject {
+        return Err(Rejection::new(RejectionCode::InvalidIdentity, "lookup names another individual subject"));
     }
     if policy.model_revision.as_deref() != Some(machine::SPEC_REVISION)
         || event.model_revision != machine::SPEC_REVISION
@@ -1214,6 +1232,14 @@ pub fn transition(
             }
         }
     }
+    let publication_update = if row.effects.contains(&EffectKind::RequestRefresh)
+        && matches!(event.input, Input::LookupRequested(_)) {
+        let mut host = evidence.publication_owner.clone().ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "owning publication unavailable"))?;
+        host.revision = host.revision.checked_add(1).ok_or_else(|| Rejection::new(RejectionCode::InvalidInput, "owning publication revision exhausted"))?;
+        host.state = State::RefreshRequested;
+        host.refresh = next.refresh.clone();
+        Some(host)
+    } else { None };
     let effects = row
         .effects
         .iter()
@@ -1222,6 +1248,7 @@ pub fn transition(
             input: event.input.clone(),
             resolved: next.resolved.clone(),
             refresh: next.refresh.clone().or_else(|| record.refresh.clone()),
+            publication_update: if *kind == EffectKind::RequestRefresh { publication_update.clone() } else { None },
         })
         .collect();
     let emitted_events = row

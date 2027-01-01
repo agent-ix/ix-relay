@@ -24,6 +24,11 @@ pub(super) struct Keys {
 }
 
 impl Keys {
+    /// Single M15/M16 CAS domain: states, original dispositions and outbox fields.
+    #[implements("FR-1575-AC-4", "FR-1576-AC-4")]
+    pub(super) fn machine_authority_key(&self) -> String {
+        format!("{}machine-authority:v2", self.prefix)
+    }
     #[implements("FR-079-AC-1", "FR-079-AC-2")]
     pub(super) fn coord_events_key(&self) -> String {
         format!("{}coord-events", self.prefix)
@@ -378,6 +383,7 @@ mod tests {
         let request: StatusRequestId = "r1".parse().unwrap();
         let lane = Address::new("node-a", "EA", Some("code"));
         vec![
+            ("machine_authority_key", relay.machine_authority_key()),
             (
                 "directory_committed_key",
                 relay.directory_committed_key(&machine),
@@ -464,6 +470,7 @@ mod tests {
     #[test]
     fn the_keys_are_the_documented_ones() {
         let want = [
+            ("machine_authority_key", "p:machine-authority:v2"),
             ("directory_committed_key", "p:directory-committed:node-a"),
             ("directory_key", "p:directory:node-a"),
             ("directory_sequence_key", "p:directory-sequence:node-a"),
@@ -562,6 +569,7 @@ mod tests {
         let request: StatusRequestId = "r1".parse().unwrap();
         let lane = Address::new("node-a", "EA", Some("code"));
         let moved = [
+            other.machine_authority_key(),
             other.directory_committed_key(&machine),
             other.directory_key(&machine),
             other.directory_sequence_key(&machine),

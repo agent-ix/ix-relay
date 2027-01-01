@@ -58,6 +58,7 @@ fn policy() -> Policy {
         watcher: Some(owner("watcher-owner")),
         resolver: Some(owner("resolver-owner")),
         clock: Some(owner("relay-clock")),
+        clock_domain: Some("synthetic-redis-time".into()),
         registration_authority: Some(owner("registration-owner")),
         topology_owner: Some(owner("topology-owner")),
         policy_owner: Some(owner("policy-owner")),
@@ -267,6 +268,12 @@ fn source(
         references.push(proof.clone());
     }
     Evidence {
+        publication_owner: Some(Record {
+            subject: pub_subject(), revision: record.revision,
+            state: if record.refresh.is_some() { State::RefreshRequested } else if record.publication.is_some() { State::Expired } else { State::Unknown },
+            publication: record.publication.clone(), refresh: record.refresh.clone(), lookup: None,
+            dirty: false, resolved: None, retired_deadlines: Vec::new(),
+        }),
         actor: Some(AuthorityEvidence {
             reference: actor_proof,
             actor: event.actor_identity.clone(),

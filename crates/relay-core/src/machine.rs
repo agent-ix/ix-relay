@@ -310,6 +310,51 @@ impl Rejection {
     }
 }
 
+/// Durable original decision returned by a machine adapter. A replay returns the
+/// same decision; callers must read current authority before a new operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Committed<T> {
+    /// Exact original input identity.
+    pub event: IdentityRef,
+    /// Original selected result or typed refusal, committed once.
+    pub result: Result<T, Rejection>,
+    /// True only when this input/business operation was already committed.
+    pub replay: bool,
+}
+
+/// Shared typed payload retained in the M15/M16 durable outbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Output {
+    /// Exact selected M15 effect.
+    DirectoryEffect(crate::directory::AuthorizedEffect),
+    /// Exact committed E132/E133/E134 fact.
+    DirectoryEvent(crate::directory::Emission),
+    /// Exact selected M16 effect or original custody request.
+    RegistrationEffect(crate::registration::Effect),
+    /// Exact committed M16 catalogue fact.
+    RegistrationEvent(crate::registration::Emission),
+}
+
+/// One original outbox item. Transport and effect receipts do not replace it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutboxRecord {
+    /// Stable original effect/event identity.
+    pub identity: IdentityRef,
+    /// Original causal input.
+    pub causation: IdentityRef,
+    /// Exact machine subject.
+    pub subject: IdentityRef,
+    /// Shared closed payload, never a string dispatch name.
+    pub output: Output,
+    /// Qualified owning consumer required to acknowledge an external effect.
+    pub consumer: Option<IdentityRef>,
+    /// Actual committed owning receipt; absent means still unresolved.
+    pub acknowledgement: Option<EvidenceRef>,
+}
+
 /// A guard operand's required truth value, owned by the serialized table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
