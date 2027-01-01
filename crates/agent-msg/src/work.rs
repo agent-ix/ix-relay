@@ -158,12 +158,13 @@ fn parse_until(text: &str) -> Result<PauseEnd, String> {
 
 /// The caller as the writer of an operator pause: its own lane when its session is a
 /// registered lead with a verified place, so that the library can refuse a pause of it.
-fn operator(
+fn operator<R: herdr_cli::ProcessRunner>(
     relay: &mut Relay,
     settings: &relay_core::config::CoreSettings,
+    source: &crate::identity::CallerSource<R>,
 ) -> Result<LaneWriter, BoxError> {
     let machine = &settings.machine.value;
-    let caller = match crate::derive_or_hint(relay, machine)? {
+    let caller = match crate::derive_or_hint(relay, machine, source)? {
         Some(id) => relay
             .agents()?
             .registrations
@@ -178,13 +179,14 @@ fn operator(
 /// Operator pause and resume of another lane: no Herdr binding, since the lane may be gone.
 /// The own-lane and clock checks are the relay library's.
 #[implements("FR-076-AC-1")]
-fn operator_pause(
+fn operator_pause<R: herdr_cli::ProcessRunner>(
     command: WorkCommand,
     relay: &mut Relay,
     settings: &relay_core::config::CoreSettings,
     out: &mut impl Write,
+    source: &crate::identity::CallerSource<R>,
 ) -> Result<(), BoxError> {
-    let writer = operator(relay, settings)?;
+    let writer = operator(relay, settings, source)?;
     match command {
         WorkCommand::Pause {
             lane: Some(lane),
@@ -223,11 +225,12 @@ fn recovery_idle(kind: &str, status: &str) -> bool {
 }
 
 #[implements("FR-078-AC-1")]
-pub(crate) fn run(
+pub(crate) fn run<R: herdr_cli::ProcessRunner>(
     args: WorkArgs,
     relay: &mut Relay,
     settings: &relay_core::config::CoreSettings,
     out: &mut impl Write,
+    source: &crate::identity::CallerSource<R>,
 ) -> Result<(), BoxError> {
     if matches!(args.command, WorkCommand::Recover) {
         use std::io::Read;
@@ -272,7 +275,7 @@ pub(crate) fn run(
                 "--lane names the lane to pause; it does not take --lead or --session".into(),
             );
         }
-        return operator_pause(args.command, relay, settings, out);
+        return operator_pause(args.command, relay, settings, out, source);
     }
     let runner = herdr_cli::RealProcessRunner;
     let observation = if matches!(args.command, WorkCommand::Snapshot) {

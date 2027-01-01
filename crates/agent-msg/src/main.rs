@@ -716,7 +716,7 @@ fn dispatch<R: herdr_cli::ProcessRunner>(
                 &settings.machine.value,
             )?;
         }
-        Cmd::Work(args) => work::run(args, &mut relay, settings, &mut out)?,
+        Cmd::Work(args) => work::run(args, &mut relay, settings, &mut out, &caller)?,
         Cmd::Send {
             to,
             text: _,
@@ -1136,10 +1136,16 @@ fn dispatch<R: herdr_cli::ProcessRunner>(
             }
         },
         Cmd::StatusRequest { lanes } => {
-            status_request::request(lanes, &mut relay, &settings.machine.value, &mut out)?;
+            status_request::request(
+                lanes,
+                &mut relay,
+                &settings.machine.value,
+                &mut out,
+                &caller,
+            )?;
         }
         Cmd::StatusReply(args) => {
-            status_request::reply(args, &mut relay, &settings.machine.value, &mut out)?;
+            status_request::reply(args, &mut relay, &settings.machine.value, &mut out, &caller)?;
         }
         Cmd::StatusReplies { request_id } => {
             status_request::replies(request_id, &mut relay, &mut out)?;

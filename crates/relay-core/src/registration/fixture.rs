@@ -30,6 +30,7 @@ use crate::{
     registration::{
         BusinessRequest, Coverage, Event, Evidence, HeartbeatEvidence, Holder, HomeEvidence, Kind,
         NativeEvidence, PaneLocationEvidence, RoleOwner, StartEvidence, State,
+        TopologyLossEvidence,
     },
 };
 
@@ -215,6 +216,10 @@ impl RegistrationOwnerPort for RegistryOwner {
             state.binding.address != record.association.address
                 || state.pane != record.association.pane
         });
+        let competing = records.values().any(|other| {
+            other.subject != record.subject
+                && other.association.address == record.association.address
+        });
         let (kind, actor) = match (
             observation.purpose,
             current.map(|state| state.binding.status),
@@ -237,7 +242,10 @@ impl RegistrationOwnerPort for RegistryOwner {
             (Purpose::NativePresence, Some(RegistrationStatus::Live)) => {
                 (Kind::RegistrationRenewed, Actor::Watcher)
             }
-            (Purpose::Topology, Some(RegistrationStatus::Live)) if moved => {
+            (Purpose::Topology, Some(RegistrationStatus::Live)) if competing => {
+                (Kind::DirectoryRefreshFailed, Actor::Watcher)
+            }
+            (Purpose::Topology, Some(RegistrationStatus::Live)) => {
                 (Kind::DirectoryPublished, Actor::Watcher)
             }
             (Purpose::Topology, Some(RegistrationStatus::Relinking)) if moved => {
@@ -306,6 +314,10 @@ impl RegistrationOwnerPort for RegistryOwner {
                         address: holder.association.address.clone(),
                     })
                     .collect(),
+            }),
+            topology_loss: (kind == Kind::DirectoryRefreshFailed).then(|| TopologyLossEvidence {
+                reference: reference("topology-owner"),
+                event: event.identity.clone(),
             }),
             home: (kind == Kind::RegistrationVerified).then(|| HomeEvidence {
                 reference: reference("home-owner"),

@@ -2663,8 +2663,114 @@ fn cancel_deadlines(
     }
 }
 
-/// Select every potentially applicable row from the pinned table, derive guards
-/// from source records, and construct only the selected exact state and effects.
+/// Qualify an unchanged current source without selecting a lifecycle move.
+#[implements("FR-078-AC-9", "FR-1576-AC-1", "FR-1576-AC-4")]
+pub(crate) fn qualify_unchanged_topology(
+    state: &State,
+    event: &Event,
+    evidence: &Evidence,
+    policy: &Policy,
+) -> Result<(), Rejection> {
+    event.identity.validate()?;
+    if policy.model_revision != machine::SPEC_REVISION
+        || event.model_revision != machine::SPEC_REVISION
+    {
+        return Err(Rejection::new(
+            RejectionCode::ModelUnavailable,
+            "current topology model binding unavailable",
+        ));
+    }
+    if state.binding.status != RegistrationStatus::Live
+        || state.fence.is_some()
+        || event.subject != state.binding.identity
+        || event.expected_revision != state.binding.revision
+        || event.native != state.binding.native
+        || event.actor != Actor::Watcher
+        || event.kind != Kind::DirectoryPublished
+        || event.request.is_some()
+        || event.deadline.is_some()
+        || event.resolution.is_some()
+        || event.replacement.is_some()
+    {
+        return Err(Rejection::new(
+            RejectionCode::StaleRevision,
+            "unchanged topology does not name the exact current Live binding",
+        ));
+    }
+    let context = Context {
+        state,
+        event,
+        evidence,
+        policy,
+    };
+    for guard in [
+        Guard::ActorAuthorized,
+        Guard::CurrentGeneration,
+        Guard::TopologyVerified,
+    ] {
+        match context.evaluate(&guard) {
+            Truth::True => {}
+            Truth::False => {
+                return Err(Rejection::new(
+                    RejectionCode::Blocked,
+                    "current owning topology proof contradicts the binding",
+                ));
+            }
+            Truth::Unknown(gap) => {
+                let mut rejection = Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "current owning topology proof unavailable",
+                );
+                rejection.gaps.push(gap);
+                return Err(rejection);
+            }
+        }
+    }
+    if evidence.pane.as_ref().map(|proof| &proof.current) != state.pane.as_ref() {
+        return Err(Rejection::new(
+            RejectionCode::Blocked,
+            "current source locator changed",
+        ));
+    }
+    let (Some(home), Some(native), Some(owner), Some(lease), Some(clock)) = (
+        &state.home,
+        &evidence.native,
+        &policy.home_owner,
+        &state.binding.lease,
+        &evidence.clock,
+    ) else {
+        return Err(Rejection::new(
+            RejectionCode::EvidenceUnknown,
+            "canonical home or original lease proof unavailable",
+        ));
+    };
+    if home.reference.identity.validate().is_err()
+        || home.reference.identity.issuer != owner.id
+        || home.reference.subject != state.binding.identity
+        || home.reference.generation.as_ref() != Some(&state.binding.native)
+        || !policy.home_qualifications.contains(&home.qualification)
+        || home.canonical != home.declared
+        || home.process != native.process
+        || home.thread != native.thread
+        || native.ended.is_some()
+        || policy.clock_authority.as_ref() != Some(&clock.authority)
+        || policy.clock_domain.as_deref() != Some(clock.domain.as_str())
+        || lease.subject != state.binding.identity
+        || lease.generation.as_ref() != Some(&state.binding.native)
+        || lease.purpose != ClockPurpose::Registration
+        || lease.ended_by.is_some()
+        || clock.now_ms < lease.started.now_ms
+        || lease.elapsed(clock) != Truth::False
+    {
+        return Err(Rejection::new(
+            RejectionCode::EvidenceUnknown,
+            "canonical home/native/original lease proof changed or is unqualified",
+        ));
+    }
+    Ok(())
+}
+
+/// Select only the existing lifecycle row and its permitted effects.
 #[implements("FR-1576-AC-1", "FR-1576-AC-2", "FR-1576-AC-4")]
 pub fn transition(
     state: &State,

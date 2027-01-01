@@ -41,13 +41,14 @@ pub(super) struct StatusReplyArgs {
 
 /// Opens a request, snapshots its recipients, then enqueues one notice per lane.
 #[implements("FR-056-AC-1")]
-pub(super) fn request(
+pub(super) fn request<R: herdr_cli::ProcessRunner>(
     lanes: String,
     relay: &mut relay_core::Relay,
     machine: &MachineName,
     out: &mut impl Write,
+    source: &crate::identity::CallerSource<R>,
 ) -> Result<(), BoxError> {
-    let requester = lead_name(relay, machine)?;
+    let requester = lead_name(relay, machine, source)?;
     let registrations = relay.agents()?.into_registrations_reporting(|skipped| {
         eprintln!("agent-msg status-request: skipped {skipped}");
     });
@@ -136,11 +137,12 @@ pub(super) fn request(
 }
 
 /// Stores one lane's first response for a status request.
-pub(super) fn reply(
+pub(super) fn reply<R: herdr_cli::ProcessRunner>(
     args: StatusReplyArgs,
     relay: &mut relay_core::Relay,
     machine: &MachineName,
     out: &mut impl Write,
+    source: &crate::identity::CallerSource<R>,
 ) -> Result<(), BoxError> {
     let StatusReplyArgs {
         request_id,
@@ -152,7 +154,7 @@ pub(super) fn reply(
         owner_decisions,
     } = args;
     let id: StatusRequestId = request_id.parse()?;
-    let agent = lead_name(relay, machine)?;
+    let agent = lead_name(relay, machine, source)?;
     let lane_state = match state.as_str() {
         "active" => LaneState::Active,
         "idle" => LaneState::Idle,
@@ -376,8 +378,12 @@ pub(super) fn server_list(
     Ok(())
 }
 
-fn lead_name(relay: &mut relay_core::Relay, machine: &MachineName) -> Result<AgentName, BoxError> {
-    Ok(crate::identity::derive(relay, machine)?
+fn lead_name<R: herdr_cli::ProcessRunner>(
+    relay: &mut relay_core::Relay,
+    machine: &MachineName,
+    source: &crate::identity::CallerSource<R>,
+) -> Result<AgentName, BoxError> {
+    Ok(crate::identity::derive_with_source(relay, machine, source)?
         .ok_or("no verified lead location; run this session in Herdr")?
         .name)
 }

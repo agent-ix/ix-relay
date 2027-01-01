@@ -2980,6 +2980,87 @@ impl Relay {
             .map(|current| (current, snapshot.enqueue_fences())))
     }
 
+    #[implements("FR-078-AC-9", "FR-1576-AC-1", "FR-1576-AC-4")]
+    pub(super) fn qualify_unchanged_registration_topology(
+        &mut self,
+        metadata: &crate::Registration,
+        expected: &registration::State,
+    ) -> Result<Option<machine::CurrentRegistration>> {
+        let policy = self.machine_policies.registration.clone().ok_or_else(|| {
+            Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "M16 owner policy unavailable",
+            )
+        })?;
+        let observation = crate::native_start::RegistrationObservation::without_generation(
+            crate::native_start::RegistrationObservationKind::Topology,
+            metadata,
+        );
+        let admission = self
+            .registration_owner
+            .qualify(&observation, Some(expected))
+            .map_err(|gap| {
+                let mut refusal = Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "current owning source unavailable",
+                );
+                refusal.gaps.push(gap);
+                refusal
+            })?;
+        if admission.event.identity != observation.identity {
+            return Err(Rejection::new(
+                RejectionCode::InvalidIdentity,
+                "owning source returned another observation identity",
+            )
+            .into());
+        }
+        let mut snapshot = Snapshot::new(self);
+        let Some(current) = snapshot.eligible(&metadata.name)? else {
+            return Ok(None);
+        };
+        let state: registration::State = snapshot
+            .read(&registration_field(&expected.binding.identity)?)?
+            .ok_or_else(|| {
+                Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "current M16 state unavailable",
+                )
+            })?;
+        if state != *expected || current.binding != expected.binding {
+            return Err(Rejection::new(
+                RejectionCode::StaleRevision,
+                "current registration changed during source qualification",
+            )
+            .into());
+        }
+        if !registration::same_location_projection(&current.metadata, metadata)?
+            || current.metadata.kind != metadata.kind
+            || current.metadata.cwd != metadata.cwd
+            || current.metadata.codex_home != metadata.codex_home
+        {
+            return Err(Rejection::new(
+                RejectionCode::StaleRevision,
+                "current metadata changed during source qualification",
+            )
+            .into());
+        }
+        let mut evidence = admission.evidence;
+        evidence.original = registration::OriginalLookup::Unknown;
+        evidence.admission = None;
+        evidence.producers.clear();
+        evidence.replacement_original = registration::ReplacementOriginalLookup::Unknown;
+        evidence.clock = snapshot.clock(
+            policy.clock_authority.as_ref(),
+            policy.clock_domain.as_deref(),
+        )?;
+        registration::qualify_unchanged_topology(&state, &admission.event, &evidence, &policy)?;
+        let fences = snapshot.enqueue_fences();
+        let mut confirm = redis::pipe();
+        confirm.cmd("PING");
+        self.execute_machine_handoff(&confirm, &fences)?;
+        Ok(Some(current))
+    }
+
     pub(super) fn machine_binding_for_queue(
         &mut self,
         queue: &AgentName,

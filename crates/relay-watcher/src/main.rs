@@ -3523,6 +3523,47 @@ mod tests {
         }
     }
 
+    fn qualified_directory_view(
+        bus: &mut relay_test_support::Bus,
+        view: &relay_ops::find::MachineView,
+    ) -> relay_test_support::registration::QualifiedRegistry {
+        use relay_core::{
+            directory_observation::{SourceAssociation, SourceDomain},
+            registration::PaneLocator,
+        };
+        let owner = relay_test_support::registration::QualifiedRegistry::new(view.machine.clone());
+        bus.relay = owner.configure(bus.another_connection());
+        let places = relay_ops::find::places(view);
+        let candidates = relay_ops::enrollment::registrations(view).unwrap();
+        let mut records = Vec::new();
+        for candidate in candidates {
+            let source = view
+                .agents
+                .iter()
+                .find(|agent| agent.session_id == candidate.session_id)
+                .unwrap();
+            let place = places.get(&source.pane_id).unwrap();
+            let association = SourceAssociation {
+                domain: SourceDomain::Herdr,
+                session: source.session_id.clone().unwrap(),
+                address: place.tab_address(&view.machine),
+                pane: Some(PaneLocator {
+                    machine: view.machine.clone(),
+                    workspace: source.workspace_id.clone(),
+                    tab: source.tab_id.clone(),
+                    pane: source.pane_id.clone(),
+                }),
+            };
+            records.push(owner.admit(candidate, association, None));
+        }
+        for record in records {
+            owner.enroll(&mut bus.relay, &record);
+        }
+        let candidates = bus.relay.agents().unwrap().registrations;
+        owner.publish(&mut bus.relay, &candidates);
+        owner
+    }
+
     #[test]
     #[trace("FR-19430-AC-7")]
     fn native_openshell_place_survives_refresh_and_remains_unique_directory_recipient() {
@@ -3822,10 +3863,8 @@ mod tests {
     #[test]
     #[trace("FR-036-AC-9")]
     fn unreadable_layout_keeps_the_complete_last_verified_directory_snapshot() {
-        let Some(mut relay) = test_relay("layout-failure-directory-preserved") else {
-            eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
-            return;
-        };
+        let mut bus = relay_test_support::Bus::connect("layout-failure-directory-preserved")
+            .expect("explicit disposable Redis is required");
         let machine: MachineName = "here".parse().unwrap();
         let view = relay_ops::find::MachineView {
             machine: machine.clone(),
@@ -3866,14 +3905,8 @@ mod tests {
             ],
             dropped: 0,
         };
-        let registrations = relay_ops::enrollment::registrations(&view).unwrap();
-        for registration in &registrations {
-            relay.register(registration).unwrap();
-        }
-        let revision = relay.begin_directory_observation(&machine).unwrap();
-        relay
-            .publish_directory(&revision, &revision.event, &registrations)
-            .unwrap();
+        let _owner = qualified_directory_view(&mut bus, &view);
+        let relay = &mut bus.relay;
         let before = relay.directory_entries(&machine).unwrap().unwrap();
         assert_eq!(before.len(), 2);
 
@@ -3883,7 +3916,7 @@ mod tests {
             ..WatcherState::default()
         };
         refresh_places(
-            &mut relay,
+            relay,
             &FailedLayoutWithLiveSocket,
             &mut regs,
             &machine,

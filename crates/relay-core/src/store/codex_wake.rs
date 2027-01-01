@@ -713,6 +713,12 @@ impl Relay {
             place: Some(place.clone()),
             ..seen
         };
+        if original.binding.status == crate::machine::RegistrationStatus::Live
+            && crate::registration::pane_projection(&candidate)? == original.pane
+            && candidate.full_address().as_ref() == Some(&original.binding.address)
+        {
+            return self.qualify_unchanged_registration_topology(&candidate, &original);
+        }
         self.normalize_registration_observation(RegistrationObservationKind::Topology, &candidate)?;
         let Some(current) = self.current_registration(&candidate.name)? else {
             return Ok(None);
