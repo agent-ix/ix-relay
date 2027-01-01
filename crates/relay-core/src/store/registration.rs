@@ -2973,17 +2973,28 @@ impl Relay {
             }
         }
         let index = snapshot.hydrate_registration(&mut state, event, &mut evidence, policy)?;
-        let result = registration::transition(&state, event, &evidence, policy);
+        let mut result = registration::transition(&state, event, &evidence, policy);
+        if let Ok(transition) = &result {
+            let location_refusal = if metadata.is_none() && transition.next.pane != state.pane {
+                Some("pane update requires exact metadata projection")
+            } else if let Some(metadata) = metadata
+                && matches!(
+                    transition.next.binding.status,
+                    RegistrationStatus::Verified | RegistrationStatus::Live
+                )
+                && registration::pane_projection(metadata)? != transition.next.pane
+            {
+                Some("pane metadata lacks exact qualified committed location")
+            } else {
+                None
+            };
+            if let Some(message) = location_refusal {
+                result = Err(Rejection::new(RejectionCode::EvidenceUnknown, message));
+            }
+        }
         match &result {
             Ok(transition) if !transition.replay => {
                 let changed = transition.next.binding.revision != state.binding.revision;
-                if metadata.is_none() && transition.next.pane != state.pane {
-                    return Err(Rejection::new(
-                        RejectionCode::EvidenceUnknown,
-                        "pane update requires exact metadata projection",
-                    )
-                    .into());
-                }
                 if let Some(metadata) = metadata
                     && changed
                 {

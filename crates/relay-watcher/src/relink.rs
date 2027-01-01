@@ -113,6 +113,8 @@ pub struct Reported {
     trouble: HashSet<AgentName>,
     /// Leads whose replaced-pane marker could not be written, cleared or read.
     marker_trouble: HashSet<AgentName>,
+    /// Leads whose owning relink commit is unavailable, independently of markers.
+    relink_write_trouble: HashSet<AgentName>,
     /// Whether reading the markers is failing.
     marker_read_failing: bool,
 }
@@ -195,6 +197,9 @@ pub fn relink_moved(
         ) {
             reported.trouble.remove(name);
         }
+        if !matches!(verdict, Verdict::Relink(_)) {
+            reported.relink_write_trouble.remove(name);
+        }
         match verdict {
             Verdict::Alive => {
                 if markers.contains(name) {
@@ -265,6 +270,9 @@ pub fn relink_moved(
         .collect();
     reported.trouble.retain(|name| live.contains(name));
     reported.marker_trouble.retain(|name| live.contains(name));
+    reported
+        .relink_write_trouble
+        .retain(|name| live.contains(name));
     Ok(relinked)
 }
 
@@ -341,6 +349,7 @@ fn relink_one(
     match relay.relink_pane(reg, to, place, now_ms) {
         Ok(Some(event)) => {
             reported.trouble.remove(name);
+            reported.relink_write_trouble.remove(name);
             reported.marker_trouble.remove(name);
             log(format!(
                 "{name}: its session moved from pane {} to {to}; registration relinked",
@@ -351,7 +360,7 @@ fn relink_one(
         Ok(None) => Ok(None),
         Err(e) => {
             once_per_episode(
-                &mut reported.marker_trouble,
+                &mut reported.relink_write_trouble,
                 name,
                 e,
                 "could not relink its registration",
@@ -1555,14 +1564,17 @@ mod tests {
             let layout = one_session(snapshot, "sess-A3");
             record = observed_record(&record, &layout);
             world.set_source(&record);
-            refresh(
+            let (result, lines) = refresh(
                 &mut world,
                 &FakeHerdr(Ok(layout.clone())),
                 &mut state,
                 &mut regs,
-            )
-            .0
-            .unwrap();
+            );
+            assert!(
+                result.is_ok(),
+                "{snapshot}: {result:?}; {lines:?}; current {:?}",
+                world.state(&record)
+            );
             let current = world.state(&record);
             assert_eq!(current.binding.status, Status::Live);
             assert_eq!(current.binding.native, original.binding.native);
