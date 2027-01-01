@@ -189,6 +189,10 @@
         {
           "fact": "heartbeat_policy",
           "expected": true
+        },
+        {
+          "fact": "live_admission_available",
+          "expected": true
         }
       ],
       "target": "live",
@@ -296,6 +300,14 @@
         {
           "fact": "home_verified",
           "expected": true
+        },
+        {
+          "fact": "live_admission_available",
+          "expected": true
+        },
+        {
+          "fact": "unfenced_registration",
+          "expected": true
         }
       ],
       "target": "live",
@@ -377,6 +389,14 @@
         {
           "fact": "same_session",
           "expected": true
+        },
+        {
+          "fact": "live_admission_available",
+          "expected": true
+        },
+        {
+          "fact": "unfenced_registration",
+          "expected": true
         }
       ],
       "target": "live",
@@ -454,6 +474,10 @@
         {
           "fact": "current_generation",
           "expected": true
+        },
+        {
+          "fact": "live_admission_available",
+          "expected": true
         }
       ],
       "target": "live",
@@ -525,11 +549,16 @@
         {
           "fact": "claim_other_session",
           "expected": true
+        },
+        {
+          "fact": "claim_successor_qualified",
+          "expected": true
         }
       ],
       "target": "displaced",
       "effects": [
         "fence_generation",
+        "reserve_replacement_admission",
         "hold_new_attempts",
         "request_open_custody_recovery"
       ],
@@ -562,13 +591,18 @@
         {
           "fact": "prior_fenced",
           "expected": true
+        },
+        {
+          "fact": "replacement_intent_current",
+          "expected": true
         }
       ],
       "target": "replaced",
       "effects": [
         "fence_generation",
         "cancel_registration_deadlines",
-        "request_successor_custody"
+        "request_successor_custody",
+        "complete_replacement_intent"
       ],
       "emits": [
         "registration_replaced"
@@ -603,12 +637,21 @@
         {
           "fact": "current_generation",
           "expected": true
+        },
+        {
+          "fact": "live_admission_available",
+          "expected": true
+        },
+        {
+          "fact": "replacement_reclaim_authorized",
+          "expected": true
         }
       ],
       "target": "live",
       "effects": [
         "remove_fence",
-        "admit_live"
+        "admit_live",
+        "finish_replacement_cancellation"
       ],
       "emits": [
         "registration_claimed"
@@ -660,15 +703,52 @@
       ]
     },
     {
-      "id": "replace",
+      "id": "replacement_observed",
       "source": "M16-T18",
       "projection": "registration",
       "from": [
         "live",
+        "verified",
         "unverified",
         "relinking",
-        "stale",
-        "verified"
+        "stale"
+      ],
+      "events": [
+        "replacement_observed"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "replacement_observation_verified",
+          "expected": true
+        },
+        {
+          "fact": "no_active_replacement",
+          "expected": true
+        }
+      ],
+      "target": "unverified",
+      "effects": [
+        "fence_generation",
+        "hold_new_attempts",
+        "reserve_replacement_admission",
+        "cancel_relink_deadline"
+      ],
+      "emits": []
+    },
+    {
+      "id": "replace",
+      "source": "M16-T18",
+      "projection": "registration",
+      "from": [
+        "unverified",
+        "stale"
       ],
       "events": [
         "registration_replaced"
@@ -688,13 +768,18 @@
         {
           "fact": "prior_fenced",
           "expected": true
+        },
+        {
+          "fact": "replacement_intent_current",
+          "expected": true
         }
       ],
       "target": "replaced",
       "effects": [
         "fence_generation",
         "cancel_registration_deadlines",
-        "request_successor_custody"
+        "request_successor_custody",
+        "complete_replacement_intent"
       ],
       "emits": [
         "registration_replaced"
@@ -912,6 +997,142 @@
       "target": null,
       "effects": [],
       "emits": []
+    },
+    {
+      "id": "replacement_cancel_authorized",
+      "source": "M16-T18",
+      "projection": "registration",
+      "from": [
+        "unverified",
+        "stale"
+      ],
+      "events": [
+        "replacement_cancelled"
+      ],
+      "actors": [
+        "operator"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "claim_authorized",
+          "expected": true
+        },
+        {
+          "fact": "replacement_cancellation_verified",
+          "expected": true
+        }
+      ],
+      "target": null,
+      "effects": [
+        "cancel_replacement_admission"
+      ],
+      "emits": []
+    },
+    {
+      "id": "replacement_reverified",
+      "source": "M16-T08",
+      "projection": "registration",
+      "from": [
+        "unverified"
+      ],
+      "events": [
+        "registration_verified"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "topology_verified",
+          "expected": true
+        },
+        {
+          "fact": "current_generation",
+          "expected": true
+        },
+        {
+          "fact": "home_verified",
+          "expected": true
+        },
+        {
+          "fact": "replacement_reclaim_authorized",
+          "expected": true
+        },
+        {
+          "fact": "live_admission_available",
+          "expected": true
+        }
+      ],
+      "target": "live",
+      "effects": [
+        "remove_fence",
+        "admit_live",
+        "finish_replacement_cancellation"
+      ],
+      "emits": [
+        "registration_verified"
+      ]
+    },
+    {
+      "id": "stale_replacement_reverified",
+      "source": "M16-T10",
+      "projection": "registration",
+      "from": [
+        "stale"
+      ],
+      "events": [
+        "registration_verified"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "topology_verified",
+          "expected": true
+        },
+        {
+          "fact": "current_generation",
+          "expected": true
+        },
+        {
+          "fact": "home_verified",
+          "expected": true
+        },
+        {
+          "fact": "same_session",
+          "expected": true
+        },
+        {
+          "fact": "replacement_reclaim_authorized",
+          "expected": true
+        },
+        {
+          "fact": "live_admission_available",
+          "expected": true
+        }
+      ],
+      "target": "live",
+      "effects": [
+        "remove_fence",
+        "admit_live",
+        "finish_replacement_cancellation"
+      ],
+      "emits": [
+        "registration_verified"
+      ]
     }
   ]
 }

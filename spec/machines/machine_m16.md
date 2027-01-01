@@ -48,103 +48,123 @@ operating_contract:
 
 Selection evaluates all applicable guards with the FR-020 truth algebra. Unknown or conflicting evidence grants no effect. All writes compare expected subject/address/custody revisions; original disposition, deadline and outbox survive restart. Effects are those named by the selected JSON row and verified through the owning adapters.
 
+## Replacement producer binding
+
+T18's replacement_observed variant produces the exact fence/admission hold before successor T05 can become Live. Final T18/T15 consume actual successor Live and the same intent/fence; cancellation and original revalidation preserve the address reservation until atomic safe admission. FR-1576 defines the complete original-intent and negative/recovery contract.
+
 ## Operations
 
 ### request
 
-Source `M16-T01`. Actors: native_hook, launcher. Inputs: registration_requested, policy_resolved. Guard: actor_authorized and genuine_start and exact_identity and current_generation and new_request and verification_policy. Target: pending. Permitted effects: persist_request, start_verification_deadline. Emitted kinds: none. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T01`. Actors native_hook, launcher; inputs registration_requested, policy_resolved; guard actor_authorized and genuine_start and exact_identity and current_generation and new_request and verification_policy; target pending; effects persist_request, start_verification_deadline; emitted none. These operands are attributable records under FR-1576, not caller flags.
 
 ### request_invalid
 
-Source `M16-T02`. Actors: native_hook, launcher. Inputs: registration_requested. Guard: actor_authorized and request_invalid. Target: unchanged. Permitted effects: refuse_request. Emitted kinds: none. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T02`. Actors native_hook, launcher; inputs registration_requested; guard actor_authorized and request_invalid; target unchanged; effects refuse_request; emitted none. These operands are attributable records under FR-1576, not caller flags.
 
 ### verify
 
-Source `M16-T03`. Actors: watcher. Inputs: registration_verified. Guard: actor_authorized and topology_verified and current_generation and home_verified. Target: verified. Permitted effects: bind_registration, cancel_verification_deadline. Emitted kinds: registration_verified. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T03`. Actors watcher; inputs registration_verified; guard actor_authorized and topology_verified and current_generation and home_verified; target verified; effects bind_registration, cancel_verification_deadline; emitted registration_verified. These operands are attributable records under FR-1576, not caller flags.
 
 ### verification_expired
 
-Source `M16-T04`. Actors: clock. Inputs: verification_deadline_elapsed. Guard: actor_authorized and verification_deadline_current and deadline_elapsed. Target: pruned. Permitted effects: remove_request, consume_deadline. Emitted kinds: registration_pruned. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T04`. Actors clock; inputs verification_deadline_elapsed; guard actor_authorized and verification_deadline_current and deadline_elapsed; target pruned; effects remove_request, consume_deadline; emitted registration_pruned. These operands are attributable records under FR-1576, not caller flags.
 
 ### first_heartbeat
 
-Source `M16-T05`. Actors: watcher, native_owner. Inputs: registration_renewed, native_session_started. Guard: actor_authorized and current_generation and heartbeat_current and heartbeat_policy. Target: live. Permitted effects: admit_live, renew_registration_lease, mark_publication_dirty. Emitted kinds: none. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T05`. Actors watcher, native_owner; inputs registration_renewed, native_session_started; guard actor_authorized and current_generation and heartbeat_current and heartbeat_policy and live_admission_available; target live; effects admit_live, renew_registration_lease, mark_publication_dirty; emitted none. These operands are attributable records under FR-1576, not caller flags.
 
 ### heartbeat
 
-Source `M16-T06`. Actors: watcher. Inputs: registration_renewed. Guard: actor_authorized and current_generation and heartbeat_current and heartbeat_policy. Target: live. Permitted effects: renew_registration_lease. Emitted kinds: none. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T06`. Actors watcher; inputs registration_renewed; guard actor_authorized and current_generation and heartbeat_current and heartbeat_policy; target live; effects renew_registration_lease; emitted none. These operands are attributable records under FR-1576, not caller flags.
 
 ### topology_lost
 
-Source `M16-T07`. Actors: watcher, clock. Inputs: directory_refresh_failed, publication_deadline_elapsed. Guard: actor_authorized and topology_loss_current. Target: unverified. Permitted effects: hold_new_attempts. Emitted kinds: none. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T07`. Actors watcher, clock; inputs directory_refresh_failed, publication_deadline_elapsed; guard actor_authorized and topology_loss_current; target unverified; effects hold_new_attempts; emitted none. These operands are attributable records under FR-1576, not caller flags.
 
 ### reverify
 
-Source `M16-T08`. Actors: watcher. Inputs: registration_verified. Guard: actor_authorized and topology_verified and current_generation and home_verified. Target: live. Permitted effects: admit_live. Emitted kinds: registration_verified. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T08`. Actors watcher; inputs registration_verified; guard actor_authorized and topology_verified and current_generation and home_verified and live_admission_available and unfenced_registration; target live; effects admit_live; emitted registration_verified. These operands are attributable records under FR-1576, not caller flags.
 
 ### registration_expired
 
-Source `M16-T09`. Actors: clock. Inputs: registration_deadline_elapsed. Guard: actor_authorized and registration_deadline_current and deadline_elapsed. Target: stale. Permitted effects: hold_new_attempts, request_open_custody_recovery, start_stale_age. Emitted kinds: registration_expired. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T09`. Actors clock; inputs registration_deadline_elapsed; guard actor_authorized and registration_deadline_current and deadline_elapsed; target stale; effects hold_new_attempts, request_open_custody_recovery, start_stale_age; emitted registration_expired. These operands are attributable records under FR-1576, not caller flags.
 
 ### stale_reverify
 
-Source `M16-T10`. Actors: watcher. Inputs: registration_verified. Guard: actor_authorized and topology_verified and current_generation and home_verified and same_session. Target: live. Permitted effects: admit_live. Emitted kinds: registration_verified. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T10`. Actors watcher; inputs registration_verified; guard actor_authorized and topology_verified and current_generation and home_verified and same_session and live_admission_available and unfenced_registration; target live; effects admit_live; emitted registration_verified. These operands are attributable records under FR-1576, not caller flags.
 
 ### move_observed
 
-Source `M16-T11`. Actors: watcher. Inputs: directory_published. Guard: actor_authorized and same_session_moved and current_generation and relink_policy. Target: relinking. Permitted effects: hold_new_attempts, start_relink_deadline. Emitted kinds: none. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T11`. Actors watcher; inputs directory_published; guard actor_authorized and same_session_moved and current_generation and relink_policy; target relinking; effects hold_new_attempts, start_relink_deadline; emitted none. These operands are attributable records under FR-1576, not caller flags.
 
 ### relink
 
-Source `M16-T12`. Actors: watcher. Inputs: registration_relinked. Guard: actor_authorized and topology_verified and same_session_moved and current_generation. Target: live. Permitted effects: update_place, cancel_relink_deadline, admit_live. Emitted kinds: registration_relinked. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T12`. Actors watcher; inputs registration_relinked; guard actor_authorized and topology_verified and same_session_moved and current_generation and live_admission_available; target live; effects update_place, cancel_relink_deadline, admit_live; emitted registration_relinked. These operands are attributable records under FR-1576, not caller flags.
 
 ### relink_expired
 
-Source `M16-T13`. Actors: clock. Inputs: relink_deadline_elapsed. Guard: actor_authorized and relink_deadline_current and deadline_elapsed. Target: unverified. Permitted effects: hold_new_attempts, consume_deadline. Emitted kinds: none. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T13`. Actors clock; inputs relink_deadline_elapsed; guard actor_authorized and relink_deadline_current and deadline_elapsed; target unverified; effects hold_new_attempts, consume_deadline; emitted none. These operands are attributable records under FR-1576, not caller flags.
 
 ### claim
 
-Source `M16-T14`. Actors: operator. Inputs: registration_claimed. Guard: actor_authorized and claim_authorized and claim_other_session. Target: displaced. Permitted effects: fence_generation, hold_new_attempts, request_open_custody_recovery. Emitted kinds: registration_claimed. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T14`. Actors operator; inputs registration_claimed; guard actor_authorized and claim_authorized and claim_other_session and claim_successor_qualified; target displaced; effects fence_generation, reserve_replacement_admission, hold_new_attempts, request_open_custody_recovery; emitted registration_claimed. These operands are attributable records under FR-1576, not caller flags.
 
 ### displaced_replaced
 
-Source `M16-T15`. Actors: watcher. Inputs: registration_replaced. Guard: actor_authorized and successor_verified and prior_fenced. Target: replaced. Permitted effects: fence_generation, cancel_registration_deadlines, request_successor_custody. Emitted kinds: registration_replaced. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T15`. Actors watcher; inputs registration_replaced; guard actor_authorized and successor_verified and prior_fenced and replacement_intent_current; target replaced; effects fence_generation, cancel_registration_deadlines, request_successor_custody, complete_replacement_intent; emitted registration_replaced. These operands are attributable records under FR-1576, not caller flags.
 
 ### reclaim
 
-Source `M16-T16`. Actors: operator. Inputs: registration_claimed. Guard: actor_authorized and claim_authorized and not claim_other_session and current_generation. Target: live. Permitted effects: remove_fence, admit_live. Emitted kinds: registration_claimed. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T16`. Actors operator; inputs registration_claimed; guard actor_authorized and claim_authorized and not claim_other_session and current_generation and live_admission_available and replacement_reclaim_authorized; target live; effects remove_fence, admit_live, finish_replacement_cancellation; emitted registration_claimed. These operands are attributable records under FR-1576, not caller flags.
 
 ### displaced_ended
 
-Source `M16-T17`. Actors: clock. Inputs: displaced_deadline_elapsed. Guard: actor_authorized and native_end_verified and displaced_deadline_current and deadline_elapsed and no_successor. Target: stale. Permitted effects: hold_new_attempts, request_open_custody_recovery, start_stale_age. Emitted kinds: registration_expired. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T17`. Actors clock; inputs displaced_deadline_elapsed; guard actor_authorized and native_end_verified and displaced_deadline_current and deadline_elapsed and no_successor; target stale; effects hold_new_attempts, request_open_custody_recovery, start_stale_age; emitted registration_expired. These operands are attributable records under FR-1576, not caller flags.
+
+### replacement_observed
+
+Source `M16-T18`. Actors watcher; inputs replacement_observed; guard actor_authorized and replacement_observation_verified and no_active_replacement; target unverified; effects fence_generation, hold_new_attempts, reserve_replacement_admission, cancel_relink_deadline; emitted none. These operands are attributable records under FR-1576, not caller flags.
 
 ### replace
 
-Source `M16-T18`. Actors: watcher. Inputs: registration_replaced. Guard: actor_authorized and successor_verified and prior_fenced. Target: replaced. Permitted effects: fence_generation, cancel_registration_deadlines, request_successor_custody. Emitted kinds: registration_replaced. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T18`. Actors watcher; inputs registration_replaced; guard actor_authorized and successor_verified and prior_fenced and replacement_intent_current; target replaced; effects fence_generation, cancel_registration_deadlines, request_successor_custody, complete_replacement_intent; emitted registration_replaced. These operands are attributable records under FR-1576, not caller flags.
 
 ### retire
 
-Source `M16-T19`. Actors: watcher, launcher. Inputs: registration_retired. Guard: actor_authorized and retirement_verified. Target: retired. Permitted effects: fence_generation, cancel_registration_deadlines, request_retired_custody. Emitted kinds: registration_retired. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T19`. Actors watcher, launcher; inputs registration_retired; guard actor_authorized and retirement_verified; target retired; effects fence_generation, cancel_registration_deadlines, request_retired_custody; emitted registration_retired. These operands are attributable records under FR-1576, not caller flags.
 
 ### native_ended
 
-Source `M16-T20`. Actors: native_owner. Inputs: native_session_ended. Guard: actor_authorized and native_end_verified and current_generation. Target: unverified. Permitted effects: hold_new_attempts. Emitted kinds: none. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T20`. Actors native_owner; inputs native_session_ended; guard actor_authorized and native_end_verified and current_generation; target unverified; effects hold_new_attempts; emitted none. These operands are attributable records under FR-1576, not caller flags.
 
 ### prune
 
-Source `M16-T21`. Actors: retention. Inputs: prune_requested. Guard: actor_authorized and stale_age_elapsed and custody_accounted. Target: pruned. Permitted effects: remove_binding. Emitted kinds: registration_pruned. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T21`. Actors retention; inputs prune_requested; guard actor_authorized and stale_age_elapsed and custody_accounted; target pruned; effects remove_binding; emitted registration_pruned. These operands are attributable records under FR-1576, not caller flags.
 
 ### prune_refused
 
-Source `M16-T22`. Actors: retention. Inputs: prune_requested. Guard: actor_authorized and stale_age_elapsed and not custody_accounted. Target: unchanged. Permitted effects: refuse_custody. Emitted kinds: none. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T22`. Actors retention; inputs prune_requested; guard actor_authorized and stale_age_elapsed and not custody_accounted; target unchanged; effects refuse_custody; emitted none. These operands are attributable records under FR-1576, not caller flags.
 
 ### request_duplicate
 
-Source `M16-T23`. Actors: native_hook, launcher. Inputs: registration_requested. Guard: actor_authorized and same_business_request. Target: unchanged. Permitted effects: return_original_disposition. Emitted kinds: none. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T23`. Actors native_hook, launcher; inputs registration_requested; guard actor_authorized and same_business_request; target unchanged; effects return_original_disposition; emitted none. These operands are attributable records under FR-1576, not caller flags.
 
 ### stale_evidence
 
-Source `M16-T24`. Actors: watcher. Inputs: registration_verified, registration_renewed, registration_relinked. Guard: actor_authorized and old_generation. Target: unchanged. Permitted effects: none. Emitted kinds: none. Concrete evidence and exact effect payload construction are defined by FR-1576, not anonymous Boolean properties.
+Source `M16-T24`. Actors watcher; inputs registration_verified, registration_renewed, registration_relinked; guard actor_authorized and old_generation; target unchanged; effects none; emitted none. These operands are attributable records under FR-1576, not caller flags.
+
+### replacement_cancel_authorized
+
+Source `M16-T18`. Actors operator; inputs replacement_cancelled; guard actor_authorized and claim_authorized and replacement_cancellation_verified; target unchanged; effects cancel_replacement_admission; emitted none. These operands are attributable records under FR-1576, not caller flags.
+
+### replacement_reverified
+
+Source `M16-T08`. Actors watcher; inputs registration_verified; guard actor_authorized and topology_verified and current_generation and home_verified and replacement_reclaim_authorized and live_admission_available; target live; effects remove_fence, admit_live, finish_replacement_cancellation; emitted registration_verified. These operands are attributable records under FR-1576, not caller flags.
+
+### stale_replacement_reverified
+
+Source `M16-T10`. Actors watcher; inputs registration_verified; guard actor_authorized and topology_verified and current_generation and home_verified and same_session and replacement_reclaim_authorized and live_admission_available; target live; effects remove_fence, admit_live, finish_replacement_cancellation; emitted registration_verified. These operands are attributable records under FR-1576, not caller flags.
 
 ## States
 
@@ -170,25 +190,27 @@ Source `M16-T24`. Actors: watcher. Inputs: registration_verified, registration_r
 | absent | absent | request_invalid | actor_authorized and request_invalid |  |
 | pending | verified | verify | actor_authorized and topology_verified and current_generation and home_verified | registration_verified |
 | pending | pruned | verification_expired | actor_authorized and verification_deadline_current and deadline_elapsed | registration_pruned |
-| verified | live | first_heartbeat | actor_authorized and current_generation and heartbeat_current and heartbeat_policy |  |
+| verified | live | first_heartbeat | actor_authorized and current_generation and heartbeat_current and heartbeat_policy and live_admission_available |  |
 | live | live | heartbeat | actor_authorized and current_generation and heartbeat_current and heartbeat_policy |  |
 | live | unverified | topology_lost | actor_authorized and topology_loss_current |  |
-| unverified | live | reverify | actor_authorized and topology_verified and current_generation and home_verified | registration_verified |
+| unverified | live | reverify | actor_authorized and topology_verified and current_generation and home_verified and live_admission_available and unfenced_registration | registration_verified |
 | live | stale | registration_expired | actor_authorized and registration_deadline_current and deadline_elapsed | registration_expired |
 | unverified | stale | registration_expired | actor_authorized and registration_deadline_current and deadline_elapsed | registration_expired |
-| stale | live | stale_reverify | actor_authorized and topology_verified and current_generation and home_verified and same_session | registration_verified |
+| stale | live | stale_reverify | actor_authorized and topology_verified and current_generation and home_verified and same_session and live_admission_available and unfenced_registration | registration_verified |
 | live | relinking | move_observed | actor_authorized and same_session_moved and current_generation and relink_policy |  |
-| relinking | live | relink | actor_authorized and topology_verified and same_session_moved and current_generation | registration_relinked |
+| relinking | live | relink | actor_authorized and topology_verified and same_session_moved and current_generation and live_admission_available | registration_relinked |
 | relinking | unverified | relink_expired | actor_authorized and relink_deadline_current and deadline_elapsed |  |
-| live | displaced | claim | actor_authorized and claim_authorized and claim_other_session | registration_claimed |
-| displaced | replaced | displaced_replaced | actor_authorized and successor_verified and prior_fenced | registration_replaced |
-| displaced | live | reclaim | actor_authorized and claim_authorized and not claim_other_session and current_generation | registration_claimed |
+| live | displaced | claim | actor_authorized and claim_authorized and claim_other_session and claim_successor_qualified | registration_claimed |
+| displaced | replaced | displaced_replaced | actor_authorized and successor_verified and prior_fenced and replacement_intent_current | registration_replaced |
+| displaced | live | reclaim | actor_authorized and claim_authorized and not claim_other_session and current_generation and live_admission_available and replacement_reclaim_authorized | registration_claimed |
 | displaced | stale | displaced_ended | actor_authorized and native_end_verified and displaced_deadline_current and deadline_elapsed and no_successor | registration_expired |
-| live | replaced | replace | actor_authorized and successor_verified and prior_fenced | registration_replaced |
-| unverified | replaced | replace | actor_authorized and successor_verified and prior_fenced | registration_replaced |
-| relinking | replaced | replace | actor_authorized and successor_verified and prior_fenced | registration_replaced |
-| stale | replaced | replace | actor_authorized and successor_verified and prior_fenced | registration_replaced |
-| verified | replaced | replace | actor_authorized and successor_verified and prior_fenced | registration_replaced |
+| live | unverified | replacement_observed | actor_authorized and replacement_observation_verified and no_active_replacement |  |
+| verified | unverified | replacement_observed | actor_authorized and replacement_observation_verified and no_active_replacement |  |
+| unverified | unverified | replacement_observed | actor_authorized and replacement_observation_verified and no_active_replacement |  |
+| relinking | unverified | replacement_observed | actor_authorized and replacement_observation_verified and no_active_replacement |  |
+| stale | unverified | replacement_observed | actor_authorized and replacement_observation_verified and no_active_replacement |  |
+| unverified | replaced | replace | actor_authorized and successor_verified and prior_fenced and replacement_intent_current | registration_replaced |
+| stale | replaced | replace | actor_authorized and successor_verified and prior_fenced and replacement_intent_current | registration_replaced |
 | live | retired | retire | actor_authorized and retirement_verified | registration_retired |
 | unverified | retired | retire | actor_authorized and retirement_verified | registration_retired |
 | stale | retired | retire | actor_authorized and retirement_verified | registration_retired |
@@ -214,7 +236,10 @@ Source `M16-T24`. Actors: watcher. Inputs: registration_verified, registration_r
 | replaced | replaced | stale_evidence | actor_authorized and old_generation |  |
 | retired | retired | stale_evidence | actor_authorized and old_generation |  |
 | pruned | pruned | stale_evidence | actor_authorized and old_generation |  |
-
+| unverified | unverified | replacement_cancel_authorized | actor_authorized and claim_authorized and replacement_cancellation_verified |  |
+| stale | stale | replacement_cancel_authorized | actor_authorized and claim_authorized and replacement_cancellation_verified |  |
+| unverified | live | replacement_reverified | actor_authorized and topology_verified and current_generation and home_verified and replacement_reclaim_authorized and live_admission_available | registration_verified |
+| stale | live | stale_replacement_reverified | actor_authorized and topology_verified and current_generation and home_verified and same_session and replacement_reclaim_authorized and live_admission_available | registration_verified |
 ## Source completeness
 
 All source rows in this projection are normalized. T01 registration creation, T02 refusal and the distinct verification/relink elapsed inputs are explicit. Current actor, identity, policy and custody evidence remain required; absence of production approval is an unknown outcome rather than an omitted row.
