@@ -10,10 +10,10 @@ The owning M15/M16 specification binds these fields to exact issuing authorities
 
 ## Properties
 
-| Field | Type | Multiplicity | Constraints |
-|---|---|---|---|
-| host | JsonObject | 1..1 | Authenticated owning host and watcher |
-| publication_generation | Integer | 1..1 | Monotonic observation generation |
-| revision | Integer | 1..1 | Current committed state revision |
-| topology | JsonObject | 1..1 | Complete local observation reference |
-| deadline | JsonObject | 1..1 | Original P13 clock instance |
+| Field | Type | Multiplicity | Constraints | Description |
+|---|---|---|---|---|
+| host | JsonObject | 1..1 |  | Authenticated owning host and watcher |
+| publication_generation | Integer | 1..1 |  | Monotonic observation generation |
+| revision | Integer | 1..1 |  | Current committed state revision |
+| topology | JsonObject | 1..1 |  | Complete local observation reference |
+| deadline | JsonObject | 1..1 |  | Original P13 clock instance |

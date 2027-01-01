@@ -24,13 +24,13 @@ operating_contract:
 
 ## Properties
 
-| Field | Type | Multiplicity | Constraints |
-|---|---|---|---|
-| subject | JsonObject | 1..1 | Exact issuer-qualified subject and generation |
-| revision | Integer | 1..1 | Nonnegative expected revision |
-| event | JsonObject | 1..1 | Authenticated origin and immutable original identity |
-| evidence | JsonObject | 1..1 | Attributable typed source records, not self-reported guard flags |
-| policy | JsonObject | 1..1 | Exact approved model, clock and provider bindings |
+| Field | Type | Multiplicity | Constraints | Description |
+|---|---|---|---|---|
+| subject | JsonObject | 1..1 |  | Exact issuer-qualified subject and generation |
+| revision | Integer | 1..1 |  | Nonnegative expected revision |
+| event | JsonObject | 1..1 |  | Authenticated origin and immutable original identity |
+| evidence | JsonObject | 1..1 |  | Attributable typed source records, not self-reported guard flags |
+| policy | JsonObject | 1..1 |  | Exact approved model, clock and provider bindings |
 
 ## Invariants
 
