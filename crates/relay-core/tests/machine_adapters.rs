@@ -414,7 +414,7 @@ impl FixtureDirectoryOwner {
                                 if domain == SourceDomain::Herdr {
                                     "topology-owner"
                                 } else {
-                                    "native-roster-owner"
+                                    "native-owner"
                                 },
                                 &Uuid::new_v4().to_string(),
                             ),
