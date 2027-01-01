@@ -1993,11 +1993,19 @@ impl Relay {
     pub(super) fn machine_native_target(
         &mut self,
         queue: &AgentName,
-    ) -> Result<Option<crate::OpenShellRegistration>> {
+    ) -> Result<Option<crate::OpenShellRecipient>> {
         let Some(state) = self.machine_binding_for_queue(queue)? else {
             return Ok(None);
         };
         Snapshot::new(self).read(&field("native-target", &state.binding.identity)?)
+    }
+
+    pub(super) fn native_credential_cut(&mut self, queue: &AgentName) -> Result<Option<(RegistrationBindingRef, Vec<(String, super::PublicationFence)>)>> {
+        let mut snapshot = Snapshot::new(self);
+        let Some(subject): Option<IdentityRef> = snapshot.read(&field("queue", queue)?)? else { return Ok(None); };
+        let Some(state): Option<registration::State> = snapshot.read(&registration_field(&subject)?)? else { return Ok(None); };
+        if state.binding.identity != subject || state.binding.queue != *queue || matches!(state.binding.status, RegistrationStatus::Absent | RegistrationStatus::Pruned) { return Ok(None); }
+        Ok(Some((state.binding, snapshot.enqueue_fences())))
     }
 
     /// Return eligibility only from current M16 state, original P15 and sole
@@ -2185,7 +2193,7 @@ impl Relay {
         source: &registration::Evidence,
         policy: &registration::Policy,
         metadata: Option<&crate::Registration>,
-        native_target: Option<&crate::OpenShellRegistration>,
+        native_target: Option<&crate::OpenShellRecipient>,
         envelope: &E,
     ) -> Result<Committed<registration::Transition>> {
         event.identity.validate()?;
@@ -2329,10 +2337,10 @@ impl Relay {
                     )?;
                     snapshot.write(field("metadata", &binding.identity)?, metadata)?;
                     if let Some(target) = native_target {
-                        let address = target.recipient.validate()?;
+                        let address = target.validate()?;
                         if metadata.kind != crate::OPENSHELL_KIND
                             || address != binding.address
-                            || target.recipient.thread_id != binding.native.subject.id
+                            || target.thread_id != binding.native.subject.id
                         {
                             return Err(Rejection::new(
                                 RejectionCode::InvalidInput,
@@ -2340,15 +2348,9 @@ impl Relay {
                             )
                             .into());
                         }
-                        for value in &target.exec_env {
-                            value.validate()?;
-                        }
-                        if let Some(profile) = &target.client_profile {
-                            profile.validate()?;
-                        }
                         let target_field = field("native-target", &binding.identity)?;
                         if let Some(original) =
-                            snapshot.read::<crate::OpenShellRegistration>(&target_field)?
+                            snapshot.read::<crate::OpenShellRecipient>(&target_field)?
                             && original != *target
                         {
                             return Err(Rejection::new(

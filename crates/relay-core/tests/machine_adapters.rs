@@ -307,6 +307,12 @@ impl FixtureOwner {
     }
 }
 impl RegistrationOwnerPort for FixtureOwner {
+    fn qualify_native_credential(&self, recipient: &OpenShellRecipient, binding: &RegistrationBindingRef) -> Result<EvidenceRef, EvidenceGap> {
+        let records = self.records.lock().expect("native credential source records");
+        let record = records.get(&recipient.thread_id).ok_or_else(|| gap("unknown_native_credential_target"))?;
+        if record.target.as_ref() != Some(recipient) || record.native != binding.native || record.subject != binding.identity { return Err(gap("native_credential_binding_changed")); }
+        Ok(EvidenceRef { identity: id("native_credential_qualification", "native-owner", &Uuid::new_v4().to_string()), subject: binding.identity.clone(), revision: binding.revision, generation: Some(binding.native.clone()) })
+    }
     fn verify_withdrawal(
         &self,
         recipient: &OpenShellRecipient,
@@ -501,7 +507,6 @@ impl RegistrationOwnerPort for FixtureOwner {
                 || observation
                     .native_target
                     .as_ref()
-                    .map(|target| &target.recipient)
                     != record.target.as_ref()
                 || observation.withdrawal != *self.withdrawal.lock().expect("withdrawal readback")
             {
@@ -518,7 +523,14 @@ impl RegistrationOwnerPort for FixtureOwner {
     }
 }
 struct QualificationOnly(Arc<FixtureOwner>);
+struct NoCredentialQualification(Arc<FixtureOwner>);
+impl RegistrationOwnerPort for NoCredentialQualification {
+    fn qualify(&self, observation: &RegistrationObservation, current: Option<&State>) -> Result<RegistrationAdmission, EvidenceGap> { self.0.qualify(observation, current) }
+}
 impl RegistrationOwnerPort for QualificationOnly {
+    fn qualify_native_credential(&self, recipient: &OpenShellRecipient, binding: &RegistrationBindingRef) -> Result<EvidenceRef, EvidenceGap> {
+        self.0.qualify_native_credential(recipient, binding)
+    }
     fn qualify(
         &self,
         observation: &RegistrationObservation,
@@ -817,6 +829,82 @@ fn machine_unknown<T: std::fmt::Debug>(
         }
         other => panic!("expected typed machine refusal, got {other:?}"),
     }
+}
+
+#[test]
+#[trace("FR-19430-AC-8", "FR-1576-AC-2", "FR-1576-AC-4")]
+fn private_native_credentials_preserve_old_token_cas_without_copying_sensitive_values() {
+    let mut bus = Bus::new("private-native-credential", policies(60_000), false);
+    let record = NativeRecord::new(bus.relay.relay_now_ms().expect("server time"), "native", true);
+    bus.owner.add(&record);
+    let target = record.target.as_ref().expect("exact native target");
+    let environment = [relay_core::OpenShellExecEnv { name: "SWM1653_FIXTURE_TOKEN".into(), value: format!("synthetic-manifest-{}", Uuid::new_v4()) }];
+    let first = Uuid::new_v4().to_string();
+    assert_eq!(bus.relay.register_openshell_with_run_token(&record.registration, target, &environment, None, &first, None).expect("qualified native and credential producers"), first);
+    let observation = bus.owner.last();
+    assert_eq!(observation.native_target.as_ref(), Some(target));
+    let observation_json = serde_json::to_string(&observation).expect("nonsecret observation codec");
+    let observation_debug = format!("{observation:?}");
+    for text in [&observation_json, &observation_debug] {
+        assert!(!text.contains(&first) && !text.contains(&environment[0].value) && !text.contains("sha256:"));
+    }
+    bus.qualify_observation(&record, Purpose::Topology);
+    bus.relay.commit_identity(&IdentityCommit { registration: Some(record.registration.clone()), ..Default::default() }).expect("actual qualified first heartbeat");
+    let live = bus.state(&record);
+    assert_eq!(live.binding.status, Status::Live);
+    let key = format!("{}openshell:recipients", bus.prefix);
+    let original: String = bus.raw.hget(&key, record.registration.name.as_str()).expect("private credential record");
+    let private: relay_core::OpenShellRegistration = serde_json::from_str(&original).expect("exact private shared record");
+    assert!(private.run_token_verifier.as_ref().is_some_and(|value| value.starts_with("sha256:")));
+    assert!(!original.contains(&first));
+    assert!(original.contains(&environment[0].value));
+    let private_debug = format!("{private:?}");
+    assert!(!private_debug.contains("sha256:") && !private_debug.contains(&environment[0].value));
+    assert!(bus.hash().values().all(|value| !value.contains("sha256:") && !value.contains(&first) && !value.contains(&environment[0].value)));
+    bus.relay.register_openshell_with_run_token(&record.registration, target, &environment, None, &first, None).expect("exact original token replay");
+    let unchanged: String = bus.raw.hget(&key, record.registration.name.as_str()).expect("same private original");
+    assert_eq!(unchanged, original);
+    let second = Uuid::new_v4().to_string();
+    assert!(matches!(bus.relay.register_openshell_with_run_token(&record.registration, target, &environment, None, &second, None), Err(Error::Machine(ref rejection)) if rejection.code == RejectionCode::Blocked));
+    let wrong = Uuid::new_v4().to_string();
+    assert!(matches!(bus.relay.register_openshell_with_run_token(&record.registration, target, &environment, None, &second, Some(&wrong)), Err(Error::Machine(ref rejection)) if rejection.code == RejectionCode::Blocked));
+    let after_refusal: String = bus.raw.hget(&key, record.registration.name.as_str()).expect("old token remains current");
+    assert_eq!(after_refusal, original);
+    let url = std::env::var("IX_RELAY_TEST_URL").expect("explicit isolated Redis URL");
+    let mut unavailable = Relay::connect(&url, Duration::from_secs(3)).expect("independent qualified port client").with_prefix(&bus.prefix).with_machine_policies(policies(60_000)).with_registration_owner(Arc::new(NoCredentialQualification(bus.owner.clone())));
+    let unknown = machine_unknown(unavailable.register_openshell_with_run_token(&record.registration, target, &environment, None, &second, Some(&first)));
+    assert!(unknown.gaps.iter().any(|gap| gap.cause == "native_credential_owner_qualification_unavailable"));
+    let after_unknown: String = bus.raw.hget(&key, record.registration.name.as_str()).expect("unknown did not rotate credentials");
+    assert_eq!(after_unknown, original);
+    bus.relay.register_openshell_with_run_token(&record.registration, target, &environment, None, &second, Some(&first)).expect("actual authorized old-token rotation");
+    let rotated: String = bus.raw.hget(&key, record.registration.name.as_str()).expect("rotated private verifier");
+    assert_ne!(rotated, original);
+    assert_eq!(bus.state(&record), live, "credential rotation is not a lifecycle move");
+    let attempted = Uuid::new_v4().to_string();
+    let winner = Uuid::new_v4().to_string();
+    let (guarded, fault) = machine_fault::intercept(&url, &bus.prefix, machine_fault::Fault::PauseBeforeNativeCredential);
+    let mut guarded = guarded.with_machine_policies(policies(60_000)).with_registration_owner(bus.owner.clone());
+    let result = std::thread::scope(|scope| {
+        let registration = &record.registration;
+        let attempted = &attempted;
+        let second = &second;
+        let environment = &environment;
+        let pending = scope.spawn(move || { let result = guarded.register_openshell_with_run_token(registration, target, environment, None, attempted, Some(second)); drop(guarded); result });
+        fault.wait_paused();
+        bus.relay.register_openshell_with_run_token(&record.registration, target, environment, None, &winner, Some(second)).expect("competing actual old-token CAS winner");
+        let winner_record: String = bus.raw.hget(&key, record.registration.name.as_str()).expect("winning private original");
+        fault.release();
+        let result = pending.join().expect("owned bounded credential CAS thread");
+        let retained: String = bus.raw.hget(&key, record.registration.name.as_str()).expect("credential race retains winning original");
+        assert_eq!(retained, winner_record);
+        result
+    });
+    let report = fault.finish();
+    assert_eq!(report.commits, 1);
+    assert_eq!(report.reply, 0);
+    assert!(matches!(result, Err(Error::Machine(ref rejection)) if rejection.code == RejectionCode::StaleRevision));
+    assert_eq!(bus.state(&record), live);
+    assert!(bus.hash().values().all(|value| !value.contains("sha256:") && !value.contains(&environment[0].value) && !value.contains(&winner) && !value.contains(&attempted)));
 }
 fn message(record: &NativeRecord, now: i64) -> Message {
     Message {
@@ -1482,9 +1570,8 @@ fn withdrawal_verifier_requires_actual_metadata_target_and_persists_only_qualifi
         observation
             .native_target
             .as_ref()
-            .expect("actual retained native target")
-            .recipient,
-        *target
+            .expect("actual retained native target"),
+        target
     );
     let fields = bus.hash();
     assert!(fields.values().all(|raw| !raw.contains(credential.as_str())

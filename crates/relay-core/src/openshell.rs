@@ -23,7 +23,7 @@ pub struct OpenShellRecipient {
 }
 
 /// Native recipient plus explicitly approved non-secret launch environment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenShellRegistration {
     /// The six-field handle emitted by SPAWN.
@@ -37,6 +37,17 @@ pub struct OpenShellRegistration {
     /// Explicitly approved process environment from the launch manifest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exec_env: Vec<OpenShellExecEnv>,
+}
+
+impl std::fmt::Debug for OpenShellRegistration {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("OpenShellRegistration")
+            .field("recipient", &self.recipient)
+            .field("run_token_verifier", &"[redacted]")
+            .field("client_profile", &"[private]")
+            .field("exec_env", &"[redacted]")
+            .finish()
+    }
 }
 
 /// Client profile captured when this native registration was created.

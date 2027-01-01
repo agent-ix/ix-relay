@@ -28,8 +28,9 @@ pub struct RegistrationObservation {
     pub registration: Registration,
     /// Separately qualified native-generation input, absent on the v1 protocol.
     pub admission: Option<RegistrationAdmission>,
-    /// Exact native provider handle, when this observation supplies one.
-    pub native_target: Option<crate::OpenShellRegistration>,
+    /// Exact nonsecret native handle; credential/profile/environment values
+    /// remain exclusively in the private native credential store.
+    pub native_target: Option<crate::OpenShellRecipient>,
     /// Exact provider readback at retirement; unknown state is not ProviderGone.
     pub retirement: Option<crate::OpenShellLifecycleProof>,
     /// Qualified nonsecret withdrawal proof, never a credential or verifier.
@@ -91,6 +92,15 @@ impl RegistrationObservation {
 /// Qualified owning input port used by native hooks, watchers, operators and
 /// retention. It produces the shared Event/Evidence; it cannot select a row.
 pub trait RegistrationOwnerPort: Send + Sync {
+    /// Read-only owner qualification for this exact native credential binding.
+    /// The Relay credential store separately enforces its old-token CAS.
+    fn qualify_native_credential(
+        &self,
+        _recipient: &crate::OpenShellRecipient,
+        _binding: &crate::machine::RegistrationBindingRef,
+    ) -> Result<crate::machine::EvidenceRef, crate::machine::EvidenceGap> {
+        Err(crate::machine::EvidenceGap { cause: "native_credential_owner_qualification_unavailable".into(), owner: "native credential qualification owner".into(), subject: None })
+    }
     /// Verify a transient credential at its owner; retain only nonsecret proof.
     fn verify_withdrawal(
         &self,

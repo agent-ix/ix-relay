@@ -36,6 +36,8 @@ pub(crate) enum Fault {
     PauseBeforeForward,
     /// Stop the governed handoff EVAL after all reads and before queueing it.
     PauseBeforeProtectedHandoff,
+    /// Stop the exact private credential CAS before its only write.
+    PauseBeforeNativeCredential,
 }
 
 /// Backend observation, containing no command or record payload.
@@ -257,6 +259,13 @@ fn protected_handoff(arguments: &[Vec<u8>], prefix: &[u8], authority_key: &[u8])
         .all(|marker| script.windows(marker.len()).any(|part| part == *marker))
 }
 
+fn native_credential(arguments: &[Vec<u8>], prefix: &[u8], authority_key: &[u8]) -> bool {
+    let [verb, script, count, first_key, second_key, ..] = arguments else { return false; };
+    verb.eq_ignore_ascii_case(b"EVAL") && count == b"2" && first_key.as_slice() == authority_key
+        && second_key == &[prefix, b"openshell:recipients"].concat()
+        && [b"if not machine_cut_valid(KEYS[1], ARGV[1]) then return 0 end".as_slice(), b"redis.call('HSET', KEYS[2], ARGV[2], ARGV[4], ARGV[5], ARGV[6])".as_slice(), b"ARGV[7]".as_slice()].iter().all(|marker| script.windows(marker.len()).any(|part| part == *marker))
+}
+
 fn serve(
     listener: TcpListener,
     address: SocketAddr,
@@ -310,7 +319,9 @@ fn serve(
         };
         commands += 1;
         let targeted = report.commits == 0
-            && if matches!(fault, Fault::PauseBeforeProtectedHandoff) {
+            && if matches!(fault, Fault::PauseBeforeNativeCredential) {
+                native_credential(&arguments, prefix.as_bytes(), authority_key.as_bytes())
+            } else if matches!(fault, Fault::PauseBeforeProtectedHandoff) {
                 protected_handoff(&arguments, prefix.as_bytes(), authority_key.as_bytes())
             } else {
                 machine_commit(&arguments, prefix.as_bytes(), authority_key.as_bytes())
@@ -319,7 +330,7 @@ fn serve(
             report.commits += 1;
             if matches!(
                 fault,
-                Fault::PauseBeforeForward | Fault::PauseBeforeProtectedHandoff
+                Fault::PauseBeforeForward | Fault::PauseBeforeProtectedHandoff | Fault::PauseBeforeNativeCredential
             ) {
                 paused
                     .send(())

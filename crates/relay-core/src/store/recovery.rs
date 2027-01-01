@@ -121,6 +121,22 @@ pub(super) struct ScopedWakeDelivery<'a> {
     pub(super) source_observed_at_ms: Option<i64>,
 }
 
+pub(super) struct RecoveryCut<'a> {
+    pub(super) recipient: &'a crate::DirectoryRecipient,
+    pub(super) fences: &'a [(String, super::PublicationFence)],
+}
+
+fn valid_request(req: &RecoveryRequest, binding: &WorkBinding, idle: bool, now: i64) -> bool {
+    req.version == 1 && crate::program::is_program_name(&req.program)
+        && req.lane.eq_ignore_ascii_case(&binding.address)
+        && req.process_id == binding.process_id && req.pane == binding.pane && req.session == binding.session
+        && req.scope_set_at_ms > 0 && req.scope_set_at_ms <= req.observed_at_ms
+        && (0..=10_000).contains(&now.saturating_sub(req.observed_at_ms))
+        && req.claim.len() == 64 && req.claim.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && req.ticket.parse::<crate::TicketId>().is_ok() && req.assigned.contains(&req.ticket)
+        && (req.mode == RecoveryMode::Claim || idle)
+}
+
 impl Relay {
     /// Recheck the native observation and take one shared claim. Never rebind a lane.
     ///
@@ -153,33 +169,25 @@ impl Relay {
         watched: bool,
         wake_delivery: Option<WakeDelivery<'_>>,
     ) -> Result<RecoveryOutcome> {
+        binding.validate()?;
+        if !valid_request(req, binding, idle, self.relay_now_ms()?) { return Ok(RecoveryOutcome::Refused); }
+        let address = crate::assignment::lane_address(&binding.address)?;
+        let DirectoryRead::Unique(recipient) = self.directory_recipient(&address)? else { return Ok(RecoveryOutcome::Refused); };
+        self.recover_work_at_cut_inner(req, binding, idle, watched, wake_delivery, RecoveryCut { recipient: &recipient, fences: &recipient.fences })
+    }
+
+    pub(super) fn recover_work_at_cut_inner(
+        &mut self, req: &RecoveryRequest, binding: &WorkBinding, idle: bool,
+        watched: bool, wake_delivery: Option<WakeDelivery<'_>>, cut: RecoveryCut<'_>,
+    ) -> Result<RecoveryOutcome> {
         use RecoveryOutcome::{Claimed, Duplicate, Eligible, Queued, Refused};
         binding.validate()?;
         let now = self.relay_now_ms()?;
-        if req.version != 1
-            || !crate::program::is_program_name(&req.program)
-            || !req.lane.eq_ignore_ascii_case(&binding.address)
-            || req.process_id != binding.process_id
-            || req.pane != binding.pane
-            || req.session != binding.session
-            || req.scope_set_at_ms <= 0
-            || req.scope_set_at_ms > req.observed_at_ms
-            || !(0..=10_000).contains(&now.saturating_sub(req.observed_at_ms))
-            || req.claim.len() != 64
-            || !req
-                .claim
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || req.ticket.parse::<crate::TicketId>().is_err()
-            || !req.assigned.contains(&req.ticket)
-            || (req.mode != RecoveryMode::Claim && !idle)
-        {
+        if !valid_request(req, binding, idle, now) {
             return Ok(Refused);
         }
         let address = crate::assignment::lane_address(&binding.address)?;
-        let DirectoryRead::Unique(recipient) = self.directory_recipient(&address)? else {
-            return Ok(Refused);
-        };
+        let recipient = cut.recipient;
         let target = AgentName::for_session(&binding.machine, &binding.session);
         let reg = &recipient.registration;
         if reg.name != target
@@ -258,7 +266,7 @@ impl Relay {
             .arg(scoped.map_or(inbox.as_str(), |scoped| scoped.lease_key))
             .arg(encode(req))
             .arg(target.as_str())
-            .arg(encode(&recipient.fences))
+            .arg(encode(&cut.fences))
             .arg(&lane)
             .arg(revision_key(&lane))
             .arg(spellings)

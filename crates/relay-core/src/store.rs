@@ -116,6 +116,7 @@ mod lane;
 mod machine_commit;
 mod moves;
 mod native_operation;
+mod native_credentials;
 mod orders;
 #[cfg(test)]
 mod pop_budget_tests;
@@ -346,7 +347,7 @@ impl Relay {
         exec_env: &[crate::OpenShellExecEnv],
         client_profile: Option<&crate::OpenShellClientProfile>,
         run_token_verifier: Option<String>,
-        _prior_run_token: Option<&str>,
+        prior_run_token: Option<&str>,
     ) -> Result<()> {
         let address = target.validate()?;
         if reg.kind != crate::OPENSHELL_KIND
@@ -381,11 +382,11 @@ impl Relay {
             crate::native_start::RegistrationObservationKind::NativeStart,
             reg,
         );
-        observation.native_target = Some(registration);
+        observation.native_target = Some(target.clone());
         self.observe_registration_source(observation)?
             .result
-            .map(|_| ())
-            .map_err(Error::from)
+            .map_err(Error::from)?;
+        self.commit_native_credentials(&reg.name, &registration, prior_run_token)
     }
 
     /// Retires only the exact native registration named by its immutable handle
@@ -439,7 +440,7 @@ impl Relay {
             )
             .into());
         };
-        if target.recipient != *recipient {
+        if target != *recipient {
             return Err(Error::UnverifiedEnrollment {
                 reason: "retirement target changed native generation".into(),
             });
@@ -506,9 +507,7 @@ impl Relay {
         &mut self,
         name: &AgentName,
     ) -> Result<Option<crate::OpenShellRecipient>> {
-        Ok(self
-            .machine_native_target(name)?
-            .map(|target| target.recipient))
+        self.machine_native_target(name)
     }
 
     /// Explicit launch environment of the exact owning native generation.
@@ -517,7 +516,7 @@ impl Relay {
         name: &AgentName,
     ) -> Result<Option<Vec<crate::OpenShellExecEnv>>> {
         Ok(self
-            .machine_native_target(name)?
+            .private_native_credentials(name)?
             .map(|target| target.exec_env))
     }
 
@@ -530,7 +529,7 @@ impl Relay {
         let machine: MachineName = address.server().parse()?;
         let session: SessionId = recipient.thread_id.parse()?;
         let queue = AgentName::for_session(&machine, &session);
-        let Some(target) = self.machine_native_target(&queue)? else {
+        let Some(target) = self.private_native_credentials(&queue)? else {
             return Ok(None);
         };
         if target.recipient != *recipient {
