@@ -305,6 +305,12 @@ impl Relay {
                 PublicationFence::HashFieldEquals { field, value } => {
                     command.arg("hget").arg(field).arg(value);
                 }
+                PublicationFence::HashFieldAbsent { field } => {
+                    command.arg("habsent").arg(field).arg("");
+                }
+                PublicationFence::ClockBefore(until) => {
+                    command.arg("before").arg("").arg(until);
+                }
             }
         }
         command.arg(entry).arg(LOG_CAP).arg("");

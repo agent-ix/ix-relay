@@ -43,10 +43,12 @@ use crate::{
     name::{AgentName, Target},
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PublicationFence {
     StringEquals(String),
     HashFieldEquals { field: String, value: String },
+    HashFieldAbsent { field: String },
+    ClockBefore(i64),
 }
 
 fn openshell_run_token_verifier(token: &str) -> String {
@@ -820,43 +822,23 @@ impl Relay {
     /// One undecodable record (written by a binary whose format this one cannot
     /// read, or by hand) must not hide every other lead from a mixed-version
     /// fleet, so it is reported in [`AgentList::skipped`] and the rest come back.
+    #[implements("FR-1576-AC-1", "FR-1576-AC-2")]
     pub fn agents(&mut self) -> Result<AgentList> {
-        let key = self.keys.agents_key();
-        // Bytes, not `String`: a record (or field) that is not UTF-8 must be
-        // skipped and reported like any other undecodable record, not fail
-        // the read of every lead (FR-008-AC-4).
-        let raw: Vec<(Vec<u8>, Vec<u8>)> = self.conn.hgetall(&key)?;
-        let mut registrations: Vec<Registration> = Vec::with_capacity(raw.len());
-        let mut skipped = Vec::new();
-        for (field, json) in raw {
-            match serde_json::from_slice(&json) {
-                Ok(reg) => registrations.push(reg),
-                Err(source) => skipped.push(SkippedRegistration {
-                    field: String::from_utf8_lossy(&field).into_owned(),
-                    error: Error::Decode {
-                        key: key.clone(),
-                        source,
-                    },
-                    raw: json,
-                }),
+        let mut registrations = Vec::new();
+        for host in self.machine_hosts()? {
+            for queue in self.machine_host_queues(&host)? {
+                if let Some(current) = self.current_registration(&queue)? { registrations.push(current.metadata); }
             }
         }
         registrations.sort_by(|a, b| a.name.cmp(&b.name));
-        skipped.sort_by(|a, b| a.field.cmp(&b.field));
-        Ok(AgentList {
-            registrations,
-            skipped,
-        })
+        registrations.dedup_by(|a, b| a.name == b.name);
+        Ok(AgentList { registrations, skipped: Vec::new() })
     }
 
-    /// One registered lead's entry, or `None` if `name` has never
-    /// registered. Used by AGE-2018's derived-name collision check: before
-    /// registering under a name derived from herdr location, look up
-    /// whether it's already live under a different machine.
+    /// Current Live M16 metadata; legacy registry rows grant no authority.
+    #[implements("FR-1576-AC-1", "FR-1576-AC-2")]
     pub fn agent(&mut self, name: &AgentName) -> Result<Option<Registration>> {
-        let key = self.keys.agents_key();
-        let raw: Option<Vec<u8>> = self.conn.hget(&key, name.as_str())?;
-        raw.map(|json| decode_bytes(&key, &json)).transpose()
+        Ok(self.current_registration(name)?.map(|current| current.metadata))
     }
 
     /// [`Relay::agent`] that tells "registered but unreadable" from an error:
@@ -929,7 +911,7 @@ impl Relay {
         _seen_last_seen_ms: i64,
         _require_empty: bool,
     ) -> Result<Option<Vec<AgentName>>> {
-        let Some(registration) = self.agent(name)? else {
+        let Some(registration) = self.machine_metadata(name)? else {
             return Ok(None);
         };
         self.normalize_registration_observation(
@@ -1158,54 +1140,21 @@ return added
     /// Send ordinary mail with a sender duration measured from Relay admission.
     #[implements("FR-081-AC-6")]
     pub fn send_with_validity(
-        &mut self,
-        msg: &Message,
-        valid_for: crate::validity::ValidFor,
+        &mut self, msg: &Message, valid_for: crate::validity::ValidFor,
     ) -> Result<Vec<AgentName>> {
         Self::validate_external_message(msg)?;
         Self::validate_message(msg)?;
-        let agents_key = self.keys.agents_key();
-        let recipients = match &msg.to {
-            Target::Agent(name) => {
-                let canonical = name.clone();
-                let known: bool = self.conn.hexists(&agents_key, canonical.as_str())?;
-                if !known {
-                    return Err(Error::UnknownAgent(name.clone()));
-                }
-                vec![canonical]
+        match &msg.to {
+            Target::All => self.send_directory_broadcast_with_validity(msg, valid_for),
+            Target::Agent(queue) => {
+                let current = self.current_registration(queue)?.ok_or_else(|| Error::UnknownAgent(queue.clone()))?;
+                let DirectoryRead::Unique(recipient) = self.directory_recipient(&current.binding.address)? else {
+                    return Err(Error::DirectoryChanged);
+                };
+                if recipient.registration.name != *queue { return Err(Error::DirectoryChanged); }
+                self.send_directory_with_validity(msg, &recipient, valid_for)
             }
-            Target::All => {
-                let names: Vec<Vec<u8>> = self.conn.hkeys(&agents_key)?;
-                let mut names = names
-                    .into_iter()
-                    .filter_map(|n| String::from_utf8(n).ok()?.parse::<AgentName>().ok())
-                    .filter(|n| *n != msg.from)
-                    .collect::<Vec<_>>();
-                let registrations = self.agents()?.registrations;
-                names.retain(|id| {
-                    !registrations.iter().any(|r| {
-                        &r.name == id
-                            && r.full_address().is_some_and(|a| {
-                                a.to_string().eq_ignore_ascii_case(msg.from.as_str())
-                            })
-                    })
-                });
-                names.sort();
-                names
-            }
-        };
-
-        // Snapshot the public recipient while retaining the immutable queue ID
-        // solely for enqueueing. History must not change when a tab is renamed.
-        let mut stored = msg.clone();
-        if let Target::Agent(id) = &msg.to
-            && id.as_str().starts_with("session/")
-            && let Some(address) = self.agent(id)?.and_then(|r| r.full_address())
-        {
-            stored.to = Target::Agent(address.to_string().parse()?);
         }
-        self.enqueue_receipted_with_validity(&stored, &recipients, &[], None, valid_for)?;
-        Ok(recipients)
     }
 
     /// Queues one direct message once for a stable operation key. The enqueue,
@@ -1227,24 +1176,17 @@ return added
                 reason: "idempotent relay send requires one direct target".into(),
             });
         };
-        if !self
-            .conn
-            .hexists::<_, _, bool>(self.keys.agents_key(), name.as_str())?
-        {
-            return Err(Error::UnknownAgent(name.clone()));
-        }
+        let current = self.current_registration(name)?.ok_or_else(|| Error::UnknownAgent(name.clone()))?;
+        let DirectoryRead::Unique(recipient) = self.directory_recipient(&current.binding.address)? else {
+            return Err(Error::DirectoryChanged);
+        };
+        if recipient.registration.name != *name { return Err(Error::DirectoryChanged); }
         let mut stored = msg.clone();
-        if name.as_str().starts_with("session/")
-            && let Some(address) = self
-                .agent(name)?
-                .and_then(|registration| registration.full_address())
-        {
-            stored.to = Target::Agent(address.to_string().parse()?);
-        }
+        stored.to = Target::Agent(recipient.proof.address.to_string().parse()?);
         self.enqueue_receipted(
             &stored,
             std::slice::from_ref(name),
-            &[],
+            &recipient.fences,
             Some(idempotency_key),
         )
     }

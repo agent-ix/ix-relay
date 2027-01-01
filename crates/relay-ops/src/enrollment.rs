@@ -2,8 +2,7 @@
 use crate::find::{self, MachineView, RealFindHerdr};
 use ix_trace_rs::implements;
 use relay_core::{
-    Address, AgentName, CLAUDE_OPERATOR_CLAIM_KIND, MachineName, PaneId, Registration, Relay,
-    SessionId,
+    Address, AgentName, CLAUDE_KIND, MachineName, PaneId, Registration, Relay, SessionId,
 };
 use std::time::Duration;
 
@@ -62,9 +61,9 @@ pub fn validate_address(input: &str) -> Result<Address, EnrollmentError> {
     Ok(input.parse()?)
 }
 
-/// Enrolls a verified genuine session and primes hooks in one transaction.
-/// A discovery enrollment must be usable by the very next hook without another
-/// slow topology lookup. No record without a verified session is accepted.
+/// Submits a genuine session observation to the registration owner. Topology
+/// metadata alone cannot admit a binding or prime a session's hook cache.
+#[implements("FR-1576-AC-1", "FR-1576-AC-4")]
 pub fn enroll(relay: &mut Relay, registration: &Registration) -> relay_core::Result<()> {
     let session =
         registration
@@ -197,7 +196,7 @@ fn verified_codex_home(home: Option<std::ffi::OsString>) -> Option<std::path::Pa
 /// Claim an explicitly named live pane for a distinct, socket-backed Claude
 /// session. The operator's pane/address choice is the attachment assertion;
 /// this function verifies both endpoints and never infers a window-to-job link.
-#[implements("FR-074-AC-1")]
+#[implements("FR-074-AC-1", "FR-1576-AC-1")]
 pub fn claim_socket_placement(
     relay: &mut Relay,
     machine: &MachineName,
@@ -250,7 +249,7 @@ pub fn claim_socket_placement(
     let claimed = Registration {
         name: AgentName::for_session(machine, session),
         machine: machine.clone(),
-        kind: CLAUDE_OPERATOR_CLAIM_KIND.to_owned(),
+        kind: CLAUDE_KIND.to_owned(),
         session_id: Some(session.clone()),
         cwd: None,
         codex_home: None,
@@ -259,71 +258,42 @@ pub fn claim_socket_placement(
         last_seen_ms: now_ms(),
     };
     relay.claim_socket_placement(&displaced, &claimed)?;
-    let revision = relay.begin_directory_observation(machine)?;
-    let mut publication = registrations(&view)?;
-    publication.retain(|r| r.full_address().as_ref() != Some(address));
-    publication.push(claimed.clone());
-    relay.publish_directory(machine, revision, &publication)?;
     Ok(claimed)
 }
 
-/// Publish a complete verified LOCAL observation for cold fallback recovery.
-/// Normal sender lookups and remote resolution do not invoke this operation.
+/// Requests the owning watcher's next local topology observation. The watcher
+/// supplies publication authority; a resolver cannot gather or publish it.
+#[implements("FR-1575-AC-1", "FR-1575-AC-4")]
 pub fn refresh_local_directory(
     relay: &mut Relay,
     machine: &MachineName,
 ) -> Result<(), EnrollmentError> {
-    // This cold machine fallback is not needed for a fresh directory hit.
-    let revision = relay.begin_directory_observation(machine)?;
-    let view =
-        find::gather_machine_view(&RealFindHerdr::new(), None, machine, Duration::from_secs(3))?;
-    let live = registrations(&view)?;
-    for registration in &live {
-        if live
-            .iter()
-            .filter(|other| {
-                other.name == registration.name
-                    || other.full_address() == registration.full_address()
-            })
-            .count()
-            == 1
-        {
-            enroll(relay, registration)?;
-        }
-    }
-    relay.publish_directory(machine, revision, &live)?;
+    relay.request_directory_refresh(machine)?;
     Ok(())
 }
 
-/// Resolve through the relay directory. Local Herdr is a fallback only; remote
-/// resolution requests the owning watcher through Redis, never outbound SSH.
+/// Returns the directory authority's current result. An unavailable result
+/// requests the owning watcher without creating a separate wait deadline.
+#[implements("FR-1575-AC-1", "FR-1575-AC-2", "FR-1575-AC-4")]
 pub fn recipient(
     relay: &mut Relay,
     local: &MachineName,
     address: &Address,
 ) -> Result<relay_core::DirectoryRecipient, EnrollmentError> {
+    validate_address(&address.to_string())?;
     let machine: MachineName = address.server().parse()?;
     match relay.directory_recipient(address)? {
-        relay_core::DirectoryRead::Unique(recipient) => return Ok(*recipient),
+        relay_core::DirectoryRead::Unique(recipient) => Ok(*recipient),
         relay_core::DirectoryRead::Ambiguous => {
-            return Err(format!("multiple live leads at {address}; use separate tabs").into());
+            Err(format!("multiple live leads at {address}; use separate tabs").into())
         }
-        _ => {}
-    }
-    if machine == *local {
-        refresh_local_directory(relay, local)?;
-    } else {
-        relay.request_directory_refresh(&machine)?;
-    }
-    let deadline =
-        std::time::Instant::now() + Duration::from_secs(if machine == *local { 3 } else { 60 });
-    loop {
-        match relay.directory_recipient(address)? {
-            relay_core::DirectoryRead::Unique(recipient) => return Ok(*recipient),
-            relay_core::DirectoryRead::Ambiguous => return Err(format!("multiple live leads at {address}; use separate tabs").into()),
-            relay_core::DirectoryRead::Absent if machine == *local => return Err(format!("no session-verified live lead at {address}").into()),
-            _ if std::time::Instant::now() >= deadline => return Err(format!("no fresh verified relay directory entry for {address}; destination watcher on {machine} must refresh its local Herdr topology; nothing queued").into()),
-            _ => std::thread::sleep(Duration::from_millis(200)),
+        relay_core::DirectoryRead::Absent | relay_core::DirectoryRead::Unavailable => {
+            if machine == *local {
+                refresh_local_directory(relay, local)?;
+            } else {
+                relay.request_directory_refresh(&machine)?;
+            }
+            Err(format!("no fresh verified relay directory entry for {address}; destination watcher on {machine} must refresh its local Herdr topology; nothing queued").into())
         }
     }
 }
@@ -382,11 +352,7 @@ mod tests {
 
     #[test]
     #[trace("FR-075-AC-10")]
-    fn current_producer_enrolls_declared_and_standard_home_and_preserves_it_on_refresh() {
-        let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
-            eprintln!("skipping: IX_RELAY_TEST_URL unset");
-            return;
-        };
+    fn current_observes_declared_and_standard_home_without_admitting_a_registration() {
         for explicit in [false, true] {
             let process_home = tempfile::tempdir().unwrap();
             let standard = process_home.path().join(".codex");
@@ -413,26 +379,12 @@ mod tests {
                 .canonicalize()
                 .unwrap();
             assert_eq!(registration.codex_home.as_ref(), Some(&expected));
-            let prefix = format!(
-                "test:{}:producer-enrollment-{explicit}:",
-                std::process::id()
-            );
-            let mut relay = Relay::connect(&url, Duration::from_secs(2))
-                .unwrap()
-                .with_prefix(prefix);
-            enroll(&mut relay, &registration).unwrap();
-            let persisted = relay.agent(&registration.name).unwrap().unwrap();
-            assert_eq!(persisted.codex_home.as_ref(), Some(&expected));
             let view =
                 find::gather_machine_view(&herdr, None, &machine, Duration::from_secs(2)).unwrap();
             let refresh = registrations(&view).unwrap().remove(0);
             assert!(refresh.codex_home.is_none());
-            enroll(&mut relay, &refresh).unwrap();
             assert_eq!(
-                relay
-                    .agent(&registration.name)
-                    .unwrap()
-                    .unwrap()
+                preserve_registered_codex_home(&refresh, Some(&registration))
                     .codex_home
                     .as_ref(),
                 Some(&expected)
@@ -451,15 +403,6 @@ mod tests {
                     None
                 )
                 .is_err()
-            );
-            assert_eq!(
-                relay
-                    .agent(&registration.name)
-                    .unwrap()
-                    .unwrap()
-                    .codex_home
-                    .as_ref(),
-                Some(&expected)
             );
         }
     }
@@ -481,7 +424,7 @@ mod tests {
 
     #[test]
     #[trace("FR-075-AC-10")]
-    fn a_codex_process_without_codex_home_registers_the_standard_home() {
+    fn a_codex_process_without_codex_home_declares_the_standard_home() {
         let user = tempfile::tempdir().unwrap();
         let standard = user.path().join(".codex");
         std::fs::create_dir(&standard).unwrap();
@@ -502,17 +445,8 @@ mod tests {
     }
 
     #[test]
-    fn topology_enrollment_keeps_home_only_for_the_same_registered_session() {
-        let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
-            eprintln!("skipping enrollment-codex-home-refresh: IX_RELAY_TEST_URL unset");
-            return;
-        };
-        let mut relay = Relay::connect(&url, Duration::from_secs(2))
-            .unwrap()
-            .with_prefix(format!(
-                "test:{}:enrollment-codex-home-refresh:",
-                std::process::id()
-            ));
+    #[trace("FR-075-AC-10")]
+    fn topology_observation_keeps_home_only_for_the_same_registered_session() {
         let session: SessionId = "codex-refresh-session".parse().unwrap();
         let view = MachineView {
             machine: "host-b".parse().unwrap(),
@@ -536,16 +470,102 @@ mod tests {
                 label: "lane".into(),
             }],
         };
-        let mut registration = registrations(&view).unwrap().remove(0);
-        registration.codex_home = Some("/registered/codex-home".into());
-        enroll(&mut relay, &registration).unwrap();
-        registration.codex_home = None;
-        enroll(&mut relay, &registration).unwrap();
-        let stored = relay.agent(&registration.name).unwrap().unwrap();
+        let observation = registrations(&view).unwrap().remove(0);
+        let mut previous = observation.clone();
+        previous.codex_home = Some("/registered/codex-home".into());
+        let preserved = preserve_registered_codex_home(&observation, Some(&previous));
         assert_eq!(
-            stored.codex_home.as_deref(),
+            preserved.codex_home.as_deref(),
             Some(std::path::Path::new("/registered/codex-home"))
         );
+        previous.session_id = Some("another-native-session".parse().unwrap());
+        assert!(
+            preserve_registered_codex_home(&observation, Some(&previous))
+                .codex_home
+                .is_none()
+        );
+        previous.session_id = observation.session_id.clone();
+        previous.kind = "claude".into();
+        assert!(
+            preserve_registered_codex_home(&observation, Some(&previous))
+                .codex_home
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[trace("FR-1576-AC-4")]
+    fn native_v1_enrollment_refuses_without_generation_and_writes_no_registration() {
+        let mut bus = relay_test_support::Bus::connect("enrollment-native-v1-refusal").unwrap();
+        let machine: MachineName = "fixture".parse().unwrap();
+        let session: SessionId = "unqualified-native-v1-session".parse().unwrap();
+        let herdr = RealFindHerdr::with_runner(EnrollmentRunner {
+            session: session.clone(),
+            fail: false,
+        });
+        let registration = current_with(
+            &herdr,
+            &machine,
+            &session,
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .unwrap();
+        let error = enroll(&mut bus.relay, &registration).unwrap_err();
+        let relay_core::Error::Machine(rejection) = error else {
+            panic!("native v1 must return a typed machine refusal: {error:?}");
+        };
+        assert_eq!(
+            rejection.code,
+            relay_core::machine::RejectionCode::EvidenceUnknown
+        );
+        assert!(rejection.gaps.iter().any(|gap| {
+            gap.cause == "native_generation_not_produced_by_v1"
+                && gap.owner == "M26 native execution owner (SWM-1655)"
+        }));
+        assert!(bus.relay.agent(&registration.name).unwrap().is_none());
+        assert!(bus.relay.agents().unwrap().registrations.is_empty());
+        assert!(!bus.relay.directory_available(&machine).unwrap());
+        assert!(!bus.keys().iter().any(|key| key.contains("session:")));
+    }
+
+    #[test]
+    #[trace("FR-1575-AC-2", "FR-1575-AC-4")]
+    fn missing_refresh_policy_refuses_without_local_enrollment_or_publication() {
+        let mut bus =
+            relay_test_support::Bus::connect("enrollment-refresh-policy-refusal").unwrap();
+        let local: MachineName = "fixture".parse().unwrap();
+        let remote: MachineName = "other-fixture".parse().unwrap();
+        let error = refresh_local_directory(&mut bus.relay, &local).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<relay_core::Error>(),
+            Some(relay_core::Error::Machine(rejection))
+                if rejection.code == relay_core::machine::RejectionCode::EvidenceUnknown
+        ));
+        for machine in [&local, &remote] {
+            let address: Address = format!("{machine}:work:code").parse().unwrap();
+            let error = recipient(&mut bus.relay, &local, &address).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<relay_core::Error>(),
+                Some(relay_core::Error::Machine(rejection))
+                    if rejection.code == relay_core::machine::RejectionCode::EvidenceUnknown
+            ));
+            assert!(!bus.relay.directory_available(machine).unwrap());
+        }
+        assert!(bus.relay.agents().unwrap().registrations.is_empty());
+    }
+
+    #[test]
+    #[trace("FR-1575-AC-4")]
+    fn recipient_rejects_noncanonical_address_before_creating_lookup_or_refresh() {
+        let mut bus = relay_test_support::Bus::connect("enrollment-invalid-address").unwrap();
+        let local: MachineName = "fixture".parse().unwrap();
+        let before = bus.keys();
+        let address: Address = "fixture:work".parse().unwrap();
+        let error = recipient(&mut bus.relay, &local, &address).unwrap_err();
+        assert!(error.to_string().contains("use server:workspace:tab"));
+        assert_eq!(bus.keys(), before);
     }
 
     #[test]

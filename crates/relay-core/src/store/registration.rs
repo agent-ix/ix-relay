@@ -503,6 +503,48 @@ fn reference(owner: &IdentityRef, subject: &RegistrationBindingRef, purpose: &st
 }
 
 impl Snapshot<'_> {
+    fn eligible(&mut self, queue: &AgentName) -> Result<Option<machine::CurrentRegistration>> {
+        let Some(policy) = self.relay.machine_policies.registration.clone() else { return Ok(None); };
+        let Some(owner) = &policy.registration_owner else { return Ok(None); };
+        let Some(subject): Option<IdentityRef> = self.read(&field("queue", queue)?)? else { return Ok(None); };
+        let Some(state): Option<registration::State> = self.read(&registration_field(&subject)?)? else { return Ok(None); };
+        if state.binding.queue != *queue || state.binding.status != RegistrationStatus::Live || state.fence.is_some() { return Ok(None); }
+        let Some(lease) = &state.binding.lease else { return Ok(None); };
+        let Some(clock) = self.clock(policy.clock_authority.as_ref(), policy.clock_domain.as_deref())? else { return Ok(None); };
+        if lease.subject != state.binding.identity || lease.generation.as_ref() != Some(&state.binding.native)
+            || lease.purpose != machine::ClockPurpose::Registration || lease.ended_by.is_some()
+            || lease.elapsed(&clock) != machine::Truth::False || clock.now_ms < lease.started.now_ms
+            || policy.model_revision.as_deref() != Some(machine::SPEC_REVISION)
+            || policy.heartbeat.as_ref() != Some(&lease.policy) {
+            return Ok(None);
+        }
+        self.before(lease.ends_at_ms);
+        let Some(index): Option<AddressIndex> = self.read(&index_field(&state.binding.address)?)? else { return Ok(None); };
+        if index.live.as_slice() != [state.binding.clone()] || self.native_revoked(&state.binding.native)? { return Ok(None); }
+        if let Some(hold) = &index.hold
+            && (hold.intent.phase != ReplacementPhase::Admitted || hold.intent.request.successor.identity != subject || hold.intent.request.successor.native != state.binding.native) { return Ok(None); }
+        let Some(mut metadata): Option<crate::Registration> = self.read(&field("metadata", &subject)?)? else { return Ok(None); };
+        if metadata.name != *queue || metadata.session_id.as_ref().map(SessionId::as_str) != Some(state.binding.native.subject.id.as_str())
+            || metadata.full_address().as_ref() != Some(&state.binding.address) || metadata.verified_place().is_none() { return Ok(None); }
+        if metadata.kind == "codex" {
+            let Some(home) = &state.home else { return Ok(None); };
+            if !policy.home_qualifications.contains(&home.qualification) || home.reference.generation.as_ref() != Some(&state.binding.native) { return Ok(None); }
+            metadata.codex_home = Some(home.canonical.clone().into());
+        }
+        Ok(Some(machine::CurrentRegistration { evidence: reference(owner, &state.binding, "current-eligibility"), binding: state.binding, metadata, observed: clock }))
+    }
+
+    fn enqueue_fences(&self) -> Vec<(String, super::PublicationFence)> {
+        let mut fences: Vec<_> = self.reads.iter().map(|(field, raw)| {
+            (self.key.clone(), match raw {
+                Some(value) => super::PublicationFence::HashFieldEquals { field: field.clone(), value: value.clone() },
+                None => super::PublicationFence::HashFieldAbsent { field: field.clone() },
+            })
+        }).collect();
+        if let Some(until) = self.before { fences.push((self.key.clone(), super::PublicationFence::ClockBefore(until))); }
+        fences
+    }
+
     fn directory_cut(
         &mut self,
         record: &directory::Record,
@@ -691,6 +733,22 @@ impl Snapshot<'_> {
         evidence: &mut registration::Evidence,
         policy: &registration::Policy,
     ) -> Result<AddressIndex> {
+        let current_subject: Option<IdentityRef> = self.read(&field("queue", &state.binding.queue)?)?;
+        if let Some(current_subject) = current_subject {
+            if current_subject != state.binding.identity {
+                let current: registration::State = self.read(&registration_field(&current_subject)?)?
+                    .ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "current native subject projection is incomplete"))?;
+                let advance = state.binding.status == RegistrationStatus::Absent
+                    && matches!(event.kind, registration::Kind::RegistrationRequested | registration::Kind::PolicyResolved)
+                    && current.binding.native.subject == state.binding.native.subject
+                    && evidence.native.as_ref().is_some_and(|native| native.current == state.binding.native && native.superseded.contains(&current.binding.native));
+                let old_fact = evidence.native.as_ref().is_some_and(|native|
+                    native.current == current.binding.native && native.superseded.contains(&state.binding.native));
+                if !advance && !old_fact { evidence.native = None; }
+            }
+        } else if state.binding.status != RegistrationStatus::Absent {
+            evidence.native = None;
+        }
         let address = if event.kind == registration::Kind::RegistrationRelinked {
             evidence
                 .topology
@@ -956,11 +1014,13 @@ impl Snapshot<'_> {
     }
 
     fn update_host(&mut self, old: &registration::State, next: &registration::State) -> Result<()> {
+        let mut known: Vec<MachineName> = self.read("hosts")?.unwrap_or_default();
         let mut hosts = vec![old.binding.address.server(), next.binding.address.server()];
         hosts.sort_unstable();
         hosts.dedup();
         for host in hosts {
             let host: MachineName = host.parse()?;
+            if !known.contains(&host) { known.push(host.clone()); }
             let field = field("host", &host)?;
             let mut bindings: HostBindings = self.read(&field)?.unwrap_or(HostBindings {
                 revision: 0,
@@ -983,6 +1043,8 @@ impl Snapshot<'_> {
             })?;
             self.write(field, &bindings)?;
         }
+        known.sort();
+        self.write("hosts".into(), &known)?;
         Ok(())
     }
 
@@ -1176,6 +1238,82 @@ fn empty_directory(subject: &IdentityRef, lookup: bool) -> directory::Record {
 }
 
 impl Relay {
+    pub(super) fn directory_original_event(&mut self, identity: &IdentityRef) -> Result<Option<directory::Event>> {
+        let receipt: Option<Receipt<directory::Event, Committed<directory::Transition>>> = Snapshot::new(self).read(&event_field(identity)?)?;
+        Ok(receipt.map(|receipt| receipt.envelope))
+    }
+    pub(super) fn machine_clock(&mut self, policy: &directory::Policy) -> Result<ClockEvidence> {
+        Snapshot::new(self).clock(policy.clock.as_ref(), policy.clock_domain.as_deref())?
+            .ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "qualified M15 clock unavailable").into())
+    }
+
+    pub(super) fn machine_hosts(&mut self) -> Result<Vec<MachineName>> {
+        Ok(Snapshot::new(self).read("hosts")?.unwrap_or_default())
+    }
+
+    pub(super) fn machine_host_queues(&mut self, host: &MachineName) -> Result<Vec<AgentName>> {
+        let mut snapshot = Snapshot::new(self);
+        let Some(bindings): Option<HostBindings> = snapshot.read(&field("host", host)?)? else { return Ok(Vec::new()); };
+        let mut queues = std::collections::BTreeSet::new();
+        for subject in bindings.subjects {
+            if let Some(state) = snapshot.read::<registration::State>(&registration_field(&subject)?)? {
+                if state.binding.address.server() != host.as_str() { return Err(Rejection::new(RejectionCode::EvidenceUnknown, "host index has foreign M16 binding").into()); }
+                queues.insert(state.binding.queue);
+            }
+        }
+        Ok(queues.into_iter().collect())
+    }
+
+    pub(super) fn machine_recipient(
+        &mut self, resolved: &directory::Resolved, publication: &directory::PublicationSnapshot,
+    ) -> Result<Option<super::directory::DirectoryRecipient>> {
+        let Some(binding) = &resolved.binding else { return Ok(None); };
+        let Some(policy) = self.machine_policies.directory.clone() else { return Ok(None); };
+        let mut snapshot = Snapshot::new(self);
+        let subject = directory::publication_subject(&publication.host, &publication.watcher);
+        let Some(record): Option<directory::Record> = snapshot.read(&directory_field(&subject)?)? else { return Ok(None); };
+        if record.publication.as_ref() != Some(publication) || record.dirty { return Ok(None); }
+        let Some(clock) = snapshot.clock(policy.clock.as_ref(), policy.clock_domain.as_deref())? else { return Ok(None); };
+        if publication.deadline.elapsed(&clock) != machine::Truth::False || publication.deadline.ended_by.is_some() { return Ok(None); }
+        snapshot.before(publication.deadline.ends_at_ms);
+        let Some(current) = snapshot.eligible(&binding.queue)? else { return Ok(None); };
+        if current.binding != *binding || current.binding.address != resolved.address { return Ok(None); }
+        Ok(Some(super::directory::DirectoryRecipient {
+            registration: current.metadata,
+            machine: publication.host.clone(),
+            revision: publication.generation,
+            fences: snapshot.enqueue_fences(),
+            observed_at_ms: clock.now_ms,
+            expires_at_ms: publication.deadline.ends_at_ms.min(binding.lease.as_ref().map_or(publication.deadline.ends_at_ms, |lease| lease.ends_at_ms)),
+            proof: resolved.clone(),
+        }))
+    }
+
+    /// Read the owning M16 snapshot for an immutable session queue, including
+    /// non-Live states. This read does not authorize a new delivery attempt.
+    pub fn registration_for_queue(&mut self, queue: &AgentName) -> Result<Option<registration::State>> {
+        self.machine_binding_for_queue(queue)
+    }
+
+    pub(super) fn machine_metadata(&mut self, queue: &AgentName) -> Result<Option<crate::Registration>> {
+        let Some(state) = self.machine_binding_for_queue(queue)? else { return Ok(None); };
+        let mut snapshot = Snapshot::new(self);
+        let metadata: Option<crate::Registration> = snapshot.read(&field("metadata", &state.binding.identity)?)?;
+        if let Some(metadata) = &metadata
+            && (metadata.name != state.binding.queue || metadata.session_id.as_ref().map(SessionId::as_str) != Some(state.binding.native.subject.id.as_str())
+                || metadata.full_address().as_ref() != Some(&state.binding.address)) {
+            return Err(Rejection::new(RejectionCode::EvidenceUnknown, "native metadata and current M16 binding disagree").into());
+        }
+        Ok(metadata)
+    }
+
+    /// Return eligibility only from current M16 state, original P15 and sole
+    /// address ownership. Legacy registry/last-seen fields are not consulted.
+    #[implements("FR-1576-AC-1", "FR-1576-AC-2", "FR-1576-AC-3")]
+    pub fn current_registration(&mut self, queue: &AgentName) -> Result<Option<machine::CurrentRegistration>> {
+        Snapshot::new(self).eligible(queue)
+    }
+
     pub(super) fn machine_binding_for_queue(
         &mut self,
         queue: &AgentName,
@@ -1497,6 +1635,8 @@ impl Relay {
                 snapshot.registration_effects(event, &state, transition, index, policy)?;
                 if changed {
                     snapshot.write(state_field, &transition.next)?;
+                }
+                if transition.effects.iter().any(|effect| effect.kind == registration::EffectKind::PersistRequest) {
                     snapshot.write(
                         field("queue", &transition.next.binding.queue)?,
                         &transition.next.binding.identity,

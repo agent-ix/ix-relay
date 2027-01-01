@@ -20,6 +20,15 @@ for i = 1, fences do
         actual = redis.call('GET', KEYS[i])
     elseif ARGV[base] == 'hget' then
         actual = redis.call('HGET', KEYS[i], ARGV[base + 1])
+    elseif ARGV[base] == 'habsent' then
+        if redis.call('HEXISTS', KEYS[i], ARGV[base + 1]) ~= 0 then return 0 end
+        actual = ''
+    elseif ARGV[base] == 'before' then
+        local time = redis.call('TIME')
+        local current = time[1] .. string.format('%03d', math.floor(tonumber(time[2]) / 1000))
+        local until_ms = ARGV[base + 2]
+        if #current > #until_ms or (#current == #until_ms and current >= until_ms) then return 0 end
+        actual = until_ms
     else
         return redis.error_reply('publication fence has unknown kind')
     end

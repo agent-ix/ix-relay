@@ -140,6 +140,21 @@ pub struct RegistrationBindingRef {
     pub lease: Option<Deadline>,
 }
 
+/// Current M16 eligibility read with its exact binding and display metadata.
+/// A protected write must still compare the owning binding/index at admission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurrentRegistration {
+    /// Exact current owning registration/generation/revision/lease.
+    pub binding: RegistrationBindingRef,
+    /// Native observation projected from that same owning record.
+    pub metadata: crate::Registration,
+    /// M16's attributable current readback.
+    pub evidence: EvidenceRef,
+    /// Actual durable clock used for the eligibility read.
+    pub observed: ClockEvidence,
+}
+
 /// Attributable source used by one decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
