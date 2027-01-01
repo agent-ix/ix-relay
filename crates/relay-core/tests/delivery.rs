@@ -192,7 +192,7 @@ fn setup_session(test: &str, recipient_session: &str) -> Option<(Bus, Registrati
     let receiver = registration(recipient_session, "code", "w1:p1");
     let sender = registration("sender", "plan", "w1:p2");
     let authority = QualifiedRegistry::new(receiver.machine.clone());
-    bus.relay = authority.configure(bus.relay);
+    bus.relay = authority.configure(bus.another_connection());
     let sources = [
         association(recipient_session, "code", Some("w1:p1")),
         association("sender", "plan", Some("w1:p2")),
@@ -843,7 +843,7 @@ fn openshell_preparation_supports_managed_assignments_and_retains_unvalidated_fe
         last_seen_ms: 1,
     };
     let authority = QualifiedRegistry::new(receiver.machine.clone());
-    bus.relay = authority.configure(bus.relay);
+    bus.relay = authority.configure(bus.another_connection());
     let record = authority.admit(
         receiver.clone(),
         association("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "code", None),

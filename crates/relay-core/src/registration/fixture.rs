@@ -53,6 +53,22 @@ fn gap(cause: &str) -> EvidenceGap {
         subject: None,
     }
 }
+
+fn same_metadata(source: &Registration, observed: &Registration) -> bool {
+    let without_diagnostic_times = |registration: &Registration| {
+        let mut registration = registration.clone();
+        registration.last_seen_ms = 0;
+        if let Some(ids) = registration
+            .place
+            .as_mut()
+            .and_then(|place| place.herdr_ids.as_mut())
+        {
+            ids.verified_at_ms = 0;
+        }
+        registration
+    };
+    without_diagnostic_times(source) == without_diagnostic_times(observed)
+}
 fn duration(name: &str) -> DurationPolicy {
     DurationPolicy {
         identity: identity("duration", "policy-owner", name),
@@ -182,7 +198,7 @@ impl RegistrationOwnerPort for RegistryOwner {
         let record = records
             .get(session)
             .ok_or_else(|| gap("native_source_not_issued"))?;
-        if observation.registration != record.registration
+        if !same_metadata(&record.registration, &observation.registration)
             || observation
                 .native_target
                 .as_ref()
