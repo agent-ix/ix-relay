@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
-use crate::{Address, MachineName, machine};
 use crate::machine::{
     Actor, ClockEvidence, ClockPurpose, Deadline, DurationPolicy, EvidenceGap, EvidenceRef,
     IdentityRef, RegistrationBindingRef, RegistrationStatus, Rejection, RejectionCode, Truth,
 };
+use crate::{Address, MachineName, machine};
 
 /// Closed M15 publication and individual-lookup state projections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,7 +244,12 @@ pub struct RefreshFailure {
 
 /// Strict shared input payload. Kind is derived from this enum.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum Input {
     /// Complete owning watcher observation.
     DirectoryPublished(Box<PublicationSnapshot>),
@@ -475,7 +480,10 @@ pub type Table = machine::OperatingTable<State, InputKind, Guard, EffectKind, Em
 
 /// Read the exact normalized table compiled with this implementation.
 pub fn operating_table() -> Result<Table, Rejection> {
-    Table::try_from_json(include_str!("../../../spec/machines/m15-operating.json"), "M15")
+    Table::try_from_json(
+        include_str!("../../../spec/machines/m15-operating.json"),
+        "M15",
+    )
 }
 
 fn parsed_lookup<'a>(record: &'a Record, event: &'a Event) -> Option<&'a Lookup> {
@@ -494,7 +502,10 @@ fn exact_address(lookup: Option<&Lookup>) -> Option<Address> {
     .then_some(address)
 }
 
-fn selected_publication<'a>(record: &'a Record, event: &'a Event) -> Option<&'a PublicationSnapshot> {
+fn selected_publication<'a>(
+    record: &'a Record,
+    event: &'a Event,
+) -> Option<&'a PublicationSnapshot> {
     if matches!(record.state, State::LookupStarted | State::AwaitingRefresh)
         && let Input::DirectoryPublished(publication) = &event.input
     {
@@ -503,11 +514,18 @@ fn selected_publication<'a>(record: &'a Record, event: &'a Event) -> Option<&'a 
     record.publication.as_ref()
 }
 
-fn matches<'a>(publication: Option<&'a PublicationSnapshot>, address: Option<&Address>) -> Vec<&'a RegistrationBindingRef> {
+fn matches<'a>(
+    publication: Option<&'a PublicationSnapshot>,
+    address: Option<&Address>,
+) -> Vec<&'a RegistrationBindingRef> {
     let (Some(publication), Some(address)) = (publication, address) else {
         return Vec::new();
     };
-    publication.bindings.iter().filter(|binding| binding.address == *address).collect()
+    publication
+        .bindings
+        .iter()
+        .filter(|binding| binding.address == *address)
+        .collect()
 }
 
 fn conjunction(values: impl IntoIterator<Item = Truth>) -> Truth {
@@ -527,15 +545,21 @@ fn actor_authorized(record: &Record, event: &Event, evidence: &Evidence, policy:
         Actor::Watcher => policy.watcher.as_ref(),
         Actor::Resolver => policy.resolver.as_ref(),
         Actor::Clock => policy.clock.as_ref(),
-        Actor::NativeHook | Actor::Launcher | Actor::Operator | Actor::Retention | Actor::NativeOwner => return Truth::False,
+        Actor::NativeHook
+        | Actor::Launcher
+        | Actor::Operator
+        | Actor::Retention
+        | Actor::NativeOwner => return Truth::False,
     };
     let (Some(expected), Some(proof)) = (expected, evidence.actor.as_ref()) else {
         return Truth::unknown("producer_authority_unverified", "M15 authority binding");
     };
-    Truth::known(event.actor_identity == *expected
-        && proof.identity == *expected
-        && proof.subject == record.subject
-        && proof.revision == record.revision)
+    Truth::known(
+        event.actor_identity == *expected
+            && proof.identity == *expected
+            && proof.subject == record.subject
+            && proof.revision == record.revision,
+    )
 }
 
 fn lease_live(deadline: &Deadline, evidence: &Evidence, policy: &Policy) -> Truth {
@@ -548,29 +572,42 @@ fn lease_live(deadline: &Deadline, evidence: &Evidence, policy: &Policy) -> Trut
     if deadline.started.domain != clock.domain || clock.now_ms < deadline.started.now_ms {
         return Truth::unknown("relay_clock_domain_unverified", "Relay clock");
     }
-    let consistent = i64::try_from(deadline.policy.duration_ms).ok()
+    let consistent = i64::try_from(deadline.policy.duration_ms)
+        .ok()
         .and_then(|duration| deadline.started.now_ms.checked_add(duration))
         == Some(deadline.ends_at_ms);
     Truth::known(consistent && deadline.ended_by.is_none() && clock.now_ms < deadline.ends_at_ms)
 }
 
-fn registration_cut<'a>(evidence: &'a Evidence, policy: &Policy) -> Result<&'a [RegistrationBindingRef], Truth> {
+fn registration_cut<'a>(
+    evidence: &'a Evidence,
+    policy: &Policy,
+) -> Result<&'a [RegistrationBindingRef], Truth> {
     let Some(owner) = policy.registration_authority.as_ref() else {
         return Err(Truth::unknown("registration_authority_unavailable", "M16"));
     };
     match &evidence.registrations {
         RegistrationCut::Complete { proof, bindings } if proof.identity == *owner => Ok(bindings),
-        RegistrationCut::Complete { .. } => Err(Truth::unknown("registration_cut_unverified", "M16")),
+        RegistrationCut::Complete { .. } => {
+            Err(Truth::unknown("registration_cut_unverified", "M16"))
+        }
         RegistrationCut::Unavailable { gap } => Err(Truth::Unknown(gap.clone())),
     }
 }
 
-fn current_binding(binding: &RegistrationBindingRef, evidence: &Evidence, policy: &Policy) -> Truth {
+fn current_binding(
+    binding: &RegistrationBindingRef,
+    evidence: &Evidence,
+    policy: &Policy,
+) -> Truth {
     let records = match registration_cut(evidence, policy) {
         Ok(records) => records,
         Err(unknown) => return unknown,
     };
-    let matching: Vec<_> = records.iter().filter(|current| current.identity == binding.identity).collect();
+    let matching: Vec<_> = records
+        .iter()
+        .filter(|current| current.identity == binding.identity)
+        .collect();
     let [current] = matching.as_slice() else {
         return Truth::known(false);
     };
@@ -590,19 +627,27 @@ fn current_binding(binding: &RegistrationBindingRef, evidence: &Evidence, policy
 }
 
 fn coverage_complete(publication: Option<&PublicationSnapshot>, lookup: Option<&Lookup>) -> Truth {
-    let Some(publication) = publication else { return Truth::False; };
+    let Some(publication) = publication else {
+        return Truth::False;
+    };
     match &publication.coverage {
-        Coverage::Complete { host, proof } => Truth::known(*host == publication.host
-            && lookup.is_none_or(|lookup| lookup.host == *host)
-            && proof.revision == publication.generation
-            && proof.subject == publication.deadline.subject),
+        Coverage::Complete { host, proof } => Truth::known(
+            *host == publication.host
+                && lookup.is_none_or(|lookup| lookup.host == *host)
+                && proof.revision == publication.generation
+                && proof.subject == publication.deadline.subject,
+        ),
         Coverage::Incomplete { gap } => Truth::Unknown(gap.clone()),
     }
 }
 
 fn genuine_topology(record: &Record, event: &Event, evidence: &Evidence, policy: &Policy) -> Truth {
-    let Input::DirectoryPublished(candidate) = &event.input else { return Truth::False; };
-    let (Some(watcher), Some(duration)) = (policy.watcher.as_ref(), policy.publication_lease.as_ref()) else {
+    let Input::DirectoryPublished(candidate) = &event.input else {
+        return Truth::False;
+    };
+    let (Some(watcher), Some(duration)) =
+        (policy.watcher.as_ref(), policy.publication_lease.as_ref())
+    else {
         return Truth::unknown("publication_policy_unavailable", "M15 P13/watcher");
     };
     let records = match registration_cut(evidence, policy) {
@@ -620,37 +665,65 @@ fn genuine_topology(record: &Record, event: &Event, evidence: &Evidence, policy:
                 && binding.native.generation.kind == "native_session_generation"
                 && records.iter().any(|current| current == binding)
         });
-    conjunction([Truth::known(bound), complete, lease_live(&candidate.deadline, evidence, policy)])
+    conjunction([
+        Truth::known(bound),
+        complete,
+        lease_live(&candidate.deadline, evidence, policy),
+    ])
 }
 
 fn deadline_for<'a>(record: &'a Record, event: &Event) -> Option<&'a Deadline> {
     match &event.input {
-        Input::PublicationDeadlineElapsed(identity) => record.publication.as_ref()
-            .map(|publication| &publication.deadline).filter(|deadline| deadline.identity == *identity),
-        Input::LookupDeadlineElapsed(identity) => record.lookup.as_ref()
-            .and_then(|lookup| lookup.deadline.as_ref()).filter(|deadline| deadline.identity == *identity),
-        Input::DirectoryRefreshFailed(failure) => record.refresh.as_ref()
-            .map(|refresh| &refresh.deadline).filter(|deadline| failure.deadline.as_ref() == Some(&deadline.identity)),
+        Input::PublicationDeadlineElapsed(identity) => record
+            .publication
+            .as_ref()
+            .map(|publication| &publication.deadline)
+            .filter(|deadline| deadline.identity == *identity),
+        Input::LookupDeadlineElapsed(identity) => record
+            .lookup
+            .as_ref()
+            .and_then(|lookup| lookup.deadline.as_ref())
+            .filter(|deadline| deadline.identity == *identity),
+        Input::DirectoryRefreshFailed(failure) => record
+            .refresh
+            .as_ref()
+            .map(|refresh| &refresh.deadline)
+            .filter(|deadline| failure.deadline.as_ref() == Some(&deadline.identity)),
         _ => None,
     }
 }
 
 fn refresh_current(record: &Record, event: &Event) -> Truth {
-    let scope = record.publication.as_ref().map(|publication| publication.generation);
+    let scope = record
+        .publication
+        .as_ref()
+        .map(|publication| publication.generation);
     match &event.input {
-        Input::DirectoryRefreshRequested(request) => Truth::known(record.refresh.as_ref().is_some_and(|refresh| {
-            refresh.host == request.host && refresh.publication_generation == request.publication_generation
-        })),
-        Input::DirectoryRefreshFailed(failure) => Truth::known(failure.publication_generation == scope
-            && record.publication.as_ref().is_none_or(|publication| publication.host == failure.host)
-            && match (&record.refresh, &failure.refresh) {
-                (Some(refresh), Some(identity)) => refresh.identity == *identity && refresh.host == failure.host,
-                (None, None) => record.state == State::Fresh,
-                _ => false,
-            }),
-        Input::LookupRequested(lookup) => Truth::known(record.refresh.as_ref().is_some_and(|refresh| {
-            refresh.host == lookup.host && refresh.publication_generation == scope
-        })),
+        Input::DirectoryRefreshRequested(request) => {
+            Truth::known(record.refresh.as_ref().is_some_and(|refresh| {
+                refresh.host == request.host
+                    && refresh.publication_generation == request.publication_generation
+            }))
+        }
+        Input::DirectoryRefreshFailed(failure) => Truth::known(
+            failure.publication_generation == scope
+                && record
+                    .publication
+                    .as_ref()
+                    .is_none_or(|publication| publication.host == failure.host)
+                && match (&record.refresh, &failure.refresh) {
+                    (Some(refresh), Some(identity)) => {
+                        refresh.identity == *identity && refresh.host == failure.host
+                    }
+                    (None, None) => record.state == State::Fresh,
+                    _ => false,
+                },
+        ),
+        Input::LookupRequested(lookup) => {
+            Truth::known(record.refresh.as_ref().is_some_and(|refresh| {
+                refresh.host == lookup.host && refresh.publication_generation == scope
+            }))
+        }
         _ => Truth::False,
     }
 }
@@ -663,15 +736,31 @@ fn refresh_policy(record: &Record, event: &Event, evidence: &Evidence, policy: &
         Input::DirectoryRefreshRequested(refresh) => Some(&refresh.deadline),
         _ => parsed_lookup(record, event).and_then(|lookup| lookup.deadline.as_ref()),
     };
-    let Some(deadline) = deadline else { return Truth::unknown("caller_deadline_unavailable", "lookup caller"); };
-    conjunction([Truth::known(deadline.policy.identity == duration.identity
-        && deadline.policy.approval == duration.approval
-        && deadline.policy.model_revision == duration.model_revision
-        && deadline.policy.duration_ms <= duration.duration_ms
-        && matches!(deadline.purpose, ClockPurpose::Refresh | ClockPurpose::Lookup)), lease_live(deadline, evidence, policy)])
+    let Some(deadline) = deadline else {
+        return Truth::unknown("caller_deadline_unavailable", "lookup caller");
+    };
+    conjunction([
+        Truth::known(
+            deadline.policy.identity == duration.identity
+                && deadline.policy.approval == duration.approval
+                && deadline.policy.model_revision == duration.model_revision
+                && deadline.policy.duration_ms <= duration.duration_ms
+                && matches!(
+                    deadline.purpose,
+                    ClockPurpose::Refresh | ClockPurpose::Lookup
+                ),
+        ),
+        lease_live(deadline, evidence, policy),
+    ])
 }
 
-fn evaluate(guard: Guard, record: &Record, event: &Event, evidence: &Evidence, policy: &Policy) -> Truth {
+fn evaluate(
+    guard: Guard,
+    record: &Record,
+    event: &Event,
+    evidence: &Evidence,
+    policy: &Policy,
+) -> Truth {
     let lookup = parsed_lookup(record, event);
     let address = exact_address(lookup);
     let publication = selected_publication(record, event);
@@ -679,18 +768,35 @@ fn evaluate(guard: Guard, record: &Record, event: &Event, evidence: &Evidence, p
         Guard::ActorAuthorized => actor_authorized(record, event, evidence, policy),
         Guard::GenuineTopology => genuine_topology(record, event, evidence, policy),
         Guard::NewerPublication => {
-            let Input::DirectoryPublished(candidate) = &event.input else { return Truth::False; };
-            let Some(fence) = evidence.observation_fence else { return Truth::unknown("publication_fence_unavailable", "Relay store"); };
-            Truth::known(candidate.generation == fence && record.publication.as_ref().is_none_or(|old| candidate.generation > old.generation))
+            let Input::DirectoryPublished(candidate) = &event.input else {
+                return Truth::False;
+            };
+            let Some(fence) = evidence.observation_fence else {
+                return Truth::unknown("publication_fence_unavailable", "Relay store");
+            };
+            Truth::known(
+                candidate.generation == fence
+                    && record
+                        .publication
+                        .as_ref()
+                        .is_none_or(|old| candidate.generation > old.generation),
+            )
         }
         Guard::KnownOldPublication => {
-            let Input::DirectoryPublished(candidate) = &event.input else { return Truth::False; };
-            Truth::known(record.publication.as_ref().is_some_and(|old| candidate.generation < old.generation || candidate.as_ref() == old))
+            let Input::DirectoryPublished(candidate) = &event.input else {
+                return Truth::False;
+            };
+            Truth::known(record.publication.as_ref().is_some_and(|old| {
+                candidate.generation < old.generation || candidate.as_ref() == old
+            }))
         }
-        Guard::PublicationDeadlineCurrent => Truth::known(deadline_for(record, event).is_some_and(|deadline| {
-            deadline.ended_by.is_none() && deadline.purpose == ClockPurpose::Publication
-                && deadline.subject == record.subject
-        })),
+        Guard::PublicationDeadlineCurrent => {
+            Truth::known(deadline_for(record, event).is_some_and(|deadline| {
+                deadline.ended_by.is_none()
+                    && deadline.purpose == ClockPurpose::Publication
+                    && deadline.subject == record.subject
+            }))
+        }
         Guard::DeadlineElapsed => match (deadline_for(record, event), evidence.clock.as_ref()) {
             (Some(deadline), Some(clock)) => deadline.elapsed(clock),
             (None, _) => Truth::False,
@@ -701,7 +807,9 @@ fn evaluate(guard: Guard, record: &Record, event: &Event, evidence: &Evidence, p
         Guard::RefreshCurrent => refresh_current(record, event),
         Guard::HadPublication => Truth::known(record.publication.is_some()),
         Guard::RegistrationChangeCurrent => {
-            let Input::RegistrationChanged { binding, .. } = &event.input else { return Truth::False; };
+            let Input::RegistrationChanged { binding, .. } = &event.input else {
+                return Truth::False;
+            };
             match registration_cut(evidence, policy) {
                 Ok(records) => Truth::known(records.iter().any(|current| current == binding)),
                 Err(unknown) => unknown,
@@ -746,72 +854,141 @@ fn evaluate(guard: Guard, record: &Record, event: &Event, evidence: &Evidence, p
             ]),
             Input::DirectoryRefreshFailed(failure) => conjunction([
                 refresh_current(record, event),
-                Truth::known(lookup.is_some_and(|lookup| lookup.refresh == failure.refresh && lookup.host == failure.host)),
+                Truth::known(lookup.is_some_and(|lookup| {
+                    lookup.refresh == failure.refresh && lookup.host == failure.host
+                })),
             ]),
             _ => Truth::False,
         },
     }
 }
 
-fn resolved(record: &Record, event: &Event, evidence: &Evidence, state: State) -> Result<Resolved, Rejection> {
-    let lookup = parsed_lookup(record, event).ok_or_else(|| Rejection::new(RejectionCode::InvalidInput, "missing original lookup"))?;
-    let address = exact_address(Some(lookup)).ok_or_else(|| Rejection::new(RejectionCode::InvalidInput, "invalid_address"))?;
+fn resolved(
+    record: &Record,
+    event: &Event,
+    evidence: &Evidence,
+    state: State,
+) -> Result<Resolved, Rejection> {
+    let lookup = parsed_lookup(record, event)
+        .ok_or_else(|| Rejection::new(RejectionCode::InvalidInput, "missing original lookup"))?;
+    let address = exact_address(Some(lookup))
+        .ok_or_else(|| Rejection::new(RejectionCode::InvalidInput, "invalid_address"))?;
     let publication = selected_publication(record, event);
-    let candidates: Vec<_> = matches(publication, Some(&address)).into_iter().cloned().collect();
+    let candidates: Vec<_> = matches(publication, Some(&address))
+        .into_iter()
+        .cloned()
+        .collect();
     let status = match state {
         State::Unique => ResolutionStatus::Unique,
         State::LookupAbsent => ResolutionStatus::Absent,
         State::Ambiguous => ResolutionStatus::Ambiguous,
         State::Unavailable => ResolutionStatus::Unavailable,
-        _ => return Err(Rejection::new(RejectionCode::InvalidInput, "nonterminal lookup result")),
+        _ => {
+            return Err(Rejection::new(
+                RejectionCode::InvalidInput,
+                "nonterminal lookup result",
+            ));
+        }
     };
     let binding = if status == ResolutionStatus::Unique {
         match candidates.as_slice() {
             [binding] => Some(binding.clone()),
-            _ => return Err(Rejection::new(RejectionCode::InvalidInput, "Unique has no exact binding")),
+            _ => {
+                return Err(Rejection::new(
+                    RejectionCode::InvalidInput,
+                    "Unique has no exact binding",
+                ));
+            }
         }
-    } else { None };
+    } else {
+        None
+    };
     Ok(Resolved {
-        lookup: lookup.identity.clone(), address, status,
+        lookup: lookup.identity.clone(),
+        address,
+        status,
         reason: match status {
             ResolutionStatus::Unavailable => Some("recipient_or_directory_unavailable".to_owned()),
             ResolutionStatus::Ambiguous => Some("recipient_ambiguous".to_owned()),
             ResolutionStatus::Absent | ResolutionStatus::Unique => None,
         },
         cardinality: candidates.len(),
-        coverage: publication.map(|publication| publication.coverage.clone()).unwrap_or_else(|| Coverage::Incomplete {
-            gap: EvidenceGap { cause: "directory_unavailable".to_owned(), owner: "M15 watcher".to_owned(), subject: Some(record.subject.clone()) },
-        }),
+        coverage: publication
+            .map(|publication| publication.coverage.clone())
+            .unwrap_or_else(|| Coverage::Incomplete {
+                gap: EvidenceGap {
+                    cause: "directory_unavailable".to_owned(),
+                    owner: "M15 watcher".to_owned(),
+                    subject: Some(record.subject.clone()),
+                },
+            }),
         publication: publication.map(|publication| publication.generation),
-        binding, candidates, evidence: evidence.references.clone(),
+        binding,
+        candidates,
+        evidence: evidence.references.clone(),
     })
 }
 
 /// Select and materialize the exact permitted M15 next state and effect set.
 /// Network, provider verification, clock reads and CAS belong to its adapters.
 #[implements("FR-1575-AC-1", "FR-1575-AC-2", "FR-1575-AC-4")]
-pub fn transition(record: &Record, event: &Event, evidence: &Evidence, policy: &Policy) -> Result<Transition, Rejection> {
+pub fn transition(
+    record: &Record,
+    event: &Event,
+    evidence: &Evidence,
+    policy: &Policy,
+) -> Result<Transition, Rejection> {
     event.identity.validate()?;
     event.actor_identity.validate()?;
     event.subject.validate()?;
     if event.subject != record.subject || event.expected_revision != record.revision {
-        return Err(Rejection::new(RejectionCode::StaleRevision, "subject or expected revision changed"));
+        return Err(Rejection::new(
+            RejectionCode::StaleRevision,
+            "subject or expected revision changed",
+        ));
     }
-    if policy.model_revision.as_deref() != Some(machine::SPEC_REVISION) || event.model_revision != machine::SPEC_REVISION {
-        return Err(Rejection::new(RejectionCode::ModelUnavailable, "approved immutable M15 model binding unavailable"));
+    if policy.model_revision.as_deref() != Some(machine::SPEC_REVISION)
+        || event.model_revision != machine::SPEC_REVISION
+    {
+        return Err(Rejection::new(
+            RejectionCode::ModelUnavailable,
+            "approved immutable M15 model binding unavailable",
+        ));
     }
     if let Input::RegistrationChanged { change, .. } = &event.input
-        && !matches!(change, InputKind::RegistrationVerified | InputKind::RegistrationExpired | InputKind::RegistrationReplaced | InputKind::RegistrationRelinked | InputKind::RegistrationRetired | InputKind::RegistrationPruned)
+        && !matches!(
+            change,
+            InputKind::RegistrationVerified
+                | InputKind::RegistrationExpired
+                | InputKind::RegistrationReplaced
+                | InputKind::RegistrationRelinked
+                | InputKind::RegistrationRetired
+                | InputKind::RegistrationPruned
+        )
     {
-        return Err(Rejection::new(RejectionCode::InvalidInput, "invalid M16 change kind"));
+        return Err(Rejection::new(
+            RejectionCode::InvalidInput,
+            "invalid M16 change kind",
+        ));
     }
-    if let (Some(current), Input::DirectoryPublished(candidate)) = (&record.publication, &event.input)
-        && current.generation == candidate.generation && current != candidate.as_ref()
+    if let (Some(current), Input::DirectoryPublished(candidate)) =
+        (&record.publication, &event.input)
+        && current.generation == candidate.generation
+        && current != candidate.as_ref()
     {
-        return Err(Rejection::new(RejectionCode::IdentityConflict, "same publication generation changed content"));
+        return Err(Rejection::new(
+            RejectionCode::IdentityConflict,
+            "same publication generation changed content",
+        ));
     }
     let table = operating_table()?;
-    let row = machine::select(&table, &record.state, &event.input.kind(), event.actor, |guard| evaluate(*guard, record, event, evidence, policy))?;
+    let row = machine::select(
+        &table,
+        &record.state,
+        &event.input.kind(),
+        event.actor,
+        |guard| evaluate(*guard, record, event, evidence, policy),
+    )?;
     if row.effects.contains(&EffectKind::RefuseInvalidAddress) {
         let mut refusal = Rejection::new(RejectionCode::InvalidInput, "invalid_address");
         refusal.rows.push(row.id.clone());
@@ -819,14 +996,22 @@ pub fn transition(record: &Record, event: &Event, evidence: &Evidence, policy: &
     }
     let mut next = record.clone();
     next.state = row.target.unwrap_or(record.state);
-    next.revision = record.revision.checked_add(1).ok_or_else(|| Rejection::new(RejectionCode::InvalidInput, "subject revision overflow"))?;
+    next.revision = record
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| Rejection::new(RejectionCode::InvalidInput, "subject revision overflow"))?;
     if let Input::LookupRequested(lookup) = &event.input {
         next.lookup = Some(lookup.clone());
     }
     for effect in &row.effects {
         match effect {
             EffectKind::WritePublication => {
-                let Input::DirectoryPublished(publication) = &event.input else { return Err(Rejection::new(RejectionCode::InvalidInput, "publication effect has no source")); };
+                let Input::DirectoryPublished(publication) = &event.input else {
+                    return Err(Rejection::new(
+                        RejectionCode::InvalidInput,
+                        "publication effect has no source",
+                    ));
+                };
                 if let Some(previous) = &next.publication {
                     let mut ended = previous.deadline.clone();
                     ended.ended_by = Some(event.identity.clone());
@@ -837,26 +1022,49 @@ pub fn transition(record: &Record, event: &Event, evidence: &Evidence, policy: &
             }
             EffectKind::RequestRefresh | EffectKind::StartRefreshDeadline => {
                 match &event.input {
-                    Input::DirectoryRefreshRequested(refresh) => next.refresh = Some(refresh.clone()),
+                    Input::DirectoryRefreshRequested(refresh) => {
+                        next.refresh = Some(refresh.clone())
+                    }
                     Input::LookupRequested(lookup) if next.refresh.is_none() => {
                         let Some(caller) = lookup.deadline.as_ref() else {
-                            return Err(Rejection::new(RejectionCode::EvidenceUnknown, "caller deadline unavailable"));
+                            return Err(Rejection::new(
+                                RejectionCode::EvidenceUnknown,
+                                "caller deadline unavailable",
+                            ));
                         };
                         let Some(watcher) = policy.watcher.as_ref() else {
-                            return Err(Rejection::new(RejectionCode::EvidenceUnknown, "owning watcher unavailable"));
+                            return Err(Rejection::new(
+                                RejectionCode::EvidenceUnknown,
+                                "owning watcher unavailable",
+                            ));
                         };
-                        let mut identity = machine::derived_identity(&event.identity, "M15/refresh");
+                        let mut identity =
+                            machine::derived_identity(&event.identity, "M15/refresh");
                         identity.kind = "directory_refresh".to_owned();
                         let mut deadline = caller.clone();
-                        deadline.identity = machine::derived_identity(&identity, "refresh-deadline");
+                        deadline.identity =
+                            machine::derived_identity(&identity, "refresh-deadline");
                         deadline.identity.kind = "deadline".to_owned();
                         deadline.subject = publication_subject(&lookup.host, watcher);
                         deadline.purpose = ClockPurpose::Refresh;
                         deadline.start_event = event.identity.clone();
-                        next.refresh = Some(Refresh { identity, host: lookup.host.clone(), publication_generation: record.publication.as_ref().map(|publication| publication.generation), deadline });
+                        next.refresh = Some(Refresh {
+                            identity,
+                            host: lookup.host.clone(),
+                            publication_generation: record
+                                .publication
+                                .as_ref()
+                                .map(|publication| publication.generation),
+                            deadline,
+                        });
                     }
                     Input::LookupRequested(_) => {}
-                    _ => return Err(Rejection::new(RejectionCode::InvalidInput, "refresh effect has no original request")),
+                    _ => {
+                        return Err(Rejection::new(
+                            RejectionCode::InvalidInput,
+                            "refresh effect has no original request",
+                        ));
+                    }
                 }
                 if let (Some(lookup), Some(refresh)) = (&mut next.lookup, &next.refresh) {
                     lookup.refresh = Some(refresh.identity.clone());
@@ -871,9 +1079,16 @@ pub fn transition(record: &Record, event: &Event, evidence: &Evidence, policy: &
                 next.refresh = None;
             }
             EffectKind::MarkPublicationDirty => next.dirty = true,
-            EffectKind::ReturnBinding | EffectKind::ReturnAbsent | EffectKind::ReturnAmbiguous | EffectKind::ReturnUnavailable => next.resolved = Some(resolved(record, event, evidence, next.state)?),
+            EffectKind::ReturnBinding
+            | EffectKind::ReturnAbsent
+            | EffectKind::ReturnAmbiguous
+            | EffectKind::ReturnUnavailable => {
+                next.resolved = Some(resolved(record, event, evidence, next.state)?)
+            }
             EffectKind::InvalidatePublication => {
-                if let Some(publication) = &mut next.publication { publication.deadline.ended_by = Some(event.identity.clone()); }
+                if let Some(publication) = &mut next.publication {
+                    publication.deadline.ended_by = Some(event.identity.clone());
+                }
             }
             EffectKind::JoinRefresh => {
                 if let (Some(lookup), Some(refresh)) = (&mut next.lookup, &next.refresh) {
@@ -881,23 +1096,56 @@ pub fn transition(record: &Record, event: &Event, evidence: &Evidence, policy: &
                 }
             }
             EffectKind::StartPublicationLease => {}
-            EffectKind::RefuseInvalidAddress => return Err(Rejection::new(RejectionCode::InvalidInput, "invalid_address")),
+            EffectKind::RefuseInvalidAddress => {
+                return Err(Rejection::new(
+                    RejectionCode::InvalidInput,
+                    "invalid_address",
+                ));
+            }
         }
     }
-    let effects = row.effects.iter().map(|kind| AuthorizedEffect { kind: *kind, input: event.input.clone(), resolved: next.resolved.clone(), refresh: next.refresh.clone().or_else(|| record.refresh.clone()) }).collect();
-    let emitted_events = row.emits.iter().map(|kind| {
-        let purpose = format!("M15/{}/{kind:?}", row.id);
-        Emission {
-            identity: machine::derived_identity(&event.identity, &purpose), kind: *kind,
-            causation: event.identity.clone(), input: event.input.clone(), resolved: next.resolved.clone(), refresh: next.refresh.clone().or_else(|| record.refresh.clone()),
-        }
-    }).collect();
-    Ok(Transition { source: row.source.clone(), row: row.id.clone(), next_state: next, effects, emitted_events, evidence: evidence.references.clone() })
+    let effects = row
+        .effects
+        .iter()
+        .map(|kind| AuthorizedEffect {
+            kind: *kind,
+            input: event.input.clone(),
+            resolved: next.resolved.clone(),
+            refresh: next.refresh.clone().or_else(|| record.refresh.clone()),
+        })
+        .collect();
+    let emitted_events = row
+        .emits
+        .iter()
+        .map(|kind| {
+            let purpose = format!("M15/{}/{kind:?}", row.id);
+            Emission {
+                identity: machine::derived_identity(&event.identity, &purpose),
+                kind: *kind,
+                causation: event.identity.clone(),
+                input: event.input.clone(),
+                resolved: next.resolved.clone(),
+                refresh: next.refresh.clone().or_else(|| record.refresh.clone()),
+            }
+        })
+        .collect();
+    Ok(Transition {
+        source: row.source.clone(),
+        row: row.id.clone(),
+        next_state: next,
+        effects,
+        emitted_events,
+        evidence: evidence.references.clone(),
+    })
 }
 
 /// One canonical host-publication subject constructor shared by all adapters.
 pub fn publication_subject(host: &MachineName, watcher: &IdentityRef) -> IdentityRef {
-    IdentityRef { kind: "directory_publication".to_owned(), issuer: watcher.issuer.clone(), id: host.as_str().to_owned() }
+    IdentityRef {
+        kind: "directory_publication".to_owned(),
+        issuer: watcher.issuer.clone(),
+        id: host.as_str().to_owned(),
+    }
 }
 
 /// Monotonic publication fence assigned by the relay to an owning observer.

@@ -262,7 +262,10 @@ impl RejectionCode {
 
     /// Parse a stable code without inspecting message text.
     pub fn from_code(code: &str) -> Option<Self> {
-        Self::all().iter().copied().find(|item| item.as_str() == code)
+        Self::all()
+            .iter()
+            .copied()
+            .find(|item| item.as_str() == code)
     }
 }
 
@@ -355,9 +358,8 @@ where
 {
     /// Strictly decode the one compiled owning table. Unknown vocabulary fails.
     pub fn try_from_json(bytes: &str, machine: &str) -> Result<Self, Rejection> {
-        let table: Self = serde_json::from_str(bytes).map_err(|error| {
-            Rejection::new(RejectionCode::InvalidInput, &error.to_string())
-        })?;
+        let table: Self = serde_json::from_str(bytes)
+            .map_err(|error| Rejection::new(RejectionCode::InvalidInput, &error.to_string()))?;
         let mut ids = BTreeSet::new();
         if table.schema != 1
             || table.machine != machine
@@ -544,10 +546,15 @@ impl Deadline {
         policy.identity.validate()?;
         policy.approval.validate()?;
         started.authority.validate()?;
-        let duration = i64::try_from(policy.duration_ms).ok().filter(|value| *value > 0);
+        let duration = i64::try_from(policy.duration_ms)
+            .ok()
+            .filter(|value| *value > 0);
         let ends_at_ms = duration.and_then(|duration| started.now_ms.checked_add(duration));
         let Some(ends_at_ms) = ends_at_ms else {
-            return Err(Rejection::new(RejectionCode::InvalidInput, "invalid clock duration"));
+            return Err(Rejection::new(
+                RejectionCode::InvalidInput,
+                "invalid clock duration",
+            ));
         };
         if started.domain.is_empty() || policy.model_revision.is_empty() {
             return Err(Rejection::new(
