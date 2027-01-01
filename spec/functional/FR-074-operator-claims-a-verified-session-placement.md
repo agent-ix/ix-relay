@@ -42,14 +42,15 @@ and kind strings grant no claim, forwarding, fence-clear or prune authority.
   inbox socket. Inherited pane variables and job metadata shall not establish caller identity.
 - The command shall read local Herdr and require the exact named pane to exist, with one
   addressable three-part location, without requiring Herdr to claim that the pane hosts the
-  caller session. The operator's explicit claim supplies that relationship.
+  caller session. These checks supply endpoint observations for the owning
+  operator/native decision, not the attachment authority.
 - The command shall refuse when another live registration already owns the requested address,
   when the named pane or caller session is ambiguous, or when either verification fails.
-- The command shall atomically register the verified caller session at the requested address
-  and the named pane's current Herdr identity, and remove the stale session's session-to-name
-  cache. It shall retain the stale registration while its inbox has mail, so FR-053 can
-  forward that queue to the new verified address holder; the stale registration is pruned
-  under FR-053 after its inbox is empty.
+- The command shall submit the old binding and proposed session to M16 and
+  return its exact admitted held intent. T14 fences the old holder without
+  promoting the successor or moving mail. T05 and T15/T18 separately establish
+  actual successor Live and final replacement. Cache hints grant no authority;
+  original custody remains until M22 final acknowledgement and M16 pruning.
 - The new registration shall preserve socket-only delivery and session-bound queue identity
   from FR-033, FR-044 and FR-047. The command shall not type into the pane.
 - When a session is live and verified by its socket but has no matching Herdr session
@@ -61,8 +62,8 @@ and kind strings grant no claim, forwarding, fence-clear or prune authority.
 
 | ID | Criteria | Verification |
 |----|----------|--------------|
-| FR-074-AC-1 | Given a live Claude background job whose own process has a live, socket-verified session record and an operator-named Herdr pane, the claim command atomically registers that session at the named address and pane, removes the stale session cache, retains the stale registration while its inbox has mail, and `whoami` resolves the new address; inherited pane variables alone, a missing or reused process, an absent or unusable socket, an unknown pane, or an ambiguous address is refused without changing the registry. | Test |
-| FR-074-AC-2 | Given the claimed session and queued mail, the session receives mail over its own socket, `send` from it resolves the claimed address, FR-053 forwards the old session's queued mail to the new holder, and no command types into any pane. | Test |
+| FR-074-AC-1 | Given exact live socket/native and pane observations plus independently qualified operator, M26, topology and role/home evidence, the claim command returns the exact M16 held intent, fences the old holder and preserves queues/deadlines without promoting a successor. Missing, reused, inherited, unqualified or ambiguous observations change no lifecycle or custody. | Test |
+| FR-074-AC-2 | Given an admitted claim, only actual T05 successor Live and T15/T18 final replacement enable its current M15 resolution; M22 retains old queued/in-flight originals until its exact acknowledgement. The claim command neither forwards mail nor types into a pane nor reports replacement success during the hold. | Test |
 | FR-074-AC-3 | Given a live socket-verified caller with a stale launcher registration and no matching Herdr session association, `agent-msg doctor` names the recovery command form but does not guess the address or pane. | Test |
 
 ## Dependencies
