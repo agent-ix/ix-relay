@@ -1603,6 +1603,7 @@ impl Lab {
         Ok(())
     }
 
+    #[implements("FR-19430-AC-3")]
     fn exec_native(&mut self, name: &str, args: &[String]) -> Result<Vec<u8>> {
         let mut command = vec![
             "sandbox".into(),
@@ -1636,7 +1637,7 @@ impl Lab {
         self.exec_native(name, &command)
     }
 
-    #[implements("FR-19430-AC-1", "FR-19430-AC-2", "FR-19430-AC-3")]
+    #[implements("FR-19430-AC-1", "FR-19430-AC-2", "FR-19430-AC-3", "FR-19430-AC-4")]
     fn spawn_native(&mut self, relay: &mut Relay) -> Result<(OpenShellRecipient, AgentName)> {
         self.sandbox_created = true;
         self.shell(
@@ -2789,6 +2790,7 @@ fn codex_config() -> String {
     )
 }
 
+#[implements("FR-19430-AC-3", "FR-19430-AC-4")]
 fn configure_fixture_history(home: &Path) -> Result<()> {
     fs::create_dir_all(home)?;
     let sqlite_home = home.join("history-state");
@@ -2812,6 +2814,7 @@ struct FixtureWarmupHistory {
     turn_id: String,
 }
 
+#[implements("FR-19430-AC-2", "FR-19430-AC-4")]
 fn fixture_warmup_history(
     run_id: &str,
     thread_id: &str,
@@ -2851,6 +2854,7 @@ fn fixture_warmup_history(
     })
 }
 
+#[implements("FR-19430-AC-2", "FR-19430-AC-4")]
 fn verify_fixture_warmup_history(run_id: &str, thread_id: &str) -> Result<()> {
     if !safe_name(run_id, 12)
         || thread_id.is_empty()
@@ -3013,6 +3017,7 @@ fn fixture_tls(run_id: &str) -> Result<()> {
     Ok(())
 }
 
+#[implements("FR-19430-AC-3", "FR-19430-AC-4")]
 fn fixture(run_id: &str) -> Result<()> {
     if !safe_name(run_id, 12) {
         return Err(Error::Input("invalid fixture run ID"));
@@ -4960,6 +4965,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[trace("FR-19430-AC-3", "FR-19430-AC-4")]
     fn fixture_history_home_is_private_writable_and_keeps_hook_config() {
         let root = tempfile::tempdir().expect("fresh fixture root");
         let home = root.path().join("codex");
@@ -4999,6 +5005,7 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-19430-AC-3", "FR-19430-AC-4")]
     fn fixture_history_home_refuses_reuse_and_linked_state() {
         let root = tempfile::tempdir().expect("fresh fixture root");
         let home = root.path().join("codex");
@@ -5029,6 +5036,7 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-19430-AC-2", "FR-19430-AC-4")]
     fn fixture_history_readback_requires_exact_thread_and_completed_only_turn() {
         let thread = json!({"thread":{"id":"fresh-thread"}});
         let page = json!({"data":[{"id":"warmup-turn","rootTurnId":"warmup-turn",
