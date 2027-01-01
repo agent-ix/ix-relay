@@ -43,6 +43,7 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 const WAIT: Duration = Duration::from_secs(90);
 const FIXTURE_ROOT: &str = "/opt/relay-fixture";
 const FIXTURE_CA: &str = "/sandbox/fixture-tls/ca.crt";
+const NATIVE_NAMESPACE_LABEL: &str = "openshell.ai/sandbox-namespace";
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
@@ -117,6 +118,7 @@ struct Lab {
     gateway_process: Option<Child>,
     watcher_process: Option<Child>,
     sandbox_created: bool,
+    sandbox_id: Option<String>,
     image_created: bool,
     extraction_created: bool,
     control_created: bool,
@@ -171,6 +173,35 @@ fn pinned_image(value: &str) -> bool {
     value.split_once("@sha256:").is_some_and(|(name, digest)| {
         !name.is_empty() && digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
     })
+}
+
+fn native_namespace_filter(gateway: &str) -> String {
+    format!("label={NATIVE_NAMESPACE_LABEL}={gateway}")
+}
+
+#[implements("FR-19430-AC-2")]
+fn owns_fixture_workload(
+    labels: &BTreeMap<String, String>,
+    run_id: &str,
+    gateway: &str,
+    sandbox: &str,
+    sandbox_id: Option<&str>,
+) -> bool {
+    labels
+        .get("aidlc.owner")
+        .is_some_and(|owner| owner == "FACTORY-RELAY")
+        && labels.get("aidlc.run").is_some_and(|run| run == run_id)
+        && labels
+            .get(NATIVE_NAMESPACE_LABEL)
+            .is_some_and(|scope| scope == gateway)
+        && labels
+            .get("openshell.ai/sandbox-name")
+            .is_some_and(|name| name == sandbox)
+        && sandbox_id.is_none_or(|expected| {
+            labels
+                .get("openshell.ai/sandbox-id")
+                .is_some_and(|id| id == expected)
+        })
 }
 
 fn codex_package_root(binary: &Path, version: &str) -> Result<PathBuf> {
@@ -378,6 +409,7 @@ impl Lab {
             gateway_process: None,
             watcher_process: None,
             sandbox_created: false,
+            sandbox_id: None,
             image_created: false,
             extraction_created: false,
             control_created: false,
@@ -864,7 +896,7 @@ impl Lab {
             "sandbox".into(),
             "exec".into(),
             self.sandbox(),
-            "--no-tty".into(),
+            "--tty".into(),
             "--no-login-shell".into(),
             "--workdir".into(),
             "/sandbox/work".into(),
@@ -935,10 +967,46 @@ impl Lab {
                 "fresh sandbox identity or Ready state mismatch",
             ));
         }
+        self.sandbox_id = Some(
+            state["id"]
+                .as_str()
+                .ok_or(Error::Assertion("sandbox omitted immutable ID"))?
+                .to_owned(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let ready = self.shell(
+                "fixture-readiness",
+                &[
+                    "sandbox".into(),
+                    "exec".into(),
+                    self.sandbox(),
+                    "--no-tty".into(),
+                    "--no-login-shell".into(),
+                    "--timeout".into(),
+                    "5".into(),
+                    "--".into(),
+                    "/bin/cat".into(),
+                    "/sandbox/fixture-ready".into(),
+                ],
+            );
+            match ready {
+                Ok(bytes) if bytes == self.config.run_id.as_bytes() => break,
+                Ok(_) => {
+                    return Err(Error::Assertion(
+                        "native fixture ready marker belongs to another run",
+                    ));
+                }
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
+                Err(error) => return Err(error),
+            }
+        }
         let initial = self.exec_codex(
             "thread-create",
             &[
                 "exec".into(),
+                "--color".into(),
+                "never".into(),
                 "--json".into(),
                 "--skip-git-repo-check".into(),
                 "--sandbox".into(),
@@ -1504,6 +1572,89 @@ impl Lab {
         Ok(())
     }
 
+    fn retain_fixture_diagnostics(&mut self) -> Result<()> {
+        let mut selectors = vec![
+            "ps".into(),
+            "--all".into(),
+            "--no-trunc".into(),
+            "--quiet".into(),
+            "--filter".into(),
+            native_namespace_filter(&self.config.gateway),
+            "--filter".into(),
+            "label=openshell.ai/isolation-role=sandbox".into(),
+            "--filter".into(),
+            format!("label=openshell.ai/sandbox-name={}", self.sandbox()),
+        ];
+        if let Some(id) = &self.sandbox_id {
+            selectors.extend([
+                "--filter".into(),
+                format!("label=openshell.ai/sandbox-id={id}"),
+            ]);
+        }
+        let bytes = self.docker("fixture-owned-workload", &selectors)?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| Error::Assertion("Docker workload identity is not UTF-8"))?;
+        let ids: Vec<_> = text.split_whitespace().collect();
+        let id = match ids.as_slice() {
+            [] => return Ok(()),
+            [id] if id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+                (*id).to_owned()
+            }
+            _ => {
+                return Err(Error::Assertion(
+                    "run-owned native workload identity is ambiguous",
+                ));
+            }
+        };
+        let labels: BTreeMap<String, String> = serde_json::from_slice(&self.docker(
+            "fixture-owned-labels",
+            &[
+                "inspect".into(),
+                "--format".into(),
+                "{{json .Config.Labels}}".into(),
+                id.clone(),
+            ],
+        )?)?;
+        let owned = owns_fixture_workload(
+            &labels,
+            &self.config.run_id,
+            &self.config.gateway,
+            &self.sandbox(),
+            self.sandbox_id.as_deref(),
+        );
+        if !owned {
+            return Err(Error::Assertion(
+                "native diagnostic target is not the exact owned workload",
+            ));
+        }
+        save_json(
+            &self
+                .config
+                .evidence_dir
+                .join("fixture-workload-identity.json"),
+            &labels,
+        )?;
+        self.docker(
+            "fixture-workload-logs",
+            &["logs".into(), "--timestamps".into(), id.clone()],
+        )?;
+        for name in ["fixture-http.jsonl", "fixture-requests.jsonl"] {
+            self.docker(
+                "fixture-diagnostic-copy",
+                &[
+                    "cp".into(),
+                    format!("{id}:/sandbox/{name}"),
+                    self.config
+                        .evidence_dir
+                        .join(name)
+                        .to_string_lossy()
+                        .into_owned(),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     fn cleanup(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
         if let Err(error) = self.stop_watcher() {
@@ -1547,6 +1698,9 @@ impl Lab {
             }
         }
         if self.sandbox_created {
+            if let Err(error) = self.retain_fixture_diagnostics() {
+                errors.push(format!("native diagnostic retention failed: {error}"));
+            }
             if let Err(error) = self.shell(
                 "cleanup-sandbox",
                 &["sandbox".into(), "delete".into(), self.sandbox()],
@@ -1601,7 +1755,7 @@ impl Lab {
                     "--all".into(),
                     "--quiet".into(),
                     "--filter".into(),
-                    format!("label=openshell.sandbox_namespace={}", self.config.gateway),
+                    native_namespace_filter(&self.config.gateway),
                 ],
             ),
             (
@@ -1611,7 +1765,7 @@ impl Lab {
                     "ls".into(),
                     "--quiet".into(),
                     "--filter".into(),
-                    format!("label=openshell.sandbox_namespace={}", self.config.gateway),
+                    native_namespace_filter(&self.config.gateway),
                 ],
             ),
         ] {
@@ -1884,6 +2038,11 @@ fn fixture(run_id: &str) -> Result<()> {
         .create_new(true)
         .mode(0o600)
         .open("/sandbox/fixture-requests.jsonl")?;
+    let mut http = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open("/sandbox/fixture-http.jsonl")?;
     private_write(Path::new("/sandbox/fixture-ready"), run_id.as_bytes())?;
     for (index, stream) in listener.incoming().enumerate() {
         if index >= 64 {
@@ -1893,36 +2052,21 @@ fn fixture(run_id: &str) -> Result<()> {
         stream.set_read_timeout(Some(Duration::from_secs(15)))?;
         stream.set_write_timeout(Some(Duration::from_secs(15)))?;
         let mut tls = StreamOwned::new(ServerConnection::new(Arc::clone(&config))?, stream);
-        let request = read_http(&mut tls, &format!("synthetic-relay-{run_id}"))?;
         let number = u64::try_from(index).map_err(|_| Error::Input("request count overflow"))? + 1;
-        let reply = if latest_user_text(&request)
-            .is_some_and(|(_, text)| text == format!("RELAY_HISTORY_LARGE:{run_id}"))
-        {
-            format!("RELAY_HISTORY:{run_id}:{}", "x".repeat(1_500_000))
-        } else if request
-            .to_string()
-            .contains(&format!("RELAY_PROBE:{run_id}"))
-        {
-            format!("RELAY_REPLY:{run_id}")
-        } else {
-            format!("RELAY_READY:{run_id}")
-        };
-        serde_json::to_writer(
-            &mut trace,
-            &FixtureTrace {
-                synthetic: true,
-                run_id,
-                request_number: number,
-                request: &request,
-                reply: &reply,
-            },
-        )?;
-        trace.write_all(b"\n")?;
-        trace.flush()?;
-        if let Some(action) = fixture_action(&request, run_id)? {
-            write_tool_response(&mut tls, run_id, number, &request, &action)?;
-        } else {
-            write_response(&mut tls, run_id, number, &reply)?;
+        if let Err(error) = serve_fixture_http(&mut tls, run_id, number, &mut trace, &mut http) {
+            write_jsonl(
+                &mut http,
+                &FixtureHttpTrace {
+                    synthetic: true,
+                    run_id,
+                    connection: number,
+                    method: None,
+                    target: None,
+                    status: None,
+                    disposition: FixtureHttpDisposition::ResponseError,
+                    error: Some(error.to_string()),
+                },
+            )?;
         }
     }
     Ok(())
@@ -2359,64 +2503,299 @@ fn capture_session_start() -> Result<()> {
     Ok(())
 }
 
-fn read_http(stream: &mut impl Read, token: &str) -> Result<Value> {
+struct FixtureHttpHead {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+}
+
+impl FixtureHttpHead {
+    fn is_responses(&self) -> bool {
+        self.method == "POST" && self.target.split('?').next() == Some("/v1/responses")
+    }
+
+    fn authorized(&self, token: &str) -> bool {
+        let mut values = self
+            .headers
+            .iter()
+            .filter(|(key, _)| key == "authorization");
+        match (values.next(), values.next()) {
+            (Some((_, value)), None) => value.strip_prefix("Bearer ") == Some(token),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FixtureHttpDisposition {
+    Received,
+    UnsupportedRoute,
+    Unauthorized,
+    Malformed,
+    Responses,
+    ResponseError,
+}
+
+#[derive(Serialize)]
+struct FixtureHttpTrace<'a> {
+    synthetic: bool,
+    run_id: &'a str,
+    connection: u64,
+    method: Option<&'a str>,
+    target: Option<&'a str>,
+    status: Option<u16>,
+    disposition: FixtureHttpDisposition,
+    error: Option<String>,
+}
+
+fn write_jsonl(output: &mut impl Write, value: &impl Serialize) -> Result<()> {
+    serde_json::to_writer(&mut *output, value)?;
+    output.write_all(b"\n")?;
+    output.flush()?;
+    Ok(())
+}
+
+fn read_http_head(stream: &mut impl Read) -> Result<FixtureHttpHead> {
     let mut bytes = Vec::new();
-    let header_end = loop {
+    loop {
         let mut byte = [0];
         stream.read_exact(&mut byte)?;
         bytes.push(byte[0]);
         if bytes.ends_with(b"\r\n\r\n") {
-            break bytes.len();
+            break;
         }
         if bytes.len() >= 32 * 1024 {
             return Err(Error::Input("fixture HTTP headers exceeded bound"));
         }
-    };
-    let header = std::str::from_utf8(&bytes).map_err(|_| Error::Input("non UTF-8 HTTP header"))?;
-    if !header.starts_with("POST /v1/responses HTTP/1.1\r\n") {
-        return Err(Error::Input("fixture accepts only POST /v1/responses"));
     }
+    let header = std::str::from_utf8(&bytes).map_err(|_| Error::Input("non UTF-8 HTTP header"))?;
+    let mut lines = header.split("\r\n");
+    let request = lines
+        .next()
+        .ok_or(Error::Input("HTTP request line missing"))?;
+    let parts: Vec<_> = request.split_ascii_whitespace().collect();
+    let [method, target, version] = parts.as_slice() else {
+        return Err(Error::Input("malformed HTTP request line"));
+    };
+    if !matches!(*version, "HTTP/1.0" | "HTTP/1.1")
+        || !method.bytes().all(|byte| byte.is_ascii_uppercase())
+        || !target.starts_with('/')
+        || target.len() > 4096
+        || target.chars().any(char::is_control)
+    {
+        return Err(Error::Input("unsupported HTTP request line"));
+    }
+    let mut headers = Vec::new();
+    for line in lines.filter(|line| !line.is_empty()) {
+        let (key, value) = line
+            .split_once(':')
+            .ok_or(Error::Input("malformed HTTP header"))?;
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(Error::Input("unsupported HTTP header name"));
+        }
+        headers.push((key.to_ascii_lowercase(), value.trim().to_owned()));
+    }
+    Ok(FixtureHttpHead {
+        method: (*method).to_owned(),
+        target: (*target).to_owned(),
+        headers,
+    })
+}
+
+fn read_http_body(stream: &mut impl Read, head: &FixtureHttpHead) -> Result<Vec<u8>> {
     let mut length = None;
-    let mut authorized = false;
-    for line in header.lines().skip(1) {
-        if let Some((key, value)) = line.split_once(':') {
-            match key.to_ascii_lowercase().as_str() {
-                "content-length" => {
-                    if length.is_some() {
-                        return Err(Error::Input("duplicate content-length"));
-                    }
-                    length = Some(
-                        value
-                            .trim()
-                            .parse::<usize>()
-                            .map_err(|_| Error::Input("invalid content-length"))?,
-                    );
+    for (key, value) in &head.headers {
+        match key.as_str() {
+            "content-length" => {
+                if length.is_some() {
+                    return Err(Error::Input("duplicate content-length"));
                 }
-                "authorization" => authorized = value.trim() == format!("Bearer {token}"),
-                "transfer-encoding" => {
-                    return Err(Error::Input("chunked fixture requests unsupported"));
-                }
-                _ => {}
+                length = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| Error::Input("invalid content-length"))?,
+                );
             }
+            "transfer-encoding" => {
+                return Err(Error::Input("chunked fixture requests unsupported"));
+            }
+            _ => {}
         }
     }
-    let length = length
-        .filter(|value| *value <= MAX_BODY)
-        .ok_or(Error::Input("missing or oversized content-length"))?;
-    if !authorized {
+    let length = match length {
+        Some(length) if length <= MAX_BODY => length,
+        None if head.method == "GET" || head.method == "HEAD" => 0,
+        _ => return Err(Error::Input("missing or oversized content-length")),
+    };
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body)?;
+    Ok(body)
+}
+
+fn responses_payload(head: &FixtureHttpHead, body: &[u8], token: &str) -> Result<Value> {
+    if !head.is_responses() {
+        return Err(Error::Input("not a Responses request"));
+    }
+    if !head.authorized(token) {
         return Err(Error::Input("fixture synthetic token mismatch"));
     }
-    bytes.resize(header_end + length, 0);
-    stream.read_exact(
-        bytes
-            .get_mut(header_end..)
-            .ok_or(Error::Input("HTTP body boundary"))?,
+    Ok(serde_json::from_slice(body)?)
+}
+
+fn write_http_status(
+    stream: &mut impl Write,
+    status: u16,
+    reason: &str,
+    head_only: bool,
+) -> Result<()> {
+    #[derive(Serialize)]
+    struct StatusBody<'a> {
+        error: StatusError<'a>,
+    }
+    #[derive(Serialize)]
+    struct StatusError<'a> {
+        message: &'a str,
+        kind: &'static str,
+    }
+    let body = serde_json::to_vec(&StatusBody {
+        error: StatusError {
+            message: reason,
+            kind: "synthetic_fixture_status",
+        },
+    })?;
+    write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
     )?;
-    Ok(serde_json::from_slice(
-        bytes
-            .get(header_end..)
-            .ok_or(Error::Input("HTTP body missing"))?,
-    )?)
+    if !head_only {
+        stream.write_all(&body)?;
+    }
+    stream.flush()?;
+    Ok(())
+}
+
+#[implements("FR-19430-AC-3")]
+fn serve_fixture_http(
+    stream: &mut (impl Read + Write),
+    run_id: &str,
+    number: u64,
+    requests: &mut impl Write,
+    http: &mut impl Write,
+) -> Result<()> {
+    let head = match read_http_head(stream) {
+        Ok(head) => head,
+        Err(error) => {
+            write_jsonl(
+                http,
+                &FixtureHttpTrace {
+                    synthetic: true,
+                    run_id,
+                    connection: number,
+                    method: None,
+                    target: None,
+                    status: Some(400),
+                    disposition: FixtureHttpDisposition::Malformed,
+                    error: Some(error.to_string()),
+                },
+            )?;
+            return write_http_status(stream, 400, "Bad Request", false);
+        }
+    };
+    let mut observation = FixtureHttpTrace {
+        synthetic: true,
+        run_id,
+        connection: number,
+        method: Some(&head.method),
+        target: Some(&head.target),
+        status: None,
+        disposition: FixtureHttpDisposition::Received,
+        error: None,
+    };
+    // This is written before body parsing or route decisions, including catalog/upgrade probes.
+    write_jsonl(http, &observation)?;
+    let body = match read_http_body(stream, &head) {
+        Ok(body) => body,
+        Err(error) => {
+            observation.status = Some(400);
+            observation.disposition = FixtureHttpDisposition::Malformed;
+            observation.error = Some(error.to_string());
+            write_jsonl(http, &observation)?;
+            return write_http_status(stream, 400, "Bad Request", head.method == "HEAD");
+        }
+    };
+    if !head.is_responses() {
+        // Unknown catalog/auxiliary traffic is recorded and refused without ending the actor.
+        // No successful model catalog is invented for an unobserved stock contract.
+        observation.status = Some(404);
+        observation.disposition = FixtureHttpDisposition::UnsupportedRoute;
+        write_jsonl(http, &observation)?;
+        return write_http_status(stream, 404, "Not Found", head.method == "HEAD");
+    }
+    let token = format!("synthetic-relay-{run_id}");
+    if !head.authorized(&token) {
+        observation.status = Some(401);
+        observation.disposition = FixtureHttpDisposition::Unauthorized;
+        write_jsonl(http, &observation)?;
+        return write_http_status(stream, 401, "Unauthorized", false);
+    }
+    let request = match responses_payload(&head, &body, &token) {
+        Ok(request) => request,
+        Err(error) => {
+            observation.status = Some(400);
+            observation.disposition = FixtureHttpDisposition::Malformed;
+            observation.error = Some(error.to_string());
+            write_jsonl(http, &observation)?;
+            return write_http_status(stream, 400, "Bad Request", false);
+        }
+    };
+    let reply = if latest_user_text(&request)
+        .is_some_and(|(_, text)| text == format!("RELAY_HISTORY_LARGE:{run_id}"))
+    {
+        format!("RELAY_HISTORY:{run_id}:{}", "x".repeat(1_500_000))
+    } else if request
+        .to_string()
+        .contains(&format!("RELAY_PROBE:{run_id}"))
+    {
+        format!("RELAY_REPLY:{run_id}")
+    } else {
+        format!("RELAY_READY:{run_id}")
+    };
+    let mut response = Vec::new();
+    let prepared = fixture_action(&request, run_id).and_then(|action| {
+        if let Some(action) = action {
+            write_tool_response(&mut response, run_id, number, &request, &action)
+        } else {
+            write_response(&mut response, run_id, number, &reply)
+        }
+    });
+    if let Err(error) = prepared {
+        observation.status = Some(500);
+        observation.disposition = FixtureHttpDisposition::ResponseError;
+        observation.error = Some(error.to_string());
+        write_jsonl(http, &observation)?;
+        return write_http_status(stream, 500, "Internal Server Error", false);
+    }
+    write_jsonl(
+        requests,
+        &FixtureTrace {
+            synthetic: true,
+            run_id,
+            request_number: number,
+            request: &request,
+            reply: &reply,
+        },
+    )?;
+    stream.write_all(&response)?;
+    stream.flush()?;
+    observation.status = Some(200);
+    observation.disposition = FixtureHttpDisposition::Responses;
+    write_jsonl(http, &observation)
 }
 
 #[derive(Serialize)]
@@ -2615,6 +2994,12 @@ mod tests {
 
     use super::*;
 
+    fn read_http(stream: &mut impl Read, token: &str) -> Result<Value> {
+        let head = read_http_head(stream)?;
+        let body = read_http_body(stream, &head)?;
+        responses_payload(&head, &body, token)
+    }
+
     fn request_bytes(route: &str, authorization: &str, body: &Value) -> Vec<u8> {
         let body = serde_json::to_vec(body).expect("fixture request JSON");
         let mut bytes = format!(
@@ -2624,6 +3009,168 @@ mod tests {
         .into_bytes();
         bytes.extend(body);
         bytes
+    }
+
+    struct HttpConnection {
+        input: Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for HttpConnection {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(bytes)
+        }
+    }
+
+    impl Write for HttpConnection {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.output.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn http_exchange(
+        input: Vec<u8>,
+        number: u64,
+        requests: &mut Vec<u8>,
+        http: &mut Vec<u8>,
+    ) -> Vec<u8> {
+        let mut connection = HttpConnection {
+            input: Cursor::new(input),
+            output: Vec::new(),
+        };
+        serve_fixture_http(&mut connection, "q1", number, requests, http)
+            .expect("bounded fixture exchange");
+        connection.output
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-3")]
+    fn unknown_http_route_is_recorded_without_preventing_the_next_responses_request() {
+        let mut requests = Vec::new();
+        let mut http = Vec::new();
+        let reply = http_exchange(
+            b"GET /native-unimplemented?probe=1 HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+            1,
+            &mut requests,
+            &mut http,
+        );
+        assert!(reply.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+        assert!(requests.is_empty());
+        let traces: Vec<Value> = http
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).expect("HTTP observation"))
+            .collect();
+        assert_eq!(traces[0]["method"], "GET");
+        assert_eq!(traces[0]["target"], "/native-unimplemented?probe=1");
+        assert_eq!(traces[1]["status"], 404);
+        let reply = http_exchange(
+            request_bytes(
+                "/v1/responses",
+                "Bearer synthetic-relay-q1",
+                &json!({"input":[]}),
+            ),
+            2,
+            &mut requests,
+            &mut http,
+        );
+        assert!(reply.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(
+            String::from_utf8(reply)
+                .expect("SSE UTF-8")
+                .contains("response.completed")
+        );
+        assert_eq!(
+            requests
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-3")]
+    fn refused_authentication_and_malformed_json_leave_the_fixture_available() {
+        let mut requests = Vec::new();
+        let mut http = Vec::new();
+        let wrong = request_bytes(
+            "/v1/responses",
+            "Bearer synthetic-relay-other",
+            &json!({"input":[]}),
+        );
+        assert!(
+            http_exchange(wrong, 1, &mut requests, &mut http)
+                .starts_with(b"HTTP/1.1 401 Unauthorized\r\n")
+        );
+        let malformed = b"POST /v1/responses HTTP/1.1\r\nAuthorization: Bearer synthetic-relay-q1\r\nContent-Length: 1\r\n\r\n[".to_vec();
+        assert!(
+            http_exchange(malformed, 2, &mut requests, &mut http)
+                .starts_with(b"HTTP/1.1 400 Bad Request\r\n")
+        );
+        assert!(requests.is_empty());
+        let valid = request_bytes(
+            "/v1/responses",
+            "Bearer synthetic-relay-q1",
+            &json!({"input":[]}),
+        );
+        assert!(
+            http_exchange(valid, 3, &mut requests, &mut http).starts_with(b"HTTP/1.1 200 OK\r\n")
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-2")]
+    fn diagnostic_copy_requires_real_namespace_labels_and_the_exact_owned_sandbox() {
+        let mut labels = BTreeMap::from([
+            ("aidlc.owner".into(), "FACTORY-RELAY".into()),
+            ("aidlc.run".into(), "q1".into()),
+            (
+                "openshell.ai/sandbox-namespace".into(),
+                "factory-relay-q1".into(),
+            ),
+            ("openshell.ai/sandbox-name".into(), "relay-q1".into()),
+            (
+                "openshell.ai/sandbox-id".into(),
+                "immutable-original".into(),
+            ),
+        ]);
+        assert!(owns_fixture_workload(
+            &labels,
+            "q1",
+            "factory-relay-q1",
+            "relay-q1",
+            Some("immutable-original")
+        ));
+        assert!(!owns_fixture_workload(
+            &labels,
+            "q1",
+            "factory-relay-q1",
+            "relay-q1",
+            Some("replacement")
+        ));
+        assert!(!owns_fixture_workload(
+            &labels,
+            "other-run",
+            "factory-relay-q1",
+            "relay-q1",
+            Some("immutable-original")
+        ));
+        let namespace = labels
+            .remove("openshell.ai/sandbox-namespace")
+            .expect("observed stock label");
+        labels.insert("openshell.sandbox_namespace".into(), namespace);
+        assert!(!owns_fixture_workload(
+            &labels,
+            "q1",
+            "factory-relay-q1",
+            "relay-q1",
+            Some("immutable-original")
+        ));
     }
 
     #[test]

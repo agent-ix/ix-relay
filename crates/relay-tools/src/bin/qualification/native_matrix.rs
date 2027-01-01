@@ -938,6 +938,16 @@ pub(super) fn row(run_id: &str, tuple_json: &str) -> Result<()> {
     let mut processes = Processes::new();
     let observed = row_inner(run_id, &mut result, &mut processes);
     result.cleanup_errors = processes.cleanup();
+    for name in ["fixture-http.jsonl", "fixture-requests.jsonl"] {
+        let source = Path::new("/sandbox").join(name);
+        if source.exists()
+            && let Err(error) = fs::copy(source, Path::new(ROOT).join(name))
+        {
+            result
+                .cleanup_errors
+                .push(format!("fixture diagnostic retention: {error}"));
+        }
+    }
     if let Err(error) = observed {
         result.status = RowStatus::Incomplete;
         result.reason = error.to_string();
