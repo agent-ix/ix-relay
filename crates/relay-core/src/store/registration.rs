@@ -547,7 +547,12 @@ impl Snapshot<'_> {
             return Ok(None);
         }
         self.before(lease.ends_at_ms);
-        self.eligibility_since = Some(self.eligibility_since.map_or(lease.started.now_ms, |since| since.max(lease.started.now_ms)));
+        self.eligibility_since = Some(
+            self.eligibility_since
+                .map_or(lease.started.now_ms, |since| {
+                    since.max(lease.started.now_ms)
+                }),
+        );
         let Some(index): Option<AddressIndex> = self.read(&index_field(&state.binding.address)?)?
         else {
             return Ok(None);
@@ -622,7 +627,10 @@ impl Snapshot<'_> {
             ));
         }
         if let Some(since) = self.eligibility_since {
-            fences.push((self.key.clone(), super::PublicationFence::ClockNotBefore(since)));
+            fences.push((
+                self.key.clone(),
+                super::PublicationFence::ClockNotBefore(since),
+            ));
         }
         fences
     }
@@ -1474,8 +1482,13 @@ impl Relay {
         Ok(metadata)
     }
 
-    pub(super) fn machine_native_target(&mut self, queue: &AgentName) -> Result<Option<crate::OpenShellRegistration>> {
-        let Some(state) = self.machine_binding_for_queue(queue)? else { return Ok(None); };
+    pub(super) fn machine_native_target(
+        &mut self,
+        queue: &AgentName,
+    ) -> Result<Option<crate::OpenShellRegistration>> {
+        let Some(state) = self.machine_binding_for_queue(queue)? else {
+            return Ok(None);
+        };
         Snapshot::new(self).read(&field("native-target", &state.binding.identity)?)
     }
 

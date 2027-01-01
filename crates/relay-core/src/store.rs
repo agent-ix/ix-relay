@@ -66,7 +66,6 @@ fn openshell_run_token_verifier(token: &str) -> String {
     verifier
 }
 
-
 /// Key prefix used in production. Tests use their own so they can share one Redis.
 pub const DEFAULT_PREFIX: &str = "ixr:v3:";
 
@@ -426,36 +425,64 @@ impl Relay {
         let session: SessionId = recipient.thread_id.parse()?;
         let name = AgentName::for_session(&machine, &session);
         let Some(registration) = self.machine_metadata(&name)? else {
-            return Err(crate::machine::Rejection::new(crate::machine::RejectionCode::EvidenceUnknown,
-                "native retirement has no current M16 metadata").into());
+            return Err(crate::machine::Rejection::new(
+                crate::machine::RejectionCode::EvidenceUnknown,
+                "native retirement has no current M16 metadata",
+            )
+            .into());
         };
         let Some(target) = self.machine_native_target(&name)? else {
-            return Err(crate::machine::Rejection::new(crate::machine::RejectionCode::EvidenceUnknown,
-                "native retirement has no exact owning provider target").into());
+            return Err(crate::machine::Rejection::new(
+                crate::machine::RejectionCode::EvidenceUnknown,
+                "native retirement has no exact owning provider target",
+            )
+            .into());
         };
-        if target.recipient != *recipient { return Err(Error::UnverifiedEnrollment { reason: "retirement target changed native generation".into() }); }
+        if target.recipient != *recipient {
+            return Err(Error::UnverifiedEnrollment {
+                reason: "retirement target changed native generation".into(),
+            });
+        }
         let mut observation = crate::native_start::RegistrationObservation::without_generation(
-            crate::native_start::RegistrationObservationKind::Retirement, &registration);
+            crate::native_start::RegistrationObservationKind::Retirement,
+            &registration,
+        );
         observation.native_target = Some(target);
         observation.retirement = Some(proof.clone());
-        observation.withdrawal = run_token.map(|credential| self.registration_owner.verify_withdrawal(recipient, credential))
-            .transpose().map_err(|gap| {
-                let mut rejection = crate::machine::Rejection::new(crate::machine::RejectionCode::EvidenceUnknown, "native owner withdrawal verification unavailable");
+        observation.withdrawal = run_token
+            .map(|credential| {
+                self.registration_owner
+                    .verify_withdrawal(recipient, credential)
+            })
+            .transpose()
+            .map_err(|gap| {
+                let mut rejection = crate::machine::Rejection::new(
+                    crate::machine::RejectionCode::EvidenceUnknown,
+                    "native owner withdrawal verification unavailable",
+                );
                 rejection.gaps.push(gap);
                 Error::from(rejection)
             })?;
         let transition = self.observe_registration_source(observation)?.result?;
         // M22 retains settlement authority. Selecting retirement cannot claim
         // dead letters, provider termination or in-flight completion here.
-        Ok((transition.next.binding.status == crate::machine::RegistrationStatus::Retired, 0, 0))
+        Ok((
+            transition.next.binding.status == crate::machine::RegistrationStatus::Retired,
+            0,
+            0,
+        ))
     }
 
     /// The names of the current native registrations, leaving retired queues available
     /// for already in-flight settlement without publishing their old lane bindings.
     pub fn current_openshell_names(&mut self) -> Result<std::collections::HashSet<AgentName>> {
-        Ok(self.agents()?.registrations.into_iter()
+        Ok(self
+            .agents()?
+            .registrations
+            .into_iter()
             .filter(|registration| registration.kind == crate::OPENSHELL_KIND)
-            .map(|registration| registration.name).collect())
+            .map(|registration| registration.name)
+            .collect())
     }
 
     /// Non-Live native queues retain their immutable handle for original custody.
@@ -463,7 +490,9 @@ impl Relay {
         let mut retired = std::collections::HashSet::new();
         for host in self.machine_hosts()? {
             for queue in self.machine_host_queues(&host)? {
-                if self.machine_native_target(&queue)?.is_some() && self.current_registration(&queue)?.is_none() {
+                if self.machine_native_target(&queue)?.is_some()
+                    && self.current_registration(&queue)?.is_none()
+                {
                     retired.insert(queue);
                 }
             }
@@ -472,23 +501,42 @@ impl Relay {
     }
 
     /// Read the owning native handle, including a non-Live original's tombstone.
-    pub fn openshell_recipient(&mut self, name: &AgentName) -> Result<Option<crate::OpenShellRecipient>> {
-        Ok(self.machine_native_target(name)?.map(|target| target.recipient))
+    pub fn openshell_recipient(
+        &mut self,
+        name: &AgentName,
+    ) -> Result<Option<crate::OpenShellRecipient>> {
+        Ok(self
+            .machine_native_target(name)?
+            .map(|target| target.recipient))
     }
 
     /// Explicit launch environment of the exact owning native generation.
-    pub fn openshell_exec_env(&mut self, name: &AgentName) -> Result<Option<Vec<crate::OpenShellExecEnv>>> {
-        Ok(self.machine_native_target(name)?.map(|target| target.exec_env))
+    pub fn openshell_exec_env(
+        &mut self,
+        name: &AgentName,
+    ) -> Result<Option<Vec<crate::OpenShellExecEnv>>> {
+        Ok(self
+            .machine_native_target(name)?
+            .map(|target| target.exec_env))
     }
 
     /// Read the profile only for the exact owning native handle.
-    pub fn openshell_client_profile(&mut self, recipient: &crate::OpenShellRecipient) -> Result<Option<crate::OpenShellClientProfile>> {
+    pub fn openshell_client_profile(
+        &mut self,
+        recipient: &crate::OpenShellRecipient,
+    ) -> Result<Option<crate::OpenShellClientProfile>> {
         let address = recipient.validate()?;
         let machine: MachineName = address.server().parse()?;
         let session: SessionId = recipient.thread_id.parse()?;
         let queue = AgentName::for_session(&machine, &session);
-        let Some(target) = self.machine_native_target(&queue)? else { return Ok(None); };
-        if target.recipient != *recipient { return Err(Error::UnverifiedEnrollment { reason: "profile read names another native generation".into() }); }
+        let Some(target) = self.machine_native_target(&queue)? else {
+            return Ok(None);
+        };
+        if target.recipient != *recipient {
+            return Err(Error::UnverifiedEnrollment {
+                reason: "profile read names another native generation".into(),
+            });
+        }
         Ok(target.client_profile)
     }
 
@@ -709,20 +757,25 @@ redis.call('EXPIRE', KEYS[1], ARGV[1])
 redis.call('EXPIRE', KEYS[2], ARGV[1])
 return {suppressed, cached}
 "#;
-        let (suppressed, name): (bool, Option<String>) =
-            redis::cmd("EVAL")
-                .arg(SCRIPT)
-                .arg(2)
-                .arg(self.keys.suppressed_key(session_id))
-                .arg(self.keys.session_key(session_id))
-                .arg(SESSION_TTL_SECS)
-                .query(&mut self.conn)?;
+        let (suppressed, name): (bool, Option<String>) = redis::cmd("EVAL")
+            .arg(SCRIPT)
+            .arg(2)
+            .arg(self.keys.suppressed_key(session_id))
+            .arg(self.keys.session_key(session_id))
+            .arg(SESSION_TTL_SECS)
+            .query(&mut self.conn)?;
         let name: Option<AgentName> = name.and_then(|name| name.parse().ok());
-        let registration = name.as_ref().map(|name| self.agent(name)).transpose()?.flatten()
+        let registration = name
+            .as_ref()
+            .map(|name| self.agent(name))
+            .transpose()?
+            .flatten()
             .filter(|registration| registration.session_id.as_ref() == Some(session_id));
         Ok(SessionProbe {
             suppressed,
-            name: registration.as_ref().map(|registration| registration.name.clone()),
+            name: registration
+                .as_ref()
+                .map(|registration| registration.name.clone()),
             registration,
         })
     }

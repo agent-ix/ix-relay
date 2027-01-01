@@ -84,9 +84,16 @@ impl RegistrationObservation {
 /// retention. It produces the shared Event/Evidence; it cannot select a row.
 pub trait RegistrationOwnerPort: Send + Sync {
     /// Verify a transient credential at its owner; retain only nonsecret proof.
-    fn verify_withdrawal(&self, _recipient: &crate::OpenShellRecipient, _credential: &str)
-        -> Result<crate::machine::EvidenceRef, crate::machine::EvidenceGap> {
-        Err(crate::machine::EvidenceGap { cause: "owner_withdrawal_verification_unavailable".into(), owner: "native run credential owner".into(), subject: None })
+    fn verify_withdrawal(
+        &self,
+        _recipient: &crate::OpenShellRecipient,
+        _credential: &str,
+    ) -> Result<crate::machine::EvidenceRef, crate::machine::EvidenceGap> {
+        Err(crate::machine::EvidenceGap {
+            cause: "owner_withdrawal_verification_unavailable".into(),
+            owner: "native run credential owner".into(),
+            subject: None,
+        })
     }
     /// Obtain attributable current native/actor/topology/home/custody records
     /// for this actual boundary and original observation. Missing owner data

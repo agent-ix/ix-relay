@@ -516,13 +516,21 @@ impl Relay {
     /// script: the seam a test uses to change the registration in exactly the
     /// window the script guards.
     fn touch_last_seen_between(
-        &mut self, name: &AgentName, _seen_last_seen_ms: i64, _now_ms: i64,
+        &mut self,
+        name: &AgentName,
+        _seen_last_seen_ms: i64,
+        _now_ms: i64,
         between: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<bool> {
-        let Some(metadata) = self.machine_metadata(name)? else { return Ok(false); };
+        let Some(metadata) = self.machine_metadata(name)? else {
+            return Ok(false);
+        };
         let before = self.registration_for_queue(name)?;
         between(self)?;
-        self.normalize_registration_observation(crate::native_start::RegistrationObservationKind::NativePresence, &metadata)?;
+        self.normalize_registration_observation(
+            crate::native_start::RegistrationObservationKind::NativePresence,
+            &metadata,
+        )?;
         let after = self.registration_for_queue(name)?;
         Ok(matches!((before, after), (Some(before), Some(after))
             if before.binding.identity == after.binding.identity
