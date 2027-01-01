@@ -223,7 +223,6 @@ pub fn relink_moved(
                 {
                     regs[i].herdr_pane = moved.pane;
                     regs[i].place = moved.new_place;
-                    regs[i].last_seen_ms = now_ms.max(reg.last_seen_ms);
                     relinked.insert(name.clone());
                 }
             }
@@ -1570,11 +1569,7 @@ mod tests {
                 &mut state,
                 &mut regs,
             );
-            assert!(
-                result.is_ok(),
-                "{snapshot}: {result:?}; {lines:?}; current {:?}",
-                world.state(&record)
-            );
+            assert!(result.is_ok(), "{snapshot}: {result:?}; {lines:?}");
             let current = world.state(&record);
             assert_eq!(current.binding.status, Status::Live);
             assert_eq!(current.binding.native, original.binding.native);

@@ -3012,8 +3012,7 @@ impl Relay {
                             &state.binding.identity,
                         )?)?
                     {
-                        retained.place = previous.place;
-                        retained.herdr_pane = previous.herdr_pane;
+                        retained = previous;
                     }
                     let metadata = &retained;
                     let binding = &transition.next.binding;
