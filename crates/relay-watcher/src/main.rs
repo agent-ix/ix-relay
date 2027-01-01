@@ -1065,7 +1065,6 @@ fn alive_leads(
         .collect()
 }
 
-
 fn observe_declared_resumes(
     relay: &mut Relay,
     herdr: &impl Herdr,
@@ -1203,17 +1202,29 @@ fn refresh_places(
     relay.drain_registration_scope_follows(machine)?;
     let clock_now = relay.relay_now_ms()?;
     for registration in relay.registration_observations(machine)? {
-        let Some(owning) = relay.registration_for_queue(&registration.name)? else { continue; };
-        let stale_due = owning.deadlines.iter().any(|deadline| deadline.ended_by.is_none()
-            && deadline.purpose == relay_core::machine::ClockPurpose::Stale && deadline.ends_at_ms <= clock_now);
+        let Some(owning) = relay.registration_for_queue(&registration.name)? else {
+            continue;
+        };
+        let stale_due = owning.deadlines.iter().any(|deadline| {
+            deadline.ended_by.is_none()
+                && deadline.purpose == relay_core::machine::ClockPurpose::Stale
+                && deadline.ends_at_ms <= clock_now
+        });
         let outcome = if stale_due {
-            relay.prune(&registration.name, registration.last_seen_ms).map(|_| ())
+            relay
+                .prune(&registration.name, registration.last_seen_ms)
+                .map(|_| ())
         } else {
             relay.observe_registration_clock(&registration.name)
         };
         if let Err(error) = outcome {
-            if error.is_connection() { return Err(error); }
-            log(format!("{}: owning M16 clock/retention observation refused: {error}", registration.name));
+            if error.is_connection() {
+                return Err(error);
+            }
+            log(format!(
+                "{}: owning M16 clock/retention observation refused: {error}",
+                registration.name
+            ));
         }
     }
     let observes_directory = herdr.directory_observations();
@@ -1299,10 +1310,19 @@ fn refresh_places(
     if let Some(view) = &layout.view {
         let mut owning_metadata = relay.registration_observations(machine)?;
         resumed = observe_declared_resumes(relay, herdr, view, &mut owning_metadata)?;
-        let resumed_metadata: Vec<_> = owning_metadata.into_iter().filter(|registration| resumed.contains(&registration.name)).collect();
+        let resumed_metadata: Vec<_> = owning_metadata
+            .into_iter()
+            .filter(|registration| resumed.contains(&registration.name))
+            .collect();
         for registration in &resumed_metadata {
-            if let Some(cached) = regs.iter_mut().find(|cached| cached.name == registration.name) { *cached = registration.clone(); }
-            else { regs.push(registration.clone()); }
+            if let Some(cached) = regs
+                .iter_mut()
+                .find(|cached| cached.name == registration.name)
+            {
+                *cached = registration.clone();
+            } else {
+                regs.push(registration.clone());
+            }
         }
         match relay_ops::enrollment::registrations(view) {
             Ok(live) => {
@@ -1312,23 +1332,46 @@ fn refresh_places(
                             relay_ops::enrollment::enroll(relay, registration)?;
                         }
                         let current = relay.registration_for_queue(&registration.name)?;
-                        let changed_place = regs.iter().find(|cached| cached.name == registration.name)
-                            .is_none_or(|cached| cached.place != registration.place || cached.herdr_pane != registration.herdr_pane);
-                        if changed_place || current.as_ref().is_some_and(|current| matches!(current.binding.status,
-                            relay_core::machine::RegistrationStatus::Pending | relay_core::machine::RegistrationStatus::Relinking | relay_core::machine::RegistrationStatus::Unverified)) {
+                        let changed_place = regs
+                            .iter()
+                            .find(|cached| cached.name == registration.name)
+                            .is_none_or(|cached| {
+                                cached.place != registration.place
+                                    || cached.herdr_pane != registration.herdr_pane
+                            });
+                        if changed_place
+                            || current.as_ref().is_some_and(|current| {
+                                matches!(
+                                    current.binding.status,
+                                    relay_core::machine::RegistrationStatus::Pending
+                                        | relay_core::machine::RegistrationStatus::Relinking
+                                        | relay_core::machine::RegistrationStatus::Unverified
+                                )
+                            })
+                        {
                             relay.observe_registration_topology(registration)?;
                         }
                         relay_ops::enrollment::enroll(relay, registration)?;
                         relay_core::Result::Ok(())
                     })();
                     if let Err(error) = observation {
-                        if error.is_connection() { return Err(error); }
-                        log(format!("{}: owning registration observation refused: {error}", registration.name));
+                        if error.is_connection() {
+                            return Err(error);
+                        }
+                        log(format!(
+                            "{}: owning registration observation refused: {error}",
+                            registration.name
+                        ));
                     }
                     if let Some(current) = relay.current_registration(&registration.name)? {
-                        if let Some(cached) = regs.iter_mut().find(|cached| cached.name == registration.name) {
+                        if let Some(cached) = regs
+                            .iter_mut()
+                            .find(|cached| cached.name == registration.name)
+                        {
                             *cached = current.metadata;
-                        } else { regs.push(current.metadata); }
+                        } else {
+                            regs.push(current.metadata);
+                        }
                     }
                 }
                 if let Some(revision) = directory_revision {
@@ -1336,11 +1379,21 @@ fn refresh_places(
                     recover_native_places(relay, regs, &native_current, machine)?;
                     let mut publication = live;
                     publication.extend(resumed_metadata);
-                    publication.extend(regs.iter().filter(|registration| registration.machine == *machine
-                        && native_current.contains(&registration.name)).cloned());
-                    let complete = view.agents.iter().all(|agent| publication.iter().any(|registration|
-                        registration.herdr_pane.as_ref() == Some(&agent.pane_id)
-                            && (agent.session_id.as_ref() == registration.session_id.as_ref() || resumed.contains(&registration.name))));
+                    publication.extend(
+                        regs.iter()
+                            .filter(|registration| {
+                                registration.machine == *machine
+                                    && native_current.contains(&registration.name)
+                            })
+                            .cloned(),
+                    );
+                    let complete = view.agents.iter().all(|agent| {
+                        publication.iter().any(|registration| {
+                            registration.herdr_pane.as_ref() == Some(&agent.pane_id)
+                                && (agent.session_id.as_ref() == registration.session_id.as_ref()
+                                    || resumed.contains(&registration.name))
+                        })
+                    });
                     if complete {
                         publication_candidate = Some((revision, publication));
                     } else {

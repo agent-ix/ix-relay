@@ -153,7 +153,9 @@ fn intent_field(intent: &IdentityRef) -> Result<String> {
 fn outbox_field(identity: &IdentityRef) -> Result<String> {
     field("outbox", identity)
 }
-fn refresh_failure_field(identity: &IdentityRef) -> Result<String> { field("refresh-failure", identity) }
+fn refresh_failure_field(identity: &IdentityRef) -> Result<String> {
+    field("refresh-failure", identity)
+}
 fn revoked_field(native: &GenerationRef) -> Result<String> {
     field("revoked", native)
 }
@@ -508,40 +510,98 @@ fn reference(owner: &IdentityRef, subject: &RegistrationBindingRef, purpose: &st
 }
 
 impl Snapshot<'_> {
-    fn project_diagnostics(&mut self, old: &registration::State, next: &registration::State,
-        event: &registration::Event, metadata: &crate::Registration, clock: Option<&ClockEvidence>) -> Result<()> {
-        let previous: Option<crate::Registration> = self.read(&field("metadata", &old.binding.identity)?)?;
-        let Some(previous) = previous else { return Ok(()); };
-        let Some(clock) = clock else { return Err(Rejection::new(RejectionCode::EvidenceUnknown, "diagnostic projection has no owning clock").into()); };
-        if old.binding.native == next.binding.native && previous.place != metadata.place
-            && previous.place.is_some() && metadata.place.is_some() && next.binding.status == RegistrationStatus::Live {
+    fn project_diagnostics(
+        &mut self,
+        old: &registration::State,
+        next: &registration::State,
+        event: &registration::Event,
+        metadata: &crate::Registration,
+        clock: Option<&ClockEvidence>,
+    ) -> Result<()> {
+        let previous: Option<crate::Registration> =
+            self.read(&field("metadata", &old.binding.identity)?)?;
+        let Some(previous) = previous else {
+            return Ok(());
+        };
+        let Some(clock) = clock else {
+            return Err(Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "diagnostic projection has no owning clock",
+            )
+            .into());
+        };
+        if old.binding.native == next.binding.native
+            && previous.place != metadata.place
+            && previous.place.is_some()
+            && metadata.place.is_some()
+            && next.binding.status == RegistrationStatus::Live
+        {
             let relink = previous.herdr_pane != metadata.herdr_pane;
-            let kind = if relink { crate::moves::MoveKind::Relink } else { crate::moves::MoveKind::Rename };
+            let kind = if relink {
+                crate::moves::MoveKind::Relink
+            } else {
+                crate::moves::MoveKind::Rename
+            };
             let mut history: MoveHistory = self.read("move-history")?.unwrap_or_default();
-            let suppressed = !relink && history.iter().rev().find(|(_, entry)| entry.lead == metadata.name && entry.kind == crate::moves::MoveKind::Rename)
-                .is_some_and(|(_, entry)| clock.now_ms.saturating_sub(entry.at_ms) < 5 * 60 * 1000);
-            let diagnostic = crate::moves::MoveEvent { lead: metadata.name.clone(), machine: metadata.machine.clone(), kind,
-                session_id: metadata.session_id.clone(), previous_pane: if relink { previous.herdr_pane.clone() } else { None },
-                pane: metadata.herdr_pane.clone(), old_place: previous.place.clone(), new_place: metadata.place.clone(), at_ms: clock.now_ms };
+            let suppressed = !relink
+                && history
+                    .iter()
+                    .rev()
+                    .find(|(_, entry)| {
+                        entry.lead == metadata.name && entry.kind == crate::moves::MoveKind::Rename
+                    })
+                    .is_some_and(|(_, entry)| {
+                        clock.now_ms.saturating_sub(entry.at_ms) < 5 * 60 * 1000
+                    });
+            let diagnostic = crate::moves::MoveEvent {
+                lead: metadata.name.clone(),
+                machine: metadata.machine.clone(),
+                kind,
+                session_id: metadata.session_id.clone(),
+                previous_pane: if relink {
+                    previous.herdr_pane.clone()
+                } else {
+                    None
+                },
+                pane: metadata.herdr_pane.clone(),
+                old_place: previous.place.clone(),
+                new_place: metadata.place.clone(),
+                at_ms: clock.now_ms,
+            };
             // Every actual address move retains its scope-follow original,
             // including a rename whose user-facing diagnostic was suppressed.
             self.write(field("scope-follow", &event.identity)?, &diagnostic)?;
-            let mut pending: Vec<IdentityRef> = self.read("scope-follow-pending")?.unwrap_or_default();
-            if !pending.contains(&event.identity) { pending.push(event.identity.clone()); }
+            let mut pending: Vec<IdentityRef> =
+                self.read("scope-follow-pending")?.unwrap_or_default();
+            if !pending.contains(&event.identity) {
+                pending.push(event.identity.clone());
+            }
             self.write("scope-follow-pending".into(), &pending)?;
             if !suppressed {
                 history.push((event.identity.clone(), diagnostic));
-                if history.len() > 1000 { history.drain(..history.len() - 1000); }
+                if history.len() > 1000 {
+                    history.drain(..history.len() - 1000);
+                }
                 self.write("move-history".into(), &history)?;
             }
         }
-        if next.replacement.is_some() && old.replacement.is_none()
-            && let Some(pane) = &previous.herdr_pane {
-            self.write(field("replacement-marker", &next.binding.identity)?, &Some(crate::moves::PaneReplaced {
-                pane: pane.clone(), seen_last_seen_ms: previous.last_seen_ms, since_ms: clock.now_ms,
-            }))?;
+        if next.replacement.is_some()
+            && old.replacement.is_none()
+            && let Some(pane) = &previous.herdr_pane
+        {
+            self.write(
+                field("replacement-marker", &next.binding.identity)?,
+                &Some(crate::moves::PaneReplaced {
+                    pane: pane.clone(),
+                    seen_last_seen_ms: previous.last_seen_ms,
+                    since_ms: clock.now_ms,
+                }),
+            )?;
         } else if next.binding.status == RegistrationStatus::Live && next.fence.is_none() {
-            self.write(field("replacement-marker", &next.binding.identity)?, &Option::<crate::moves::PaneReplaced>::None)?;
+            self.write(
+                field("replacement-marker", &next.binding.identity)?,
+                &Option::<crate::moves::PaneReplaced>::None,
+            )?;
         }
         Ok(())
     }
@@ -584,7 +644,9 @@ impl Snapshot<'_> {
             || clock.now_ms < lease.started.now_ms
             || policy.model_revision != machine::SPEC_REVISION
             || lease.policy.model_revision != machine::SPEC_REVISION
-            || policy.policy_owner.as_ref().is_none_or(|owner| lease.policy.identity.issuer != owner.id || lease.policy.approval.issuer != owner.id)
+            || policy.policy_owner.as_ref().is_none_or(|owner| {
+                lease.policy.identity.issuer != owner.id || lease.policy.approval.issuer != owner.id
+            })
         {
             return Ok(None);
         }
@@ -688,21 +750,43 @@ impl Snapshot<'_> {
         evidence.refresh_failure = None;
         if event.actor == machine::Actor::Resolver
             && let directory::Input::DirectoryRefreshFailed(failure) = &event.input
-            && failure.deadline.is_none() && let Some(refresh) = &failure.refresh
-            && let Some(original) = self.read::<directory::CommittedFailure>(&refresh_failure_field(refresh)?)? {
-            let receipt: Option<Receipt<directory::Event, Committed<directory::Transition>>> = self.read(&event_field(&original.event.identity)?)?;
-            let valid = receipt.as_ref().is_some_and(|receipt| receipt.envelope == original.event
-                && receipt.committed.result.as_ref().ok() == Some(&original.transition));
-            let emission = original.transition.emitted_events.iter().find(|emission| emission.kind == directory::EmissionKind::DirectoryRefreshFailed);
-            let outbox = emission.map(|emission| self.read::<OutboxRecord>(&outbox_field(&emission.identity)?)).transpose()?.flatten();
-            if !valid || !matches!((emission, outbox), (Some(emission), Some(outbox))
+            && failure.deadline.is_none()
+            && let Some(refresh) = &failure.refresh
+            && let Some(original) =
+                self.read::<directory::CommittedFailure>(&refresh_failure_field(refresh)?)?
+        {
+            let receipt: Option<Receipt<directory::Event, Committed<directory::Transition>>> =
+                self.read(&event_field(&original.event.identity)?)?;
+            let valid = receipt.as_ref().is_some_and(|receipt| {
+                receipt.envelope == original.event
+                    && receipt.committed.result.as_ref().ok() == Some(&original.transition)
+            });
+            let emission =
+                original.transition.emitted_events.iter().find(|emission| {
+                    emission.kind == directory::EmissionKind::DirectoryRefreshFailed
+                });
+            let outbox = emission
+                .map(|emission| self.read::<OutboxRecord>(&outbox_field(&emission.identity)?))
+                .transpose()?
+                .flatten();
+            if !valid
+                || !matches!((emission, outbox), (Some(emission), Some(outbox))
                 if outbox.causation == original.event.identity && outbox.subject == original.event.subject
-                    && outbox.output == Output::DirectoryEvent(Box::new(emission.clone()))) {
-                return Err(Rejection::new(RejectionCode::EvidenceUnknown, "Watcher failure is not its exact committed E133 original").into());
+                    && outbox.output == Output::DirectoryEvent(Box::new(emission.clone())))
+            {
+                return Err(Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "Watcher failure is not its exact committed E133 original",
+                )
+                .into());
             }
             if let Some(emission) = emission {
-                evidence.references.push(EvidenceRef { identity: emission.identity.clone(), subject: original.event.subject.clone(),
-                    revision: original.transition.next_state.revision, generation: None });
+                evidence.references.push(EvidenceRef {
+                    identity: emission.identity.clone(),
+                    subject: original.event.subject.clone(),
+                    revision: original.transition.next_state.revision,
+                    generation: None,
+                });
             }
             evidence.refresh_failure = Some(Box::new(original));
         }
@@ -791,7 +875,9 @@ impl Snapshot<'_> {
             let index = field("active-lookups", &lookup.host)?;
             let mut active: Vec<IdentityRef> = self.read(&index)?.unwrap_or_default();
             active.retain(|subject| *subject != event.subject);
-            if transition.next_state.state == directory::State::AwaitingRefresh { active.push(event.subject.clone()); }
+            if transition.next_state.state == directory::State::AwaitingRefresh {
+                active.push(event.subject.clone());
+            }
             self.write(index, &active)?;
         }
         for effect in &transition.effects {
@@ -841,10 +927,18 @@ impl Snapshot<'_> {
             })?;
         }
         for emission in &transition.emitted_events {
-            if event.actor == machine::Actor::Watcher && emission.kind == directory::EmissionKind::DirectoryRefreshFailed
+            if event.actor == machine::Actor::Watcher
+                && emission.kind == directory::EmissionKind::DirectoryRefreshFailed
                 && let directory::Input::DirectoryRefreshFailed(failure) = &event.input
-                && let Some(refresh) = &failure.refresh {
-                self.write(refresh_failure_field(refresh)?, &directory::CommittedFailure { event: event.clone(), transition: transition.clone() })?;
+                && let Some(refresh) = &failure.refresh
+            {
+                self.write(
+                    refresh_failure_field(refresh)?,
+                    &directory::CommittedFailure {
+                        event: event.clone(),
+                        transition: transition.clone(),
+                    },
+                )?;
             }
             self.outbox(&OutboxRecord {
                 identity: emission.identity.clone(),
@@ -1423,82 +1517,160 @@ fn empty_directory(subject: &IdentityRef, lookup: bool) -> directory::Record {
 }
 
 impl Relay {
-    pub(super) fn committed_directory_failure(&mut self, refresh: &IdentityRef) -> Result<Option<directory::CommittedFailure>> {
+    pub(super) fn committed_directory_failure(
+        &mut self,
+        refresh: &IdentityRef,
+    ) -> Result<Option<directory::CommittedFailure>> {
         Snapshot::new(self).read(&refresh_failure_field(refresh)?)
     }
     /// Submit an actual complete local topology observation to its owning port.
     #[implements("FR-1576-AC-1", "FR-1576-AC-2", "FR-1576-AC-4")]
     pub fn observe_registration_topology(&mut self, metadata: &crate::Registration) -> Result<()> {
-        self.normalize_registration_observation(crate::native_start::RegistrationObservationKind::Topology, metadata)
+        self.normalize_registration_observation(
+            crate::native_start::RegistrationObservationKind::Topology,
+            metadata,
+        )
     }
-    pub(super) fn active_directory_lookups(&mut self, host: &MachineName) -> Result<Vec<IdentityRef>> {
-        Ok(Snapshot::new(self).read(&field("active-lookups", host)?)?.unwrap_or_default())
+    pub(super) fn active_directory_lookups(
+        &mut self,
+        host: &MachineName,
+    ) -> Result<Vec<IdentityRef>> {
+        Ok(Snapshot::new(self)
+            .read(&field("active-lookups", host)?)?
+            .unwrap_or_default())
     }
     /// Request qualification of an original persisted M16 deadline. The owner
     /// returns its exact deadline identity and current M26 evidence; Rust and
     /// the store compare the original policy/clock/current CAS before effects.
     #[implements("FR-1576-AC-1", "FR-1576-AC-2", "FR-1576-AC-4")]
     pub fn observe_registration_clock(&mut self, queue: &AgentName) -> Result<()> {
-        let Some(metadata) = self.machine_metadata(queue)? else { return Ok(()); };
-        let Some(state) = self.machine_binding_for_queue(queue)? else { return Ok(()); };
+        let Some(metadata) = self.machine_metadata(queue)? else {
+            return Ok(());
+        };
+        let Some(state) = self.machine_binding_for_queue(queue)? else {
+            return Ok(());
+        };
         let now = self.relay_now_ms()?;
-        let Some(deadline) = state.deadlines.iter().find(|deadline| deadline.ended_by.is_none()
-            && deadline.purpose != machine::ClockPurpose::Stale && deadline.ends_at_ms <= now) else { return Ok(()); };
+        let Some(deadline) = state.deadlines.iter().find(|deadline| {
+            deadline.ended_by.is_none()
+                && deadline.purpose != machine::ClockPurpose::Stale
+                && deadline.ends_at_ms <= now
+        }) else {
+            return Ok(());
+        };
         let mut observation = crate::native_start::RegistrationObservation::without_generation(
-            crate::native_start::RegistrationObservationKind::Clock, &metadata);
+            crate::native_start::RegistrationObservationKind::Clock,
+            &metadata,
+        );
         observation.identity.kind = "registration_deadline_observation".into();
-        if let Some(owner) = self.machine_policies.registration.as_ref().and_then(|policy| policy.clock_authority.as_ref()) {
+        if let Some(owner) = self
+            .machine_policies
+            .registration
+            .as_ref()
+            .and_then(|policy| policy.clock_authority.as_ref())
+        {
             observation.identity.issuer = owner.id.clone();
         }
         observation.deadline = Some(deadline.clone());
         let transition = self.observe_registration_source(observation)?.result?;
-        if transition.effects.iter().any(|effect| matches!(effect.kind, registration::EffectKind::RefuseRequest | registration::EffectKind::RefuseCustody)) {
-            return Err(Rejection::new(RejectionCode::Blocked, "owning clock observation was refused").into());
+        if transition.effects.iter().any(|effect| {
+            matches!(
+                effect.kind,
+                registration::EffectKind::RefuseRequest | registration::EffectKind::RefuseCustody
+            )
+        }) {
+            return Err(Rejection::new(
+                RejectionCode::Blocked,
+                "owning clock observation was refused",
+            )
+            .into());
         }
         Ok(())
     }
 
     /// Non-authoritative metadata inventory for watcher owner observations.
     /// Protected callers use current_registration or an M15 selected recipient.
-    pub fn registration_observations(&mut self, host: &MachineName) -> Result<Vec<crate::Registration>> {
+    pub fn registration_observations(
+        &mut self,
+        host: &MachineName,
+    ) -> Result<Vec<crate::Registration>> {
         let mut observations = Vec::new();
         for queue in self.machine_host_queues(host)? {
-            if let Some(metadata) = self.machine_metadata(&queue)? { observations.push(metadata); }
+            if let Some(metadata) = self.machine_metadata(&queue)? {
+                observations.push(metadata);
+            }
         }
         Ok(observations)
     }
 
-    pub(super) fn registration_move_diagnostics(&mut self, since: i64, limit: usize) -> Result<(Vec<crate::moves::MoveEvent>, bool)> {
-        let history: MoveHistory = Snapshot::new(self).read("move-history")?.unwrap_or_default();
-        let mut entries: Vec<_> = history.into_iter().rev().map(|(_, entry)| entry).filter(|entry| entry.at_ms >= since).collect();
+    pub(super) fn registration_move_diagnostics(
+        &mut self,
+        since: i64,
+        limit: usize,
+    ) -> Result<(Vec<crate::moves::MoveEvent>, bool)> {
+        let history: MoveHistory = Snapshot::new(self)
+            .read("move-history")?
+            .unwrap_or_default();
+        let mut entries: Vec<_> = history
+            .into_iter()
+            .rev()
+            .map(|(_, entry)| entry)
+            .filter(|entry| entry.at_ms >= since)
+            .collect();
         let more = entries.len() > limit;
         entries.truncate(limit);
         Ok((entries, more))
     }
 
-    pub(super) fn registration_replaced_marker(&mut self, queue: &AgentName) -> Result<Option<Option<crate::moves::PaneReplaced>>> {
-        let Some(state) = self.machine_binding_for_queue(queue)? else { return Ok(None); };
-        let marker: Option<Option<crate::moves::PaneReplaced>> = Snapshot::new(self).read(&field("replacement-marker", &state.binding.identity)?)?;
+    pub(super) fn registration_replaced_marker(
+        &mut self,
+        queue: &AgentName,
+    ) -> Result<Option<Option<crate::moves::PaneReplaced>>> {
+        let Some(state) = self.machine_binding_for_queue(queue)? else {
+            return Ok(None);
+        };
+        let marker: Option<Option<crate::moves::PaneReplaced>> =
+            Snapshot::new(self).read(&field("replacement-marker", &state.binding.identity)?)?;
         let now = self.relay_now_ms()?;
-        Ok(Some(marker.flatten().filter(|marker| now >= marker.since_ms && now.saturating_sub(marker.since_ms) < 7 * 24 * 60 * 60 * 1000)))
+        Ok(Some(marker.flatten().filter(|marker| {
+            now >= marker.since_ms && now.saturating_sub(marker.since_ms) < 7 * 24 * 60 * 60 * 1000
+        })))
     }
 
     /// Dispatch only scope-follow intents reserved with admitted M16 moves.
     /// A failed owner call retains the original intent for restart/retry.
     #[implements("FR-1576-AC-3", "FR-057-AC-10")]
     pub fn drain_registration_scope_follows(&mut self, host: &MachineName) -> Result<()> {
-        let pending: Vec<IdentityRef> = Snapshot::new(self).read("scope-follow-pending")?.unwrap_or_default();
+        let pending: Vec<IdentityRef> = Snapshot::new(self)
+            .read("scope-follow-pending")?
+            .unwrap_or_default();
         for identity in pending {
-            let diagnostic: crate::moves::MoveEvent = Snapshot::new(self).read(&field("scope-follow", &identity)?)?
-                .ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "admitted scope-follow original unavailable"))?;
-            if diagnostic.machine != *host { continue; }
+            let diagnostic: crate::moves::MoveEvent = Snapshot::new(self)
+                .read(&field("scope-follow", &identity)?)?
+                .ok_or_else(|| {
+                    Rejection::new(
+                        RejectionCode::EvidenceUnknown,
+                        "admitted scope-follow original unavailable",
+                    )
+                })?;
+            if diagnostic.machine != *host {
+                continue;
+            }
             if let Some(place) = &diagnostic.new_place {
                 self.follow_lane_scope(diagnostic.old_place.as_ref(), place, &diagnostic.machine)?;
             }
             let mut snapshot = Snapshot::new(self);
-            let mut pending: Vec<IdentityRef> = snapshot.read("scope-follow-pending")?.unwrap_or_default();
-            let current: Option<crate::moves::MoveEvent> = snapshot.read(&field("scope-follow", &identity)?)?;
-            if current.as_ref() != Some(&diagnostic) { return Err(Rejection::new(RejectionCode::IdentityConflict, "scope-follow original changed").into()); }
+            let mut pending: Vec<IdentityRef> =
+                snapshot.read("scope-follow-pending")?.unwrap_or_default();
+            let current: Option<crate::moves::MoveEvent> =
+                snapshot.read(&field("scope-follow", &identity)?)?;
+            if current.as_ref() != Some(&diagnostic) {
+                return Err(Rejection::new(
+                    RejectionCode::IdentityConflict,
+                    "scope-follow original changed",
+                )
+                .into());
+            }
             pending.retain(|pending| *pending != identity);
             snapshot.write("scope-follow-pending".into(), &pending)?;
             snapshot.commit(&machine::derived_identity(&identity, "scope-follow-ack"))?;
@@ -1934,8 +2106,16 @@ impl Relay {
                     && changed
                 {
                     let mut retained = metadata.clone();
-                    if retained.full_address().as_ref() != Some(&transition.next.binding.address) && !matches!(transition.next.binding.status, RegistrationStatus::Live | RegistrationStatus::Verified)
-                        && let Some(previous) = snapshot.read::<crate::Registration>(&field("metadata", &state.binding.identity)?)? {
+                    if retained.full_address().as_ref() != Some(&transition.next.binding.address)
+                        && !matches!(
+                            transition.next.binding.status,
+                            RegistrationStatus::Live | RegistrationStatus::Verified
+                        )
+                        && let Some(previous) = snapshot.read::<crate::Registration>(&field(
+                            "metadata",
+                            &state.binding.identity,
+                        )?)?
+                    {
                         retained.place = previous.place;
                         retained.herdr_pane = previous.herdr_pane;
                     }
@@ -1962,7 +2142,13 @@ impl Relay {
                         )
                         .into());
                     }
-                    snapshot.project_diagnostics(&state, &transition.next, event, metadata, evidence.clock.as_ref())?;
+                    snapshot.project_diagnostics(
+                        &state,
+                        &transition.next,
+                        event,
+                        metadata,
+                        evidence.clock.as_ref(),
+                    )?;
                     snapshot.write(field("metadata", &binding.identity)?, metadata)?;
                     if let Some(target) = native_target {
                         let address = target.recipient.validate()?;
@@ -2101,8 +2287,13 @@ impl Relay {
             if admission.event.identity != observation.identity
                 || !observation.purpose.permits(admission.event.kind)
                 || (observation.purpose == crate::native_start::RegistrationObservationKind::Clock
-                    && observation.deadline.as_ref().map(|deadline| &deadline.identity) != admission.event.deadline.as_ref())
-                || (observation.purpose != crate::native_start::RegistrationObservationKind::Clock && observation.deadline.is_some())
+                    && observation
+                        .deadline
+                        .as_ref()
+                        .map(|deadline| &deadline.identity)
+                        != admission.event.deadline.as_ref())
+                || (observation.purpose != crate::native_start::RegistrationObservationKind::Clock
+                    && observation.deadline.is_some())
             {
                 return Err(Rejection::new(
                     RejectionCode::InvalidIdentity,
@@ -2111,11 +2302,16 @@ impl Relay {
                 .into());
             }
             if let Some(successor) = &observation.successor {
-                if observation.purpose != crate::native_start::RegistrationObservationKind::OperatorClaim
-                    || admission.event.replacement.as_ref().is_none_or(|request|
-                        request.old.queue != observation.registration.name || request.successor.queue != successor.name
-                            || successor.session_id.as_ref().map(SessionId::as_str) != Some(request.successor.native.subject.id.as_str())
-                            || successor.full_address().as_ref() != Some(&request.successor.address)) {
+                if observation.purpose
+                    != crate::native_start::RegistrationObservationKind::OperatorClaim
+                    || admission.event.replacement.as_ref().is_none_or(|request| {
+                        request.old.queue != observation.registration.name
+                            || request.successor.queue != successor.name
+                            || successor.session_id.as_ref().map(SessionId::as_str)
+                                != Some(request.successor.native.subject.id.as_str())
+                            || successor.full_address().as_ref() != Some(&request.successor.address)
+                    })
+                {
                     return Err(Rejection::new(RejectionCode::InvalidInput, "qualified claim does not match its exact old binding and successor proposal").into());
                 }
             }

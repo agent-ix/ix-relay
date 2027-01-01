@@ -786,28 +786,56 @@ fn deadline_for<'a>(record: &'a Record, event: &Event) -> Option<&'a Deadline> {
     }
 }
 
-fn committed_watcher_failure(record: &Record, event: &Event, failure: &RefreshFailure, evidence: &Evidence, policy: &Policy) -> Truth {
+fn committed_watcher_failure(
+    record: &Record,
+    event: &Event,
+    failure: &RefreshFailure,
+    evidence: &Evidence,
+    policy: &Policy,
+) -> Truth {
     let (Some(original), Some(watcher)) = (&evidence.refresh_failure, &policy.watcher) else {
-        return Truth::unknown("committed_watcher_failure_unavailable", "M15 owning T07/E133 commit");
+        return Truth::unknown(
+            "committed_watcher_failure_unavailable",
+            "M15 owning T07/E133 commit",
+        );
     };
     let source = &original.event;
     let result = &original.transition;
-    let matching = result.emitted_events.iter().any(|emission|
+    let matching = result.emitted_events.iter().any(|emission| {
         emission.kind == EmissionKind::DirectoryRefreshFailed
-            && emission.causation == source.identity && emission.identity.issuer == watcher.id
-            && emission.input == event.input && emission.input == source.input);
-    let ended = result.effects.iter().find(|effect| effect.kind == EffectKind::FinishRefresh)
-        .and_then(|effect| effect.refresh.as_ref()).is_some_and(|refresh|
-            failure.refresh.as_ref() == Some(&refresh.identity) && failure.host == refresh.host
+            && emission.causation == source.identity
+            && emission.identity.issuer == watcher.id
+            && emission.input == event.input
+            && emission.input == source.input
+    });
+    let ended = result
+        .effects
+        .iter()
+        .find(|effect| effect.kind == EffectKind::FinishRefresh)
+        .and_then(|effect| effect.refresh.as_ref())
+        .is_some_and(|refresh| {
+            failure.refresh.as_ref() == Some(&refresh.identity)
+                && failure.host == refresh.host
                 && failure.publication_generation == refresh.publication_generation
-                && result.next_state.retired_deadlines.iter().any(|deadline|
-                    deadline.identity == refresh.deadline.identity && deadline.ended_by.as_ref() == Some(&source.identity)));
-    Truth::known(event.actor == Actor::Resolver && record.state == State::AwaitingRefresh
-        && source.actor == Actor::Watcher && source.actor_identity == *watcher && source.identity.issuer == watcher.id
-        && source.subject == publication_subject(&failure.host, watcher)
-        && result.next_state.subject == source.subject
-        && source.expected_revision.checked_add(1) == Some(result.next_state.revision)
-        && result.source == "M15-T07" && result.next_state.refresh.is_none() && matching && ended)
+                && result.next_state.retired_deadlines.iter().any(|deadline| {
+                    deadline.identity == refresh.deadline.identity
+                        && deadline.ended_by.as_ref() == Some(&source.identity)
+                })
+        });
+    Truth::known(
+        event.actor == Actor::Resolver
+            && record.state == State::AwaitingRefresh
+            && source.actor == Actor::Watcher
+            && source.actor_identity == *watcher
+            && source.identity.issuer == watcher.id
+            && source.subject == publication_subject(&failure.host, watcher)
+            && result.next_state.subject == source.subject
+            && source.expected_revision.checked_add(1) == Some(result.next_state.revision)
+            && result.source == "M15-T07"
+            && result.next_state.refresh.is_none()
+            && matching
+            && ended,
+    )
 }
 
 fn refresh_current(record: &Record, event: &Event, evidence: &Evidence, policy: &Policy) -> Truth {
@@ -852,7 +880,9 @@ fn refresh_current(record: &Record, event: &Event, evidence: &Evidence, policy: 
             } else {
                 if event.actor == Actor::Resolver {
                     committed_watcher_failure(record, event, failure, evidence, policy)
-                } else { Truth::known(event.actor == Actor::Watcher) }
+                } else {
+                    Truth::known(event.actor == Actor::Watcher)
+                }
             };
             conjunction([scope_current, timeout])
         }

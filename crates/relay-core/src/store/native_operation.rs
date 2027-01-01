@@ -59,11 +59,17 @@ impl Relay {
         let key = NativeOperation::binding_key(lead, batch.get(), attempt_id);
         if let Some(raw) = self.conn.hget::<_, _, Option<String>>(&journal, &key)? {
             let original: NativeOperation = decode(&journal, &raw)?;
-            if original.schema != 1 || original.lead != *lead || original.recipient != *recipient { return Err(INVALID); }
+            if original.schema != 1 || original.lead != *lead || original.recipient != *recipient {
+                return Err(INVALID);
+            }
             return Ok(false);
         }
-        let crate::DirectoryRead::Unique(directory) = self.directory_recipient(&address)? else { return Err(INVALID); };
-        if directory.registration.name != *lead { return Err(INVALID); }
+        let crate::DirectoryRead::Unique(directory) = self.directory_recipient(&address)? else {
+            return Err(INVALID);
+        };
+        if directory.registration.name != *lead {
+            return Err(INVALID);
+        }
         let keys = [
             journal.clone(),
             inflight.clone(),
@@ -119,8 +125,13 @@ impl Relay {
                 });
                 let metadata = metadata.ok_or(INVALID)?;
                 let binding = metadata.binding()?.ok_or(INVALID)?;
-                if directory.proof.binding.as_ref().is_none_or(|current|
-                    current.identity != binding.identity || current.native != binding.native || current.queue != binding.queue) { return Err(INVALID); }
+                if directory.proof.binding.as_ref().is_none_or(|current| {
+                    current.identity != binding.identity
+                        || current.native != binding.native
+                        || current.queue != binding.queue
+                }) {
+                    return Err(INVALID);
+                }
                 let receipt_attempt = metadata.attempt.ok_or(INVALID)?;
                 if metadata.original.is_empty() || receipt_attempt.is_empty() {
                     return Err(INVALID);

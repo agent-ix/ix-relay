@@ -374,11 +374,20 @@ impl RegistrationOwnerPort for FixtureOwner {
             (Purpose::NativePresence, Status::Live) => (Kind::RegistrationRenewed, Actor::Watcher),
             (Purpose::Retirement, Status::Live) => (Kind::RegistrationRetired, Actor::Watcher),
             (Purpose::Clock, _) => {
-                let deadline = observation.deadline.as_ref().ok_or_else(|| gap("clock_original_missing"))?;
-                let clocks = self.clocks.lock().expect("independent clock-owner originals");
+                let deadline = observation
+                    .deadline
+                    .as_ref()
+                    .ok_or_else(|| gap("clock_original_missing"))?;
+                let clocks = self
+                    .clocks
+                    .lock()
+                    .expect("independent clock-owner originals");
                 if clocks.get(&deadline.identity) != Some(deadline)
-                    || !state.deadlines.contains(deadline) || deadline.ended_by.is_some()
-                    || deadline.started.authority != owner("redis-clock") || deadline.started.domain != "synthetic-redis-domain" {
+                    || !state.deadlines.contains(deadline)
+                    || deadline.ended_by.is_some()
+                    || deadline.started.authority != owner("redis-clock")
+                    || deadline.started.domain != "synthetic-redis-domain"
+                {
                     return Err(gap("clock_deadline_owner_record_not_supplied"));
                 }
                 let kind = match deadline.purpose {
@@ -406,7 +415,10 @@ impl RegistrationOwnerPort for FixtureOwner {
             actor_identity: actor_identity.clone(),
             native: record.native.clone(),
             request: (kind == Kind::RegistrationRequested).then(|| record.request.clone()),
-            deadline: observation.deadline.as_ref().map(|deadline| deadline.identity.clone()),
+            deadline: observation
+                .deadline
+                .as_ref()
+                .map(|deadline| deadline.identity.clone()),
             resolution: None,
             replacement: None,
         };
@@ -1414,45 +1426,99 @@ fn default_withdrawal_verifier_refuses_after_actual_qualified_native_admission()
 #[trace("FR-1576-AC-1", "FR-1576-AC-2", "FR-1576-AC-3", "FR-1576-AC-4")]
 fn normal_clock_consumes_the_actual_original_once_and_restart_preserves_custody() {
     let mut bus = Bus::new("qualified-clock", policies(250), false);
-    let record = NativeRecord::new(bus.relay.relay_now_ms().expect("Redis TIME"), "clock", false);
+    let record = NativeRecord::new(
+        bus.relay.relay_now_ms().expect("Redis TIME"),
+        "clock",
+        false,
+    );
     let live = bus.live(&record);
-    let deadline = live.binding.lease.as_ref().expect("actual P15 original").clone();
-    bus.owner.clocks.lock().expect("independent clock owner")
+    let deadline = live
+        .binding
+        .lease
+        .as_ref()
+        .expect("actual P15 original")
+        .clone();
+    bus.owner
+        .clocks
+        .lock()
+        .expect("independent clock owner")
         .insert(deadline.identity.clone(), deadline.clone());
     let budget = Instant::now();
     while bus.relay.relay_now_ms().expect("actual Redis TIME") < deadline.ends_at_ms {
-        assert!(budget.elapsed() < Duration::from_secs(5), "bounded original clock observation");
+        assert!(
+            budget.elapsed() < Duration::from_secs(5),
+            "bounded original clock observation"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
-    bus.relay.observe_registration_clock(&record.registration.name).expect("qualified original clock entry");
+    bus.relay
+        .observe_registration_clock(&record.registration.name)
+        .expect("qualified original clock entry");
     let stale = bus.state(&record);
     assert_eq!(stale.binding.status, Status::Stale);
     assert_eq!(stale.binding.native, live.binding.native);
     assert_eq!(stale.binding.queue, live.binding.queue);
-    assert_eq!(stale.binding.lease.as_ref().expect("retained P15").identity, deadline.identity);
-    assert!(stale.binding.lease.as_ref().expect("ended P15").ended_by.is_some());
+    assert_eq!(
+        stale.binding.lease.as_ref().expect("retained P15").identity,
+        deadline.identity
+    );
+    assert!(
+        stale
+            .binding
+            .lease
+            .as_ref()
+            .expect("ended P15")
+            .ended_by
+            .is_some()
+    );
     let original = bus.owner.last();
     assert_eq!(original.purpose, Purpose::Clock);
     assert_eq!(original.deadline.as_ref(), Some(&deadline));
     let fields = bus.hash();
     let outboxes = bus.outboxes();
-    let replay = bus.relay.observe_native_registration(&original).expect("exact clock recovery");
+    let replay = bus
+        .relay
+        .observe_native_registration(&original)
+        .expect("exact clock recovery");
     assert!(replay.replay);
-    assert_eq!(replay.result.expect("original clock disposition").next, stale);
+    assert_eq!(
+        replay.result.expect("original clock disposition").next,
+        stale
+    );
     assert_eq!(bus.hash(), fields);
     assert_eq!(bus.outboxes(), outboxes);
-    assert_eq!(outboxes.iter().filter(|item| matches!(&item.output,
-        Output::RegistrationEvent(event) if event.kind == O::RegistrationExpired)).count(), 1);
-    let requests: Vec<_> = outboxes.iter().filter(|item| matches!(&item.output,
-        Output::RegistrationEffect(effect) if effect.kind == F::RequestOpenCustodyRecovery)).collect();
+    assert_eq!(
+        outboxes
+            .iter()
+            .filter(|item| matches!(&item.output,
+        Output::RegistrationEvent(event) if event.kind == O::RegistrationExpired))
+            .count(),
+        1
+    );
+    let requests: Vec<_> = outboxes
+        .iter()
+        .filter(|item| {
+            matches!(&item.output,
+        Output::RegistrationEffect(effect) if effect.kind == F::RequestOpenCustodyRecovery)
+        })
+        .collect();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].acknowledgement.is_none());
     let url = std::env::var("IX_RELAY_TEST_URL").expect("explicit test service");
-    let mut restarted = Relay::connect(&url, Duration::from_secs(2)).expect("new adapter")
-        .with_prefix(bus.prefix.clone()).with_machine_policies(policies(250))
+    let mut restarted = Relay::connect(&url, Duration::from_secs(2))
+        .expect("new adapter")
+        .with_prefix(bus.prefix.clone())
+        .with_machine_policies(policies(250))
         .with_registration_owner(bus.owner.clone());
-    restarted.observe_registration_clock(&record.registration.name).expect("consumed clock not recreated");
-    assert_eq!(restarted.registration_for_queue(&record.registration.name).expect("restart readback"), Some(stale));
+    restarted
+        .observe_registration_clock(&record.registration.name)
+        .expect("consumed clock not recreated");
+    assert_eq!(
+        restarted
+            .registration_for_queue(&record.registration.name)
+            .expect("restart readback"),
+        Some(stale)
+    );
     assert_eq!(bus.hash(), fields);
 }
 
@@ -1461,31 +1527,94 @@ fn normal_clock_consumes_the_actual_original_once_and_restart_preserves_custody(
 fn actual_watcher_failure_commits_e133_before_resolver_finishes_its_original_lookup() {
     let mut bus = Bus::new("watcher-failure", policies(60_000), false);
     let address: Address = "failure-fixture:work:lead".parse().expect("exact address");
-    assert!(matches!(bus.relay.directory_recipient(&address).expect("actual lookup admission"), DirectoryRead::Unavailable));
-    let lookup: directory::Record = bus.hash().values().filter_map(|raw| {
-        let stored: serde_json::Value = serde_json::from_str(raw).ok()?;
-        serde_json::from_value::<directory::Record>(stored["value"].clone()).ok()
-    }).find(|record| record.state == directory::State::AwaitingRefresh).expect("actual original awaiting lookup");
+    assert!(matches!(
+        bus.relay
+            .directory_recipient(&address)
+            .expect("actual lookup admission"),
+        DirectoryRead::Unavailable
+    ));
+    let lookup: directory::Record = bus
+        .hash()
+        .values()
+        .filter_map(|raw| {
+            let stored: serde_json::Value = serde_json::from_str(raw).ok()?;
+            serde_json::from_value::<directory::Record>(stored["value"].clone()).ok()
+        })
+        .find(|record| record.state == directory::State::AwaitingRefresh)
+        .expect("actual original awaiting lookup");
     let refresh = lookup.refresh.as_ref().expect("original refresh").clone();
     let host: MachineName = address.server().parse().expect("host");
-    bus.relay.fail_directory_observation(&host).expect("actual Watcher producer then Resolver consumption");
-    let terminal = bus.relay.directory_state(&lookup.subject).expect("Resolver readback").expect("original retained");
+    bus.relay
+        .fail_directory_observation(&host)
+        .expect("actual Watcher producer then Resolver consumption");
+    let terminal = bus
+        .relay
+        .directory_state(&lookup.subject)
+        .expect("Resolver readback")
+        .expect("original retained");
     assert_eq!(terminal.state, directory::State::Unavailable);
-    assert_eq!(terminal.lookup.as_ref().expect("original caller").identity, lookup.lookup.as_ref().expect("caller").identity);
-    assert_eq!(terminal.lookup.as_ref().expect("caller clock").deadline, lookup.lookup.as_ref().expect("caller clock").deadline);
-    let facts: Vec<_> = bus.outboxes().into_iter().filter_map(|entry| match entry.output {
-        Output::DirectoryEvent(event) => Some(event), _ => None,
-    }).collect();
-    let failure = facts.iter().find(|event| event.kind == directory::EmissionKind::DirectoryRefreshFailed).expect("actual E133 original");
+    assert_eq!(
+        terminal.lookup.as_ref().expect("original caller").identity,
+        lookup.lookup.as_ref().expect("caller").identity
+    );
+    assert_eq!(
+        terminal.lookup.as_ref().expect("caller clock").deadline,
+        lookup.lookup.as_ref().expect("caller clock").deadline
+    );
+    let facts: Vec<_> = bus
+        .outboxes()
+        .into_iter()
+        .filter_map(|entry| match entry.output {
+            Output::DirectoryEvent(event) => Some(event),
+            _ => None,
+        })
+        .collect();
+    let failure = facts
+        .iter()
+        .find(|event| event.kind == directory::EmissionKind::DirectoryRefreshFailed)
+        .expect("actual E133 original");
     assert_eq!(failure.identity.issuer, "directory-watcher");
-    assert!(matches!(&failure.input, directory::Input::DirectoryRefreshFailed(input)
-        if input.refresh.as_ref() == Some(&refresh.identity) && input.deadline.is_none()));
-    let resolved = facts.iter().find(|event| event.kind == directory::EmissionKind::DirectoryResolved).expect("actual E134");
-    assert_eq!(resolved.resolved.as_ref().expect("typed E134").status, directory::ResolutionStatus::Unavailable);
-    assert!(terminal.resolved.as_ref().expect("terminal result").evidence.iter().any(|reference| reference.identity == failure.identity));
+    assert!(
+        matches!(&failure.input, directory::Input::DirectoryRefreshFailed(input)
+        if input.refresh.as_ref() == Some(&refresh.identity) && input.deadline.is_none())
+    );
+    let resolved = facts
+        .iter()
+        .find(|event| event.kind == directory::EmissionKind::DirectoryResolved)
+        .expect("actual E134");
+    assert_eq!(
+        resolved.resolved.as_ref().expect("typed E134").status,
+        directory::ResolutionStatus::Unavailable
+    );
+    assert!(
+        terminal
+            .resolved
+            .as_ref()
+            .expect("terminal result")
+            .evidence
+            .iter()
+            .any(|reference| reference.identity == failure.identity)
+    );
     let fields = bus.hash();
-    bus.relay.maintain_directory(&host).expect("terminal/restart maintenance");
-    assert_eq!(bus.relay.directory_state(&lookup.subject).expect("readback"), Some(terminal));
-    assert_eq!(bus.hash(), fields, "late failure/maintenance cannot rewrite original result");
-    assert_eq!(facts.iter().filter(|event| event.kind == directory::EmissionKind::DirectoryResolved).count(), 1);
+    bus.relay
+        .maintain_directory(&host)
+        .expect("terminal/restart maintenance");
+    assert_eq!(
+        bus.relay
+            .directory_state(&lookup.subject)
+            .expect("readback"),
+        Some(terminal)
+    );
+    assert_eq!(
+        bus.hash(),
+        fields,
+        "late failure/maintenance cannot rewrite original result"
+    );
+    assert_eq!(
+        facts
+            .iter()
+            .filter(|event| event.kind == directory::EmissionKind::DirectoryResolved)
+            .count(),
+        1
+    );
 }

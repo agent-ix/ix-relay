@@ -1313,8 +1313,11 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                     &address,
                     &pane,
                 )?;
-                writeln!(out, "claim admitted for {} ({:?}); successor verification and replacement completion remain separate",
-                    intent.request.old.address, intent.phase)?;
+                writeln!(
+                    out,
+                    "claim admitted for {} ({:?}); successor verification and replacement completion remain separate",
+                    intent.request.old.address, intent.phase
+                )?;
                 return Ok(());
             }
             let _ = kind;

@@ -882,22 +882,31 @@ fn assert_resolution(
     );
     assert_eq!(resolved.candidates.len(), oracle.candidates);
     if (12..=15).contains(&oracle.row) {
-        assert_eq!(resolved.publication.as_ref().map(|publication| publication.generation), Some(2));
+        assert_eq!(
+            resolved
+                .publication
+                .as_ref()
+                .map(|publication| publication.generation),
+            Some(2)
+        );
         assert!(
             matches!(&resolved.coverage, Coverage::Complete { host: covered, proof }
             if covered == &host() && proof.revision == 2 && proof.subject == pub_subject())
         );
     } else {
-        assert_eq!(
-            resolved.publication.as_ref(),
-            record.publication.as_ref()
-        );
+        assert_eq!(resolved.publication.as_ref(), record.publication.as_ref());
     }
     let payload = serde_json::to_value(resolved).expect("E134 payload");
-    assert_eq!(payload.get("binding").is_some(), status == ResolutionStatus::Unique);
+    assert_eq!(
+        payload.get("binding").is_some(),
+        status == ResolutionStatus::Unique
+    );
     assert_eq!(payload.get("reason").is_some(), resolved.reason.is_some());
     if let Some(publication) = &resolved.publication {
-        assert_eq!(payload["publication"], serde_json::to_value(publication).expect("exact publication and lease"));
+        assert_eq!(
+            payload["publication"],
+            serde_json::to_value(publication).expect("exact publication and lease")
+        );
     } else {
         assert!(payload.get("publication").is_none());
     }
@@ -1566,15 +1575,44 @@ fn wrong_or_premature_resolver_timeout_cannot_finish_refresh_or_lookup() {
 #[trace("FR-1575-AC-1", "FR-1575-AC-2", "FR-1575-AC-4")]
 fn resolver_consumes_only_the_exact_committed_watcher_failure_for_its_original_caller() {
     let waiting = awaiting();
-    let host_record = Record { subject: pub_subject(), revision: 1, state: State::RefreshRequested,
-        publication: None, refresh: waiting.refresh.clone(), lookup: None, dirty: false, resolved: None, retired_deadlines: Vec::new() };
+    let host_record = Record {
+        subject: pub_subject(),
+        revision: 1,
+        state: State::RefreshRequested,
+        publication: None,
+        refresh: waiting.refresh.clone(),
+        lookup: None,
+        dirty: false,
+        resolved: None,
+        retired_deadlines: Vec::new(),
+    };
     let failed = failure(&host_record, false);
-    let watcher = event(&host_record, Actor::Watcher, Input::DirectoryRefreshFailed(failed.clone()), "watcher-failed");
-    let committed = directory::transition(&host_record, &watcher, &source(&host_record, &watcher, 3010, Vec::new(), None), &policy()).expect("actual pure T07 producer");
-    let resolver = event(&waiting, Actor::Resolver, Input::DirectoryRefreshFailed(failed), "consume-watcher-failure");
+    let watcher = event(
+        &host_record,
+        Actor::Watcher,
+        Input::DirectoryRefreshFailed(failed.clone()),
+        "watcher-failed",
+    );
+    let committed = directory::transition(
+        &host_record,
+        &watcher,
+        &source(&host_record, &watcher, 3010, Vec::new(), None),
+        &policy(),
+    )
+    .expect("actual pure T07 producer");
+    let resolver = event(
+        &waiting,
+        Actor::Resolver,
+        Input::DirectoryRefreshFailed(failed),
+        "consume-watcher-failure",
+    );
     let mut evidence = source(&waiting, &resolver, 3011, Vec::new(), None);
-    evidence.refresh_failure = Some(Box::new(directory::CommittedFailure { event: watcher, transition: committed }));
-    let terminal = directory::transition(&waiting, &resolver, &evidence, &policy()).expect("exact T17 consumer");
+    evidence.refresh_failure = Some(Box::new(directory::CommittedFailure {
+        event: watcher,
+        transition: committed,
+    }));
+    let terminal = directory::transition(&waiting, &resolver, &evidence, &policy())
+        .expect("exact T17 consumer");
     assert_eq!(terminal.source, "M15-T17");
     assert_eq!(terminal.next_state.state, State::Unavailable);
     assert_eq!(terminal.next_state.lookup, waiting.lookup);
@@ -1583,20 +1621,79 @@ fn resolver_consumes_only_the_exact_committed_watcher_failure_for_its_original_c
         let mut input = resolver.clone();
         match corruption {
             0 => evidence.refresh_failure = None,
-            1 => evidence.refresh_failure.as_mut().expect("original").event.identity.issuer = "foreign".into(),
-            2 => evidence.refresh_failure.as_mut().expect("original").transition.emitted_events[0].causation = id("event", "watcher-owner", "other"),
-            3 => evidence.refresh_failure.as_mut().expect("original").transition.retired_deadlines[0].ended_by = None,
-            4 => { let Input::DirectoryRefreshFailed(failure) = &mut input.input else { panic!("failure") }; failure.host = "other-host".parse().expect("host"); },
-            5 => { let Input::DirectoryRefreshFailed(failure) = &mut input.input else { panic!("failure") }; failure.refresh = Some(id("refresh", "resolver-owner", "other")); },
-            6 => { let Input::DirectoryRefreshFailed(failure) = &mut input.input else { panic!("failure") }; failure.publication_generation = Some(999); },
-            7 => { let Input::DirectoryRefreshFailed(failure) = &mut input.input else { panic!("failure") }; failure.gap.cause = "changed-payload".into(); },
+            1 => {
+                evidence
+                    .refresh_failure
+                    .as_mut()
+                    .expect("original")
+                    .event
+                    .identity
+                    .issuer = "foreign".into()
+            }
+            2 => {
+                evidence
+                    .refresh_failure
+                    .as_mut()
+                    .expect("original")
+                    .transition
+                    .emitted_events[0]
+                    .causation = id("event", "watcher-owner", "other")
+            }
+            3 => {
+                evidence
+                    .refresh_failure
+                    .as_mut()
+                    .expect("original")
+                    .transition
+                    .retired_deadlines[0]
+                    .ended_by = None
+            }
+            4 => {
+                let Input::DirectoryRefreshFailed(failure) = &mut input.input else {
+                    panic!("failure")
+                };
+                failure.host = "other-host".parse().expect("host");
+            }
+            5 => {
+                let Input::DirectoryRefreshFailed(failure) = &mut input.input else {
+                    panic!("failure")
+                };
+                failure.refresh = Some(id("refresh", "resolver-owner", "other"));
+            }
+            6 => {
+                let Input::DirectoryRefreshFailed(failure) = &mut input.input else {
+                    panic!("failure")
+                };
+                failure.publication_generation = Some(999);
+            }
+            7 => {
+                let Input::DirectoryRefreshFailed(failure) = &mut input.input else {
+                    panic!("failure")
+                };
+                failure.gap.cause = "changed-payload".into();
+            }
             _ => unreachable!(),
         }
-        assert!(directory::transition(&waiting, &input, &evidence, &policy()).is_err(), "corrupt original {corruption} cannot finish a caller");
+        assert!(
+            directory::transition(&waiting, &input, &evidence, &policy()).is_err(),
+            "corrupt original {corruption} cannot finish a caller"
+        );
     }
-    let late = event(&terminal.next_state, Actor::Resolver, resolver.input.clone(), "late-duplicate");
-    assert!(directory::transition(&terminal.next_state, &late,
-        &source(&terminal.next_state, &late, 3012, Vec::new(), None), &policy()).is_err());
+    let late = event(
+        &terminal.next_state,
+        Actor::Resolver,
+        resolver.input.clone(),
+        "late-duplicate",
+    );
+    assert!(
+        directory::transition(
+            &terminal.next_state,
+            &late,
+            &source(&terminal.next_state, &late, 3012, Vec::new(), None),
+            &policy()
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -1605,10 +1702,22 @@ fn allocating_an_uncommitted_observation_does_not_invalidate_the_original_public
     let published = publish_initial();
     let mut record = lookup_started();
     record.publication = published.publication.clone();
-    let lookup = event(&record, Actor::Resolver, Input::LookupRequested(lookup_for(&record.subject, "leased-read", 300)), "leased-read");
+    let lookup = event(
+        &record,
+        Actor::Resolver,
+        Input::LookupRequested(lookup_for(&record.subject, "leased-read", 300)),
+        "leased-read",
+    );
     let publication = record.publication.as_ref().expect("original publication");
-    let evidence = source(&record, &lookup, 1500, publication.bindings.clone(), Some(publication.generation + 1));
-    let selected = directory::transition(&record, &lookup, &evidence, &policy()).expect("original lease remains current");
+    let evidence = source(
+        &record,
+        &lookup,
+        1500,
+        publication.bindings.clone(),
+        Some(publication.generation + 1),
+    );
+    let selected = directory::transition(&record, &lookup, &evidence, &policy())
+        .expect("original lease remains current");
     assert_eq!(selected.next_state.state, State::Unique);
     assert_eq!(selected.next_state.publication, record.publication);
 }

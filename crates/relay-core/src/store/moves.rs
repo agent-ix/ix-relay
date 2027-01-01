@@ -81,8 +81,10 @@ impl Relay {
             .place
             .as_ref()
             .is_some_and(|old| old.workspace != place.workspace || old.tab != place.tab);
-        if record && relabelled
-            && let Some(diagnostic) = self.committed_move(&observed, MoveKind::Rename)? {
+        if record
+            && relabelled
+            && let Some(diagnostic) = self.committed_move(&observed, MoveKind::Rename)?
+        {
             return Ok(PlaceRefresh::Renamed(Box::new(diagnostic)));
         }
         Ok(PlaceRefresh::Refreshed)
@@ -170,14 +172,27 @@ impl Relay {
         observed.herdr_pane = Some(to.clone());
         observed.place = Some(place.clone());
         self.normalize_registration_observation(RegistrationObservationKind::Topology, &observed)?;
-        if !self.committed_place(&before, &observed)? { return Ok(None); }
+        if !self.committed_place(&before, &observed)? {
+            return Ok(None);
+        }
         self.committed_move(&observed, MoveKind::Relink)
     }
 
-    fn committed_move(&mut self, observed: &Registration, kind: MoveKind) -> Result<Option<MoveEvent>> {
-        Ok(self.registration_move_diagnostics(0, 1000)?.0.into_iter().find(|diagnostic|
-            diagnostic.lead == observed.name && diagnostic.kind == kind
-                && diagnostic.pane == observed.herdr_pane && diagnostic.new_place == observed.place))
+    fn committed_move(
+        &mut self,
+        observed: &Registration,
+        kind: MoveKind,
+    ) -> Result<Option<MoveEvent>> {
+        Ok(self
+            .registration_move_diagnostics(0, 1000)?
+            .0
+            .into_iter()
+            .find(|diagnostic| {
+                diagnostic.lead == observed.name
+                    && diagnostic.kind == kind
+                    && diagnostic.pane == observed.herdr_pane
+                    && diagnostic.new_place == observed.place
+            }))
     }
 
     /// Check the owning record and metadata without turning an accepted
@@ -213,8 +228,12 @@ impl Relay {
             self.conn
                 .xrevrange_count(self.keys.health_moves_key(), "+", "-", max)?;
         let mut moves = moves_of(&reply);
-        moves.entries.extend(self.registration_move_diagnostics(0, max)?.0);
-        moves.entries.sort_by_key(|entry| std::cmp::Reverse(entry.at_ms));
+        moves
+            .entries
+            .extend(self.registration_move_diagnostics(0, max)?.0);
+        moves
+            .entries
+            .sort_by_key(|entry| std::cmp::Reverse(entry.at_ms));
         moves.entries.dedup();
         moves.entries.truncate(max);
         Ok(moves)
@@ -231,9 +250,12 @@ impl Relay {
             max.saturating_add(1),
         )?;
         let mut moves = moves_of(&reply);
-        let (committed, more_committed) = self.registration_move_diagnostics(since_ms, max.saturating_add(1))?;
+        let (committed, more_committed) =
+            self.registration_move_diagnostics(since_ms, max.saturating_add(1))?;
         moves.entries.extend(committed);
-        moves.entries.sort_by_key(|entry| std::cmp::Reverse(entry.at_ms));
+        moves
+            .entries
+            .sort_by_key(|entry| std::cmp::Reverse(entry.at_ms));
         moves.entries.dedup();
         let more = reply.ids.len() > max || more_committed || moves.entries.len() > max;
         if more {
@@ -255,8 +277,12 @@ impl Relay {
             return Ok(false);
         }
         self.normalize_registration_observation(RegistrationObservationKind::Topology, &seen)?;
-        Ok(self.registration_replaced_marker(name)?.flatten().is_some_and(|marker|
-            marker.pane == found.pane && marker.seen_last_seen_ms == found.seen_last_seen_ms))
+        Ok(self
+            .registration_replaced_marker(name)?
+            .flatten()
+            .is_some_and(|marker| {
+                marker.pane == found.pane && marker.seen_last_seen_ms == found.seen_last_seen_ms
+            }))
     }
 
     /// Submit current topology for owner-qualified revalidation/cancellation.
@@ -285,7 +311,9 @@ impl Relay {
         let raws: Vec<Option<Vec<u8>>> = redis::cmd("MGET").arg(&keys).query(&mut self.conn)?;
         for (name, raw) in names.iter().zip(raws) {
             if let Some(marker) = self.registration_replaced_marker(name)? {
-                if let Some(marker) = marker { out.found.insert((*name).clone(), marker); }
+                if let Some(marker) = marker {
+                    out.found.insert((*name).clone(), marker);
+                }
                 continue;
             }
             let Some(raw) = raw else {

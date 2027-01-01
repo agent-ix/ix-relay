@@ -166,9 +166,13 @@ impl RegistrationObservationKind {
                 input,
                 Kind::RegistrationRenewed | Kind::NativeSessionStarted
             ),
-            Self::Clock => matches!(input,
-                Kind::VerificationDeadlineElapsed | Kind::RegistrationDeadlineElapsed
-                    | Kind::RelinkDeadlineElapsed | Kind::DisplacedDeadlineElapsed),
+            Self::Clock => matches!(
+                input,
+                Kind::VerificationDeadlineElapsed
+                    | Kind::RegistrationDeadlineElapsed
+                    | Kind::RelinkDeadlineElapsed
+                    | Kind::DisplacedDeadlineElapsed
+            ),
             Self::OperatorClaim => matches!(
                 input,
                 Kind::RegistrationClaimed | Kind::ReplacementCancelled

@@ -263,8 +263,7 @@ impl Registration {
             (Some(pane), _, None) => PlacementState::Claimed { pane },
             (Some(_), Some(session), Some(place))
                 if place.herdr_ids.as_ref().is_some_and(|ids| {
-                    Some(&ids.pane) == self.herdr_pane.as_ref()
-                        && &ids.session_id == session
+                    Some(&ids.pane) == self.herdr_pane.as_ref() && &ids.session_id == session
                 }) =>
             {
                 PlacementState::Verified { place }

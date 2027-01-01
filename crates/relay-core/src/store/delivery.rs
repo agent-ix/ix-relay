@@ -126,12 +126,24 @@ impl Relay {
         deadline: Instant,
         native: Option<&crate::OpenShellRecipient>,
     ) -> Result<DeliverySnapshot> {
-        let current = self.current_registration(agent)?.ok_or(Error::DeliveryPreparation("current M16 recipient unavailable"))?;
-        let DirectoryRead::Unique(directory) = self.directory_recipient(&current.binding.address)? else {
-            return Err(Error::DeliveryPreparation("current M15 recipient proof unavailable"));
+        let current = self
+            .current_registration(agent)?
+            .ok_or(Error::DeliveryPreparation(
+                "current M16 recipient unavailable",
+            ))?;
+        let DirectoryRead::Unique(directory) =
+            self.directory_recipient(&current.binding.address)?
+        else {
+            return Err(Error::DeliveryPreparation(
+                "current M15 recipient proof unavailable",
+            ));
         };
-        if directory.registration.name != *agent || directory.proof.binding.as_ref() != Some(&current.binding) {
-            return Err(Error::DeliveryPreparation("M15 and current M16 recipient disagree"));
+        if directory.registration.name != *agent
+            || directory.proof.binding.as_ref() != Some(&current.binding)
+        {
+            return Err(Error::DeliveryPreparation(
+                "M15 and current M16 recipient disagree",
+            ));
         }
         let inflight = self.keys.inflight_key(agent);
         let inbox = self.keys.inbox_key(agent);

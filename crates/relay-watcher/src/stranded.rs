@@ -28,9 +28,7 @@ use std::{
 };
 
 use ix_trace_rs::implements;
-use relay_core::{
-    Address, AgentName, Buried, MachineName, Registration, Relay,
-};
+use relay_core::{Address, AgentName, Buried, MachineName, Registration, Relay};
 
 use crate::{
     herdr::Layout,

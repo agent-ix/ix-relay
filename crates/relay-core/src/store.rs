@@ -731,13 +731,25 @@ impl Relay {
             return Ok(None);
         };
         let observation = crate::native_start::RegistrationObservation::without_generation(
-            crate::native_start::RegistrationObservationKind::Prune, &registration);
+            crate::native_start::RegistrationObservationKind::Prune,
+            &registration,
+        );
         let transition = self.observe_registration_source(observation)?.result?;
-        if transition.effects.iter().any(|effect| effect.kind == crate::registration::EffectKind::RefuseCustody) {
-            return Err(crate::machine::Rejection::new(crate::machine::RejectionCode::Blocked, "M16 retention refused unresolved custody").into());
+        if transition
+            .effects
+            .iter()
+            .any(|effect| effect.kind == crate::registration::EffectKind::RefuseCustody)
+        {
+            return Err(crate::machine::Rejection::new(
+                crate::machine::RejectionCode::Blocked,
+                "M16 retention refused unresolved custody",
+            )
+            .into());
         }
-        Ok((transition.next.binding.status == crate::machine::RegistrationStatus::Pruned)
-            .then(|| vec![transition.next.binding.queue]))
+        Ok(
+            (transition.next.binding.status == crate::machine::RegistrationStatus::Pruned)
+                .then(|| vec![transition.next.binding.queue]),
+        )
     }
 
     /// Read suppression and the session queue in one atomic request/reply.
