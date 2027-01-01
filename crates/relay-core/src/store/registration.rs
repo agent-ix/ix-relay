@@ -623,13 +623,13 @@ impl Snapshot<'_> {
         if let Some(until) = self.before {
             fences.push((
                 self.key.clone(),
-                super::PublicationFence::ClockBefore(until),
+                super::PublicationFence::ClockBefore(until.to_string()),
             ));
         }
         if let Some(since) = self.eligibility_since {
             fences.push((
                 self.key.clone(),
-                super::PublicationFence::ClockNotBefore(since),
+                super::PublicationFence::ClockNotBefore(since.to_string()),
             ));
         }
         fences
@@ -1500,6 +1500,11 @@ impl Relay {
         queue: &AgentName,
     ) -> Result<Option<machine::CurrentRegistration>> {
         Snapshot::new(self).eligible(queue)
+    }
+
+    pub(super) fn current_registration_cut(&mut self, queue: &AgentName) -> Result<Option<super::machine_commit::RegistrationCut>> {
+        let mut snapshot = Snapshot::new(self);
+        Ok(snapshot.eligible(queue)?.map(|current| (current, snapshot.enqueue_fences())))
     }
 
     pub(super) fn machine_binding_for_queue(

@@ -9,7 +9,7 @@ use redis::Commands;
 
 use super::{Relay, lane::revision_key, receipts::decode_delivery_entry};
 use crate::{
-    AgentName, BatchId, DirectoryRead, Error, Popper, Result,
+    AgentName, BatchId, Error, Popper, Result,
     delivery::{
         AssignmentState, DeliveryClaim, DeliverySnapshot, ManagedAssignmentStamp, assignment_state,
     },
@@ -90,7 +90,7 @@ impl Relay {
                 && let Some(stamp) = message.assignment
             {
                 keys.extend([
-                    self.keys.agents_key(),
+                    self.keys.machine_authority_key(),
                     self.keys.scope_versions_key(),
                     self.keys.lane_scope_key(),
                     self.keys.openshell_recipients_key(),
@@ -131,6 +131,7 @@ impl Relay {
         let fleet = self.keys.codex_fleet_key(agent);
         let notices = self.keys.validity_notices_key();
         let mut keys = vec![
+            self.keys.machine_authority_key(),
             inflight.clone(),
             inbox.clone(),
             fleet.clone(),
@@ -145,6 +146,9 @@ impl Relay {
         }
         self.preparation_timeout(deadline, 1)?;
         self.watched_handoff(&keys, |relay| {
+            let Some((current, fences)) = relay.current_registration_cut(agent)? else {
+                return Err(Error::DeliveryPreparation("current M16 generation or original registration lease unavailable"));
+            };
             if let Some(expected) = native {
                 relay.preparation_timeout(deadline, 4)?;
                 if !relay.current_native_recipient(agent, expected)? {
@@ -263,7 +267,10 @@ impl Relay {
                 } else {
                     false
                 };
+                let original_binding = metadata.as_ref().map(|metadata| metadata.binding()).transpose()?.flatten();
                 let mut state = match &message.assignment {
+                    _ if original_binding.as_ref().is_none_or(|binding|
+                        binding.identity != current.binding.identity || binding.native != current.binding.native || binding.queue != current.binding.queue) => AssignmentState::RecipientUncertain,
                     _ if fleet_pending => AssignmentState::RecipientUncertain,
                     None => AssignmentState::Unmanaged,
                     Some(stamp) => {
@@ -389,7 +396,7 @@ impl Relay {
             txn.cmd("PING").ignore();
             relay.preparation_timeout(deadline, 3)?;
             snapshot.checked_at_ms = Some(relay.relay_now_ms()?);
-            relay.execute_handoff(&txn)?;
+            relay.execute_machine_handoff(&txn, &fences)?;
             relay.observe_delivery_phase(
                 batch,
                 crate::delivery_observation::DeliveryPhase::Preparing,
@@ -420,24 +427,9 @@ impl Relay {
         agent: &AgentName,
         stamp: &ManagedAssignmentStamp,
     ) -> Result<AssignmentState> {
-        let verified = if stamp.recipient != *agent {
-            false
-        } else if let Some(recipient) = self.openshell_recipient(agent)? {
-            recipient.lane.parse::<crate::Address>().ok().as_ref() == Some(&stamp.lane)
-                && recipient.thread_id == stamp.session.as_str()
-                && self.current_native_recipient(agent, &recipient)?
-        } else {
-            match self.directory_recipient(&stamp.lane)? {
-                DirectoryRead::Unique(proof) => {
-                    proof.registration.name == *agent
-                        && proof.registration.session_id.as_ref() == Some(&stamp.session)
-                        && self.require_delivery_session(&proof).is_ok()
-                }
-                DirectoryRead::Absent | DirectoryRead::Unavailable | DirectoryRead::Ambiguous => {
-                    false
-                }
-            }
-        };
+        let verified = self.current_registration(agent)?.is_some_and(|current|
+            stamp.recipient == *agent && current.binding.address == stamp.lane
+                && current.metadata.session_id.as_ref() == Some(&stamp.session));
         let key = revision_key(&stamp.lane.to_string());
         let versions = self.keys.scope_versions_key();
         let current_revision: Option<u64> = self.conn.hget(&versions, &key)?;
@@ -462,11 +454,7 @@ impl Relay {
         expected: &crate::OpenShellRecipient,
     ) -> Result<bool> {
         let address = expected.validate()?;
-        let current: Option<String> = self
-            .conn
-            .hget(self.keys.openshell_lanes_key(), address.to_string())?;
-        Ok(current.as_deref() == Some(agent.as_str())
-            && self.openshell_recipient(agent)?.as_ref() == Some(expected)
+        Ok(self.openshell_recipient(agent)?.as_ref() == Some(expected)
             && self.agent(agent)?.is_some_and(|registration| {
                 registration.kind == crate::OPENSHELL_KIND
                     && registration

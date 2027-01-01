@@ -137,8 +137,8 @@ receipt_observe = function(entry, now, evidence)
     return receipt_entry(entry, metadata), true
 end
 
-receipt_enqueue = function(entry, original, now, recipient)
-    local marked = receipt_entry(entry, {original = original, recipient = recipient})
+receipt_enqueue = function(entry, original, now, recipient, binding)
+    local marked = receipt_entry(entry, {original = original, recipient = recipient, registration_binding = binding})
     receipt_append(marked, 'queued', now)
     return marked
 end

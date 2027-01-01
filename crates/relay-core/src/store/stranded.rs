@@ -3,6 +3,7 @@
 //! Stranded observations request owning lifecycle/custody decisions.
 //! M22 alone confirms an original's delivery settlement.
 use super::{Relay, Result};
+use ix_trace_rs::implements;
 use crate::{
     Registration,
     machine::{Rejection, RejectionCode},
@@ -20,7 +21,7 @@ pub enum Buried {
 }
 impl Relay {
     /// Observe a successor without forwarding or recreating an original.
-    #[ix_trace_rs::implements("FR-1576-AC-1", "FR-1576-AC-3")]
+    #[implements("FR-1576-AC-1", "FR-1576-AC-3")]
     pub fn forward_stranded(
         &mut self,
         from: &Registration,
@@ -54,7 +55,7 @@ impl Relay {
         .into())
     }
     /// Ask retention for final custody evidence; last-seen grants none.
-    #[ix_trace_rs::implements("FR-1576-AC-1", "FR-1576-AC-3")]
+    #[implements("FR-1576-AC-1", "FR-1576-AC-3")]
     pub fn dead_letter_stranded(&mut self, seen: &Registration) -> Result<Buried> {
         self.dead_letter_stranded_between(seen, |_| Ok(()))
     }

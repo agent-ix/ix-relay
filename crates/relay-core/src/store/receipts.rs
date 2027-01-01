@@ -56,6 +56,8 @@ struct StoredMessage {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StoredMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registration_binding: Option<String>,
     #[serde(default, rename = "recovery", skip_serializing_if = "Option::is_none")]
     _recovery: Option<serde_json::Value>,
     pub(super) original: String,
@@ -122,6 +124,10 @@ pub(super) fn entry_sender_queue(bytes: &[u8]) -> Result<Option<AgentName>> {
 }
 
 impl StoredMetadata {
+    pub(super) fn binding(&self) -> Result<Option<crate::machine::RegistrationBindingRef>> {
+        self.registration_binding.as_ref().map(|raw| serde_json::from_str(raw)
+            .map_err(|_| Error::DeliveryPreparation("original M16 recipient binding is malformed"))).transpose()
+    }
     pub(super) fn was_delivered(&self) -> bool {
         self.delivered.is_some()
     }
@@ -277,6 +283,15 @@ impl Relay {
         entry: String,
     ) -> Result<bool> {
         Self::validate_external_message(message)?;
+        let mut publications = publications.to_vec();
+        let mut bindings = BTreeMap::new();
+        for recipient in recipients {
+            let Some((current, fences)) = self.current_registration_cut(recipient)? else {
+                return Err(Error::DeliveryPreparation("enqueue lacks current M16 recipient authority"));
+            };
+            publications.extend(fences);
+            bindings.insert(recipient.as_str(), encode(&current.binding));
+        }
         let mut command = redis::cmd("EVAL");
         command
             .arg(SEND_SCRIPT.as_str())
@@ -284,7 +299,7 @@ impl Relay {
             // these keys in EVAL's KEYS list so Redis ACL key checks can verify
             // access to every key touched by the script.
             .arg(publications.len() + recipients.len() + 4);
-        for (key, _) in publications {
+        for (key, _) in &publications {
             command.arg(key);
         }
         for recipient in recipients {
@@ -297,7 +312,7 @@ impl Relay {
             .arg(self.keys.receipt_meta_key())
             .arg(publications.len())
             .arg(recipients.len());
-        for (_, publication) in publications {
+        for (_, publication) in &publications {
             match publication {
                 PublicationFence::StringEquals(value) => {
                     command.arg("get").arg("").arg(value);
@@ -321,6 +336,7 @@ impl Relay {
             command.arg(recipient.as_str());
         }
         command
+            .arg(encode(&bindings))
             .arg(idempotency_key.unwrap_or(""))
             .arg("ixrelay-native-reply-v1")
             // The shared receipt prelude reads its two keys from the final

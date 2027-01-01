@@ -15,7 +15,7 @@ use super::{
     lane::{revision_key, scope_reply},
 };
 use crate::{
-    AgentName, LaneScope, ProgramDoc, Registration,
+    AgentName, LaneScope, ProgramDoc,
     assignment::{AssignError, Assigned, lane_address},
     program::validate_program_write,
     scope::{is_ticket_id, validate_lane_scope},
@@ -158,10 +158,13 @@ impl Relay {
         let Some((lane, false)) = self.registry_lane(&asked)? else {
             return Err(AssignError::UnknownLane(asked.to_string()).into());
         };
-        let agents = self.keys.agents_key();
-        let proof: Option<Vec<u8>> = self.conn.hget(&agents, target.as_str())?;
-        let proof = proof.ok_or_else(|| crate::Error::UnknownAgent(target.clone()))?;
-        let reg: Registration = decode_bytes(&agents, &proof)?;
+        let agents = self.keys.machine_authority_key();
+        let crate::DirectoryRead::Unique(recipient) = self.directory_recipient(&lane)? else {
+            return Err(AssignError::SessionChanged(lane.to_string()).into());
+        };
+        if recipient.registration.name != *target { return Err(AssignError::SessionChanged(lane.to_string()).into()); }
+        let proof = encode(&recipient.fences);
+        let reg = recipient.registration;
         let ids = reg
             .verified_place()
             .and_then(|p| p.herdr_ids.as_ref())

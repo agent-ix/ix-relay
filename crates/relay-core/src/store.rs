@@ -43,13 +43,14 @@ use crate::{
     name::{AgentName, Target},
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub(super) enum PublicationFence {
     StringEquals(String),
     HashFieldEquals { field: String, value: String },
     HashFieldAbsent { field: String },
-    ClockBefore(i64),
-    ClockNotBefore(i64),
+    ClockBefore(String),
+    ClockNotBefore(String),
 }
 
 fn openshell_run_token_verifier(token: &str) -> String {
@@ -113,6 +114,7 @@ mod inflight;
 mod inflight_fault_tests;
 mod keys;
 mod lane;
+mod machine_commit;
 mod moves;
 mod native_operation;
 mod orders;

@@ -24,6 +24,7 @@ pub(super) struct Keys {
 }
 
 impl Keys {
+    pub(super) fn owns(&self, key: &str) -> bool { key.starts_with(&self.prefix) }
     /// Single M15/M16 CAS domain: states, original dispositions and outbox fields.
     #[implements("FR-1575-AC-4", "FR-1576-AC-4")]
     pub(super) fn machine_authority_key(&self) -> String {

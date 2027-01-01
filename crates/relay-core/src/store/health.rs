@@ -14,7 +14,7 @@ use ix_trace_rs::implements;
 use redis::Commands;
 
 use super::scan::ScanCut;
-use super::{AgentName, MachineName, Registration, Relay, Result, decode_bytes, encode};
+use super::{AgentName, MachineName, Relay, Result, encode};
 use crate::health::{HeartbeatRead, MachineHeartbeat, WatcherHeartbeat};
 
 /// The most heartbeat keys one [`Relay::heartbeats`] scan returns. A bus has a
@@ -564,6 +564,7 @@ fn read_heartbeat(bytes: &[u8]) -> HeartbeatRead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Registration;
 
     fn relay(test: &str) -> Option<Relay> {
         let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {

@@ -55,6 +55,32 @@ local function readable(key, want)
     return kind == 'none' or kind == want
 end
 
+-- The machine owner supplies exact field bytes and decimal clock bounds.
+-- This mechanism compares the read set; it selects no lifecycle policy.
+local function machine_cut_valid(key, raw)
+    if not readable(key, 'hash') then return false end
+    local checks = cjson.decode(raw)
+    if type(checks) ~= 'table' or #checks == 0 then return false end
+    for _, item in ipairs(checks) do
+        if item[1] ~= key then return false end
+        local fence = item[2]
+        local value = fence.value
+        if fence.kind == 'hash_field_equals' then
+            if redis.call('HGET', key, value.field) ~= value.value then return false end
+        elseif fence.kind == 'hash_field_absent' then
+            if redis.call('HEXISTS', key, value.field) ~= 0 then return false end
+        elseif fence.kind == 'clock_before' or fence.kind == 'clock_not_before' then
+            if type(value) ~= 'string' or not string.match(value, '^%d+$') then return false end
+            local time = redis.call('TIME')
+            local current = time[1] .. string.format('%03d', math.floor(tonumber(time[2]) / 1000))
+            local less = #current < #value or (#current == #value and current < value)
+            if fence.kind == 'clock_before' and not less then return false end
+            if fence.kind == 'clock_not_before' and less then return false end
+        else return false end
+    end
+    return true
+end
+
 -- Dead letters expire after seven days without a new dead letter for this queue.
 -- This applies equally to orphaned and registered destinations.
 local function retain_dead_letters(key)

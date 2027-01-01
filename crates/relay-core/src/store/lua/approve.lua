@@ -4,9 +4,7 @@ local program, spent_field = KEYS[1], ARGV[3]
 if redis.call('HGET', program, 'revision') ~= ARGV[1]
     or redis.call('HGET', program, 'body') ~= ARGV[2]
     or redis.call('HGET', program, 'updated_at_ms') ~= ARGV[5] then return {-5, lane} end
-local verified = cjson.decode(proof).place.herdr_ids.verified_at_ms
 local now = now_ms('')
-if verified > now or now - verified > 90000 then return {-3, lane} end
 local pause = redis.call('GET', KEYS[2])
 if pause and pause ~= 'null' then
     local until_ms = cjson.decode(pause).until_ms

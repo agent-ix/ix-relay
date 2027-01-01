@@ -5,6 +5,7 @@
 --       optional native-reply idempotency field.
 local fences, recipients = tonumber(ARGV[1]), tonumber(ARGV[2])
 local native_once = ARGV[#ARGV - 2] == 'ixrelay-native-reply-v1'
+local bindings = cjson.decode(native_once and ARGV[#ARGV - 4] or ARGV[#ARGV - 2])
 local reply_id = native_once and ARGV[#ARGV - 3] or nil
 local reply_key = KEYS[fences + recipients + 2]
 if native_once and reply_id ~= '' then
@@ -48,11 +49,16 @@ if not readable(log, 'stream') or not receipt_ready() then
     return redis.error_reply('message or receipt history has wrong type')
 end
 local offset = fences * 3
+for i = 1, recipients do
+    if not bindings[ARGV[offset + 5 + i]] then return redis.error_reply('owning recipient binding unavailable') end
+end
 local now = now_ms(ARGV[offset + 5])
 local entry = ARGV[offset + 3]
 local id = redis.call('XADD', log, 'MAXLEN', '~', ARGV[offset + 4], '*', 'msg', entry)
 for i = 1, recipients do
-    local marked = receipt_enqueue(entry, id .. '/' .. i, now, ARGV[offset + 5 + i])
+    local recipient = ARGV[offset + 5 + i]
+    local binding = bindings[recipient]
+    local marked = receipt_enqueue(entry, id .. '/' .. i, now, recipient, binding)
     redis.call('RPUSH', KEYS[fences + i], marked)
 end
 if native_once and reply_id ~= '' then
