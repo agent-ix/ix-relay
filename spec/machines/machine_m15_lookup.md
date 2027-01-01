@@ -1,344 +1,98 @@
 ---
 id: machine_m15_lookup
-title: "M15 m15 lookup typed operating model"
+title: "M15 lookup operating model"
 type: state_machine
 object: state_machine
 relationships:
   - type: references
     target: ix://agent-ix/ix-relay/subject_m15_lookup
-  - type: consumes
-    target: ix://agent-ix/dev-team/E093
-  - type: consumes
-    target: ix://agent-ix/ix-relay/E131
-  - type: consumes
-    target: ix://agent-ix/ix-relay/E132
-  - type: consumes
-    target: ix://agent-ix/ix-relay/E133
-  - type: raises
-    target: ix://agent-ix/ix-relay/E132
-  - type: raises
-    target: ix://agent-ix/ix-relay/E134
 operating_contract:
   owner: ix://agent-ix/ix-relay/FR-1575
   subject: ix://agent-ix/ix-relay/subject_m15_lookup
   common_contract: ix://agent-ix/dev-team/FR-020
   common_revision: "aba3ce767b18eb268c1bbbb18876d9297d0da7a9"
-  initial_state: LookupStarted
-  terminal_states: ["Absent","Unique","Ambiguous","Unavailable"]
+  initial_state: lookup_started
+  terminal_states: ["lookup_absent","unique","ambiguous","unavailable"]
   actors:
-    - id: actor_01
+    - id: resolver
       authority: ix://agent-ix/ix-relay/FR-1575
-  transitions:
-    - id: m15_lookup_step_001
-      operation: m15_lookup_step_001
-      event: ix://agent-ix/dev-team/E093
-      actor: actor_01
-      guard_mode: clause
-      permitted_effects: []
-      emitted_events: ["ix://agent-ix/ix-relay/E134"]
-    - id: m15_lookup_step_002
-      operation: m15_lookup_step_002
-      event: ix://agent-ix/dev-team/E093
-      actor: actor_01
-      guard_mode: clause
-      permitted_effects: []
-      emitted_events: ["ix://agent-ix/ix-relay/E134"]
-    - id: m15_lookup_step_003
-      operation: m15_lookup_step_003
-      event: ix://agent-ix/dev-team/E093
-      actor: actor_01
-      guard_mode: clause
-      permitted_effects: []
-      emitted_events: ["ix://agent-ix/ix-relay/E134"]
-    - id: m15_lookup_step_004
-      operation: m15_lookup_step_004
-      event: ix://agent-ix/dev-team/E093
-      actor: actor_01
-      guard_mode: clause
-      permitted_effects: []
-      emitted_events: ["ix://agent-ix/ix-relay/E134"]
-    - id: m15_lookup_step_005
-      operation: m15_lookup_step_005
-      event: ix://agent-ix/dev-team/E093
-      actor: actor_01
-      guard_mode: clause
-      permitted_effects: []
-      emitted_events: ["ix://agent-ix/ix-relay/E132"]
-    - id: m15_lookup_step_006
-      operation: m15_lookup_step_006
-      event: ix://agent-ix/ix-relay/E133
-      actor: actor_01
-      guard_mode: clause
-      permitted_effects: []
-      emitted_events: ["ix://agent-ix/ix-relay/E134"]
-    - id: m15_lookup_step_007
-      operation: m15_lookup_step_007
-      event: ix://agent-ix/dev-team/E093
-      actor: actor_01
-      guard_mode: clause
-      permitted_effects: []
-      emitted_events: ["ix://agent-ix/ix-relay/E134"]
-    - id: m15_lookup_step_008
-      operation: m15_lookup_step_008
-      event: ix://agent-ix/ix-relay/E131
-      actor: actor_01
-      guard_mode: clause
-      permitted_effects: []
-      emitted_events: ["ix://agent-ix/ix-relay/E134"]
-    - id: m15_lookup_step_009
-      operation: m15_lookup_step_009
-      event: ix://agent-ix/ix-relay/E131
-      actor: actor_01
-      guard_mode: clause
-      permitted_effects: []
-      emitted_events: ["ix://agent-ix/ix-relay/E134"]
-    - id: m15_lookup_step_010
-      operation: m15_lookup_step_010
-      event: ix://agent-ix/ix-relay/E131
-      actor: actor_01
-      guard_mode: clause
-      permitted_effects: []
-      emitted_events: ["ix://agent-ix/ix-relay/E134"]
-  guards:
-    - clause: m15_lookup_guard_001
-      evidence:
-        - fact: ix://agent-ix/dev-team/E093
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_lookup_guard_002
-      evidence:
-        - fact: ix://agent-ix/dev-team/E093
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_lookup_guard_003
-      evidence:
-        - fact: ix://agent-ix/dev-team/E093
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_lookup_guard_004
-      evidence:
-        - fact: ix://agent-ix/dev-team/E093
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_lookup_guard_005
-      evidence:
-        - fact: ix://agent-ix/dev-team/E093
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_lookup_guard_006
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E133
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_lookup_guard_007
-      evidence:
-        - fact: ix://agent-ix/dev-team/E093
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_lookup_guard_008
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E131
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_lookup_guard_009
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E131
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_lookup_guard_010
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E131
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-  clocks:
-    - id: refresh
-      authority: ix://agent-ix/ix-relay/FR-1575
-      starts_on: ix://agent-ix/ix-relay/E132
-      expires_as: ix://agent-ix/ix-relay/E133
-      duration_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      cancel_on: ["ix://agent-ix/ix-relay/E131"]
 ---
-# [machine_m15_lookup] M15 typed operating model
 
-This draft binds catalogue events through the merged SWM-1545 operating contract at `e8dc67c2fc852e5a40e6972e90e30474cb48d043`. The owning specification FR-1575 retains complete transition semantics, excluded branches, clocks, actor verification and outstanding effect permissions. Each guard field denotes verified evidence of the described source condition. This design still requires the owned evidence adapters and provider effect binding.
+# [machine_m15_lookup] M15 lookup operating model
+
+[FR-1575](FR-1575.md) owns the evidence, actors, effects and clocks. The closed executable row source is [m15-operating.json](m15-operating.json). This projection does not add permissions. Every normalized variant below retains its source-row identity; input kind names are local typed inputs, and catalogue emissions retain their declared schemas.
 
 ## Properties
 
 | Field | Type | Multiplicity | Constraints |
 |---|---|---|---|
-| evidence_001 | Boolean | 0..1 | |
-| evidence_002 | Boolean | 0..1 | |
-| evidence_003 | Boolean | 0..1 | |
-| evidence_004 | Boolean | 0..1 | |
-| evidence_005 | Boolean | 0..1 | |
-| evidence_006 | Boolean | 0..1 | |
-| evidence_007 | Boolean | 0..1 | |
-| evidence_008 | Boolean | 0..1 | |
-| evidence_009 | Boolean | 0..1 | |
-| evidence_010 | Boolean | 0..1 | |
+| subject | JsonObject | 1..1 | Exact issuer-qualified subject and generation |
+| revision | Integer | 1..1 | Nonnegative expected revision |
+| event | JsonObject | 1..1 | Authenticated origin and immutable original identity |
+| evidence | JsonObject | 1..1 | Attributable typed source records, not self-reported guard flags |
+| policy | JsonObject | 1..1 | Exact approved model, clock and provider bindings |
 
 ## Invariants
 
-### m15_lookup_guard_001
-
-```filament
-self.evidence_001 = true
-```
-
-### m15_lookup_guard_002
-
-```filament
-self.evidence_002 = true
-```
-
-### m15_lookup_guard_003
-
-```filament
-self.evidence_003 = true
-```
-
-### m15_lookup_guard_004
-
-```filament
-self.evidence_004 = true
-```
-
-### m15_lookup_guard_005
-
-```filament
-self.evidence_005 = true
-```
-
-### m15_lookup_guard_006
-
-```filament
-self.evidence_006 = true
-```
-
-### m15_lookup_guard_007
-
-```filament
-self.evidence_007 = true
-```
-
-### m15_lookup_guard_008
-
-```filament
-self.evidence_008 = true
-```
-
-### m15_lookup_guard_009
-
-```filament
-self.evidence_009 = true
-```
-
-### m15_lookup_guard_010
-
-```filament
-self.evidence_010 = true
-```
+Selection evaluates all applicable guards with the FR-020 truth algebra. Unknown or conflicting evidence grants no effect. All writes compare expected subject/address/custody revisions; original disposition, deadline and outbox survive restart. Effects are those named by the selected JSON row and verified through the owning adapters.
 
 ## Operations
 
-### m15_lookup_step_001
+### lookup_unique
 
-Source `M15-T12`. Actor Relay resolver. Trigger E093 `message.requested`. The applied evidence is **Verified lookup found one current exact binding**. Source effects: Return binding and generation. The owning requirements specify the permitted effect and its proof obligations.
+Source `M15-T12`. Actors: resolver. Inputs: lookup_requested, directory_published. Guard: actor_authorized and exact_address and publication_fresh and coverage_complete and one_match and recipient_live. Target: unique. Permitted effects: return_binding. Emitted kinds: directory_resolved. Concrete evidence and exact effect payload construction are defined by FR-1575, not anonymous Boolean properties.
 
-Pre: m15_lookup_guard_001
+### lookup_absent
 
-### m15_lookup_step_002
+Source `M15-T13`. Actors: resolver. Inputs: lookup_requested, directory_published. Guard: actor_authorized and exact_address and publication_fresh and coverage_complete and zero_matches. Target: lookup_absent. Permitted effects: return_absent. Emitted kinds: directory_resolved. Concrete evidence and exact effect payload construction are defined by FR-1575, not anonymous Boolean properties.
 
-Source `M15-T13`. Actor Relay resolver. Trigger E093 `message.requested`. The applied evidence is **Verified complete lookup found no binding**. Source effects: Typed refusal. The owning requirements specify the permitted effect and its proof obligations.
+### lookup_ambiguous
 
-Pre: m15_lookup_guard_002
+Source `M15-T14`. Actors: resolver. Inputs: lookup_requested, directory_published. Guard: actor_authorized and exact_address and publication_fresh and coverage_complete and several_matches. Target: ambiguous. Permitted effects: return_ambiguous. Emitted kinds: directory_resolved. Concrete evidence and exact effect payload construction are defined by FR-1575, not anonymous Boolean properties.
 
-### m15_lookup_step_003
+### lookup_unverified
 
-Source `M15-T14`. Actor Relay resolver. Trigger E093 `message.requested`. The applied evidence is **Verified lookup found several matching bindings**. Source effects: Typed refusal naming the candidates. The owning requirements specify the permitted effect and its proof obligations.
+Source `M15-T15`. Actors: resolver. Inputs: lookup_requested, directory_published. Guard: actor_authorized and exact_address and publication_fresh and coverage_complete and one_match and not recipient_live. Target: unavailable. Permitted effects: return_unavailable. Emitted kinds: directory_resolved. Concrete evidence and exact effect payload construction are defined by FR-1575, not anonymous Boolean properties.
 
-Pre: m15_lookup_guard_003
+### lookup_refresh
 
-### m15_lookup_step_004
+Source `M15-T16`. Actors: resolver. Inputs: lookup_requested. Guard: actor_authorized and exact_address and not publication_fresh and refresh_policy and caller_deadline_current. Target: awaiting_refresh. Permitted effects: join_or_request_refresh. Emitted kinds: directory_refresh_requested. Concrete evidence and exact effect payload construction are defined by FR-1575, not anonymous Boolean properties.
 
-Source `M15-T15`. Actor Relay resolver. Trigger E093 `message.requested`. The applied evidence is **Lookup evidence has no verified usable match**. Source effects: Typed refusal recipient_unverified. The owning requirements specify the permitted effect and its proof obligations.
+### lookup_failed
 
-Pre: m15_lookup_guard_004
+Source `M15-T17`. Actors: resolver. Inputs: directory_refresh_failed, lookup_deadline_elapsed. Guard: actor_authorized and lookup_failure_current. Target: unavailable. Permitted effects: return_unavailable. Emitted kinds: directory_resolved. Concrete evidence and exact effect payload construction are defined by FR-1575, not anonymous Boolean properties.
 
-### m15_lookup_step_005
+### invalid_address
 
-Source `M15-T16`. Actor Relay resolver. Trigger E093 `message.requested`. The applied evidence is **Publication expired or unknown; refresh fits the caller deadline**. Source effects: Wait at most P14. The owning requirements specify the permitted effect and its proof obligations.
-
-Pre: m15_lookup_guard_005
-
-### m15_lookup_step_006
-
-Source `M15-T17`. Actor Relay resolver. Trigger E133 `directory.refresh_failed`. The applied evidence is **The exact refresh failed for this lookup**. Source effects: Typed refusal directory_unavailable; nothing queued. The owning requirements specify the permitted effect and its proof obligations.
-
-Pre: m15_lookup_guard_006
-
-### m15_lookup_step_007
-
-Source `M15-T18`. Actor Relay resolver. Trigger E093 `message.requested`. The applied evidence is **Address is malformed; record typed invalid-address refusal**. Source effects: Typed refusal invalid_address. The owning requirements specify the permitted effect and its proof obligations.
-
-Pre: m15_lookup_guard_007
-
-### m15_lookup_step_008
-
-Source `M15-T12`. Actor Relay resolver. Trigger E131 `directory.published`. The applied evidence is **Refreshed complete publication has one exact live match**. Source effects: Return binding and generation. The owning requirements specify the permitted effect and its proof obligations.
-
-Pre: m15_lookup_guard_008
-
-### m15_lookup_step_009
-
-Source `M15-T12`. Actor Relay resolver. Trigger E131 `directory.published`. The applied evidence is **Refreshed complete publication has no exact match**. Source effects: Return binding and generation. The owning requirements specify the permitted effect and its proof obligations.
-
-Pre: m15_lookup_guard_009
-
-### m15_lookup_step_010
-
-Source `M15-T12`. Actor Relay resolver. Trigger E131 `directory.published`. The applied evidence is **Refreshed publication has several exact live matches**. Source effects: Return binding and generation. The owning requirements specify the permitted effect and its proof obligations.
-
-Pre: m15_lookup_guard_010
+Source `M15-T18`. Actors: resolver. Inputs: lookup_requested. Guard: actor_authorized and not exact_address. Target: unchanged. Permitted effects: refuse_invalid_address. Emitted kinds: none. Concrete evidence and exact effect payload construction are defined by FR-1575, not anonymous Boolean properties.
 
 ## States
 
 | State | Description |
 |---|---|
-| LookupStarted | Declared draft projection state. |
-| Absent | Declared terminal outcome. |
-| Unique | Declared terminal outcome. |
-| Ambiguous | Declared terminal outcome. |
-| Unavailable | Declared terminal outcome. |
-| AwaitingRefresh | Declared draft projection state. |
+| lookup_started | Declared subject state with the conditional continuations below. |
+| awaiting_refresh | Declared subject state with the conditional continuations below. |
+| unique | Terminal subject outcome. |
+| lookup_absent | Terminal subject outcome. |
+| ambiguous | Terminal subject outcome. |
+| unavailable | Terminal subject outcome. |
 
 ## Transitions
 
 | From | To | Trigger | Guard | Emits |
 |---|---|---|---|---|
-| LookupStarted | Unique | m15_lookup_step_001 | m15_lookup_guard_001 | |
-| LookupStarted | Absent | m15_lookup_step_002 | m15_lookup_guard_002 | |
-| LookupStarted | Ambiguous | m15_lookup_step_003 | m15_lookup_guard_003 | |
-| LookupStarted | Unavailable | m15_lookup_step_004 | m15_lookup_guard_004 | |
-| LookupStarted | AwaitingRefresh | m15_lookup_step_005 | m15_lookup_guard_005 | |
-| AwaitingRefresh | Unavailable | m15_lookup_step_006 | m15_lookup_guard_006 | |
-| LookupStarted | Absent | m15_lookup_step_007 | m15_lookup_guard_007 | |
-| AwaitingRefresh | Unique | m15_lookup_step_008 | m15_lookup_guard_008 | |
-| AwaitingRefresh | Absent | m15_lookup_step_009 | m15_lookup_guard_009 | |
-| AwaitingRefresh | Ambiguous | m15_lookup_step_010 | m15_lookup_guard_010 | |
+| lookup_started | unique | lookup_unique | actor_authorized and exact_address and publication_fresh and coverage_complete and one_match and recipient_live | directory_resolved |
+| awaiting_refresh | unique | lookup_unique | actor_authorized and exact_address and publication_fresh and coverage_complete and one_match and recipient_live | directory_resolved |
+| lookup_started | lookup_absent | lookup_absent | actor_authorized and exact_address and publication_fresh and coverage_complete and zero_matches | directory_resolved |
+| awaiting_refresh | lookup_absent | lookup_absent | actor_authorized and exact_address and publication_fresh and coverage_complete and zero_matches | directory_resolved |
+| lookup_started | ambiguous | lookup_ambiguous | actor_authorized and exact_address and publication_fresh and coverage_complete and several_matches | directory_resolved |
+| awaiting_refresh | ambiguous | lookup_ambiguous | actor_authorized and exact_address and publication_fresh and coverage_complete and several_matches | directory_resolved |
+| lookup_started | unavailable | lookup_unverified | actor_authorized and exact_address and publication_fresh and coverage_complete and one_match and not recipient_live | directory_resolved |
+| awaiting_refresh | unavailable | lookup_unverified | actor_authorized and exact_address and publication_fresh and coverage_complete and one_match and not recipient_live | directory_resolved |
+| lookup_started | awaiting_refresh | lookup_refresh | actor_authorized and exact_address and not publication_fresh and refresh_policy and caller_deadline_current | directory_refresh_requested |
+| awaiting_refresh | unavailable | lookup_failed | actor_authorized and lookup_failure_current | directory_resolved |
+| lookup_started | lookup_started | invalid_address | actor_authorized and not exact_address |  |
 
-## Unbound source rows
+## Source completeness
 
-| Source row | Disposition |
-|---|---|
-| — | All candidate source rows in this projection are linked. |
+All source rows in this projection are normalized. T01 registration creation, T02 refusal and the distinct verification/relink elapsed inputs are explicit. Current actor, identity, policy and custody evidence remain required; absence of production approval is an unknown outcome rather than an omitted row.

@@ -1,0 +1,702 @@
+{
+  "schema": 1,
+  "machine": "M15",
+  "source_revision": "549928aa4c14bde37d1cb344cf8bc2301755fe9a",
+  "common_revision": "aba3ce767b18eb268c1bbbb18876d9297d0da7a9",
+  "rows": [
+    {
+      "id": "publish_initial",
+      "source": "M15-T01",
+      "projection": "publication",
+      "from": [
+        "unknown"
+      ],
+      "events": [
+        "directory_published"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "genuine_topology",
+          "expected": true
+        },
+        {
+          "fact": "newer_publication",
+          "expected": true
+        }
+      ],
+      "target": "fresh",
+      "effects": [
+        "write_publication",
+        "start_publication_lease"
+      ],
+      "emits": []
+    },
+    {
+      "id": "publish_replace",
+      "source": "M15-T02",
+      "projection": "publication",
+      "from": [
+        "fresh"
+      ],
+      "events": [
+        "directory_published"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "genuine_topology",
+          "expected": true
+        },
+        {
+          "fact": "newer_publication",
+          "expected": true
+        }
+      ],
+      "target": "fresh",
+      "effects": [
+        "write_publication",
+        "start_publication_lease"
+      ],
+      "emits": []
+    },
+    {
+      "id": "publish_stale",
+      "source": "M15-T03",
+      "projection": "publication",
+      "from": [
+        "fresh",
+        "expired",
+        "refresh_requested"
+      ],
+      "events": [
+        "directory_published"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "known_old_publication",
+          "expected": true
+        }
+      ],
+      "target": null,
+      "effects": [],
+      "emits": []
+    },
+    {
+      "id": "publication_expired",
+      "source": "M15-T04",
+      "projection": "publication",
+      "from": [
+        "fresh"
+      ],
+      "events": [
+        "publication_deadline_elapsed"
+      ],
+      "actors": [
+        "clock"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "publication_deadline_current",
+          "expected": true
+        },
+        {
+          "fact": "deadline_elapsed",
+          "expected": true
+        }
+      ],
+      "target": "expired",
+      "effects": [
+        "invalidate_publication"
+      ],
+      "emits": []
+    },
+    {
+      "id": "refresh_start",
+      "source": "M15-T05",
+      "projection": "publication",
+      "from": [
+        "expired",
+        "unknown"
+      ],
+      "events": [
+        "directory_refresh_requested"
+      ],
+      "actors": [
+        "resolver"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "refresh_allowed",
+          "expected": true
+        },
+        {
+          "fact": "refresh_policy",
+          "expected": true
+        }
+      ],
+      "target": "refresh_requested",
+      "effects": [
+        "request_refresh",
+        "start_refresh_deadline"
+      ],
+      "emits": [
+        "directory_refresh_requested"
+      ]
+    },
+    {
+      "id": "refresh_published",
+      "source": "M15-T06",
+      "projection": "publication",
+      "from": [
+        "refresh_requested"
+      ],
+      "events": [
+        "directory_published"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "genuine_topology",
+          "expected": true
+        },
+        {
+          "fact": "newer_publication",
+          "expected": true
+        }
+      ],
+      "target": "fresh",
+      "effects": [
+        "write_publication",
+        "start_publication_lease",
+        "complete_refresh"
+      ],
+      "emits": []
+    },
+    {
+      "id": "refresh_failed_previous",
+      "source": "M15-T07",
+      "projection": "publication",
+      "from": [
+        "refresh_requested"
+      ],
+      "events": [
+        "directory_refresh_failed"
+      ],
+      "actors": [
+        "watcher",
+        "resolver"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "refresh_current",
+          "expected": true
+        },
+        {
+          "fact": "had_publication",
+          "expected": true
+        }
+      ],
+      "target": "expired",
+      "effects": [
+        "finish_refresh"
+      ],
+      "emits": [
+        "directory_refresh_failed"
+      ]
+    },
+    {
+      "id": "refresh_failed_initial",
+      "source": "M15-T07",
+      "projection": "publication",
+      "from": [
+        "refresh_requested"
+      ],
+      "events": [
+        "directory_refresh_failed"
+      ],
+      "actors": [
+        "watcher",
+        "resolver"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "refresh_current",
+          "expected": true
+        },
+        {
+          "fact": "had_publication",
+          "expected": false
+        }
+      ],
+      "target": "unknown",
+      "effects": [
+        "finish_refresh"
+      ],
+      "emits": [
+        "directory_refresh_failed"
+      ]
+    },
+    {
+      "id": "refresh_join",
+      "source": "M15-T08",
+      "projection": "publication",
+      "from": [
+        "refresh_requested"
+      ],
+      "events": [
+        "directory_refresh_requested"
+      ],
+      "actors": [
+        "resolver"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "refresh_current",
+          "expected": true
+        }
+      ],
+      "target": null,
+      "effects": [
+        "join_refresh"
+      ],
+      "emits": []
+    },
+    {
+      "id": "refresh_failure_diagnostic",
+      "source": "M15-T09",
+      "projection": "publication",
+      "from": [
+        "fresh"
+      ],
+      "events": [
+        "directory_refresh_failed"
+      ],
+      "actors": [
+        "watcher",
+        "resolver"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "refresh_current",
+          "expected": true
+        }
+      ],
+      "target": null,
+      "effects": [],
+      "emits": []
+    },
+    {
+      "id": "publish_after_expiry",
+      "source": "M15-T10",
+      "projection": "publication",
+      "from": [
+        "expired"
+      ],
+      "events": [
+        "directory_published"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "genuine_topology",
+          "expected": true
+        },
+        {
+          "fact": "newer_publication",
+          "expected": true
+        }
+      ],
+      "target": "fresh",
+      "effects": [
+        "write_publication",
+        "start_publication_lease"
+      ],
+      "emits": []
+    },
+    {
+      "id": "registration_change",
+      "source": "M15-T11",
+      "projection": "publication",
+      "from": [
+        "unknown",
+        "fresh",
+        "expired",
+        "refresh_requested"
+      ],
+      "events": [
+        "registration_verified",
+        "registration_expired",
+        "registration_replaced",
+        "registration_relinked",
+        "registration_retired",
+        "registration_pruned"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "registration_change_current",
+          "expected": true
+        }
+      ],
+      "target": null,
+      "effects": [
+        "mark_publication_dirty"
+      ],
+      "emits": []
+    },
+    {
+      "id": "lookup_unique",
+      "source": "M15-T12",
+      "projection": "lookup",
+      "from": [
+        "lookup_started",
+        "awaiting_refresh"
+      ],
+      "events": [
+        "lookup_requested",
+        "directory_published"
+      ],
+      "actors": [
+        "resolver"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "exact_address",
+          "expected": true
+        },
+        {
+          "fact": "publication_fresh",
+          "expected": true
+        },
+        {
+          "fact": "coverage_complete",
+          "expected": true
+        },
+        {
+          "fact": "one_match",
+          "expected": true
+        },
+        {
+          "fact": "recipient_live",
+          "expected": true
+        }
+      ],
+      "target": "unique",
+      "effects": [
+        "return_binding"
+      ],
+      "emits": [
+        "directory_resolved"
+      ]
+    },
+    {
+      "id": "lookup_absent",
+      "source": "M15-T13",
+      "projection": "lookup",
+      "from": [
+        "lookup_started",
+        "awaiting_refresh"
+      ],
+      "events": [
+        "lookup_requested",
+        "directory_published"
+      ],
+      "actors": [
+        "resolver"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "exact_address",
+          "expected": true
+        },
+        {
+          "fact": "publication_fresh",
+          "expected": true
+        },
+        {
+          "fact": "coverage_complete",
+          "expected": true
+        },
+        {
+          "fact": "zero_matches",
+          "expected": true
+        }
+      ],
+      "target": "lookup_absent",
+      "effects": [
+        "return_absent"
+      ],
+      "emits": [
+        "directory_resolved"
+      ]
+    },
+    {
+      "id": "lookup_ambiguous",
+      "source": "M15-T14",
+      "projection": "lookup",
+      "from": [
+        "lookup_started",
+        "awaiting_refresh"
+      ],
+      "events": [
+        "lookup_requested",
+        "directory_published"
+      ],
+      "actors": [
+        "resolver"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "exact_address",
+          "expected": true
+        },
+        {
+          "fact": "publication_fresh",
+          "expected": true
+        },
+        {
+          "fact": "coverage_complete",
+          "expected": true
+        },
+        {
+          "fact": "several_matches",
+          "expected": true
+        }
+      ],
+      "target": "ambiguous",
+      "effects": [
+        "return_ambiguous"
+      ],
+      "emits": [
+        "directory_resolved"
+      ]
+    },
+    {
+      "id": "lookup_unverified",
+      "source": "M15-T15",
+      "projection": "lookup",
+      "from": [
+        "lookup_started",
+        "awaiting_refresh"
+      ],
+      "events": [
+        "lookup_requested",
+        "directory_published"
+      ],
+      "actors": [
+        "resolver"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "exact_address",
+          "expected": true
+        },
+        {
+          "fact": "publication_fresh",
+          "expected": true
+        },
+        {
+          "fact": "coverage_complete",
+          "expected": true
+        },
+        {
+          "fact": "one_match",
+          "expected": true
+        },
+        {
+          "fact": "recipient_live",
+          "expected": false
+        }
+      ],
+      "target": "unavailable",
+      "effects": [
+        "return_unavailable"
+      ],
+      "emits": [
+        "directory_resolved"
+      ]
+    },
+    {
+      "id": "lookup_refresh",
+      "source": "M15-T16",
+      "projection": "lookup",
+      "from": [
+        "lookup_started"
+      ],
+      "events": [
+        "lookup_requested"
+      ],
+      "actors": [
+        "resolver"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "exact_address",
+          "expected": true
+        },
+        {
+          "fact": "publication_fresh",
+          "expected": false
+        },
+        {
+          "fact": "refresh_policy",
+          "expected": true
+        },
+        {
+          "fact": "caller_deadline_current",
+          "expected": true
+        }
+      ],
+      "target": "awaiting_refresh",
+      "effects": [
+        "join_or_request_refresh"
+      ],
+      "emits": [
+        "directory_refresh_requested"
+      ]
+    },
+    {
+      "id": "lookup_failed",
+      "source": "M15-T17",
+      "projection": "lookup",
+      "from": [
+        "awaiting_refresh"
+      ],
+      "events": [
+        "directory_refresh_failed",
+        "lookup_deadline_elapsed"
+      ],
+      "actors": [
+        "resolver"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "lookup_failure_current",
+          "expected": true
+        }
+      ],
+      "target": "unavailable",
+      "effects": [
+        "return_unavailable"
+      ],
+      "emits": [
+        "directory_resolved"
+      ]
+    },
+    {
+      "id": "invalid_address",
+      "source": "M15-T18",
+      "projection": "lookup",
+      "from": [
+        "lookup_started"
+      ],
+      "events": [
+        "lookup_requested"
+      ],
+      "actors": [
+        "resolver"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "exact_address",
+          "expected": false
+        }
+      ],
+      "target": null,
+      "effects": [
+        "refuse_invalid_address"
+      ],
+      "emits": []
+    }
+  ]
+}

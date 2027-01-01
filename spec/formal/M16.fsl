@@ -4,6 +4,18 @@ language "ix:native" edition "1-draft";
 profile v = "filament.value.complete/v1";
 enum Move { Initial, SameIdentity, Relink, Replacement }
 enum Binding { Unverified, Live, Relinked, Replaced }
+enum RequestOutcome { New, Duplicate, Conflict }
+
+// Event-delivery identity is deliberately absent from business equality.
+function request using v(sameBusiness: Boolean, samePayload: Boolean): RequestOutcome pure {
+  if sameBusiness then
+    if samePayload then RequestOutcome::Duplicate else RequestOutcome::Conflict
+  else RequestOutcome::New
+}
+function verificationDeadline using v(pendingCommitted: Boolean, approvedP17: Boolean,
+                                       cancelled: Boolean, consumed: Boolean): Boolean pure {
+  pendingCommitted and approvedP17 and not cancelled and not consumed
+}
 
 function bind using v(move: Move, genuineOrigin: Boolean, sessionCurrent: Boolean,
                        homeVerified: Boolean, topologyVerified: Boolean,
@@ -27,4 +39,10 @@ function checkRegistration using v(): Boolean pure {
   and bind(Move::Relink, true, true, true, true, false, false) = Binding::Relinked
   and bind(Move::Replacement, true, true, true, true, false, true) = Binding::Unverified
   and bind(Move::Replacement, true, true, true, true, true, true) = Binding::Replaced
+  and request(true, true) = RequestOutcome::Duplicate
+  and request(true, false) = RequestOutcome::Conflict
+  and not verificationDeadline(true, false, false, false)
+  and verificationDeadline(true, true, false, false)
+  and not verificationDeadline(true, true, true, false)
+  and not verificationDeadline(true, true, false, true)
 }

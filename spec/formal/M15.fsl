@@ -3,11 +3,11 @@
 language "ix:native" edition "1-draft";
 profile v = "filament.value.complete/v1";
 enum MatchSet { Empty, Exact, Multiple, Unverified }
-enum Answer { Absent, Unique, Ambiguous, Unavailable }
+enum Answer { InvalidInput, Absent, Unique, Ambiguous, Unavailable }
 
 function answer using v(addressOk: Boolean, currentHost: Boolean, leaseLive: Boolean,
                          coverageComplete: Boolean, candidates: MatchSet): Answer pure {
-  if not addressOk then Answer::Absent
+  if not addressOk then Answer::InvalidInput
   else if not currentHost or not leaseLive or not coverageComplete then Answer::Unavailable
   else if candidates = MatchSet::Empty then Answer::Absent
   else if candidates = MatchSet::Exact then Answer::Unique
@@ -20,10 +20,11 @@ function checkDirectory using v(): Boolean pure {
   (forall(addr in values: forall(hostCurrent in values: forall(fresh in values: forall(complete in values: forall(candidateSet in matches:
     let verdict: Answer = answer(addr, hostCurrent, fresh, complete, candidateSet) in
     (verdict != Answer::Unique or (addr and hostCurrent and fresh and complete and candidateSet = MatchSet::Exact))
-      and (verdict != Answer::Absent or not addr or (hostCurrent and fresh and complete and candidateSet = MatchSet::Empty))
+      and (verdict != Answer::Absent or (addr and hostCurrent and fresh and complete and candidateSet = MatchSet::Empty))
       and (verdict != Answer::Ambiguous or candidateSet = MatchSet::Multiple)
   ))))))
   and answer(true, true, true, true, MatchSet::Exact) = Answer::Unique
   and answer(true, true, false, true, MatchSet::Empty) = Answer::Unavailable
   and answer(true, true, true, true, MatchSet::Multiple) = Answer::Ambiguous
+  and answer(false, true, true, true, MatchSet::Empty) = Answer::InvalidInput
 }

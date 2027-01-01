@@ -34,13 +34,14 @@ record that still fails to decode, returning every other registration.
   verified session record before queueing, or reject delivery without a guessed identity.
 - When the name a hook derived is held by an undecodable record, the hook shall
   hold the name and shall not register over it.
-- If a stale registration's record is undecodable, then the watcher shall prune it
-  by the same rule as any other stale registration.
+- An undecodable registration is diagnostic unknown. It may be removed only through
+  M16's current identity/revision, approved Stale-age and complete custody guards;
+  no age-only malformed-record exception supplies deletion authority.
 - When a stored machine name differs from its normal form only by case or a
   domain suffix, the store shall decode it as its normal form.
-- The serialised form of every stored or emitted type that carries a session id,
-  herdr pane id or machine name shall be identical to its form when those were
-  strings.
+- The diagnostic Registration projection preserves its established typed-ID encoding.
+  A versioned M16 machine record is decoded by its single shared writer/reader type;
+  legacy/unversioned data cannot establish Live or authorize publication.
 - Stored messages keep a strict shape: a queued message with an unknown field is
   reported as a rejected entry of the pop that took it, never delivered.
 
@@ -53,15 +54,15 @@ record that still fails to decode, returning every other registration.
 | FR-008-AC-3 | Given a registry holding an undecodable record, a watcher tick delivers to a local idle lead with a queued message and the watcher does not exit. | Test |
 | FR-008-AC-4 | Over any byte strings stored as registry records (including bytes that are not UTF-8), every list read (the registry, the alias table, the broadcast recipients) returns without panicking and without failing as a whole, skipping undecodable records, and every single-record read of an undecodable record returns a decode error naming its key. | Test |
 | FR-008-AC-5 | Given a queued message with an unknown field, the pop that takes it reports it as rejected and returns the other messages of the batch. | Test |
-| FR-008-AC-6 | Given registrations, a heartbeat, a health-stream entry, a spool record and a hook payload whose machine, session or pane breaks its type's rule (empty, over 256 bytes, a control character, a machine of `.local`), the registry read returns every other registration and reports each bad record by key, a heartbeat reads as undecodable, a stream entry is left out, a spool record does not decode and a hook payload reads as having no session; and a registration stored with machine `Node-B.local` decodes with machine `node-b`; `send` to a name whose record is unreadable queues as it did on `main`, a hook whose derived name matches one never registers over it, a stale one is pruned by the watcher, and the entries or fields the health and marker reads leave out are counted. | Test |
-| FR-008-AC-7 | Given a `Registration` (with and without place, session, pane), a `Message`, a `WatcherHeartbeat`, a `WatcherFile`, a spool record, a `find --json` row and the raw bytes Redis holds for a registration, a heartbeat, a health-stream entry and the session cache, each serialises to exactly the bytes captured from `main` at 8578b01 for the same input and decodes them back to the same value. | Test |
+| FR-008-AC-6 | Given registrations, a heartbeat, a health-stream entry, a spool record and a hook payload whose machine, session or pane breaks its type's rule (empty, over 256 bytes, a control character, a machine of `.local`), the registry read returns every other registration and reports each bad record by key, a heartbeat reads as undecodable, a stream entry is left out, a spool record does not decode and a hook payload reads as having no session; and a registration stored with machine `Node-B.local` decodes with machine `node-b`; `send` to a name whose record is unreadable queues as it did on `main`, a hook whose derived name matches one never registers over it, a stale one is submitted to the same M16 custody-guarded prune authority, and the entries or fields the health and marker reads leave out are counted. | Test |
+| FR-008-AC-7 | Given a `Registration` (with and without place, session, pane), a `Message`, a `WatcherHeartbeat`, a `WatcherFile`, a spool record, a `find --json` row and the raw bytes Redis holds for a registration, a heartbeat, a health-stream entry and the session cache, their diagnostic projections preserve the established typed-ID encoding and decode the corresponding known values; versioned M15/M16 authoritative records use their declared shared schema and reject unsupported authority rather than promote legacy bytes. | Test |
 
 ## Dependencies
 
 Abandoned empty registrations use `[watcher].registration_retention_secs`, default
-86400 seconds. The value must be positive and fit signed milliseconds. Both
-bound-pane and unbound pruning use this idle retention; live sessions and retained
-mail keep their existing guards. Doctor uses the same value for its next-expiry summary.
+86400 seconds. The value must be positive and fit signed milliseconds. M16 may reuse this value after binding its own exact Stale entry event and clock
+domain. Bound/unbound/malformed records all use the same custody-guarded authority;
+old last_seen is not a Stale start and no separate seven-day rule authorizes deletion. Doctor uses the same value for its next-expiry summary.
 
 - **Upstream**: [US-002](../usecase/US-002-receive-messages-without-losing-the-turn.md)
 - Constrained by [NFR-004](../non-functional/NFR-004-prerelease-no-compatibility-layers.md).

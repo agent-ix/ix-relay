@@ -1,0 +1,917 @@
+{
+  "schema": 1,
+  "machine": "M16",
+  "source_revision": "549928aa4c14bde37d1cb344cf8bc2301755fe9a",
+  "common_revision": "aba3ce767b18eb268c1bbbb18876d9297d0da7a9",
+  "rows": [
+    {
+      "id": "request",
+      "source": "M16-T01",
+      "projection": "registration",
+      "from": [
+        "absent"
+      ],
+      "events": [
+        "registration_requested",
+        "policy_resolved"
+      ],
+      "actors": [
+        "native_hook",
+        "launcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "genuine_start",
+          "expected": true
+        },
+        {
+          "fact": "exact_identity",
+          "expected": true
+        },
+        {
+          "fact": "current_generation",
+          "expected": true
+        },
+        {
+          "fact": "new_request",
+          "expected": true
+        },
+        {
+          "fact": "verification_policy",
+          "expected": true
+        }
+      ],
+      "target": "pending",
+      "effects": [
+        "persist_request",
+        "start_verification_deadline"
+      ],
+      "emits": []
+    },
+    {
+      "id": "request_invalid",
+      "source": "M16-T02",
+      "projection": "registration",
+      "from": [
+        "absent"
+      ],
+      "events": [
+        "registration_requested"
+      ],
+      "actors": [
+        "native_hook",
+        "launcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "request_invalid",
+          "expected": true
+        }
+      ],
+      "target": null,
+      "effects": [
+        "refuse_request"
+      ],
+      "emits": []
+    },
+    {
+      "id": "verify",
+      "source": "M16-T03",
+      "projection": "registration",
+      "from": [
+        "pending"
+      ],
+      "events": [
+        "registration_verified"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "topology_verified",
+          "expected": true
+        },
+        {
+          "fact": "current_generation",
+          "expected": true
+        },
+        {
+          "fact": "home_verified",
+          "expected": true
+        }
+      ],
+      "target": "verified",
+      "effects": [
+        "bind_registration",
+        "cancel_verification_deadline"
+      ],
+      "emits": [
+        "registration_verified"
+      ]
+    },
+    {
+      "id": "verification_expired",
+      "source": "M16-T04",
+      "projection": "registration",
+      "from": [
+        "pending"
+      ],
+      "events": [
+        "verification_deadline_elapsed"
+      ],
+      "actors": [
+        "clock"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "verification_deadline_current",
+          "expected": true
+        },
+        {
+          "fact": "deadline_elapsed",
+          "expected": true
+        }
+      ],
+      "target": "pruned",
+      "effects": [
+        "remove_request",
+        "consume_deadline"
+      ],
+      "emits": [
+        "registration_pruned"
+      ]
+    },
+    {
+      "id": "first_heartbeat",
+      "source": "M16-T05",
+      "projection": "registration",
+      "from": [
+        "verified"
+      ],
+      "events": [
+        "registration_renewed",
+        "native_session_started"
+      ],
+      "actors": [
+        "watcher",
+        "native_owner"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "current_generation",
+          "expected": true
+        },
+        {
+          "fact": "heartbeat_current",
+          "expected": true
+        },
+        {
+          "fact": "heartbeat_policy",
+          "expected": true
+        }
+      ],
+      "target": "live",
+      "effects": [
+        "admit_live",
+        "renew_registration_lease",
+        "mark_publication_dirty"
+      ],
+      "emits": []
+    },
+    {
+      "id": "heartbeat",
+      "source": "M16-T06",
+      "projection": "registration",
+      "from": [
+        "live"
+      ],
+      "events": [
+        "registration_renewed"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "current_generation",
+          "expected": true
+        },
+        {
+          "fact": "heartbeat_current",
+          "expected": true
+        },
+        {
+          "fact": "heartbeat_policy",
+          "expected": true
+        }
+      ],
+      "target": "live",
+      "effects": [
+        "renew_registration_lease"
+      ],
+      "emits": []
+    },
+    {
+      "id": "topology_lost",
+      "source": "M16-T07",
+      "projection": "registration",
+      "from": [
+        "live"
+      ],
+      "events": [
+        "directory_refresh_failed",
+        "publication_deadline_elapsed"
+      ],
+      "actors": [
+        "watcher",
+        "clock"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "topology_loss_current",
+          "expected": true
+        }
+      ],
+      "target": "unverified",
+      "effects": [
+        "hold_new_attempts"
+      ],
+      "emits": []
+    },
+    {
+      "id": "reverify",
+      "source": "M16-T08",
+      "projection": "registration",
+      "from": [
+        "unverified"
+      ],
+      "events": [
+        "registration_verified"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "topology_verified",
+          "expected": true
+        },
+        {
+          "fact": "current_generation",
+          "expected": true
+        },
+        {
+          "fact": "home_verified",
+          "expected": true
+        }
+      ],
+      "target": "live",
+      "effects": [
+        "admit_live"
+      ],
+      "emits": [
+        "registration_verified"
+      ]
+    },
+    {
+      "id": "registration_expired",
+      "source": "M16-T09",
+      "projection": "registration",
+      "from": [
+        "live",
+        "unverified"
+      ],
+      "events": [
+        "registration_deadline_elapsed"
+      ],
+      "actors": [
+        "clock"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "registration_deadline_current",
+          "expected": true
+        },
+        {
+          "fact": "deadline_elapsed",
+          "expected": true
+        }
+      ],
+      "target": "stale",
+      "effects": [
+        "hold_new_attempts",
+        "request_open_custody_recovery",
+        "start_stale_age"
+      ],
+      "emits": [
+        "registration_expired"
+      ]
+    },
+    {
+      "id": "stale_reverify",
+      "source": "M16-T10",
+      "projection": "registration",
+      "from": [
+        "stale"
+      ],
+      "events": [
+        "registration_verified"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "topology_verified",
+          "expected": true
+        },
+        {
+          "fact": "current_generation",
+          "expected": true
+        },
+        {
+          "fact": "home_verified",
+          "expected": true
+        },
+        {
+          "fact": "same_session",
+          "expected": true
+        }
+      ],
+      "target": "live",
+      "effects": [
+        "admit_live"
+      ],
+      "emits": [
+        "registration_verified"
+      ]
+    },
+    {
+      "id": "move_observed",
+      "source": "M16-T11",
+      "projection": "registration",
+      "from": [
+        "live"
+      ],
+      "events": [
+        "directory_published"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "same_session_moved",
+          "expected": true
+        },
+        {
+          "fact": "current_generation",
+          "expected": true
+        },
+        {
+          "fact": "relink_policy",
+          "expected": true
+        }
+      ],
+      "target": "relinking",
+      "effects": [
+        "hold_new_attempts",
+        "start_relink_deadline"
+      ],
+      "emits": []
+    },
+    {
+      "id": "relink",
+      "source": "M16-T12",
+      "projection": "registration",
+      "from": [
+        "relinking"
+      ],
+      "events": [
+        "registration_relinked"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "topology_verified",
+          "expected": true
+        },
+        {
+          "fact": "same_session_moved",
+          "expected": true
+        },
+        {
+          "fact": "current_generation",
+          "expected": true
+        }
+      ],
+      "target": "live",
+      "effects": [
+        "update_place",
+        "cancel_relink_deadline",
+        "admit_live"
+      ],
+      "emits": [
+        "registration_relinked"
+      ]
+    },
+    {
+      "id": "relink_expired",
+      "source": "M16-T13",
+      "projection": "registration",
+      "from": [
+        "relinking"
+      ],
+      "events": [
+        "relink_deadline_elapsed"
+      ],
+      "actors": [
+        "clock"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "relink_deadline_current",
+          "expected": true
+        },
+        {
+          "fact": "deadline_elapsed",
+          "expected": true
+        }
+      ],
+      "target": "unverified",
+      "effects": [
+        "hold_new_attempts",
+        "consume_deadline"
+      ],
+      "emits": []
+    },
+    {
+      "id": "claim",
+      "source": "M16-T14",
+      "projection": "registration",
+      "from": [
+        "live"
+      ],
+      "events": [
+        "registration_claimed"
+      ],
+      "actors": [
+        "operator"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "claim_authorized",
+          "expected": true
+        },
+        {
+          "fact": "claim_other_session",
+          "expected": true
+        }
+      ],
+      "target": "displaced",
+      "effects": [
+        "fence_generation",
+        "hold_new_attempts",
+        "request_open_custody_recovery"
+      ],
+      "emits": [
+        "registration_claimed"
+      ]
+    },
+    {
+      "id": "displaced_replaced",
+      "source": "M16-T15",
+      "projection": "registration",
+      "from": [
+        "displaced"
+      ],
+      "events": [
+        "registration_replaced"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "successor_verified",
+          "expected": true
+        },
+        {
+          "fact": "prior_fenced",
+          "expected": true
+        }
+      ],
+      "target": "replaced",
+      "effects": [
+        "fence_generation",
+        "cancel_registration_deadlines",
+        "request_successor_custody"
+      ],
+      "emits": [
+        "registration_replaced"
+      ]
+    },
+    {
+      "id": "reclaim",
+      "source": "M16-T16",
+      "projection": "registration",
+      "from": [
+        "displaced"
+      ],
+      "events": [
+        "registration_claimed"
+      ],
+      "actors": [
+        "operator"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "claim_authorized",
+          "expected": true
+        },
+        {
+          "fact": "claim_other_session",
+          "expected": false
+        },
+        {
+          "fact": "current_generation",
+          "expected": true
+        }
+      ],
+      "target": "live",
+      "effects": [
+        "remove_fence",
+        "admit_live"
+      ],
+      "emits": [
+        "registration_claimed"
+      ]
+    },
+    {
+      "id": "displaced_ended",
+      "source": "M16-T17",
+      "projection": "registration",
+      "from": [
+        "displaced"
+      ],
+      "events": [
+        "displaced_deadline_elapsed"
+      ],
+      "actors": [
+        "clock"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "native_end_verified",
+          "expected": true
+        },
+        {
+          "fact": "displaced_deadline_current",
+          "expected": true
+        },
+        {
+          "fact": "deadline_elapsed",
+          "expected": true
+        },
+        {
+          "fact": "no_successor",
+          "expected": true
+        }
+      ],
+      "target": "stale",
+      "effects": [
+        "hold_new_attempts",
+        "request_open_custody_recovery",
+        "start_stale_age"
+      ],
+      "emits": [
+        "registration_expired"
+      ]
+    },
+    {
+      "id": "replace",
+      "source": "M16-T18",
+      "projection": "registration",
+      "from": [
+        "live",
+        "unverified",
+        "relinking",
+        "stale",
+        "verified"
+      ],
+      "events": [
+        "registration_replaced"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "successor_verified",
+          "expected": true
+        },
+        {
+          "fact": "prior_fenced",
+          "expected": true
+        }
+      ],
+      "target": "replaced",
+      "effects": [
+        "fence_generation",
+        "cancel_registration_deadlines",
+        "request_successor_custody"
+      ],
+      "emits": [
+        "registration_replaced"
+      ]
+    },
+    {
+      "id": "retire",
+      "source": "M16-T19",
+      "projection": "registration",
+      "from": [
+        "live",
+        "unverified",
+        "stale",
+        "displaced"
+      ],
+      "events": [
+        "registration_retired"
+      ],
+      "actors": [
+        "watcher",
+        "launcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "retirement_verified",
+          "expected": true
+        }
+      ],
+      "target": "retired",
+      "effects": [
+        "fence_generation",
+        "cancel_registration_deadlines",
+        "request_retired_custody"
+      ],
+      "emits": [
+        "registration_retired"
+      ]
+    },
+    {
+      "id": "native_ended",
+      "source": "M16-T20",
+      "projection": "registration",
+      "from": [
+        "live"
+      ],
+      "events": [
+        "native_session_ended"
+      ],
+      "actors": [
+        "native_owner"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "native_end_verified",
+          "expected": true
+        },
+        {
+          "fact": "current_generation",
+          "expected": true
+        }
+      ],
+      "target": "unverified",
+      "effects": [
+        "hold_new_attempts"
+      ],
+      "emits": []
+    },
+    {
+      "id": "prune",
+      "source": "M16-T21",
+      "projection": "registration",
+      "from": [
+        "stale"
+      ],
+      "events": [
+        "prune_requested"
+      ],
+      "actors": [
+        "retention"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "stale_age_elapsed",
+          "expected": true
+        },
+        {
+          "fact": "custody_accounted",
+          "expected": true
+        }
+      ],
+      "target": "pruned",
+      "effects": [
+        "remove_binding"
+      ],
+      "emits": [
+        "registration_pruned"
+      ]
+    },
+    {
+      "id": "prune_refused",
+      "source": "M16-T22",
+      "projection": "registration",
+      "from": [
+        "stale"
+      ],
+      "events": [
+        "prune_requested"
+      ],
+      "actors": [
+        "retention"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "stale_age_elapsed",
+          "expected": true
+        },
+        {
+          "fact": "custody_accounted",
+          "expected": false
+        }
+      ],
+      "target": null,
+      "effects": [
+        "refuse_custody"
+      ],
+      "emits": []
+    },
+    {
+      "id": "request_duplicate",
+      "source": "M16-T23",
+      "projection": "registration",
+      "from": [
+        "pending",
+        "verified",
+        "live",
+        "unverified",
+        "stale",
+        "relinking",
+        "displaced"
+      ],
+      "events": [
+        "registration_requested"
+      ],
+      "actors": [
+        "native_hook",
+        "launcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "same_business_request",
+          "expected": true
+        }
+      ],
+      "target": null,
+      "effects": [
+        "return_original_disposition"
+      ],
+      "emits": []
+    },
+    {
+      "id": "stale_evidence",
+      "source": "M16-T24",
+      "projection": "registration",
+      "from": [
+        "absent",
+        "pending",
+        "verified",
+        "live",
+        "unverified",
+        "stale",
+        "relinking",
+        "displaced",
+        "replaced",
+        "retired",
+        "pruned"
+      ],
+      "events": [
+        "registration_verified",
+        "registration_renewed",
+        "registration_relinked"
+      ],
+      "actors": [
+        "watcher"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "old_generation",
+          "expected": true
+        }
+      ],
+      "target": null,
+      "effects": [],
+      "emits": []
+    }
+  ]
+}
