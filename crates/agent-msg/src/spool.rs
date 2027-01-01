@@ -173,6 +173,8 @@ pub(crate) enum ErrorKind {
     /// An acknowledgement found its batch no longer in flight: its lease had run
     /// out first, so the messages were, or will be, delivered again.
     LeaseExpired,
+    /// A machine commit may have succeeded; recover its original disposition.
+    OutcomeUnknown,
     /// A code a newer binary wrote that this one does not know. It lets a
     /// record with a new code decode, and be shipped as written, instead of
     /// being skipped and then removed by [`Flush::finish`].
@@ -187,6 +189,8 @@ impl ErrorKind {
     pub(crate) fn of(error: &relay_core::Error) -> Self {
         use relay_core::Error as E;
         match error {
+            E::Machine(_) => Self::Rejected,
+            E::MachineOutcomeUnknown { .. } => Self::OutcomeUnknown,
             E::DeliveryPreparation(_) => Self::Rejected,
             E::ExternalAssignmentStamp | E::InvalidCodexWakeRoute => Self::Rejected,
             E::Redis(e) if e.is_timeout() => Self::Timeout,
