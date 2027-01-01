@@ -666,12 +666,18 @@ fn duration_approved(duration: &DurationPolicy, policy: &Policy) -> Truth {
     let Some(owner) = policy.policy_owner.as_ref() else {
         return Truth::unknown("duration_policy_authority_unavailable", "M15 policy owner");
     };
-    if duration.identity.issuer != owner.id || duration.approval.issuer != owner.id
-        || duration.model_revision != machine::SPEC_REVISION {
+    if duration.identity.issuer != owner.id
+        || duration.approval.issuer != owner.id
+        || duration.model_revision != machine::SPEC_REVISION
+    {
         return Truth::unknown("duration_approval_unverified", "M15 policy owner");
     }
-    Truth::known(duration.identity.validate().is_ok() && duration.approval.validate().is_ok()
-        && duration.duration_ms > 0 && i64::try_from(duration.duration_ms).is_ok())
+    Truth::known(
+        duration.identity.validate().is_ok()
+            && duration.approval.validate().is_ok()
+            && duration.duration_ms > 0
+            && i64::try_from(duration.duration_ms).is_ok(),
+    )
 }
 
 fn coverage_complete(

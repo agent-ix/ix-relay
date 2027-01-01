@@ -281,8 +281,16 @@ impl<'a> Snapshot<'a> {
         if self.external.contains_key(&key) {
             return Ok(());
         }
-        let script = format!("{CUT_BOUNDS}\nif not bounded(KEYS[1], tonumber(ARGV[1]), tonumber(ARGV[2])) then return redis.error_reply('machine evidence exceeds bounded snapshot') end; local raw = redis.call('DUMP', KEYS[1]); if raw then return redis.sha1hex(raw) end; return false");
-        let digest: Option<String> = redis::cmd("EVAL").arg(script).arg(1).arg(&key).arg(MAX_RECORD_BYTES).arg(super::BACKLOG_SCAN_BOUND).query(&mut self.relay.conn)?;
+        let script = format!(
+            "{CUT_BOUNDS}\nif not bounded(KEYS[1], tonumber(ARGV[1]), tonumber(ARGV[2])) then return redis.error_reply('machine evidence exceeds bounded snapshot') end; local raw = redis.call('DUMP', KEYS[1]); if raw then return redis.sha1hex(raw) end; return false"
+        );
+        let digest: Option<String> = redis::cmd("EVAL")
+            .arg(script)
+            .arg(1)
+            .arg(&key)
+            .arg(MAX_RECORD_BYTES)
+            .arg(super::BACKLOG_SCAN_BOUND)
+            .query(&mut self.relay.conn)?;
         self.external.insert(key, digest);
         Ok(())
     }
@@ -685,7 +693,12 @@ impl Snapshot<'_> {
             index.revoked.push(state.binding.native.clone());
         }
         if let Some(intent) = &state.replacement {
-            state.replacement = Some(self.intent(&intent.request.identity)?.ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "original replacement ledger entry is missing"))?);
+            state.replacement = Some(self.intent(&intent.request.identity)?.ok_or_else(|| {
+                Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "original replacement ledger entry is missing",
+                )
+            })?);
         }
         let mut intents = Vec::new();
         if let Some(intent) = &state.replacement {
@@ -822,51 +835,71 @@ impl Snapshot<'_> {
         }
         if let Some(mut custody) = evidence.custody.take() {
             let readback: Result<()> = (|| {
-            let queue = self.relay.keys.inbox_key(&state.binding.queue);
-            let inflight = self.relay.keys.inflight_key(&state.binding.queue);
-            let fleet = self.relay.keys.codex_fleet_key(&state.binding.queue);
-            let native = self.relay.keys.native_operations_key();
-            let wake = self
-                .relay
-                .keys
-                .codex_wake_key(&state.binding.address.to_string().to_lowercase());
-            custody.queued = custody.queued.max(self.relay.conn.llen(&queue)?);
-            custody.in_flight = custody.in_flight.max(self.relay.conn.llen(&inflight)?);
-            if [custody.queued, custody.in_flight, custody.managed, custody.fleet, custody.native_operations, custody.wakes].iter().any(|count| *count != 0) { return Ok(()); }
-            for key in [&queue, &inflight, &fleet, &native, &wake] {
-                self.observe(key.clone())?;
-            }
-            custody.queued = custody.queued.max(self.relay.conn.llen(&queue)?);
-            custody.in_flight = custody.in_flight.max(self.relay.conn.llen(&inflight)?);
-            custody.fleet = custody.fleet.max(self.relay.conn.hlen(&fleet)?);
-            let programs_key = self.relay.keys.program_index_key();
-            self.observe(programs_key.clone())?;
-            let programs: Vec<String> = self.relay.conn.smembers(&programs_key)?;
-            if programs.len() > super::BACKLOG_SCAN_BOUND { return Err(Rejection::new(RejectionCode::EvidenceUnknown, "scoped wake registry exceeds bounded custody read").into()); }
-            for program in programs {
-                let keys = super::Keys::new(self.relay.keys.scoped_codex_wake_prefix(&program));
-                let scoped = keys.codex_wake_key(&state.binding.address.to_string().to_lowercase());
-                self.observe(scoped.clone())?;
-                let exists: bool = self.relay.conn.exists(&scoped)?;
-                custody.wakes = custody.wakes.max(u64::from(exists));
-            }
-            let operations: Vec<String> = self.relay.conn.hvals(&native)?;
-            let mut retained = 0_u64;
-            for raw in operations {
-                let operation: crate::native_operation::NativeOperation = decode(&native, &raw)?;
-                if operation.lead == state.binding.queue && !operation.settled {
-                    retained = retained.checked_add(1).ok_or_else(|| {
-                        Rejection::new(
-                            RejectionCode::EvidenceUnknown,
-                            "native custody count overflow",
-                        )
-                    })?;
+                let queue = self.relay.keys.inbox_key(&state.binding.queue);
+                let inflight = self.relay.keys.inflight_key(&state.binding.queue);
+                let fleet = self.relay.keys.codex_fleet_key(&state.binding.queue);
+                let native = self.relay.keys.native_operations_key();
+                let wake = self
+                    .relay
+                    .keys
+                    .codex_wake_key(&state.binding.address.to_string().to_lowercase());
+                custody.queued = custody.queued.max(self.relay.conn.llen(&queue)?);
+                custody.in_flight = custody.in_flight.max(self.relay.conn.llen(&inflight)?);
+                if [
+                    custody.queued,
+                    custody.in_flight,
+                    custody.managed,
+                    custody.fleet,
+                    custody.native_operations,
+                    custody.wakes,
+                ]
+                .iter()
+                .any(|count| *count != 0)
+                {
+                    return Ok(());
                 }
-            }
-            custody.native_operations = custody.native_operations.max(retained);
-            let wake_exists: bool = self.relay.conn.exists(&wake)?;
-            custody.wakes = custody.wakes.max(u64::from(wake_exists));
-            Ok(())
+                for key in [&queue, &inflight, &fleet, &native, &wake] {
+                    self.observe(key.clone())?;
+                }
+                custody.queued = custody.queued.max(self.relay.conn.llen(&queue)?);
+                custody.in_flight = custody.in_flight.max(self.relay.conn.llen(&inflight)?);
+                custody.fleet = custody.fleet.max(self.relay.conn.hlen(&fleet)?);
+                let programs_key = self.relay.keys.program_index_key();
+                self.observe(programs_key.clone())?;
+                let programs: Vec<String> = self.relay.conn.smembers(&programs_key)?;
+                if programs.len() > super::BACKLOG_SCAN_BOUND {
+                    return Err(Rejection::new(
+                        RejectionCode::EvidenceUnknown,
+                        "scoped wake registry exceeds bounded custody read",
+                    )
+                    .into());
+                }
+                for program in programs {
+                    let keys = super::Keys::new(self.relay.keys.scoped_codex_wake_prefix(&program));
+                    let scoped =
+                        keys.codex_wake_key(&state.binding.address.to_string().to_lowercase());
+                    self.observe(scoped.clone())?;
+                    let exists: bool = self.relay.conn.exists(&scoped)?;
+                    custody.wakes = custody.wakes.max(u64::from(exists));
+                }
+                let operations: Vec<String> = self.relay.conn.hvals(&native)?;
+                let mut retained = 0_u64;
+                for raw in operations {
+                    let operation: crate::native_operation::NativeOperation =
+                        decode(&native, &raw)?;
+                    if operation.lead == state.binding.queue && !operation.settled {
+                        retained = retained.checked_add(1).ok_or_else(|| {
+                            Rejection::new(
+                                RejectionCode::EvidenceUnknown,
+                                "native custody count overflow",
+                            )
+                        })?;
+                    }
+                }
+                custody.native_operations = custody.native_operations.max(retained);
+                let wake_exists: bool = self.relay.conn.exists(&wake)?;
+                custody.wakes = custody.wakes.max(u64::from(wake_exists));
+                Ok(())
             })();
             match readback {
                 Ok(()) => evidence.custody = Some(custody),
@@ -1237,7 +1270,13 @@ impl Relay {
         if let Some(state) = &mut state
             && let Some(intent) = &state.replacement
         {
-            state.replacement = Some(snapshot.intent(&intent.request.identity)?.ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "original replacement ledger entry is missing"))?);
+            state.replacement =
+                Some(snapshot.intent(&intent.request.identity)?.ok_or_else(|| {
+                    Rejection::new(
+                        RejectionCode::EvidenceUnknown,
+                        "original replacement ledger entry is missing",
+                    )
+                })?);
         }
         Ok(state)
     }
