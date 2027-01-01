@@ -252,18 +252,20 @@ impl Relay {
                 continue;
             };
             let (subject, record) = self.directory_subject_record(host, policy)?;
-            // Each Unknown attempt remains an immutable refusal. A later
-            // qualified cut therefore needs a distinct attributable envelope.
+            let revision = record.as_ref().map_or(0, |record| record.revision);
+            let current = self
+                .registration_state(&binding.identity)?
+                .map(|state| state.binding);
+            let attempt = serde_json::to_string(&(host, revision, policy, current))
+                .map_err(|_| unknown("registration signal attempt scope could not be encoded"))?;
+            let mut identity = machine::derived_identity(&signal.identity, &attempt);
+            identity.issuer = watcher.id.clone();
             let event = directory::Event {
-                identity: identity(
-                    watcher,
-                    "directory_registration_signal",
-                    uuid::Uuid::new_v4().to_string(),
-                ),
+                identity,
                 actor: Actor::Watcher,
                 actor_identity: watcher.clone(),
                 subject,
-                expected_revision: record.as_ref().map_or(0, |record| record.revision),
+                expected_revision: revision,
                 model_revision: machine::SPEC_REVISION.into(),
                 input: directory::Input::RegistrationChanged {
                     change,

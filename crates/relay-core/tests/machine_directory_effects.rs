@@ -976,7 +976,7 @@ fn superseded_catalogue_is_consumed_but_stale_publication_cannot_ack_new_live_wo
 
 #[test]
 #[trace("FR-1575-AC-1", "FR-1575-AC-4", "FR-1576-AC-4")]
-fn unknown_source_authority_retains_each_refusal_and_retries_with_a_fresh_attributable_envelope() {
+fn unknown_source_authority_replays_unchanged_cut_and_retries_changed_qualification() {
     let mut missing = policies();
     missing
         .directory
@@ -995,8 +995,11 @@ fn unknown_source_authority_retains_each_refusal_and_retries_with_a_fresh_attrib
         );
     }
     let attempts = bus.attempts();
-    assert_eq!(attempts.len(), 2);
-    assert_ne!(attempts[0].0.identity, attempts[1].0.identity);
+    assert_eq!(
+        attempts.len(),
+        1,
+        "unchanged Unknown polling retains one original refusal"
+    );
     for (event, committed) in &attempts {
         assert_eq!(event.input, source_input(&source));
         assert_eq!(event.actor, Actor::Watcher);
@@ -1028,6 +1031,16 @@ fn unknown_source_authority_retains_each_refusal_and_retries_with_a_fresh_attrib
     }
     assert!(bus.publication(&record).is_none());
     assert_eq!(bus.state(&record), verified);
+    let refused = bus.hash();
+    bus.restart(missing);
+    assert!(
+        matches!(bus.relay.maintain_directory(&record.metadata.machine), Err(Error::Machine(ref refusal)) if refusal.code == RejectionCode::EvidenceUnknown)
+    );
+    assert_eq!(
+        bus.hash(),
+        refused,
+        "restart on the same unknown cut retains its original receipt and context"
+    );
     let original_receipts: BTreeMap<_, _> = bus
         .hash()
         .into_iter()
@@ -1038,7 +1051,7 @@ fn unknown_source_authority_retains_each_refusal_and_retries_with_a_fresh_attrib
         .maintain_directory(&record.metadata.machine)
         .expect("later qualified current cut gets a fresh attempt");
     let all = bus.attempts();
-    assert_eq!(all.len(), 3);
+    assert_eq!(all.len(), 2);
     let successful: Vec<_> = all
         .iter()
         .filter(|(_, committed)| committed.result.is_ok())
