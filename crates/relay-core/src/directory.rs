@@ -7,8 +7,9 @@ use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
 use crate::machine::{
-    Actor, AuthorityEvidence, ClockEvidence, ClockPurpose, Deadline, DurationPolicy, EvidenceGap, EvidenceRef,
-    IdentityRef, RegistrationBindingRef, RegistrationStatus, Rejection, RejectionCode, Truth,
+    Actor, AuthorityEvidence, ClockEvidence, ClockPurpose, Deadline, DurationPolicy, EvidenceGap,
+    EvidenceRef, IdentityRef, RegistrationBindingRef, RegistrationStatus, Rejection, RejectionCode,
+    Truth,
 };
 use crate::{Address, MachineName, machine};
 
@@ -369,9 +370,15 @@ impl Policy {
     /// Missing deployment authority is explicit; no actor or clock is approved.
     pub fn unqualified() -> Self {
         Self {
-            model_revision: None, watcher: None, resolver: None, clock: None,
-            registration_authority: None, topology_owner: None, policy_owner: None,
-            publication_lease: None, refresh: None,
+            model_revision: None,
+            watcher: None,
+            resolver: None,
+            clock: None,
+            registration_authority: None,
+            topology_owner: None,
+            policy_owner: None,
+            publication_lease: None,
+            refresh: None,
         }
     }
 }
@@ -606,7 +613,9 @@ fn registration_cut<'a>(
         return Err(Truth::unknown("registration_authority_unavailable", "M16"));
     };
     match &evidence.registrations {
-        RegistrationCut::Complete { proof, bindings } if proof.identity.issuer == owner.id => Ok(bindings),
+        RegistrationCut::Complete { proof, bindings } if proof.identity.issuer == owner.id => {
+            Ok(bindings)
+        }
         RegistrationCut::Complete { .. } => {
             Err(Truth::unknown("registration_cut_unverified", "M16"))
         }
@@ -649,16 +658,22 @@ fn duration_approved(duration: &DurationPolicy, policy: &Policy) -> Truth {
     let Some(owner) = policy.policy_owner.as_ref() else {
         return Truth::unknown("duration_policy_authority_unavailable", "M15 policy owner");
     };
-    Truth::known(duration.identity.validate().is_ok()
-        && duration.approval.validate().is_ok()
-        && duration.identity.issuer == owner.id
-        && duration.approval.issuer == owner.id
-        && duration.model_revision == machine::SPEC_REVISION
-        && duration.duration_ms > 0
-        && i64::try_from(duration.duration_ms).is_ok())
+    Truth::known(
+        duration.identity.validate().is_ok()
+            && duration.approval.validate().is_ok()
+            && duration.identity.issuer == owner.id
+            && duration.approval.issuer == owner.id
+            && duration.model_revision == machine::SPEC_REVISION
+            && duration.duration_ms > 0
+            && i64::try_from(duration.duration_ms).is_ok(),
+    )
 }
 
-fn coverage_complete(publication: Option<&PublicationSnapshot>, lookup: Option<&Lookup>, policy: &Policy) -> Truth {
+fn coverage_complete(
+    publication: Option<&PublicationSnapshot>,
+    lookup: Option<&Lookup>,
+    policy: &Policy,
+) -> Truth {
     let Some(publication) = publication else {
         return Truth::False;
     };
@@ -708,7 +723,11 @@ fn genuine_topology(record: &Record, event: &Event, evidence: &Evidence, policy:
         });
     let refresh_scope = record.refresh.as_ref().is_none_or(|refresh| {
         refresh.host == candidate.host
-            && refresh.publication_generation == record.publication.as_ref().map(|previous| previous.generation)
+            && refresh.publication_generation
+                == record
+                    .publication
+                    .as_ref()
+                    .map(|previous| previous.generation)
     });
     conjunction([
         Truth::known(bound),
@@ -754,21 +773,25 @@ fn refresh_current(record: &Record, event: &Event, evidence: &Evidence, policy: 
         }
         Input::DirectoryRefreshFailed(failure) => {
             let scope_current = Truth::known(
-            failure.publication_generation == scope
-                && record
-                    .publication
-                    .as_ref()
-                    .is_none_or(|publication| publication.host == failure.host)
-                && match (&record.refresh, &failure.refresh) {
-                    (Some(refresh), Some(identity)) => {
-                        refresh.identity == *identity && refresh.host == failure.host
-                    }
-                    (None, None) => record.state == State::Fresh,
-                    _ => false,
-                },
+                failure.publication_generation == scope
+                    && record
+                        .publication
+                        .as_ref()
+                        .is_none_or(|publication| publication.host == failure.host)
+                    && match (&record.refresh, &failure.refresh) {
+                        (Some(refresh), Some(identity)) => {
+                            refresh.identity == *identity && refresh.host == failure.host
+                        }
+                        (None, None) => record.state == State::Fresh,
+                        _ => false,
+                    },
             );
             let timeout = if failure.deadline.is_some() {
-                match (deadline_for(record, event), evidence.clock.as_ref(), policy.clock.as_ref()) {
+                match (
+                    deadline_for(record, event),
+                    evidence.clock.as_ref(),
+                    policy.clock.as_ref(),
+                ) {
                     (Some(deadline), Some(clock), Some(owner)) if clock.authority == *owner => {
                         deadline.elapsed(clock)
                     }
@@ -779,7 +802,7 @@ fn refresh_current(record: &Record, event: &Event, evidence: &Evidence, policy: 
                 Truth::known(event.actor == Actor::Watcher)
             };
             conjunction([scope_current, timeout])
-        },
+        }
         Input::LookupRequested(lookup) => {
             Truth::known(record.refresh.as_ref().is_some_and(|refresh| {
                 refresh.host == lookup.host && refresh.publication_generation == scope
@@ -871,16 +894,25 @@ fn evaluate(
         },
         Guard::RefreshAllowed => {
             let scoped = match &event.input {
-                Input::DirectoryRefreshRequested(refresh) => policy.watcher.as_ref().is_some_and(|watcher| {
-                    publication_subject(&refresh.host, watcher) == record.subject
-                        && refresh.publication_generation == record.publication.as_ref().map(|publication| publication.generation)
-                        && refresh.deadline.subject == record.subject
-                }),
-                Input::LookupRequested(lookup) => record.publication.as_ref().is_none_or(|publication| publication.host == lookup.host),
+                Input::DirectoryRefreshRequested(refresh) => {
+                    policy.watcher.as_ref().is_some_and(|watcher| {
+                        publication_subject(&refresh.host, watcher) == record.subject
+                            && refresh.publication_generation
+                                == record
+                                    .publication
+                                    .as_ref()
+                                    .map(|publication| publication.generation)
+                            && refresh.deadline.subject == record.subject
+                    })
+                }
+                Input::LookupRequested(lookup) => record
+                    .publication
+                    .as_ref()
+                    .is_none_or(|publication| publication.host == lookup.host),
                 _ => false,
             };
             Truth::known(record.refresh.is_none() && scoped)
-        },
+        }
         Guard::RefreshPolicy => refresh_policy(record, event, evidence, policy),
         Guard::RefreshCurrent => refresh_current(record, event, evidence, policy),
         Guard::HadPublication => Truth::known(record.publication.is_some()),

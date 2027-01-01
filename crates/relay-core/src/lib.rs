@@ -33,6 +33,7 @@ pub mod native_start;
 mod openshell;
 pub mod program;
 pub mod receipts;
+pub mod registration;
 mod resolve;
 pub mod scope;
 pub mod socket_status;
