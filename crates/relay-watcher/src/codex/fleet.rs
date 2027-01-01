@@ -2,9 +2,8 @@
 // Copyright (c) 2026 Agent-IX
 //! What became of a managed assignment the watcher put into a Codex queue.
 //!
-//! The assignment leaves Fleet custody in one of two ways: its exact native turn was seen,
-//! or it can no longer be read there and its originals return to the inbox. A check that
-//! got no answer decides neither.
+//! Exact timely native input may consume the original. Verified take-back fails it;
+//! uncertain absence retains custody and its original deadline without restoration.
 
 use std::{
     path::{Path, PathBuf},

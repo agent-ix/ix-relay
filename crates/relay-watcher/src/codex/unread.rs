@@ -96,8 +96,8 @@ impl Note {
         }
     }
 
-    /// The batch is nowhere it could be. It counts as lost only once that has lasted:
-    /// history can show an item later than the queue loses it.
+    /// Record absence while retaining uncertainty: history may show the input later.
+    /// No elapsed absence proves consumption or a no-effect restoration.
     #[implements("FR-075-AC-3")]
     pub(super) fn gone(&mut self, now_ms: i64) -> Result<Fate, CodexReason> {
         self.absent_since_ms.get_or_insert(now_ms);
