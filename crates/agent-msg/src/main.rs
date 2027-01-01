@@ -1750,6 +1750,7 @@ fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+#[implements("FR-19430-AC-3")]
 fn openshell_exec_env_from_manifest(
     manifest_path: &std::path::Path,
     handle_path: &std::path::Path,

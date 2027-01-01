@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, fmt};
 
+use ix_trace_rs::implements;
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::{Address, Error, Result};
@@ -123,6 +124,7 @@ pub struct OpenShellExecEnv {
 
 impl OpenShellExecEnv {
     /// Validate a narrowly scoped set of non-host launch values.
+    #[implements("FR-19430-AC-3")]
     pub fn validate(&self) -> Result<()> {
         let valid_name = self.name == "no_proxy"
             || self.name.bytes().enumerate().all(|(index, byte)| {
@@ -168,6 +170,7 @@ pub struct OpenShellFixtureLaunch {
     pub temp_dir: Option<String>,
 }
 
+#[implements("FR-19430-AC-3")]
 fn declared_temp_dir<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<String>, D::Error> {
@@ -179,6 +182,7 @@ impl OpenShellFixtureLaunch {
     pub const TEMP_DIR: &str = "/sandbox/.aidlc/codex/tmp";
 
     /// Build the exact environment approved by this declaration.
+    #[implements("FR-19430-AC-3")]
     pub fn environment(&self) -> Result<BTreeMap<String, String>> {
         if !self.token_env.starts_with("SWM")
             || !self.token_env.contains("FIXTURE")
@@ -213,6 +217,7 @@ impl OpenShellFixtureLaunch {
     }
 
     /// Refuse malformed, duplicate or undeclared sidecar values before registration.
+    #[implements("FR-19430-AC-3")]
     pub fn approved_exec_env(&self, bytes: &[u8]) -> Result<Vec<OpenShellExecEnv>> {
         let invalid = || Error::InvalidName {
             name: "OpenShell fixture environment does not match its launch manifest".into(),

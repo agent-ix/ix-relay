@@ -1885,7 +1885,7 @@ impl Lab {
         Ok(())
     }
 
-    #[implements("FR-19430-AC-7")]
+    #[implements("FR-19430-AC-3", "FR-19430-AC-7")]
     fn provision_control(&mut self, relay: &mut Relay) -> Result<Registration> {
         self.control_created = true;
         let mut args = vec![
@@ -2790,6 +2790,7 @@ fn codex_config() -> String {
     )
 }
 
+#[implements("FR-19430-AC-3")]
 fn fixture_launch(run_id: &str) -> OpenShellFixtureLaunch {
     OpenShellFixtureLaunch {
         ca_file: FIXTURE_CA.into(),
@@ -2799,6 +2800,7 @@ fn fixture_launch(run_id: &str) -> OpenShellFixtureLaunch {
     }
 }
 
+#[implements("FR-19430-AC-3")]
 fn create_fixture_home(home: &Path) -> Result<()> {
     let mut current = PathBuf::new();
     for component in home.components() {
