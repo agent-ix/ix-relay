@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 pub use crate::machine::AuthorityEvidence;
 
 use crate::{
-    Address,
+    Address, MachineName, PaneId, Registration, TabId, WorkspaceId,
     machine::{
         self, Actor, ClockEvidence, ClockPurpose, Deadline, DurationPolicy, EvidenceRef,
         GenerationRef, IdentityRef, OperatingTable, RegistrationBindingRef, RegistrationStatus,
@@ -193,6 +193,86 @@ pub struct State {
     pub home: Option<HomeEvidence>,
     /// Original held/completed replacement, projected from the M16 intent ledger.
     pub replacement: Option<ReplacementIntent>,
+    /// Sole committed physical location, bound by the qualified topology owner.
+    pub pane: Option<PaneLocator>,
+}
+
+/// Source-issued physical coordinates, independent of labels and observation time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaneLocator {
+    /// Owning Herdr host.
+    pub machine: MachineName,
+    /// Source-issued workspace identity.
+    pub workspace: WorkspaceId,
+    /// Source-issued tab identity.
+    pub tab: TabId,
+    /// Source-issued pane identity.
+    pub pane: PaneId,
+}
+
+/// Attributable current topology location tied to the exact committed old cut.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaneLocationEvidence {
+    /// Topology-owner reference to this subject, revision and generation.
+    pub reference: EvidenceRef,
+    /// Independently issued native generation.
+    pub native: GenerationRef,
+    /// Native process associated by the topology owner.
+    pub process: IdentityRef,
+    /// Native thread associated by the topology owner.
+    pub thread: IdentityRef,
+    /// Exact previously committed coordinate, absent only before initial binding.
+    pub previous: Option<PaneLocator>,
+    /// Current independently qualified topology coordinate.
+    pub current: PaneLocator,
+}
+
+/// Extract an observation candidate, without qualifying native or location authority.
+/// Partial or inconsistent pane associations never become a known absent location.
+#[implements("FR-1576-AC-4", "FR-043-AC-4")]
+pub fn pane_projection(metadata: &Registration) -> Result<Option<PaneLocator>, Rejection> {
+    match (
+        &metadata.herdr_pane,
+        metadata
+            .place
+            .as_ref()
+            .and_then(|place| place.herdr_ids.as_ref()),
+    ) {
+        (None, None) => Ok(None),
+        (Some(pane), Some(ids))
+            if *pane == ids.pane && metadata.session_id.as_ref() == Some(&ids.session_id) =>
+        {
+            Ok(Some(PaneLocator {
+                machine: metadata.machine.clone(),
+                workspace: ids.workspace.clone(),
+                tab: ids.tab.clone(),
+                pane: pane.clone(),
+            }))
+        }
+        _ => Err(Rejection::new(
+            RejectionCode::EvidenceUnknown,
+            "partial or inconsistent pane projection",
+        )),
+    }
+}
+
+/// Compare only canonical address and physical coordinates of two candidates.
+/// This supplies no native presence, heartbeat, generation or topology authority.
+#[implements("FR-1576-AC-4", "FR-043-AC-4")]
+pub fn same_location_projection(
+    left: &Registration,
+    right: &Registration,
+) -> Result<bool, Rejection> {
+    let (Some(left_address), Some(right_address)) = (left.full_address(), right.full_address())
+    else {
+        return Err(Rejection::new(
+            RejectionCode::EvidenceUnknown,
+            "location address unavailable",
+        ));
+    };
+    Ok(left_address == right_address && pane_projection(left)? == pane_projection(right)?)
 }
 
 impl State {
@@ -560,6 +640,8 @@ pub struct Evidence {
     pub native: Option<NativeEvidence>,
     /// Complete relevant watcher topology.
     pub topology: Option<TopologyEvidence>,
+    /// Independently qualified current pane and exact committed old location.
+    pub pane: Option<PaneLocationEvidence>,
     /// Qualified canonical-home proof.
     pub home: Option<HomeEvidence>,
     /// Exact current heartbeat.
@@ -1171,18 +1253,66 @@ impl Context<'_> {
                     let [holder] = relevant.as_slice() else {
                         return Truth::False;
                     };
-                    Truth::known(
-                        holder.native == self.state.binding.native
-                            && holder.process == native.process
-                            && holder.thread == native.thread
-                            && if moved {
-                                holder.address != self.state.binding.address
-                            } else {
-                                holder.address == self.state.binding.address
-                                    || self.state.binding.status == RegistrationStatus::Relinking
-                            },
+                    and(
+                        Truth::known(
+                            holder.native == self.state.binding.native
+                                && holder.process == native.process
+                                && holder.thread == native.thread
+                                && if moved {
+                                    true
+                                } else {
+                                    holder.address == self.state.binding.address
+                                        || self.state.binding.status
+                                            == RegistrationStatus::Relinking
+                                },
+                        ),
+                        || {
+                            let location = self.pane_location(&holder.address);
+                            and(location, || {
+                                if !moved || holder.address != self.state.binding.address {
+                                    return Truth::True;
+                                }
+                                match (&self.state.pane, &self.evidence.pane) {
+                                    (Some(previous), Some(proof)) => {
+                                        Truth::known(*previous != proof.current)
+                                    }
+                                    _ => unknown("pane_move_evidence_missing", "topology_owner"),
+                                }
+                            })
+                        },
                     )
                 })
+            },
+        )
+    }
+
+    fn pane_location(&self, address: &Address) -> Truth {
+        let Some(proof) = &self.evidence.pane else {
+            return if self.state.pane.is_some() {
+                unknown("current_pane_evidence_missing", "topology_owner")
+            } else {
+                Truth::True
+            };
+        };
+        and(
+            check_reference(
+                &proof.reference,
+                self.policy.topology_owner.as_ref(),
+                self.state,
+                true,
+            ),
+            || {
+                let Some(native) = &self.evidence.native else {
+                    return unknown("pane_native_missing", "M26");
+                };
+                Truth::known(
+                    proof.native == self.state.binding.native
+                        && proof.reference.generation.as_ref() == Some(&proof.native)
+                        && proof.process == native.process
+                        && proof.thread == native.thread
+                        && proof.previous == self.state.pane
+                        && proof.current.machine.as_str() == address.server(),
+                )
             },
         )
     }
@@ -2033,6 +2163,7 @@ fn evidence_refs(evidence: &Evidence) -> Vec<EvidenceRef> {
         start,
         native,
         topology,
+        pane,
         home,
         heartbeat,
         topology_loss,
@@ -2573,6 +2704,39 @@ pub fn transition(
             context.live_admission(address),
             "Live admission requires exact sole address holder",
         )?;
+        reject_truth(
+            context.pane_location(address),
+            "Live admission requires qualified current location",
+        )?;
+        if row.source == "M16-T05"
+            && state.pane.is_some()
+            && evidence
+                .pane
+                .as_ref()
+                .is_some_and(|proof| Some(&proof.current) != state.pane.as_ref())
+        {
+            return Err(Rejection::new(
+                RejectionCode::Blocked,
+                "native start cannot relocate committed pane",
+            ));
+        }
+    }
+    if row.source == "M16-T06"
+        && evidence
+            .pane
+            .as_ref()
+            .is_some_and(|proof| Some(&proof.current) != state.pane.as_ref())
+    {
+        return Err(Rejection::new(
+            RejectionCode::Blocked,
+            "heartbeat cannot relocate committed pane",
+        ));
+    }
+    if row.source == "M16-T06" && evidence.pane.is_some() {
+        reject_truth(
+            context.pane_location(&state.binding.address),
+            "heartbeat pane proof must retain exact location",
+        )?;
     }
     let refs = evidence_refs(evidence);
     let mut next = state.clone();
@@ -2711,6 +2875,7 @@ pub fn transition(
                     ));
                 };
                 next.binding.address = holder.address.clone();
+                next.pane = evidence.pane.as_ref().map(|proof| proof.current.clone());
             }
             EffectKind::FenceGeneration => {
                 if next.fence.is_none() {
@@ -2805,9 +2970,13 @@ pub fn transition(
                 if evidence.home.is_some() {
                     next.home = evidence.home.clone();
                 }
+                if let Some(proof) = &evidence.pane {
+                    next.pane = Some(proof.current.clone());
+                }
             }
             EffectKind::BindRegistration => {
                 next.home = evidence.home.clone();
+                next.pane = evidence.pane.as_ref().map(|proof| proof.current.clone());
             }
             EffectKind::RemoveRequest
             | EffectKind::RefuseRequest

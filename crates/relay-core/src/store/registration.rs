@@ -718,7 +718,7 @@ impl Snapshot<'_> {
             .into());
         };
         if old.binding.native == next.binding.native
-            && previous.place != metadata.place
+            && !registration::same_location_projection(&previous, metadata)?
             && previous.place.is_some()
             && metadata.place.is_some()
             && next.binding.status == RegistrationStatus::Live
@@ -860,6 +860,7 @@ impl Snapshot<'_> {
                 != Some(state.binding.native.subject.id.as_str())
             || metadata.full_address().as_ref() != Some(&state.binding.address)
             || metadata.verified_place().is_none()
+            || registration::pane_projection(&metadata)? != state.pane
         {
             return Ok(None);
         }
@@ -2466,7 +2467,9 @@ impl Relay {
             && (metadata.name != state.binding.queue
                 || metadata.session_id.as_ref().map(SessionId::as_str)
                     != Some(state.binding.native.subject.id.as_str())
-                || metadata.full_address().as_ref() != Some(&state.binding.address))
+                || metadata.full_address().as_ref() != Some(&state.binding.address)
+                || (state.binding.status != RegistrationStatus::Pending
+                    && registration::pane_projection(metadata)? != state.pane))
         {
             return Err(Rejection::new(
                 RejectionCode::EvidenceUnknown,
@@ -2902,6 +2905,7 @@ impl Relay {
                     processed: Vec::new(),
                     home: None,
                     replacement: None,
+                    pane: None,
                 }
             }
         };
@@ -2955,16 +2959,37 @@ impl Relay {
             .into());
         }
         let mut evidence = source.clone();
+        if state.pane.is_some() {
+            let previous: Option<crate::Registration> =
+                snapshot.read(&field("metadata", &state.binding.identity)?)?;
+            if previous.as_ref().is_none_or(|previous| {
+                registration::pane_projection(previous).ok().as_ref() != Some(&state.pane)
+            }) {
+                return Err(Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "committed pane and metadata projection disagree",
+                )
+                .into());
+            }
+        }
         let index = snapshot.hydrate_registration(&mut state, event, &mut evidence, policy)?;
         let result = registration::transition(&state, event, &evidence, policy);
         match &result {
             Ok(transition) if !transition.replay => {
                 let changed = transition.next.binding.revision != state.binding.revision;
+                if metadata.is_none() && transition.next.pane != state.pane {
+                    return Err(Rejection::new(
+                        RejectionCode::EvidenceUnknown,
+                        "pane update requires exact metadata projection",
+                    )
+                    .into());
+                }
                 if let Some(metadata) = metadata
                     && changed
                 {
                     let mut retained = metadata.clone();
-                    if retained.full_address().as_ref() != Some(&transition.next.binding.address)
+                    if (retained.full_address().as_ref() != Some(&transition.next.binding.address)
+                        || registration::pane_projection(&retained)? != transition.next.pane)
                         && !matches!(
                             transition.next.binding.status,
                             RegistrationStatus::Live | RegistrationStatus::Verified
@@ -2984,6 +3009,8 @@ impl Relay {
                         || metadata.session_id.as_ref().map(SessionId::as_str)
                             != Some(binding.native.subject.id.as_str())
                         || metadata.full_address().as_ref() != Some(&binding.address)
+                        || (binding.status != RegistrationStatus::Pending
+                            && registration::pane_projection(metadata)? != transition.next.pane)
                         || (matches!(
                             binding.status,
                             RegistrationStatus::Verified | RegistrationStatus::Live

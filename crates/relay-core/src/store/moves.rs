@@ -67,12 +67,12 @@ impl Relay {
         let Some(seen) = self.machine_metadata(name)? else {
             return Ok(PlaceRefresh::Unchanged);
         };
-        if seen.place.as_ref() == Some(place) {
+        let mut observed = seen.clone();
+        observed.place = Some(place.clone());
+        if crate::registration::same_location_projection(&seen, &observed)? {
             return Ok(PlaceRefresh::Unchanged);
         }
         let before = self.registration_for_queue(name)?;
-        let mut observed = seen.clone();
-        observed.place = Some(place.clone());
         self.normalize_registration_observation(RegistrationObservationKind::Topology, &observed)?;
         if !self.committed_place(&before, &observed)? {
             return Ok(PlaceRefresh::Unchanged);
@@ -208,6 +208,7 @@ impl Relay {
         if after.binding.status != RegistrationStatus::Live
             || after.fence.is_some()
             || observed.full_address().as_ref() != Some(&after.binding.address)
+            || crate::registration::pane_projection(observed)? != after.pane
         {
             return Ok(false);
         }
@@ -217,8 +218,8 @@ impl Relay {
                 metadata.name == observed.name
                     && metadata.machine == observed.machine
                     && metadata.session_id == observed.session_id
-                    && metadata.herdr_pane == observed.herdr_pane
-                    && metadata.place == observed.place
+                    && crate::registration::same_location_projection(&metadata, observed)
+                        == Ok(true)
             }))
     }
 

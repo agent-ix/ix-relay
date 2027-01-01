@@ -346,6 +346,7 @@ fn seed(label: &str) -> State {
         processed: Vec::new(),
         home: None,
         replacement: None,
+        pane: None,
     }
 }
 

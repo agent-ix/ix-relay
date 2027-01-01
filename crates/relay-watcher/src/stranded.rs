@@ -581,6 +581,10 @@ pub(crate) mod tests {
                     .cloned();
                 let moved = current.is_some_and(|state| {
                     record.metadata.full_address().as_ref() != Some(&state.binding.address)
+                        || relay_core::registration::pane_projection(&record.metadata)
+                            .ok()
+                            .as_ref()
+                            != Some(&state.pane)
                 });
                 let (kind, actor) = match (
                     observation.purpose,
@@ -647,6 +651,18 @@ pub(crate) mod tests {
                     }),
                 };
                 let mut evidence = Evidence {
+                    pane: relay_core::registration::pane_projection(&record.metadata)
+                        .map_err(|_| gap("independent_pane_source_partial"))?
+                        .map(
+                            |current_pane| relay_core::registration::PaneLocationEvidence {
+                                reference: reference("topology-owner"),
+                                native: record.native.clone(),
+                                process: record.process.clone(),
+                                thread: record.thread.clone(),
+                                previous: current.and_then(|state| state.pane.clone()),
+                                current: current_pane,
+                            },
+                        ),
                     authority: Some(AuthorityEvidence {
                         reference: reference(&format!("{actor:?}-authority")),
                         actor: actor_identity,

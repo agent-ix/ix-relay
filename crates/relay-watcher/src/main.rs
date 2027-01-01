@@ -1336,8 +1336,10 @@ fn refresh_places(
                             .iter()
                             .find(|cached| cached.name == registration.name)
                             .is_none_or(|cached| {
-                                cached.place != registration.place
-                                    || cached.herdr_pane != registration.herdr_pane
+                                relay_core::registration::same_location_projection(
+                                    cached,
+                                    registration,
+                                ) != Ok(true)
                             });
                         if changed_place
                             || current.as_ref().is_some_and(|current| {
@@ -1460,7 +1462,9 @@ fn refresh_places(
         else {
             continue;
         };
-        if reg.place.as_ref() == Some(place) {
+        let mut observed = reg.clone();
+        observed.place = Some(place.clone());
+        if relay_core::registration::same_location_projection(reg, &observed) == Ok(true) {
             continue;
         }
         let name = reg.name.clone();

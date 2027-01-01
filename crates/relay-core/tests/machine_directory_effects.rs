@@ -258,6 +258,18 @@ impl RegistrationOwnerPort for FixtureOwner {
             replacement: None,
         };
         let evidence = Evidence {
+            pane: relay_core::registration::pane_projection(&record.metadata)
+                .expect("independent complete topology record")
+                .map(
+                    |current_pane| relay_core::registration::PaneLocationEvidence {
+                        reference: reference("topology-owner"),
+                        native: record.native.clone(),
+                        process: record.process.clone(),
+                        thread: record.thread.clone(),
+                        previous: current.and_then(|state| state.pane.clone()),
+                        current: current_pane,
+                    },
+                ),
             authority: Some(AuthorityEvidence {
                 reference: reference(&format!("{actor:?}-authority")),
                 actor: actor_identity,

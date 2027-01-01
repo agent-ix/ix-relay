@@ -1474,6 +1474,7 @@ mod tests {
                 processed: Vec::new(),
                 home: None,
                 replacement: None,
+                pane: None,
             }
         }
 
@@ -1583,6 +1584,16 @@ mod tests {
             };
             let reference = |issuer| self.reference(state, issuer, &event.identity);
             let evidence = Evidence {
+                pane: crate::registration::pane_projection(&self.registration)
+                    .expect("independent complete topology record")
+                    .map(|current_pane| crate::registration::PaneLocationEvidence {
+                        reference: reference("resume-topology"),
+                        native: self.native.clone(),
+                        process: self.process.clone(),
+                        thread: self.thread.clone(),
+                        previous: state.pane.clone(),
+                        current: current_pane,
+                    }),
                 authority: Some(AuthorityEvidence {
                     reference: reference(&role),
                     actor: actor_identity,
