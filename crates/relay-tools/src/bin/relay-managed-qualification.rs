@@ -3,6 +3,7 @@
 //! Disposable Linux/OpenShell qualification with a synthetic Responses provider.
 //!
 //! `relay-managed-qualification run CONFIG.json` provisions only run-owned resources.
+//! `run-acceptance CONFIG.json` checks send/reply and stopped-sandbox acceptance only.
 //! `fixture RUN_ID` serves the image-local HTTPS model without contacting a provider.
 //! The run config is owner-private JSON; every executable and OCI input is explicit.
 
@@ -10,6 +11,7 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{BufReader, Read, Write},
     net::{SocketAddr, TcpListener},
@@ -107,10 +109,44 @@ struct RunSummary<'a> {
     source_revision: &'a str,
     model: &'static str,
     platform: &'static str,
+    qualification_mode: &'static str,
     native_result: &'a str,
     herdr_control: &'static str,
     macos: &'static str,
     cleanup_errors: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QualificationMode {
+    Extended,
+    Acceptance,
+}
+
+impl QualificationMode {
+    fn from_command(command: &OsStr) -> Option<Self> {
+        if command == "run" {
+            Some(Self::Extended)
+        } else if command == "run-acceptance" {
+            Some(Self::Acceptance)
+        } else {
+            None
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Extended => "extended",
+            Self::Acceptance => "send_reply_and_stopped_sandbox",
+        }
+    }
+
+    fn herdr_control(self, passed: bool) -> &'static str {
+        match (self, passed) {
+            (Self::Acceptance, _) => "not run; outside send/reply and stopped-sandbox acceptance",
+            (Self::Extended, true) => "observed ordinary CLI send and native hook consumption",
+            (Self::Extended, false) => "failed_or_incomplete; inspect retained evidence",
+        }
+    }
 }
 
 struct Lab {
@@ -1974,6 +2010,7 @@ impl Lab {
         recipient: &OpenShellRecipient,
         target: &AgentName,
         origin: &Registration,
+        mode: QualificationMode,
     ) -> Result<()> {
         // Publish the exact native lane before the genuine caller's ordinary CLI send.
         self.execute(
@@ -2072,33 +2109,35 @@ impl Lab {
             &self.config.evidence_dir.join("reply-before-restart.json"),
             &before,
         )?;
-        // Re-enter the production settlement API twice against its persisted original.
-        relay.settle_native_operation(&operation.key())?;
-        relay.settle_native_operation(&operation.key())?;
-        self.start_watcher("restart")?;
-        thread::sleep(Duration::from_secs(3));
-        self.stop_watcher()?;
-        let after = reply_snapshot(relay, origin, recipient, &self.config.run_id)?;
-        if before != after {
-            return Err(Error::Assertion(
-                "restart or repeated original settlement changed the sole reply",
-            ));
+        if mode == QualificationMode::Extended {
+            // Re-enter the production settlement API twice against its persisted original.
+            relay.settle_native_operation(&operation.key())?;
+            relay.settle_native_operation(&operation.key())?;
+            self.start_watcher("restart")?;
+            thread::sleep(Duration::from_secs(3));
+            self.stop_watcher()?;
+            let after = reply_snapshot(relay, origin, recipient, &self.config.run_id)?;
+            if before != after {
+                return Err(Error::Assertion(
+                    "restart or repeated original settlement changed the sole reply",
+                ));
+            }
+            let original_after = self.original_receipts(
+                relay,
+                "original-receipts-after-restart.json",
+                message.sent_at_ms,
+                &original_id,
+            )?;
+            if original_before != original_after {
+                return Err(Error::Assertion(
+                    "duplicate settlement or restart changed exact original receipt events",
+                ));
+            }
+            save_json(
+                &self.config.evidence_dir.join("reply-after-restart.json"),
+                &after,
+            )?;
         }
-        let original_after = self.original_receipts(
-            relay,
-            "original-receipts-after-restart.json",
-            message.sent_at_ms,
-            &original_id,
-        )?;
-        if original_before != original_after {
-            return Err(Error::Assertion(
-                "duplicate settlement or restart changed exact original receipt events",
-            ));
-        }
-        save_json(
-            &self.config.evidence_dir.join("reply-after-restart.json"),
-            &after,
-        )?;
         let trace = self.shell(
             "fixture-producer-trace",
             &[
@@ -2202,6 +2241,9 @@ impl Lab {
                 .join("final-native-operations.json"),
             &operations,
         )?;
+        if mode == QualificationMode::Acceptance {
+            return Ok(());
+        }
         let control_at = now_ms()?;
         self.control_prompt(
             "ordinary-herdr-control-send",
@@ -4662,7 +4704,8 @@ fn write_events(stream: &mut impl Write, events: &[Value]) -> Result<()> {
     Ok(())
 }
 
-fn run(path: &Path) -> Result<bool> {
+#[implements("FR-19430-AC-4", "FR-19430-AC-5")]
+fn run(path: &Path, mode: QualificationMode) -> Result<bool> {
     let metadata = fs::metadata(path)?;
     if metadata.permissions().mode() & 0o077 != 0 || metadata.len() > 64 * 1024 {
         return Err(Error::Input("config must be owner-private and bounded"));
@@ -4675,7 +4718,7 @@ fn run(path: &Path) -> Result<bool> {
         lab.provision_image()?;
         let (recipient, target) = lab.spawn_native(&mut relay)?;
         let origin = lab.provision_control(&mut relay)?;
-        lab.qualify_native(&mut relay, &recipient, &target, &origin)?;
+        lab.qualify_native(&mut relay, &recipient, &target, &origin, mode)?;
         Ok::<(), Error>(())
     })();
     let cleanup_errors = lab.cleanup();
@@ -4698,12 +4741,9 @@ fn run(path: &Path) -> Result<bool> {
             source_revision: &lab.config.source_revision,
             model: "synthetic HTTPS Responses only",
             platform: "Linux Docker/OpenShell 0.1.9",
+            qualification_mode: mode.name(),
             native_result,
-            herdr_control: if passed {
-                "observed ordinary CLI send and native hook consumption"
-            } else {
-                "failed_or_incomplete; inspect retained evidence"
-            },
+            herdr_control: mode.herdr_control(passed),
             macos: "not exercised",
             cleanup_errors,
         },
@@ -4714,9 +4754,14 @@ fn run(path: &Path) -> Result<bool> {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let report_run = args.first().is_some_and(|mode| mode == "run");
+    let run_mode = args
+        .first()
+        .and_then(|mode| QualificationMode::from_command(mode));
+    let report_run = run_mode.is_some();
     let result = match args.as_slice() {
-        [mode, config] if mode == "run" => run(Path::new(config)),
+        [_, config] if run_mode.is_some() => run_mode
+            .ok_or(Error::Input("qualification mode is missing"))
+            .and_then(|mode| run(Path::new(config), mode)),
         [mode, config] if mode == "native-matrix" => native_matrix::run(Path::new(config)),
         [mode] if mode == "native-matrix-hook" => native_matrix::hook_capture().map(|()| true),
         [mode] if mode == "capture-relay-hook" => native_matrix::hook_capture().map(|()| true),
@@ -4760,7 +4805,7 @@ fn main() -> ExitCode {
             native_matrix::session_start_capture().map(|()| true)
         }
         _ => Err(Error::Input(
-            "usage: relay-managed-qualification run CONFIG.json | fixture RUN_ID",
+            "usage: relay-managed-qualification run|run-acceptance CONFIG.json | fixture RUN_ID",
         )),
     };
     match result {
@@ -4788,6 +4833,48 @@ mod tests {
     use ix_trace_rs::trace;
 
     use super::*;
+
+    #[test]
+    #[trace("FR-19430-AC-4", "FR-19430-AC-5")]
+    fn acceptance_command_selects_two_cases_and_marks_herdr_unrun() {
+        let mode = QualificationMode::from_command(OsStr::new("run-acceptance"))
+            .expect("acceptance command selects a mode");
+        assert_eq!(mode, QualificationMode::Acceptance);
+        let summary = serde_json::to_value(RunSummary {
+            schema: 1,
+            run_id: "test-run",
+            source_revision: "test-source",
+            model: "synthetic HTTPS Responses only",
+            platform: "Linux Docker/OpenShell 0.1.9",
+            qualification_mode: mode.name(),
+            native_result: "pass",
+            herdr_control: mode.herdr_control(true),
+            macos: "not exercised",
+            cleanup_errors: Vec::new(),
+        })
+        .expect("summary serializes");
+        assert_eq!(
+            summary["qualification_mode"],
+            "send_reply_and_stopped_sandbox"
+        );
+        assert_eq!(
+            summary["herdr_control"],
+            "not run; outside send/reply and stopped-sandbox acceptance"
+        );
+        assert_eq!(mode.herdr_control(false), mode.herdr_control(true));
+        let extended = QualificationMode::from_command(OsStr::new("run"))
+            .expect("existing run command remains available");
+        assert_eq!(extended, QualificationMode::Extended);
+        assert_eq!(
+            extended.herdr_control(true),
+            "observed ordinary CLI send and native hook consumption"
+        );
+        assert_ne!(extended.herdr_control(false), extended.herdr_control(true));
+        assert_eq!(
+            QualificationMode::from_command(OsStr::new("run-unknown")),
+            None
+        );
+    }
 
     fn read_http(stream: &mut impl Read, token: &str) -> Result<Value> {
         let head = read_http_head(stream)?;
