@@ -2964,6 +2964,11 @@ impl Relay {
                 snapshot.read(&field("metadata", &state.binding.identity)?)?;
             if previous.as_ref().is_none_or(|previous| {
                 registration::pane_projection(previous).ok().as_ref() != Some(&state.pane)
+                    || previous.full_address().as_ref() != Some(&state.binding.address)
+                    || previous.name != state.binding.queue
+                    || previous.machine.as_str() != state.binding.address.server()
+                    || previous.session_id.as_ref().map(SessionId::as_str)
+                        != Some(state.binding.native.subject.id.as_str())
             }) {
                 return Err(Rejection::new(
                     RejectionCode::EvidenceUnknown,

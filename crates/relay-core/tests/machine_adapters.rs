@@ -2945,6 +2945,78 @@ fn diagnostic_timestamps_do_not_move_a_locator_and_only_qualified_presence_renew
 
 #[test]
 #[trace("FR-1576-AC-2", "FR-1576-AC-4", "FR-043-AC-4")]
+fn inconsistent_old_metadata_cannot_be_repaired_from_a_new_location_candidate() {
+    for corruption in ["address", "queue", "session"] {
+        let mut bus = Bus::new("old-pane-projection-refusal", policies(60_000), false);
+        let original = NativeRecord::new(
+            bus.relay.relay_now_ms().expect("Redis TIME"),
+            "same-label",
+            false,
+        );
+        let live = bus.live(&original);
+        queue_original(&mut bus, &original);
+        let mail = originals(&mut bus, &original);
+        let candidate = relocated(&original, "w2", "w2:t4", "w2:p2");
+        bus.owner.add(&candidate);
+        bus.owner.observe_topology(&candidate);
+        let metadata_field = format!(
+            "metadata/{}",
+            serde_json::to_string(&original.subject).unwrap()
+        );
+        let original_fields = bus.hash();
+        let mut stored: serde_json::Value = serde_json::from_str(
+            original_fields
+                .get(&metadata_field)
+                .expect("actual committed metadata"),
+        )
+        .expect("shared stored codec");
+        let mut invalid = original.registration.clone();
+        match corruption {
+            "address" => invalid.place.as_mut().unwrap().workspace = "foreign-label".into(),
+            "queue" => invalid.name = "foreign-queue".parse().unwrap(),
+            "session" => {
+                let foreign: SessionId = "foreign-session".parse().unwrap();
+                invalid.session_id = Some(foreign.clone());
+                invalid
+                    .place
+                    .as_mut()
+                    .unwrap()
+                    .herdr_ids
+                    .as_mut()
+                    .unwrap()
+                    .session_id = foreign;
+            }
+            _ => unreachable!("closed negative-corruption fixtures"),
+        }
+        // Negative storage corruption after actual T01/T03/T05; no lifecycle or index is primed.
+        stored["value"] = serde_json::to_value(invalid).unwrap();
+        let _: () = bus
+            .raw
+            .hset(
+                format!("{}machine-authority:v2", bus.prefix),
+                metadata_field,
+                serde_json::to_string(&stored).unwrap(),
+            )
+            .unwrap();
+        let fields = bus.hash();
+        let error = bus
+            .relay
+            .observe_registration_topology(&candidate.registration)
+            .expect_err(
+                "new qualified input cannot repair an inconsistent committed old projection",
+            );
+        assert!(
+            matches!(error, Error::Machine(ref refusal) if refusal.code == RejectionCode::EvidenceUnknown),
+            "{corruption}: {error:?}"
+        );
+        assert_eq!(bus.state(&original), live);
+        assert_eq!(bus.hash(), fields);
+        assert_eq!(originals(&mut bus, &original), mail);
+    }
+}
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4", "FR-043-AC-4")]
 fn same_label_locator_cas_loses_to_an_actual_qualified_second_move_without_partial_writes() {
     let mut bus = Bus::new("locator-cas-race", policies(60_000), false);
     let original = NativeRecord::new(
