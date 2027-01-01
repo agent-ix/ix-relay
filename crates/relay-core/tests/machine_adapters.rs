@@ -154,6 +154,22 @@ fn assert_renewed_metadata(
     );
 }
 
+fn same_source_metadata(source: &Registration, observed: &Registration) -> bool {
+    let without_capture_times = |registration: &Registration| {
+        let mut registration = registration.clone();
+        registration.last_seen_ms = 0;
+        if let Some(ids) = registration
+            .place
+            .as_mut()
+            .and_then(|place| place.herdr_ids.as_mut())
+        {
+            ids.verified_at_ms = 0;
+        }
+        registration
+    };
+    without_capture_times(source) == without_capture_times(observed)
+}
+
 #[derive(Clone)]
 struct NativeRecord {
     registration: Registration,
@@ -609,7 +625,7 @@ impl RegistrationOwnerPort for FixtureOwner {
         let record = records
             .get(session.as_str())
             .ok_or_else(|| gap("native_source_missing"))?;
-        if observation.registration != record.registration {
+        if !same_source_metadata(&record.registration, &observation.registration) {
             return Err(gap("native_metadata_not_verified"));
         }
         let absent = record.absent();
