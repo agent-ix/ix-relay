@@ -281,12 +281,41 @@ fn what_redis_holds_is_byte_identical_to_main() {
         suppress_session: Some("sid-2".parse().unwrap()),
         ..relay_core::IdentityCommit::default()
     };
-    bus.relay.commit_identity(&commit).unwrap();
+    assert!(matches!(
+        bus.relay.commit_identity(&commit),
+        Err(relay_core::Error::Machine(ref refusal))
+            if refusal.code == relay_core::machine::RejectionCode::EvidenceUnknown
+    ));
+    assert!(
+        !redis::cmd("EXISTS")
+            .arg(bus.key("session:sid-1"))
+            .query::<bool>(&mut bus.raw)
+            .unwrap()
+    );
+    // Retained historical bytes remain decodable but cannot create M16 identity.
+    let _: () = redis::cmd("SET")
+        .arg(bus.key("session:sid-1"))
+        .arg("qsl-lead")
+        .query(&mut bus.raw)
+        .unwrap();
     let name: String = redis::cmd("GET")
         .arg(bus.key("session:sid-1"))
         .query(&mut bus.raw)
         .unwrap();
     assert_eq!(name, "qsl-lead");
+    assert!(
+        bus.relay
+            .probe_session(&"sid-1".parse().unwrap())
+            .unwrap()
+            .name
+            .is_none()
+    );
+    bus.relay
+        .commit_identity(&relay_core::IdentityCommit {
+            suppress_session: commit.suppress_session,
+            ..Default::default()
+        })
+        .unwrap();
     let suppressed: String = redis::cmd("GET")
         .arg(bus.key("suppressed:sid-2"))
         .query(&mut bus.raw)

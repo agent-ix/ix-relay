@@ -645,7 +645,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
     };
     let redial = retry::Redial::new(&settings.url.value, &settings.prefix.value);
     let mut out = io::stdout().lock();
-    let mut relay = match redial.dial(CLI_TIMEOUT) {
+    let relay = match redial.dial(CLI_TIMEOUT) {
         Ok(relay) => relay,
         Err(error) => {
             if let Cmd::Log {
@@ -679,6 +679,18 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             });
         }
     };
+    dispatch(cli, settings, body, relay, out, redial)
+}
+
+#[implements("FR-039-AC-5", "FR-081-AC-1")]
+fn dispatch(
+    cli: Cli,
+    settings: &relay_core::config::CoreSettings,
+    body: Option<String>,
+    mut relay: Relay,
+    mut out: impl Write,
+    redial: retry::Redial,
+) -> Result<(), BoxError> {
     match cli.cmd {
         Cmd::DeliveryStatus {
             address,

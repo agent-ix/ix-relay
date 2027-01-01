@@ -64,6 +64,27 @@ fn old_record(world: &mut QualifiedBus) -> NativeRecord {
     ))
 }
 
+fn committed_metadata(world: &mut QualifiedBus, record: &NativeRecord) -> Registration {
+    let current = world
+        .bus
+        .relay
+        .current_registration(&record.metadata.name)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.binding.native, record.native);
+    assert_eq!(
+        current.metadata.last_seen_ms,
+        current.binding.lease.as_ref().unwrap().started.now_ms
+    );
+    let mut diagnostic = current.metadata.clone();
+    diagnostic.last_seen_ms = record.metadata.last_seen_ms;
+    assert_eq!(
+        diagnostic, record.metadata,
+        "T05 changes only diagnostic freshness while committing its own original P15"
+    );
+    current.metadata
+}
+
 /// Layout/list observations never issue the separately stored native generation.
 struct ObservedHerdr {
     layout: Layout,
@@ -354,9 +375,9 @@ fn watcher_tick_refreshes_an_old_exact_session_only_with_independent_current_pre
     let mut world = QualifiedBus::new("freshness-exact-session-tick");
     let record = old_record(&mut world);
     let before = world.live(&record);
+    let committed = committed_metadata(&mut world, &record);
     let calls = world.owner.calls().len();
     let outputs = world.outboxes().len();
-    let earliest = world.bus.relay.relay_now_ms().unwrap();
     crate::tick(
         &mut world.bus.relay,
         &ObservedHerdr::listed(Some("freshness-native"), false),
@@ -365,6 +386,36 @@ fn watcher_tick_refreshes_an_old_exact_session_only_with_independent_current_pre
         &mut |_| {},
     )
     .unwrap();
+    assert_eq!(
+        world.state(&record),
+        before,
+        "a fresh T05 observation is not age-due on the immediate tick"
+    );
+    assert_eq!(world.outboxes().len(), outputs);
+    assert!(!world.owner.calls()[calls..].contains(&RegistrationObservationKind::NativePresence));
+    // The existing scheduling argument makes this committed snapshot age-due.
+    // It supplies no M16 clock: the owning renewal still reads actual Redis TIME.
+    let check_at = Instant::now();
+    let diagnostic_now = committed
+        .last_seen_ms
+        .checked_add(i64::try_from(crate::last_seen::REFRESH_AFTER.as_millis()).unwrap())
+        .unwrap();
+    let mut liveness = crate::liveness::Liveness::default();
+    assert!(liveness.touch_due(&committed, diagnostic_now, check_at));
+    let calls = world.owner.calls().len();
+    let earliest = world.bus.relay.relay_now_ms().unwrap();
+    assert!(
+        crate::last_seen::refresh_if_live(
+            &mut world.bus.relay,
+            &ObservedHerdr::listed(Some("freshness-native"), false),
+            &mut liveness,
+            &committed,
+            &pane(),
+            diagnostic_now,
+            check_at
+        )
+        .unwrap()
+    );
     let latest = world.bus.relay.relay_now_ms().unwrap();
     let observed = world
         .bus
@@ -396,19 +447,39 @@ fn gone_old_pane_is_an_observation_gap_not_a_deadline_or_final_custody_decision(
     let mut world = QualifiedBus::new("freshness-gone-custody");
     let record = old_record(&mut world);
     let before = world.live(&record);
-    queue_originals(&mut world, &record.metadata);
+    let committed = committed_metadata(&mut world, &record);
+    queue_originals(&mut world, &committed);
     let originals = custody(&mut world);
     assert!(!originals.is_empty());
     let outputs = world.outboxes();
-    let mut regs = vec![record.metadata.clone()];
+    let mut regs = vec![committed.clone()];
     refresh(&mut world, &ObservedHerdr::gone(), &mut regs);
+    let diagnostic_now = committed
+        .last_seen_ms
+        .checked_add(2 * 24 * 60 * 60 * 1000)
+        .unwrap();
+    let check_at = Instant::now();
+    let mut liveness = crate::liveness::Liveness::default();
+    assert!(liveness.touch_due(&committed, diagnostic_now, check_at));
+    assert!(
+        !crate::last_seen::refresh_if_live(
+            &mut world.bus.relay,
+            &ObservedHerdr::gone(),
+            &mut liveness,
+            &committed,
+            &pane(),
+            diagnostic_now,
+            check_at
+        )
+        .unwrap()
+    );
     crate::maybe_prune(
         &mut world.bus.relay,
         &ObservedHerdr::gone(),
         &record.metadata.name,
         &pane(),
-        record.metadata.session_id.as_ref(),
-        record.metadata.last_seen_ms,
+        committed.session_id.as_ref(),
+        committed.last_seen_ms,
     )
     .unwrap();
     assert_eq!(
@@ -418,8 +489,8 @@ fn gone_old_pane_is_an_observation_gap_not_a_deadline_or_final_custody_decision(
     );
     assert_eq!(world.outboxes(), outputs);
     assert_eq!(custody(&mut world), originals);
-    assert_eq!(regs, vec![record.metadata.clone()]);
-    let mut gone = record.metadata.clone();
+    assert_eq!(regs, vec![committed.clone()]);
+    let mut gone = committed.clone();
     gone.place = None;
     refusal_for(&mut world, &gone, "native_metadata_not_qualified");
     assert!(
@@ -446,19 +517,20 @@ fn another_or_unidentified_agent_in_the_pane_cannot_refresh_the_original_native(
         let mut world = QualifiedBus::new("freshness-other-pane-occupant");
         let record = old_record(&mut world);
         let before = world.live(&record);
-        queue_originals(&mut world, &record.metadata);
+        let committed = committed_metadata(&mut world, &record);
+        queue_originals(&mut world, &committed);
         let originals = custody(&mut world);
         let outputs = world.outboxes();
         let calls = world.owner.calls().len();
         let herdr = ObservedHerdr::listed(session, false);
-        let mut regs = vec![record.metadata.clone()];
+        let mut regs = vec![committed.clone()];
         refresh(&mut world, &herdr, &mut regs);
         assert!(
             !crate::last_seen::refresh_if_live(
                 &mut world.bus.relay,
                 &herdr,
                 &mut crate::liveness::Liveness::default(),
-                &record.metadata,
+                &committed,
                 &pane(),
                 i64::MAX,
                 Instant::now(),
@@ -479,7 +551,7 @@ fn another_or_unidentified_agent_in_the_pane_cannot_refresh_the_original_native(
                 .unwrap()
                 .unwrap()
                 .metadata,
-            record.metadata
+            committed
         );
     }
 }
@@ -490,14 +562,15 @@ fn matching_session_labels_cannot_refresh_a_different_native_generation() {
     let mut world = QualifiedBus::new("freshness-stale-native-generation");
     let record = old_record(&mut world);
     let before = world.live(&record);
-    queue_originals(&mut world, &record.metadata);
+    let committed = committed_metadata(&mut world, &record);
+    queue_originals(&mut world, &committed);
     let originals = custody(&mut world);
     let outputs = world.outboxes();
     let mut changed = record.clone();
     changed.native.generation.id = "independently-observed-next-generation".into();
     assert_eq!(changed.metadata.session_id, record.metadata.session_id);
     world.set_source(&changed);
-    let mut regs = vec![record.metadata.clone()];
+    let mut regs = vec![committed.clone()];
     refresh(
         &mut world,
         &ObservedHerdr::listed(Some("freshness-native"), true),
@@ -506,7 +579,7 @@ fn matching_session_labels_cannot_refresh_a_different_native_generation() {
     assert_eq!(world.state(&record), before);
     assert_eq!(world.outboxes(), outputs);
     assert_eq!(custody(&mut world), originals);
-    refusal_for(&mut world, &record.metadata, "native_generation_changed");
+    refusal_for(&mut world, &committed, "native_generation_changed");
     assert_eq!(
         world
             .bus
@@ -515,7 +588,7 @@ fn matching_session_labels_cannot_refresh_a_different_native_generation() {
             .unwrap()
             .unwrap()
             .metadata,
-        record.metadata
+        committed
     );
 }
 
@@ -586,7 +659,8 @@ fn raw_future_timestamps_cannot_supply_native_presence_or_the_renewal_clock() {
     let mut world = QualifiedBus::new("freshness-future-diagnostic");
     let record = old_record(&mut world);
     let before = world.live(&record);
-    queue_originals(&mut world, &record.metadata);
+    let committed = committed_metadata(&mut world, &record);
+    queue_originals(&mut world, &committed);
     let originals = custody(&mut world);
     let outputs = world.outboxes();
     world.native_v1();
@@ -596,7 +670,7 @@ fn raw_future_timestamps_cannot_supply_native_presence_or_the_renewal_clock() {
             &mut world.bus.relay,
             &herdr,
             &mut crate::liveness::Liveness::default(),
-            &record.metadata,
+            &committed,
             &pane(),
             i64::MAX,
             Instant::now(),
@@ -608,7 +682,7 @@ fn raw_future_timestamps_cannot_supply_native_presence_or_the_renewal_clock() {
     assert_eq!(custody(&mut world), originals);
     refusal_for(
         &mut world,
-        &record.metadata,
+        &committed,
         "native_generation_not_produced_by_v1",
     );
     world.restart();
@@ -618,7 +692,7 @@ fn raw_future_timestamps_cannot_supply_native_presence_or_the_renewal_clock() {
             &mut world.bus.relay,
             &herdr,
             &mut crate::liveness::Liveness::default(),
-            &record.metadata,
+            &committed,
             &pane(),
             i64::MAX,
             Instant::now(),

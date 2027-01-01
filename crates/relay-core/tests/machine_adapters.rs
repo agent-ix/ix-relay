@@ -1697,7 +1697,13 @@ fn protected_delivery_compares_actual_original_clock_and_binding_at_the_commit()
 }
 
 #[test]
-#[trace("FR-1575-AC-2", "FR-1575-AC-4", "FR-1576-AC-2", "FR-1576-AC-4")]
+#[trace(
+    "FR-008-AC-7",
+    "FR-1575-AC-2",
+    "FR-1575-AC-4",
+    "FR-1576-AC-2",
+    "FR-1576-AC-4"
+)]
 fn normal_owner_hook_publication_lookup_and_enqueue_share_exact_authority() {
     let mut bus = Bus::new("normal-producers", policies(60_000), false);
     let record = NativeRecord::new(

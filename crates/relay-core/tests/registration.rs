@@ -116,6 +116,7 @@ fn policy() -> Policy {
 #[derive(Clone, Default)]
 struct CanonicalJournal {
     originals: BTreeMap<IdentityRef, RecordedEvent>,
+    rejections: BTreeMap<IdentityRef, (Event, relay_core::machine::Rejection)>,
     admission: Option<BusinessRequestRecord>,
     clocks: BTreeMap<IdentityRef, relay_core::machine::Deadline>,
     transitions: BTreeMap<IdentityRef, Transition>,
@@ -165,6 +166,18 @@ fn hold_admission(state: &State, original: BusinessRequestRecord) {
     JOURNALS.with(|journals| journals.borrow_mut().insert(snapshot_key(state), cut));
 }
 
+fn retain_refusal(state: &State, event: &Event, rejection: &relay_core::machine::Rejection) {
+    assert_eq!(event.subject, state.binding.identity);
+    let mut cut = journal(state);
+    assert!(!cut.originals.contains_key(&event.identity));
+    assert!(
+        cut.rejections
+            .insert(event.identity.clone(), (event.clone(), rejection.clone()))
+            .is_none()
+    );
+    JOURNALS.with(|journals| journals.borrow_mut().insert(snapshot_key(state), cut));
+}
+
 fn clock_history(state: &State) -> Vec<relay_core::machine::Deadline> {
     journal(state).clocks.into_values().collect()
 }
@@ -188,9 +201,17 @@ fn original_transition(state: &State, event: &IdentityRef) -> Transition {
 fn bind_journal_cut(state: &State, event: &Event, evidence: &mut Evidence) {
     let cut = journal(state);
     evidence.original = cut.originals.get(&event.identity).cloned().map_or_else(
-        || OriginalLookup::Absent {
-            event: event.identity.clone(),
-            subject: state.binding.identity.clone(),
+        || {
+            cut.rejections.get(&event.identity).map_or_else(
+                || OriginalLookup::Absent {
+                    event: event.identity.clone(),
+                    subject: state.binding.identity.clone(),
+                },
+                |(original, rejection)| OriginalLookup::Rejected {
+                    event: Box::new(original.clone()),
+                    rejection: rejection.clone(),
+                },
+            )
         },
         |record| OriginalLookup::Present(Box::new(record)),
     );
@@ -2138,26 +2159,36 @@ fn every_runtime_row_variant_matches_independent_state_effect_and_emission_oracl
                         assert_eq!(emission.evidence, result.evidence);
                         assert_eq!(emission.cause, event.identity);
                     }
-                    let (mut false_evidence, mut unknown_evidence) =
-                        (evidence.clone(), evidence.clone());
+                    // Guard alternatives have independent original-ledger cuts.
+                    // An accepted no-lifecycle input already owns this ID and
+                    // must replay rather than re-evaluate changed evidence.
+                    let (false_state, false_event, mut false_evidence, false_policy) =
+                        variant_case(&oracle, variant, *status, *kind, *actor);
                     false_evidence
                         .authority
                         .as_mut()
                         .expect("authority")
                         .actor
                         .id = "another-producer".into();
-                    unknown_evidence.authority = None;
                     assert_eq!(
-                        reduce(&state, &event, &false_evidence, &policy)
+                        reduce(&false_state, &false_event, &false_evidence, &false_policy)
                             .expect_err("false actor cannot authorize effects")
                             .code,
                         RejectionCode::Blocked,
                         "{source}"
                     );
+                    let (unknown_state, unknown_event, mut unknown_evidence, unknown_policy) =
+                        variant_case(&oracle, variant, *status, *kind, *actor);
+                    unknown_evidence.authority = None;
                     assert_eq!(
-                        reduce(&state, &event, &unknown_evidence, &policy)
-                            .expect_err("unknown actor cannot authorize effects")
-                            .code,
+                        reduce(
+                            &unknown_state,
+                            &unknown_event,
+                            &unknown_evidence,
+                            &unknown_policy
+                        )
+                        .expect_err("unknown actor cannot authorize effects")
+                        .code,
                         RejectionCode::EvidenceUnknown,
                         "{source}"
                     );
@@ -3348,7 +3379,32 @@ fn completed_cancellation_then_actual_stale_age_and_custody_gate_t21_t22_without
         reduce(&world.old, &event, &evidence, &policy).expect("known in-flight obligation T22");
     assert_move(&held, Status::Stale, &[F::RefuseCustody], &[]);
     assert_eq!(held.next.binding, world.old.binding);
-    let mut unknown = evidence.clone();
+    let mut settled_evidence = evidence.clone();
+    settled_evidence
+        .custody
+        .as_mut()
+        .expect("fresh final custody read")
+        .in_flight = 0;
+    let replay = reduce(&world.old, &event, &settled_evidence, &policy)
+        .expect("accepted T22 retains its canonical original");
+    assert!(replay.replay);
+    assert_eq!(replay.disposition, held.disposition);
+    assert_eq!(replay.next, world.old);
+    assert!(
+        replay.effects.is_empty() && replay.emissions.is_empty() && replay.clock_changes.is_empty()
+    );
+    let (unknown_event, mut unknown, _) = world.inputs(
+        false,
+        Kind::PruneRequested,
+        Actor::Retention,
+        "foreign-generation-final-custody-cut",
+    );
+    final_custody(&mut unknown);
+    unknown
+        .custody
+        .as_mut()
+        .expect("current in-flight original")
+        .in_flight = 1;
     unknown
         .replacement
         .as_mut()
@@ -3356,16 +3412,18 @@ fn completed_cancellation_then_actual_stale_age_and_custody_gate_t21_t22_without
         .reference
         .generation = Some(native("foreign-native-generation"));
     assert_eq!(
-        reduce(&world.old, &event, &unknown, &policy)
+        reduce(&world.old, &unknown_event, &unknown, &policy)
             .expect_err("wrong-generation finality cannot prune")
             .code,
         RejectionCode::EvidenceUnknown
     );
-    evidence
-        .custody
-        .as_mut()
-        .expect("final M22 acknowledgement")
-        .in_flight = 0;
+    let (event, mut evidence, policy) = world.inputs(
+        false,
+        Kind::PruneRequested,
+        Actor::Retention,
+        "settled-current-final-custody-cut",
+    );
+    final_custody(&mut evidence);
     let pruned = reduce(&world.old, &event, &evidence, &policy)
         .expect("actual finality + stale age + complete final custody T21");
     assert_move(
@@ -3748,16 +3806,22 @@ fn accepted_and_refused_originals_replay_without_fresh_policy_or_evidence_upgrad
     let refusal = registration::transition(&state, &event, &missing, &policy)
         .expect_err("actual native gap refuses this input");
     assert_eq!(refusal.code, RejectionCode::EvidenceUnknown);
-    let accepted = registration::transition(&state, &event, &evidence, &policy)
-        .expect("counterfactual fresh input with qualified evidence would renew");
+    retain_refusal(&state, &event, &refusal);
     let mut original = evidence.clone();
-    original.original = OriginalLookup::Rejected {
-        event: Box::new(event.clone()),
-        rejection: refusal.clone(),
-    };
+    bind_journal_cut(&state, &event, &mut original);
+    assert!(matches!(original.original, OriginalLookup::Rejected { .. }));
     assert_eq!(
-        registration::transition(&state, &event, &original, &policy)
+        reduce(&state, &event, &original, &policy)
             .expect_err("later evidence cannot rewrite its canonical refusal"),
+        refusal
+    );
+    let mut unavailable = policy.clone();
+    unavailable.model_revision = "current-policy-unavailable".into();
+    unavailable.heartbeat = None;
+    unavailable.roles.clear();
+    assert_eq!(
+        reduce(&state, &event, &original, &unavailable)
+            .expect_err("canonical refusal needs no fresh policy approval"),
         refusal
     );
     let mut changed = event.clone();
@@ -3768,15 +3832,22 @@ fn accepted_and_refused_originals_replay_without_fresh_policy_or_evidence_upgrad
             .code,
         RejectionCode::IdentityConflict
     );
-    original.original = OriginalLookup::Present(Box::new(RecordedEvent {
-        event: Box::new(event.clone()),
-        disposition: accepted.disposition.clone(),
-    }));
-    let mut unavailable = policy;
-    unavailable.model_revision = "current-policy-unavailable".into();
-    unavailable.heartbeat = None;
-    unavailable.roles.clear();
-    let replay = registration::transition(&accepted.next, &event, &original, &unavailable)
+    let (accepted_event, accepted_evidence, _) = inputs(
+        &state,
+        Kind::RegistrationRenewed,
+        Actor::Watcher,
+        "separate-qualified-current-renewal",
+    );
+    assert!(matches!(
+        accepted_evidence.original,
+        OriginalLookup::Absent { .. }
+    ));
+    let accepted = reduce(&state, &accepted_event, &accepted_evidence, &policy)
+        .expect("distinct original with qualified current evidence renews");
+    let mut original = accepted_evidence;
+    bind_journal_cut(&accepted.next, &accepted_event, &mut original);
+    assert!(matches!(original.original, OriginalLookup::Present(_)));
+    let replay = registration::transition(&accepted.next, &accepted_event, &original, &unavailable)
         .expect("canonical accepted readback needs no new approval/effects");
     assert!(replay.replay);
     assert_eq!(replay.next, accepted.next);
