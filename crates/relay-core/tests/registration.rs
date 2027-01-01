@@ -725,7 +725,7 @@ fn held_reverification_and_cancelled_claim_bind_only_the_qualified_current_pane(
     assert_eq!(unverified.pane.as_ref(), Some(&original));
     let (event, mut evidence, policy) = inputs(
         &unverified,
-        Kind::RegistrationRenewed,
+        Kind::RegistrationVerified,
         Actor::Watcher,
         "qualified-held-readmission",
     );

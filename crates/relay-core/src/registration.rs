@@ -1303,7 +1303,6 @@ impl Context<'_> {
                 };
                 Truth::known(
                     proof.native == self.state.binding.native
-                        && proof.reference.generation.as_ref() == Some(&proof.native)
                         && proof.process == native.process
                         && proof.thread == native.thread
                         && proof.previous == self.state.pane
