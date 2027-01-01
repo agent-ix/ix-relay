@@ -11,9 +11,15 @@ relationships:
 
 ## Statement
 
-The ix-relay codebase shall contain no versioned reader, migration, shim or
-fallback path for an earlier stored format of a message, registration, alias,
-cache key or escalation.
+The ix-relay codebase shall contain no migration, compatibility reader, shim or
+fallback path that promotes an earlier stored format of a message, registration,
+alias, cache key or escalation into current authority.
+
+An owning FR-020 machine codec may explicitly name its current schema and exact
+model revision. Its one shared writer/reader rejects an unsupported codec/model
+as unavailable; it never selects an older decoder, invents missing evidence or
+upgrades old diagnostic data into current authority. This declaration identifies
+the current format and does not authorize a legacy-version compatibility layer.
 
 ## Scope
 
@@ -33,18 +39,20 @@ are ignored and undecodable records are skipped and reported.
 
 | Metric | Target | Threshold | Method |
 |--------|--------|-----------|--------|
-| Stored-format version fields, migration functions or legacy readers in the source | 0 | 0 | inspection |
+| Migration functions, alternate legacy decoders or authority fallback paths in the source | 0 | 0 | inspection |
 
 ## Verification
 
-Review of every change to a type stored in Redis confirms that it adds no
-version field, migration or legacy reader.
+Review of a stored-codec change confirms one shared current writer/reader,
+explicit unsupported-model refusal and no migration, alternate legacy decoder
+or authority fallback. Immutable original custody remains accounted for when
+current authority is unavailable.
 
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
 |----|----------|--------------|
-| NFR-004-AC-1 | No stored type carries a format-version field, and no code path branches on the age or version of a stored record. | Inspection |
+| NFR-004-AC-1 | Each authoritative stored machine codec has one current writer/reader. An explicit schema/model identifier may select current validation or refusal only; no code path decodes an older version or converts record age/version into authority. | Inspection |
 | NFR-004-AC-2 | A change to a stored type ships without a data migration; records the new code cannot decode are handled only by [FR-008](../functional/FR-008-tolerant-registry-decoding.md)'s skip-and-report rule. | Inspection |
 
 ## Dependencies
