@@ -54,9 +54,13 @@ Source `M15-T14`. Actors: resolver. Inputs: lookup_requested, directory_publishe
 
 Source `M15-T15`. Actors: resolver. Inputs: lookup_requested, directory_published. Guard: actor_authorized and exact_address and publication_fresh and coverage_complete and one_match and not recipient_live. Target: unavailable. Permitted effects: return_unavailable. Emitted kinds: directory_resolved. Concrete evidence and exact effect payload construction are defined by FR-1575, not anonymous Boolean properties.
 
-### lookup_refresh
+### lookup_refresh_start
 
-Source `M15-T16`. Actors: resolver. Inputs: lookup_requested. Guard: actor_authorized and exact_address and not publication_fresh and refresh_policy and caller_deadline_current. Target: awaiting_refresh. Permitted effects: join_or_request_refresh. Emitted kinds: directory_refresh_requested. Concrete evidence and exact effect payload construction are defined by FR-1575, not anonymous Boolean properties.
+Source `M15-T16`. Actors: resolver. Inputs: lookup_requested. Guard: actor_authorized and exact_address and not publication_fresh and refresh_policy and caller_deadline_current and refresh_allowed. Target: awaiting_refresh. Permitted effects: request_refresh, start_refresh_deadline. Emitted kinds: directory_refresh_requested. Concrete evidence and exact effect payload construction are defined by FR-1575, not anonymous Boolean properties.
+
+### lookup_refresh_join
+
+Source `M15-T16`. Actor resolver. Input lookup_requested. Guard: actor_authorized and exact_address and not publication_fresh and refresh_policy and caller_deadline_current and refresh_current. Target awaiting_refresh. Permitted effect join_refresh; no new E132 dispatch. The original refresh identity/deadline and the individual caller deadline remain unchanged.
 
 ### lookup_failed
 
@@ -89,7 +93,8 @@ Source `M15-T18`. Actors: resolver. Inputs: lookup_requested. Guard: actor_autho
 | awaiting_refresh | ambiguous | lookup_ambiguous | actor_authorized and exact_address and publication_fresh and coverage_complete and several_matches | directory_resolved |
 | lookup_started | unavailable | lookup_unverified | actor_authorized and exact_address and publication_fresh and coverage_complete and one_match and not recipient_live | directory_resolved |
 | awaiting_refresh | unavailable | lookup_unverified | actor_authorized and exact_address and publication_fresh and coverage_complete and one_match and not recipient_live | directory_resolved |
-| lookup_started | awaiting_refresh | lookup_refresh | actor_authorized and exact_address and not publication_fresh and refresh_policy and caller_deadline_current | directory_refresh_requested |
+| lookup_started | awaiting_refresh | lookup_refresh_start | actor_authorized and exact_address and not publication_fresh and refresh_policy and caller_deadline_current and refresh_allowed | directory_refresh_requested |
+| lookup_started | awaiting_refresh | lookup_refresh_join | actor_authorized and exact_address and not publication_fresh and refresh_policy and caller_deadline_current and refresh_current | |
 | awaiting_refresh | unavailable | lookup_failed | actor_authorized and lookup_failure_current | directory_resolved |
 | lookup_started | lookup_started | invalid_address | actor_authorized and not exact_address |  |
 

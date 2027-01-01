@@ -595,7 +595,7 @@
       ]
     },
     {
-      "id": "lookup_refresh",
+      "id": "lookup_refresh_start",
       "source": "M15-T16",
       "projection": "lookup",
       "from": [
@@ -627,15 +627,65 @@
         {
           "fact": "caller_deadline_current",
           "expected": true
+        },
+        {
+          "fact": "refresh_allowed",
+          "expected": true
         }
       ],
       "target": "awaiting_refresh",
       "effects": [
-        "join_or_request_refresh"
+        "request_refresh",
+        "start_refresh_deadline"
       ],
       "emits": [
         "directory_refresh_requested"
       ]
+    },
+    {
+      "id": "lookup_refresh_join",
+      "source": "M15-T16",
+      "projection": "lookup",
+      "from": [
+        "lookup_started"
+      ],
+      "events": [
+        "lookup_requested"
+      ],
+      "actors": [
+        "resolver"
+      ],
+      "guards": [
+        {
+          "fact": "actor_authorized",
+          "expected": true
+        },
+        {
+          "fact": "exact_address",
+          "expected": true
+        },
+        {
+          "fact": "publication_fresh",
+          "expected": false
+        },
+        {
+          "fact": "refresh_policy",
+          "expected": true
+        },
+        {
+          "fact": "caller_deadline_current",
+          "expected": true
+        },
+        {
+          "fact": "refresh_current",
+          "expected": true
+        }
+      ],
+      "target": "awaiting_refresh",
+      "effects": [
+        "join_refresh"
+      ],
+      "emits": []
     },
     {
       "id": "lookup_failed",
