@@ -250,6 +250,8 @@ type MoveHistory = Vec<(IdentityRef, crate::moves::MoveEvent)>;
 #[serde(deny_unknown_fields)]
 struct Receipt<E, R> {
     context: machine::ReceiptContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<IdentityRef>,
     envelope: E,
     committed: R,
 }
@@ -361,7 +363,11 @@ impl<'a> Snapshot<'a> {
     }
 
     fn queue_identifier(&mut self, index: String, identity: &IdentityRef) -> Result<()> {
-        let mut pending: Vec<IdentityRef> = self.read(&index)?.unwrap_or_default();
+        let mut pending: Vec<IdentityRef> = if let Some(planned) = self.writes.get(&index) {
+            read_stored(&self.key, planned)?
+        } else {
+            self.read(&index)?.unwrap_or_default()
+        };
         if !pending.contains(identity) {
             if pending.len() >= super::BACKLOG_SCAN_BOUND {
                 return Err(Rejection::new(
@@ -542,6 +548,7 @@ impl<'a> Snapshot<'a> {
             event_field(&committed.event)?,
             &Receipt {
                 context,
+                source: None,
                 envelope,
                 committed,
             },
@@ -2543,7 +2550,8 @@ impl Relay {
                         )
                     })?;
                 receipt.context.validate()?;
-                if event.subject != receipt.envelope.subject
+                if receipt.source.as_ref() != Some(signal)
+                    || event.subject != receipt.envelope.subject
                     || event.input != receipt.envelope.input
                     || event.actor != receipt.envelope.actor
                     || event.actor_identity != receipt.envelope.actor_identity
@@ -2597,6 +2605,19 @@ impl Relay {
                 )
                 .into());
             }
+        }
+        if let Some((_, signal)) = signal
+            && let Some(receipt) = snapshot
+                .read::<Receipt<serde_json::Value, Committed<directory::Transition>>>(
+                    &event_field(&event.identity)?,
+                )?
+            && receipt.source.as_ref() != Some(signal)
+        {
+            return Err(Rejection::new(
+                RejectionCode::IdentityConflict,
+                "M15 event identity changed its committed M16 source",
+            )
+            .into());
         }
         if let Some(original) = snapshot.original(&event.identity, event)? {
             return Ok(original);
@@ -2693,7 +2714,20 @@ impl Relay {
             pending.retain(|identity| identity != signal);
             snapshot.write(index, &pending)?;
         }
-        snapshot.finish(event, &committed)?;
+        if let Some((_, signal)) = signal {
+            let context = snapshot.context()?;
+            snapshot.write(
+                event_field(&committed.event)?,
+                &Receipt {
+                    context,
+                    source: Some(signal.clone()),
+                    envelope: event,
+                    committed: &committed,
+                },
+            )?;
+        } else {
+            snapshot.finish(event, &committed)?;
+        }
         snapshot.commit(&event.identity)?;
         Ok(committed)
     }

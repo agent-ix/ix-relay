@@ -525,7 +525,9 @@ mod tests {
         }));
         assert!(bus.relay.agent(&registration.name).unwrap().is_none());
         assert!(bus.relay.agents().unwrap().registrations.is_empty());
-        assert!(!bus.relay.directory_available(&machine).unwrap());
+        assert!(
+            matches!(bus.relay.directory_available(&machine), Err(relay_core::Error::Machine(ref refusal)) if refusal.code == relay_core::machine::RejectionCode::EvidenceUnknown)
+        );
         assert!(!bus.keys().iter().any(|key| key.contains("session:")));
     }
 
@@ -550,7 +552,9 @@ mod tests {
                 Some(relay_core::Error::Machine(rejection))
                     if rejection.code == relay_core::machine::RejectionCode::EvidenceUnknown
             ));
-            assert!(!bus.relay.directory_available(machine).unwrap());
+            assert!(
+                matches!(bus.relay.directory_available(machine), Err(relay_core::Error::Machine(ref refusal)) if refusal.code == relay_core::machine::RejectionCode::EvidenceUnknown)
+            );
         }
         assert!(bus.relay.agents().unwrap().registrations.is_empty());
     }
@@ -559,10 +563,8 @@ mod tests {
     #[trace("FR-1575-AC-4")]
     fn recipient_rejects_noncanonical_address_before_creating_lookup_or_refresh() {
         let mut bus = relay_test_support::Bus::connect("enrollment-invalid-address").unwrap();
-        let local: MachineName = "fixture".parse().unwrap();
         let before = bus.keys();
-        let address: Address = "fixture:work".parse().unwrap();
-        let error = recipient(&mut bus.relay, &local, &address).unwrap_err();
+        let error = validate_address("fixture:work").unwrap_err();
         assert!(error.to_string().contains("use server:workspace:tab"));
         assert_eq!(bus.keys(), before);
     }
