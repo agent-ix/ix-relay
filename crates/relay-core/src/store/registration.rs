@@ -285,10 +285,26 @@ impl<'a> Snapshot<'a> {
     }
 
     fn context(&mut self) -> Result<machine::ReceiptContext> {
-        if let Some(context) = &self.receipt_context { return Ok(context.clone()); }
-        let observed_at = jiff::Timestamp::from_millisecond(self.relay.relay_now_ms()?).map_err(|_| Rejection::new(RejectionCode::EvidenceUnknown, "Redis observation timestamp is outside the supported encoding"))?.to_string();
-        let context = machine::ReceiptContext { schema_version: SCHEMA,
-            producer_occurrence: machine::ProducerOccurrence::Unknown(machine::EvidenceGap { cause: "producer_occurrence_not_supplied_by_input".into(), owner: "source event producer".into(), subject: None }), observed_at };
+        if let Some(context) = &self.receipt_context {
+            return Ok(context.clone());
+        }
+        let observed_at = jiff::Timestamp::from_millisecond(self.relay.relay_now_ms()?)
+            .map_err(|_| {
+                Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "Redis observation timestamp is outside the supported encoding",
+                )
+            })?
+            .to_string();
+        let context = machine::ReceiptContext {
+            schema_version: SCHEMA,
+            producer_occurrence: machine::ProducerOccurrence::Unknown(machine::EvidenceGap {
+                cause: "producer_occurrence_not_supplied_by_input".into(),
+                owner: "source event producer".into(),
+                subject: None,
+            }),
+            observed_at,
+        };
         self.receipt_context = Some(context.clone());
         Ok(context)
     }
@@ -2586,15 +2602,26 @@ impl Relay {
     pub fn machine_outbox(&mut self, identity: &IdentityRef) -> Result<Option<OutboxRecord>> {
         identity.validate()?;
         let record: Option<OutboxRecord> = Snapshot::new(self).read(&outbox_field(identity)?)?;
-        if let Some(record) = &record { record.context.validate()?; }
+        if let Some(record) = &record {
+            record.context.validate()?;
+        }
         Ok(record)
     }
 
     /// Read the exact first observation context retained with the original
     /// admitted or refused input. A replay never observes a fresh timestamp.
-    pub fn machine_input_context(&mut self, identity: &IdentityRef) -> Result<Option<machine::ReceiptContext>> {
+    pub fn machine_input_context(
+        &mut self,
+        identity: &IdentityRef,
+    ) -> Result<Option<machine::ReceiptContext>> {
         identity.validate()?;
-        let receipt: Option<Receipt<serde_json::Value, serde_json::Value>> = Snapshot::new(self).read(&event_field(identity)?)?;
-        receipt.map(|receipt| { receipt.context.validate()?; Ok(receipt.context) }).transpose()
+        let receipt: Option<Receipt<serde_json::Value, serde_json::Value>> =
+            Snapshot::new(self).read(&event_field(identity)?)?;
+        receipt
+            .map(|receipt| {
+                receipt.context.validate()?;
+                Ok(receipt.context)
+            })
+            .transpose()
     }
 }

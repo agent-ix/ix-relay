@@ -1645,7 +1645,8 @@ fn resolver_consumes_only_the_exact_committed_watcher_failure_for_its_original_c
                     .as_mut()
                     .expect("original")
                     .transition
-                    .next_state.retired_deadlines[0]
+                    .next_state
+                    .retired_deadlines[0]
                     .ended_by = None
             }
             4 => {

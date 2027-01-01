@@ -429,11 +429,24 @@ impl Relay {
                 "native-reply:{}:{}",
                 operation.recipient.thread_id, original.original_id
             );
-            if self.conn.hexists::<_, _, bool>(self.keys.openshell_replies_key(), &idempotency)? { continue; }
+            if self
+                .conn
+                .hexists::<_, _, bool>(self.keys.openshell_replies_key(), &idempotency)?
+            {
+                continue;
+            }
             let sender = original.sender_queue.as_ref().ok_or(INVALID)?;
-            let current = self.current_registration(sender)?.ok_or_else(|| Error::UnknownAgent(sender.clone()))?;
-            let crate::DirectoryRead::Unique(destination) = self.directory_recipient(&current.binding.address)? else { return Ok(false); };
-            if destination.registration.name != *sender { return Ok(false); }
+            let current = self
+                .current_registration(sender)?
+                .ok_or_else(|| Error::UnknownAgent(sender.clone()))?;
+            let crate::DirectoryRead::Unique(destination) =
+                self.directory_recipient(&current.binding.address)?
+            else {
+                return Ok(false);
+            };
+            if destination.registration.name != *sender {
+                return Ok(false);
+            }
             let message = Message {
                 from: operation.recipient.lane.parse()?,
                 to: Target::Agent(destination.proof.address.to_string().parse()?),

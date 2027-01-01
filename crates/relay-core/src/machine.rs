@@ -359,7 +359,12 @@ pub enum Output {
 
 /// Producer occurrence remains explicit unknown until its owner supplies it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "gap", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    content = "gap",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum ProducerOccurrence {
     /// This input did not supply attributable producer occurrence time.
     Unknown(EvidenceGap),
@@ -381,12 +386,25 @@ pub struct ReceiptContext {
 impl ReceiptContext {
     /// Validate a retained context without upgrading unknown producer time.
     pub fn validate(&self) -> Result<(), Rejection> {
-        if self.schema_version != 2 || self.observed_at.len() > 64 || self.observed_at.parse::<jiff::Timestamp>().is_err() {
-            return Err(Rejection::new(RejectionCode::ModelUnavailable, "normalization receipt context is unsupported"));
+        if self.schema_version != 2
+            || self.observed_at.len() > 64
+            || self.observed_at.parse::<jiff::Timestamp>().is_err()
+        {
+            return Err(Rejection::new(
+                RejectionCode::ModelUnavailable,
+                "normalization receipt context is unsupported",
+            ));
         }
         let ProducerOccurrence::Unknown(gap) = &self.producer_occurrence;
-        if gap.cause.is_empty() || gap.owner.is_empty() || gap.cause.len() > crate::MAX_ID_BYTES || gap.owner.len() > crate::MAX_ID_BYTES {
-            return Err(Rejection::new(RejectionCode::EvidenceUnknown, "producer occurrence has no named source gap"));
+        if gap.cause.is_empty()
+            || gap.owner.is_empty()
+            || gap.cause.len() > crate::MAX_ID_BYTES
+            || gap.owner.len() > crate::MAX_ID_BYTES
+        {
+            return Err(Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "producer occurrence has no named source gap",
+            ));
         }
         Ok(())
     }

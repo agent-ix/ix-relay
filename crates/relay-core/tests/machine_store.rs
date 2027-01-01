@@ -1199,17 +1199,41 @@ fn redis_directory_publishes_actual_live_binding_and_commits_exact_resolution_an
         .machine_outbox(&emission.identity)
         .expect("actual E134 outbox")
         .expect("E134 committed with result");
-    let context = bus.relay.machine_input_context(&lookup_event.identity).expect("first observed lookup context").expect("committed receipt context");
+    let context = bus
+        .relay
+        .machine_input_context(&lookup_event.identity)
+        .expect("first observed lookup context")
+        .expect("committed receipt context");
     assert_eq!(outbox.context, context);
     assert_eq!(context.schema_version, 2);
     assert!(context.observed_at.parse::<jiff::Timestamp>().is_ok());
-    assert!(matches!(context.producer_occurrence, relay_core::machine::ProducerOccurrence::Unknown(_)));
+    assert!(matches!(
+        context.producer_occurrence,
+        relay_core::machine::ProducerOccurrence::Unknown(_)
+    ));
     let source_time = context.observed_at.clone();
     bus.restart();
-    let replay = bus.relay.apply_directory(&lookup_event, &proof, &policy).expect("original E134 replay after restart");
+    let replay = bus
+        .relay
+        .apply_directory(&lookup_event, &proof, &policy)
+        .expect("original E134 replay after restart");
     assert!(replay.replay);
-    assert_eq!(bus.relay.machine_input_context(&lookup_event.identity).expect("original observed time").expect("same receipt").observed_at, source_time);
-    assert_eq!(bus.relay.machine_outbox(&emission.identity).expect("original outbox context").expect("same E134").context, context);
+    assert_eq!(
+        bus.relay
+            .machine_input_context(&lookup_event.identity)
+            .expect("original observed time")
+            .expect("same receipt")
+            .observed_at,
+        source_time
+    );
+    assert_eq!(
+        bus.relay
+            .machine_outbox(&emission.identity)
+            .expect("original outbox context")
+            .expect("same E134")
+            .context,
+        context
+    );
     assert_eq!(
         outbox.output,
         Output::DirectoryEvent(Box::new(emission.clone()))

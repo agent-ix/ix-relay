@@ -188,10 +188,7 @@ impl Relay {
             || reg
                 .verified_place()
                 .and_then(|p| p.herdr_ids.as_ref())
-                .is_none_or(|ids| {
-                    ids.pane != req.pane
-                        || ids.session_id != req.session
-                })
+                .is_none_or(|ids| ids.pane != req.pane || ids.session_id != req.session)
         {
             return Ok(Refused);
         }
