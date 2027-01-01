@@ -260,7 +260,7 @@ fn register(relay: &mut Relay) -> (Registration, Registration, Registration) {
     let revision = relay.begin_directory_observation(&sender.machine).unwrap();
     assert!(
         relay
-            .publish_directory(&sender.machine, revision, &registrations)
+            .publish_directory(&revision, &revision.event, &registrations)
             .unwrap()
     );
     (sender, receiver, other)
@@ -1396,7 +1396,7 @@ fn handoff_native_receipt_requires_exact_live_and_durable_session() {
     let next = relay.begin_directory_observation(&sender.machine).unwrap();
     assert!(
         relay
-            .publish_directory(&sender.machine, next, &[sender.clone(), receiver])
+            .publish_directory(&next, &next.event, &[sender.clone(), receiver])
             .unwrap()
     );
     assert!(relay.directory_proof_times(&leased).unwrap().is_none());
@@ -1430,7 +1430,7 @@ fn handoff_refuses_replaced_directory_without_queuing() {
     let revision = relay.begin_directory_observation(&sender.machine).unwrap();
     assert!(
         relay
-            .publish_directory(&sender.machine, revision, &[sender.clone(), other])
+            .publish_directory(&revision, &revision.event, &[sender.clone(), other])
             .unwrap()
     );
     assert!(

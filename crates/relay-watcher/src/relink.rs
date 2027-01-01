@@ -844,6 +844,49 @@ mod tests {
             .collect()
     }
 
+    struct QualifiedRead<'a> {
+        herdr: &'a FakeHerdr,
+        source: std::sync::Arc<relay_test_support::directory::DirectorySource>,
+    }
+    impl Herdr for QualifiedRead<'_> {
+        fn directory_observations(&self) -> bool {
+            true
+        }
+        fn get(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
+            self.herdr.get(pane)
+        }
+        fn notify(&self, title: &str, body: &str) -> Result<(), ProcessError> {
+            self.herdr.notify(title, body)
+        }
+        fn layout(&self, machine: &MachineName) -> Result<Layout, ProcessError> {
+            self.herdr.layout(machine)
+        }
+        fn acquire_directory(
+            &self,
+            attempt: &relay_core::directory_observation::ObservationAttempt,
+        ) -> crate::directory_source::Acquisition {
+            let layout = self.herdr.layout(&attempt.local.host);
+            let source = match &layout {
+                Err(_) => self
+                    .source
+                    .fail(
+                        attempt,
+                        relay_core::machine::EvidenceGap {
+                            cause: "actual_controlled_Herdr_read_failed".into(),
+                            owner: "controlled local Herdr reader".into(),
+                            subject: Some(attempt.subject.clone()),
+                        },
+                    )
+                    .ok(),
+                Ok(layout) if layout.view.as_ref().is_some_and(|view| view.dropped == 0) => {
+                    self.source.acquire(attempt).ok()
+                }
+                Ok(_) => None,
+            };
+            crate::directory_source::Acquisition { layout, source }
+        }
+    }
+
     fn refresh(
         world: &mut QualifiedBus,
         herdr: &FakeHerdr,
@@ -852,9 +895,13 @@ mod tests {
     ) -> (relay_core::Result<HashSet<AgentName>>, Vec<String>) {
         state.last_place_refresh = None;
         let mut log = Vec::new();
+        let acquired = QualifiedRead {
+            herdr,
+            source: world.directory.clone(),
+        };
         let result = refresh_places(
             &mut world.bus.relay,
-            herdr,
+            &acquired,
             regs,
             &hub(),
             state,
@@ -955,9 +1002,15 @@ mod tests {
         assert_eq!(live.binding.native, record.native);
         assert_eq!(live.binding.queue, record.metadata.name);
         assert_eq!(
-            live.processed
-                .iter()
-                .map(|record| record.disposition.source.as_str())
+            (1..=3)
+                .map(|revision| world
+                    .bus
+                    .relay
+                    .registration_revision_original(&live.binding.identity, revision)
+                    .unwrap()
+                    .unwrap()
+                    .disposition
+                    .source)
                 .collect::<Vec<_>>(),
             ["M16-T01", "M16-T03", "M16-T05"]
         );
@@ -1066,8 +1119,7 @@ mod tests {
                 .is_empty()
         );
         let deadline = held
-            .deadlines
-            .iter()
+            .deadlines()
             .find(|deadline| {
                 deadline.purpose == relay_core::machine::ClockPurpose::Relink
                     && deadline.ended_by.is_none()
@@ -1085,9 +1137,10 @@ mod tests {
             current.binding.address,
             moved.metadata.full_address().unwrap()
         );
-        let retained = current
-            .deadlines
-            .iter()
+        let retained = world
+            .transition(&current)
+            .clock_changes
+            .into_iter()
             .find(|clock| clock.identity == deadline.identity)
             .unwrap();
         assert_eq!(retained.started, deadline.started);
@@ -1270,10 +1323,7 @@ mod tests {
         let current = world.state(&record);
         assert_eq!(current.pane, live.pane);
         assert_eq!(current.binding.native, live.binding.native);
-        assert_eq!(
-            current.processed.last().unwrap().disposition.source,
-            "M16-T06"
-        );
+        assert_eq!(world.transition(&current).source, "M16-T06");
         assert_eq!(
             &world.owner.calls()[calls..],
             &[relay_core::native_start::RegistrationObservationKind::NativePresence]

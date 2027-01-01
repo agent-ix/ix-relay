@@ -1265,7 +1265,7 @@ impl Bus {
             panic!("qualified complete one-Live cut must resolve Unique");
         };
         assert_eq!(recipient.registration, record.registration);
-        assert_eq!(recipient.revision(), revision);
+        assert_eq!(recipient.revision(), revision.generation);
         assert_eq!(recipient.proof.cardinality, 1);
         assert_eq!(
             recipient.proof.binding.as_ref(),

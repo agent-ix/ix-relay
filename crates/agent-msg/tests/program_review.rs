@@ -133,7 +133,7 @@ fn tc_056_status_commands_parse_arguments_and_report_the_collection_contract() {
         .expect("registered code lead");
     let revision = relay.begin_directory_observation(&hub).unwrap();
     relay
-        .publish_directory(&hub, revision, &[live_code])
+        .publish_directory(&revision, &revision.event, &[live_code])
         .unwrap();
 
     for target in ["hub:EA:missing", "hub:EA:code,hub:EA:code", "hub:EA:sender"] {

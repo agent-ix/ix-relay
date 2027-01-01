@@ -15,6 +15,10 @@ use relay_core::{
         Lookup, Policy, PublicationSnapshot, Record, Refresh, RefreshFailure, RegistrationCut,
         ResolutionStatus, State,
     },
+    directory_observation::{
+        DirectoryObservation, DomainReadback, LocalWatcherBinding, ObservationAttempt,
+        ObservationRequest, ObservationResult, SourceAssociation, SourceDomain,
+    },
     machine::{
         Actor, AuthorityEvidence, ClockEvidence, ClockPurpose, Deadline, DurationPolicy,
         EvidenceGap, EvidenceRef, GenerationRef, IdentityRef, RegistrationBindingRef,
@@ -194,7 +198,6 @@ fn blank(state: State, subject: IdentityRef) -> Record {
         lookup: None,
         dirty: false,
         resolved: None,
-        retired_deadlines: Vec::new(),
     }
 }
 
@@ -271,7 +274,114 @@ fn source(
     {
         references.push(proof.clone());
     }
+    let authority = AuthorityEvidence {
+        reference: actor_proof.clone(),
+        actor: event.actor_identity.clone(),
+        role: event.actor,
+        scope: record.subject.clone(),
+    };
+    let observation = if event.actor == Actor::Watcher {
+        let (generation, reference, result) = match &event.input {
+            Input::DirectoryPublished(candidate) => {
+                let reference = self::proof(
+                    &record.subject,
+                    candidate.generation,
+                    "topology-owner",
+                    &format!("topology-{}", candidate.generation),
+                );
+                let domains = [SourceDomain::Herdr, SourceDomain::Native]
+                    .into_iter()
+                    .map(|domain| DomainReadback {
+                        domain,
+                        reference: self::proof(
+                            &record.subject,
+                            candidate.generation,
+                            if domain == SourceDomain::Herdr {
+                                "topology-owner"
+                            } else {
+                                "native-owner"
+                            },
+                            &format!("independent-{domain:?}-{}", candidate.generation),
+                        ),
+                    })
+                    .collect();
+                let associations = registrations
+                    .iter()
+                    .map(|binding| SourceAssociation {
+                        domain: SourceDomain::Native,
+                        session: binding.native.subject.id.parse().expect("source session"),
+                        address: binding.address.clone(),
+                        pane: None,
+                    })
+                    .collect();
+                (
+                    candidate.generation,
+                    reference,
+                    ObservationResult::Complete {
+                        domains,
+                        associations,
+                    },
+                )
+            }
+            Input::DirectoryRefreshFailed(failure) => {
+                let generation = fence.unwrap_or(0) + 1;
+                (
+                    generation,
+                    self::proof(
+                        &record.subject,
+                        generation,
+                        "topology-owner",
+                        &format!("failed-source-{}", event.identity.id),
+                    ),
+                    ObservationResult::Failed {
+                        gap: failure.gap.clone(),
+                    },
+                )
+            }
+            _ => (
+                0,
+                actor_proof.clone(),
+                ObservationResult::Complete {
+                    domains: Vec::new(),
+                    associations: Vec::new(),
+                },
+            ),
+        };
+        Some(DirectoryObservation {
+            request: ObservationRequest {
+                attempt: ObservationAttempt {
+                    local: LocalWatcherBinding {
+                        host: host(),
+                        watcher: owner("watcher-owner"),
+                        topology_owner: owner("topology-owner"),
+                        source_instance: id(
+                            "source_instance",
+                            "independent-source",
+                            "contract-source",
+                        ),
+                    },
+                    subject: record.subject.clone(),
+                    generation,
+                    expected_revision: record.revision,
+                    event: event.identity.clone(),
+                    model_revision: SPEC_REVISION.into(),
+                    refresh: record.refresh.clone(),
+                    publication_generation: record
+                        .publication
+                        .as_ref()
+                        .map(|publication| publication.generation),
+                },
+                source: reference.identity.clone(),
+            },
+            authority: authority.clone(),
+            reference,
+            result,
+        })
+    } else {
+        None
+    };
     Evidence {
+        observation,
         refresh_failure: None,
         publication_owner: Some(Record {
             subject: pub_subject(),
@@ -288,14 +398,8 @@ fn source(
             lookup: None,
             dirty: false,
             resolved: None,
-            retired_deadlines: Vec::new(),
         }),
-        actor: Some(AuthorityEvidence {
-            reference: actor_proof,
-            actor: event.actor_identity.clone(),
-            role: event.actor,
-            scope: record.subject.clone(),
-        }),
+        actor: Some(authority),
         clock: Some(clock(now_ms)),
         observation_fence: fence,
         registrations: RegistrationCut::Complete {
@@ -1200,14 +1304,8 @@ fn duplicate_old_and_changed_publications_cannot_renew_or_resurrect_ownership() 
     let evidence = source(&record, &input, 1500, replacement.bindings.clone(), Some(2));
     let replaced =
         directory::transition(&record, &input, &evidence, &policy()).expect("T02 replacement");
-    assert_eq!(
-        replaced.next_state.retired_deadlines[0].identity,
-        old_deadline.identity
-    );
-    assert_eq!(
-        replaced.next_state.retired_deadlines[0].ended_by,
-        Some(input.identity)
-    );
+    assert_eq!(replaced.clock_changes[0].identity, old_deadline.identity);
+    assert_eq!(replaced.clock_changes[0].ended_by, Some(input.identity));
     let late = event(
         &replaced.next_state,
         Actor::Clock,
@@ -1255,6 +1353,11 @@ fn foreign_host_or_topology_issuer_never_grants_publication_authority() {
         "forged-coverage",
         "foreign-watcher",
         "missing-observation-fence",
+        "missing-source",
+        "unobserved-empty",
+        "missing-native-domain",
+        "foreign-source-instance",
+        "foreign-source-issuer",
     ] {
         let (_, mut input, mut evidence, policy) = fixture(
             oracle,
@@ -1299,6 +1402,42 @@ fn foreign_host_or_topology_issuer_never_grants_publication_authority() {
                 candidate.watcher = owner("other-watcher");
             }
             "missing-observation-fence" => evidence.observation_fence = None,
+            "missing-source" => evidence.observation = None,
+            "unobserved-empty" => {
+                let ObservationResult::Complete { associations, .. } =
+                    &mut evidence.observation.as_mut().expect("source").result
+                else {
+                    panic!("complete source")
+                };
+                associations.clear();
+            }
+            "missing-native-domain" => {
+                let ObservationResult::Complete { domains, .. } =
+                    &mut evidence.observation.as_mut().expect("source").result
+                else {
+                    panic!("complete source")
+                };
+                domains.retain(|domain| domain.domain != SourceDomain::Native);
+            }
+            "foreign-source-instance" => {
+                evidence
+                    .observation
+                    .as_mut()
+                    .expect("source")
+                    .request
+                    .attempt
+                    .local
+                    .watcher = owner("foreign-source")
+            }
+            "foreign-source-issuer" => {
+                evidence
+                    .observation
+                    .as_mut()
+                    .expect("source")
+                    .reference
+                    .identity
+                    .issuer = "foreign-topology".into()
+            }
             _ => unreachable!(),
         }
         let refusal = directory::transition(&record, &input, &evidence, &policy)
@@ -1312,6 +1451,106 @@ fn foreign_host_or_topology_issuer_never_grants_publication_authority() {
         );
         assert!(record.publication.is_none());
     }
+}
+
+#[test]
+#[trace("FR-1575-AC-1", "FR-1575-AC-2", "FR-1575-AC-4")]
+fn original_t07_remains_sufficient_after_current_publication_clock_history_is_bounded() {
+    let waiting = awaiting();
+    let host_record = Record {
+        subject: pub_subject(),
+        revision: 1,
+        state: State::RefreshRequested,
+        publication: None,
+        refresh: waiting.refresh.clone(),
+        lookup: None,
+        dirty: false,
+        resolved: None,
+    };
+    let failed = failure(&host_record, false);
+    let original = event(
+        &host_record,
+        Actor::Watcher,
+        Input::DirectoryRefreshFailed(failed.clone()),
+        "old-original-failure",
+    );
+    let ended = directory::transition(
+        &host_record,
+        &original,
+        &source(&host_record, &original, 3010, Vec::new(), None),
+        &policy(),
+    )
+    .expect("original T07");
+    assert_eq!(ended.source, "M15-T07");
+    let old_clock = host_record
+        .refresh
+        .as_ref()
+        .expect("original refresh")
+        .deadline
+        .clone();
+    assert_eq!(ended.clock_changes.len(), 1);
+    let mut expected_clock = old_clock;
+    expected_clock.ended_by = Some(original.identity.clone());
+    assert_eq!(ended.clock_changes, [expected_clock]);
+    let retained: directory::CommittedFailure = serde_json::from_str(
+        &serde_json::to_string(&directory::CommittedFailure {
+            event: original.clone(),
+            transition: ended.clone(),
+        })
+        .expect("canonical original bytes"),
+    )
+    .expect("original restart readback");
+    let mut current = ended.next_state;
+    let mut ended_bytes = 0;
+    for generation in 1..=2048 {
+        let candidate = snapshot(generation, 3020, Vec::new());
+        let input = event(
+            &current,
+            Actor::Watcher,
+            Input::DirectoryPublished(Box::new(candidate)),
+            &format!("cycle-{generation}"),
+        );
+        let next = directory::transition(
+            &current,
+            &input,
+            &source(&current, &input, 3020, Vec::new(), Some(generation)),
+            &policy(),
+        )
+        .expect("real M15 replacement cycle");
+        ended_bytes += serde_json::to_vec(&next.clock_changes)
+            .expect("ended original bytes")
+            .len();
+        current = next.next_state;
+        assert!(
+            serde_json::to_vec(&current)
+                .expect("bounded current state")
+                .len()
+                < 8192
+        );
+    }
+    assert!(
+        ended_bytes > 1024 * 1024,
+        "cycles cross the removed current-record history boundary"
+    );
+    let consume = event(
+        &waiting,
+        Actor::Resolver,
+        Input::DirectoryRefreshFailed(failed),
+        "late-original-consumer",
+    );
+    let mut evidence = source(&waiting, &consume, 3021, Vec::new(), None);
+    evidence.refresh_failure = Some(Box::new(retained));
+    let terminal = directory::transition(&waiting, &consume, &evidence, &policy())
+        .expect("canonical old T07 still finishes exact original caller");
+    assert_eq!(terminal.source, "M15-T17");
+    assert_eq!(terminal.next_state.lookup, waiting.lookup);
+    assert_eq!(terminal.next_state.state, State::Unavailable);
+    assert!(terminal.clock_changes.is_empty());
+    assert_eq!(
+        directory::transition(&waiting, &consume, &evidence, &policy())
+            .expect("same canonical reducer input"),
+        terminal
+    );
 }
 
 #[test]
@@ -1584,7 +1823,6 @@ fn resolver_consumes_only_the_exact_committed_watcher_failure_for_its_original_c
         lookup: None,
         dirty: false,
         resolved: None,
-        retired_deadlines: Vec::new(),
     };
     let failed = failure(&host_record, false);
     let watcher = event(
@@ -1645,8 +1883,7 @@ fn resolver_consumes_only_the_exact_committed_watcher_failure_for_its_original_c
                     .as_mut()
                     .expect("original")
                     .transition
-                    .next_state
-                    .retired_deadlines[0]
+                    .clock_changes[0]
                     .ended_by = None
             }
             4 => {

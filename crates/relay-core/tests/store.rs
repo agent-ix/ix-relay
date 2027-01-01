@@ -547,7 +547,7 @@ fn operator_socket_claim_replaces_address_owner_and_keeps_the_old_queue_record()
     .unwrap();
     r.claim_socket_placement(&old, &claimed).unwrap();
     let revision = r.begin_directory_observation(&old.machine).unwrap();
-    r.publish_directory(&old.machine, revision, std::slice::from_ref(&claimed))
+    r.publish_directory(&revision, &revision.event, std::slice::from_ref(&claimed))
         .unwrap();
     let list = r.agents().unwrap().registrations;
     let prior = list.iter().find(|entry| entry.name == old.name).unwrap();

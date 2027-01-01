@@ -15,6 +15,8 @@ use std::{
 
 use relay_core::Relay;
 
+pub mod directory;
+
 static CASE: AtomicU64 = AtomicU64::new(0);
 
 /// A connected relay, a raw connection to the same Redis, and the prefix

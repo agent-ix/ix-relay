@@ -1152,8 +1152,8 @@ mod recovery {
             .unwrap();
         bus.relay
             .publish_directory(
-                &recipient.machine,
-                revision,
+                &revision,
+                &revision.event,
                 &[recipient.clone(), coordinator.clone()],
             )
             .unwrap();
@@ -1291,7 +1291,7 @@ mod recovery {
         let vacant_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
         assert!(
             bus.relay
-                .publish_directory(&old.machine, vacant_revision, &without_lead)
+                .publish_directory(&vacant_revision, &vacant_revision.event, &without_lead)
                 .unwrap()
         );
         assert!(
@@ -1359,7 +1359,7 @@ mod recovery {
         let occupied_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
         assert!(
             bus.relay
-                .publish_directory(&old.machine, occupied_revision, &occupied)
+                .publish_directory(&occupied_revision, &occupied_revision.event, &occupied)
                 .unwrap()
         );
         assert!(
@@ -1386,7 +1386,7 @@ mod recovery {
         let vacant_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
         assert!(
             bus.relay
-                .publish_directory(&old.machine, vacant_revision, &without_lead)
+                .publish_directory(&vacant_revision, &vacant_revision.event, &without_lead)
                 .unwrap()
         );
         assert_eq!(
@@ -1487,7 +1487,7 @@ mod recovery {
         let directory = bus.relay.directory_entries(&old.machine).unwrap().unwrap();
         let directory_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
         bus.relay
-            .publish_directory(&old.machine, directory_revision, &[])
+            .publish_directory(&directory_revision, &directory_revision.event, &[])
             .unwrap();
         assert!(
             bus.relay
@@ -1497,7 +1497,7 @@ mod recovery {
         );
         let directory_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
         bus.relay
-            .publish_directory(&old.machine, directory_revision, &directory)
+            .publish_directory(&directory_revision, &directory_revision.event, &directory)
             .unwrap();
 
         let registered = bus.relay.agent(&recipient.name).unwrap().unwrap();
@@ -1510,7 +1510,11 @@ mod recovery {
             .collect();
         let directory_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
         bus.relay
-            .publish_directory(&old.machine, directory_revision, &without_recipient)
+            .publish_directory(
+                &directory_revision,
+                &directory_revision.event,
+                &without_recipient,
+            )
             .unwrap();
         assert!(
             bus.relay
@@ -1648,7 +1652,7 @@ mod recovery {
         let mut native_directory = without_recipient.clone();
         native_directory.push(native);
         bus.relay
-            .publish_directory(&old.machine, native_revision, &native_directory)
+            .publish_directory(&native_revision, &native_revision.event, &native_directory)
             .unwrap();
         assert!(
             bus.relay
@@ -1674,7 +1678,7 @@ mod recovery {
         assert_eq!(removed, 1);
         let vacant_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
         bus.relay
-            .publish_directory(&old.machine, vacant_revision, &without_recipient)
+            .publish_directory(&vacant_revision, &vacant_revision.event, &without_recipient)
             .unwrap();
         assert!(
             bus.relay
@@ -1716,7 +1720,7 @@ mod recovery {
         );
         let directory_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
         bus.relay
-            .publish_directory(&old.machine, directory_revision, &directory)
+            .publish_directory(&directory_revision, &directory_revision.event, &directory)
             .unwrap();
 
         let foreign = WorkBinding {

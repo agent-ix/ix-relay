@@ -270,11 +270,16 @@ fn assert_one_qualified_renewal(
     assert_eq!(current.binding.queue, before.binding.queue);
     assert_eq!(current.binding.address, before.binding.address);
     assert_eq!(current.pane, before.pane);
-    assert_eq!(current.request, before.request);
+    assert_eq!(current.admission, before.admission);
     assert_eq!(current.home, before.home);
     assert_eq!(current.fence, before.fence);
     assert_eq!(current.replacement, before.replacement);
-    let original = current.processed.last().unwrap();
+    let original = world
+        .bus
+        .relay
+        .registration_revision_original(&current.binding.identity, current.binding.revision)
+        .unwrap()
+        .unwrap();
     assert_eq!(original.event.kind, Kind::RegistrationRenewed);
     assert_eq!(original.event.native, record.native);
     assert_eq!(original.event.expected_revision, before.binding.revision);
@@ -292,16 +297,9 @@ fn assert_one_qualified_renewal(
     assert_eq!(Some(lease.started.domain.clone()), policy.clock_domain);
     assert!((earliest..=latest).contains(&lease.started.now_ms));
     assert_eq!(lease.ends_at_ms - lease.started.now_ms, 60_000);
-    let mut expected_clocks = before.deadlines.clone();
-    for deadline in &mut expected_clocks {
-        if deadline.purpose == ClockPurpose::Registration && deadline.ended_by.is_none() {
-            deadline.ended_by = Some(original.event.identity.clone());
-        }
-    }
-    expected_clocks.push(lease.clone());
     assert_eq!(
-        current.deadlines, expected_clocks,
-        "only the owning P15 row may replace its original lease; P17 is retained"
+        current.clocks, before.clocks,
+        "only the current P15 is replaced"
     );
     let outputs: Vec<_> = world
         .outboxes()
@@ -334,6 +332,13 @@ fn assert_one_qualified_renewal(
             receipt["committed"]["event"] == serde_json::to_value(&original.event.identity).unwrap()
         })
         .unwrap();
+    let mut ended = before.binding.lease.clone().unwrap();
+    ended.ended_by = Some(original.event.identity.clone());
+    assert_eq!(
+        receipt["committed"]["result"]["Ok"]["clock_changes"],
+        serde_json::to_value(vec![ended]).unwrap(),
+        "exact old P15 closure remains in the canonical original, not current state history"
+    );
     let evidence: relay_core::registration::Evidence =
         serde_json::from_value(receipt["envelope"]["admission"]["evidence"].clone()).unwrap();
     let native = evidence.native.unwrap();

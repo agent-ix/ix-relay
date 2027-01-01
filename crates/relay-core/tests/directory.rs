@@ -67,7 +67,7 @@ fn fenced_enqueue_rejects_replacement_and_preserves_original_session_mail() {
     let revision = bus.relay.begin_directory_observation(&machine).unwrap();
     assert!(
         bus.relay
-            .publish_directory(&machine, revision, std::slice::from_ref(&old))
+            .publish_directory(&revision, &revision.event, std::slice::from_ref(&old))
             .unwrap()
     );
     let recipient = resolved(&mut bus);
@@ -78,7 +78,7 @@ fn fenced_enqueue_rejects_replacement_and_preserves_original_session_mail() {
     let revision = bus.relay.begin_directory_observation(&machine).unwrap();
     assert!(
         bus.relay
-            .publish_directory(&machine, revision, std::slice::from_ref(&new))
+            .publish_directory(&revision, &revision.event, std::slice::from_ref(&new))
             .unwrap()
     );
     assert!(
@@ -100,13 +100,13 @@ fn delayed_and_replayed_publications_cannot_restore_expired_ownership() {
     let new = bus.relay.begin_directory_observation(&machine).unwrap();
     assert!(
         !bus.relay
-            .publish_directory(&machine, old, &[registration("old", "plan")])
+            .publish_directory(&old, &old.event, &[registration("old", "plan")])
             .unwrap()
     );
-    assert!(bus.relay.publish_directory(&machine, new, &[]).unwrap());
+    assert!(bus.relay.publish_directory(&new, &new.event, &[]).unwrap());
     assert!(
         !bus.relay
-            .publish_directory(&machine, new, &[registration("replay", "plan")])
+            .publish_directory(&new, &new.event, &[registration("replay", "plan")])
             .unwrap()
     );
     let _: i64 = redis::cmd("DEL")
@@ -115,7 +115,7 @@ fn delayed_and_replayed_publications_cannot_restore_expired_ownership() {
         .unwrap();
     assert!(
         !bus.relay
-            .publish_directory(&machine, new, &[registration("replay", "plan")])
+            .publish_directory(&new, &new.event, &[registration("replay", "plan")])
             .unwrap()
     );
     assert!(matches!(
@@ -138,7 +138,11 @@ fn socket_only_fallback_does_not_replace_a_snapshot_published_after_the_absence_
     let complete_revision = bus.relay.begin_directory_observation(&machine).unwrap();
     assert!(
         bus.relay
-            .publish_directory(&machine, complete_revision, std::slice::from_ref(&complete))
+            .publish_directory(
+                &complete_revision,
+                &complete_revision.event,
+                std::slice::from_ref(&complete)
+            )
             .unwrap()
     );
 
@@ -170,7 +174,7 @@ fn expired_or_ambiguous_directory_does_not_route_even_with_a_registry_record() {
     let two = registration("two", "plan");
     let revision = bus.relay.begin_directory_observation(&machine).unwrap();
     bus.relay
-        .publish_directory(&machine, revision, &[one.clone(), two])
+        .publish_directory(&revision, &revision.event, &[one.clone(), two])
         .unwrap();
     assert!(matches!(
         bus.relay
@@ -180,7 +184,7 @@ fn expired_or_ambiguous_directory_does_not_route_even_with_a_registry_record() {
     ));
     let revision = bus.relay.begin_directory_observation(&machine).unwrap();
     bus.relay
-        .publish_directory(&machine, revision, &[one])
+        .publish_directory(&revision, &revision.event, &[one])
         .unwrap();
     let recipient = resolved(&mut bus);
     let _: bool = redis::cmd("PEXPIRE")
@@ -204,7 +208,7 @@ fn wrong_log_type_never_leaves_a_partial_enqueue() {
     let machine = "host-c".parse().unwrap();
     let revision = bus.relay.begin_directory_observation(&machine).unwrap();
     bus.relay
-        .publish_directory(&machine, revision, &[registration("one", "plan")])
+        .publish_directory(&revision, &revision.event, &[registration("one", "plan")])
         .unwrap();
     let recipient = resolved(&mut bus);
     let _: () = redis::cmd("SET")

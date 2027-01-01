@@ -672,7 +672,11 @@ impl Fleet {
             relay_ops::enrollment::enroll(&mut relay, lane).unwrap();
         }
         let revision = relay.begin_directory_observation(&machine).unwrap();
-        assert!(relay.publish_directory(&machine, revision, &lanes).unwrap());
+        assert!(
+            relay
+                .publish_directory(&revision, &revision.event, &lanes)
+                .unwrap()
+        );
         for (lane, runs) in lanes.iter().zip(runs) {
             let session = lane.session_id.clone().unwrap();
             daemon.lock().unwrap().threads.insert(

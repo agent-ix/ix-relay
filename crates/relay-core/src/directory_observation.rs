@@ -2,6 +2,9 @@
 // Copyright (C) 2027 Agent-IX
 //! Read-only owning source boundary for genuine M15 observations.
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixture;
+
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
@@ -127,6 +130,7 @@ pub struct DirectoryObservation {
 
 impl DirectoryObservation {
     /// Check complete relevant source readbacks against the exact publication.
+    #[implements("FR-1575-AC-1", "FR-1575-AC-4")]
     pub fn validate_publication(
         &self,
         event: &directory::Event,
@@ -195,6 +199,7 @@ impl DirectoryObservation {
     }
 
     /// Check an actual failed acquisition for this exact admitted refresh/scope.
+    #[implements("FR-1575-AC-1", "FR-1575-AC-4")]
     pub fn validate_failure(
         &self,
         event: &directory::Event,
@@ -300,6 +305,7 @@ fn incomplete() -> Rejection {
 }
 
 /// Read the normalized physical host directly; environment aliases confer no authority.
+#[implements("FR-1575-AC-1")]
 pub fn physical_local_host() -> Result<MachineName, EvidenceGap> {
     MachineName::new(&gethostname::gethostname().to_string_lossy()).map_err(|_| EvidenceGap {
         cause: "physical_local_host_unreadable".into(),

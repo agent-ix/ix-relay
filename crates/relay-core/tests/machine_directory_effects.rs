@@ -20,6 +20,10 @@ use relay_core::{
     Registration, Relay, SessionId, Target,
     config::MachinePolicies,
     directory::{self, EffectKind as D},
+    directory_observation::{
+        DirectoryObservation, DirectoryObservationOwner, DomainReadback, LocalWatcherBinding,
+        ObservationAttempt, ObservationRequest, ObservationResult, SourceAssociation, SourceDomain,
+    },
     machine::{
         Actor, AuthorityEvidence, Committed, DurationPolicy, EvidenceGap, EvidenceRef,
         GenerationRef, IdentityRef, OutboxRecord, Output, RegistrationStatus as Status,
@@ -318,12 +322,121 @@ impl RegistrationOwnerPort for FixtureOwner {
     }
 }
 
+struct FixtureDirectoryOwner {
+    native: Arc<FixtureOwner>,
+    frames: Mutex<BTreeMap<String, DirectoryObservation>>,
+}
+impl FixtureDirectoryOwner {
+    fn capture(&self, attempt: &ObservationAttempt, failure: Option<EvidenceGap>) -> IdentityRef {
+        let source = id(
+            "source_frame",
+            "topology-owner",
+            &Uuid::new_v4().to_string(),
+        );
+        let reference = |issuer: &str, label: &str| EvidenceRef {
+            identity: id("source_read", issuer, label),
+            subject: attempt.subject.clone(),
+            revision: attempt.generation,
+            generation: None,
+        };
+        // The fixture owns this inventory before any candidate array is supplied.
+        let associations = self
+            .native
+            .0
+            .lock()
+            .expect("independent source inventory")
+            .values()
+            .filter(|record| record.metadata.machine == attempt.local.host)
+            .map(|record| SourceAssociation {
+                domain: SourceDomain::Herdr,
+                session: record
+                    .metadata
+                    .session_id
+                    .clone()
+                    .expect("genuine native session"),
+                address: record.request.address.clone(),
+                pane: relay_core::registration::pane_projection(&record.metadata)
+                    .expect("independent actual source coordinates"),
+            })
+            .collect();
+        let result = match failure {
+            Some(gap) => ObservationResult::Failed { gap },
+            None => ObservationResult::Complete {
+                domains: vec![
+                    DomainReadback {
+                        domain: SourceDomain::Herdr,
+                        reference: reference("topology-owner", &format!("{}/herdr", source.id)),
+                    },
+                    DomainReadback {
+                        domain: SourceDomain::Native,
+                        reference: reference("native-owner", &format!("{}/native", source.id)),
+                    },
+                ],
+                associations,
+            },
+        };
+        let observation = DirectoryObservation {
+            request: ObservationRequest {
+                attempt: attempt.clone(),
+                source: source.clone(),
+            },
+            authority: AuthorityEvidence {
+                reference: EvidenceRef {
+                    identity: id("evidence", "directory-watcher", &source.id),
+                    subject: attempt.subject.clone(),
+                    revision: attempt.expected_revision,
+                    generation: None,
+                },
+                actor: owner("directory-watcher"),
+                role: Actor::Watcher,
+                scope: attempt.subject.clone(),
+            },
+            reference: EvidenceRef {
+                identity: source.clone(),
+                subject: attempt.subject.clone(),
+                revision: attempt.generation,
+                generation: None,
+            },
+            result,
+        };
+        self.frames
+            .lock()
+            .expect("retained immutable source frames")
+            .insert(source.id.clone(), observation);
+        source
+    }
+}
+impl DirectoryObservationOwner for FixtureDirectoryOwner {
+    fn local_binding(&self) -> Result<LocalWatcherBinding, EvidenceGap> {
+        Ok(LocalWatcherBinding {
+            host: "directory-fixture".parse().expect("fixture physical host"),
+            watcher: owner("directory-watcher"),
+            topology_owner: owner("topology-owner"),
+            source_instance: id("source_instance", "actual-component-source", "one-process"),
+        })
+    }
+    fn qualify(&self, request: &ObservationRequest) -> Result<DirectoryObservation, EvidenceGap> {
+        self.frames
+            .lock()
+            .expect("source frame readback")
+            .get(&request.source.id)
+            .filter(|frame| frame.request == *request)
+            .cloned()
+            .ok_or_else(|| EvidenceGap {
+                cause: "source_frame_not_observed".into(),
+                owner: "independent component source".into(),
+                subject: Some(request.attempt.subject.clone()),
+            })
+    }
+}
+
 struct Bus {
     relay: Relay,
     raw: redis::Connection,
     url: String,
     prefix: String,
     owner: Arc<FixtureOwner>,
+    directory_owner: Arc<FixtureDirectoryOwner>,
 }
 impl Bus {
     fn new(label: &str, configured: MachinePolicies) -> Self {
@@ -338,17 +451,23 @@ impl Bus {
             .get_connection()
             .expect("test Redis available");
         let owner = Arc::new(FixtureOwner::default());
+        let directory_owner = Arc::new(FixtureDirectoryOwner {
+            native: owner.clone(),
+            frames: Mutex::new(BTreeMap::new()),
+        });
         let relay = Relay::connect(&url, Duration::from_secs(3))
             .expect("test Relay")
             .with_prefix(prefix.clone())
             .with_machine_policies(configured)
-            .with_registration_owner(owner.clone());
+            .with_registration_owner(owner.clone())
+            .with_directory_owner(directory_owner.clone());
         Self {
             relay,
             raw,
             url,
             prefix,
             owner,
+            directory_owner,
         }
     }
     fn restart(&mut self, configured: MachinePolicies) {
@@ -356,12 +475,37 @@ impl Bus {
             .expect("new adapter client")
             .with_prefix(self.prefix.clone())
             .with_machine_policies(configured)
-            .with_registration_owner(self.owner.clone());
+            .with_registration_owner(self.owner.clone())
+            .with_directory_owner(self.directory_owner.clone());
     }
     fn hash(&mut self) -> BTreeMap<String, String> {
         self.raw
             .hgetall(format!("{}machine-authority:v2", self.prefix))
             .expect("actual owning machine hash")
+    }
+    fn directory_receipts(&mut self) -> Vec<(directory::Event, Committed<directory::Transition>)> {
+        self.hash()
+            .iter()
+            .filter(|(field, _)| field.starts_with("event/"))
+            .filter_map(|(_, raw)| {
+                let receipt = value(raw);
+                let event =
+                    serde_json::from_value::<directory::Event>(receipt["envelope"].clone()).ok()?;
+                Some((
+                    event,
+                    serde_json::from_value(receipt["committed"].clone())
+                        .expect("canonical directory disposition"),
+                ))
+            })
+            .collect()
+    }
+    fn receipt(&mut self, event: &IdentityRef) -> String {
+        self.raw
+            .hget(
+                format!("{}machine-authority:v2", self.prefix),
+                format!("event/{}", serde_json::to_string(event).expect("event key")),
+            )
+            .expect("canonical original receipt")
     }
     fn outboxes(&mut self) -> Vec<OutboxRecord> {
         self.hash()
@@ -392,7 +536,8 @@ impl Bus {
         let pending = self.state(record);
         assert_eq!(pending.binding.status, Status::Pending);
         assert_eq!(pending.binding.revision, 1);
-        assert_eq!(pending.deadlines.len(), 1);
+        assert_eq!(pending.deadlines().count(), 1);
+        let original_verification = pending.clocks.verification.clone().expect("original P17");
         let mut observation =
             RegistrationObservation::without_generation(Purpose::Topology, &record.metadata);
         observation.admission = Some(
@@ -409,14 +554,10 @@ impl Bus {
         assert_eq!(transition.next.binding.status, Status::Verified);
         assert_eq!(transition.next.binding.revision, 2);
         assert_eq!(transition.next.binding.native, record.native);
-        assert_eq!(
-            transition.next.deadlines[0].identity,
-            pending.deadlines[0].identity
-        );
-        assert_eq!(
-            transition.next.deadlines[0].ended_by,
-            Some(observation.identity)
-        );
+        let mut ended_verification = original_verification;
+        ended_verification.ended_by = Some(observation.identity);
+        assert_eq!(transition.clock_changes, [ended_verification]);
+        assert!(transition.next.clocks.verification.is_none());
         assert_eq!(
             transition
                 .effects
@@ -447,16 +588,14 @@ impl Bus {
         assert_eq!(live.binding.revision, 3);
         assert_eq!(live.binding.native, record.native);
         assert_eq!(live.binding.queue, record.metadata.name);
-        assert_eq!(live.request, verified.request);
-        assert_eq!(
-            live.deadlines[..verified.deadlines.len()],
-            verified.deadlines
-        );
-        let event = &live
-            .processed
-            .last()
-            .expect("actual T05 original input")
-            .event;
+        assert_eq!(live.admission, verified.admission);
+        assert_eq!(live.clocks, verified.clocks);
+        let original = self
+            .relay
+            .registration_revision_original(&live.binding.identity, live.binding.revision)
+            .expect("canonical revision-original index")
+            .expect("actual T05 original input");
+        let event = &original.event;
         assert_eq!(event.kind, Kind::NativeSessionStarted);
         let records: Vec<_> = self
             .outboxes()
@@ -499,17 +638,68 @@ impl Bus {
         );
         dirty[0].clone()
     }
-    fn publish(&mut self, host: &MachineName, registrations: &[Registration]) -> u64 {
-        let revision = self
+    fn publish(
+        &mut self,
+        host: &MachineName,
+        registrations: &[Registration],
+    ) -> (ObservationAttempt, IdentityRef) {
+        let attempt = self
             .relay
             .begin_directory_observation(host)
             .expect("genuine topology observation fence");
+        let source = self.directory_owner.capture(&attempt, None);
         assert!(
             self.relay
-                .publish_directory(host, revision, registrations)
-                .expect("complete configured-topology publication")
+                .publish_directory(&attempt, &source, registrations)
+                .expect("independent complete source publication")
         );
-        revision
+        (attempt, source)
+    }
+    fn apply_acquired(
+        &mut self,
+        attempt: &ObservationAttempt,
+        source: &IdentityRef,
+        input: directory::Input,
+    ) -> Committed<directory::Transition> {
+        let frame = self
+            .directory_owner
+            .qualify(&ObservationRequest {
+                attempt: attempt.clone(),
+                source: source.clone(),
+            })
+            .expect("actual acquired source frame");
+        let event = directory::Event {
+            identity: attempt.event.clone(),
+            actor: Actor::Watcher,
+            actor_identity: attempt.local.watcher.clone(),
+            subject: attempt.subject.clone(),
+            expected_revision: attempt.expected_revision,
+            model_revision: SPEC_REVISION.into(),
+            input,
+        };
+        let evidence = directory::Evidence {
+            observation: Some(frame.clone()),
+            refresh_failure: None,
+            publication_owner: None,
+            actor: Some(frame.authority),
+            clock: None,
+            observation_fence: None,
+            registrations: directory::RegistrationCut::Unavailable {
+                gap: EvidenceGap {
+                    cause: "backend_must_read_current_M16".into(),
+                    owner: "component fixture".into(),
+                    subject: None,
+                },
+            },
+            references: Vec::new(),
+        };
+        let policy = self
+            .relay
+            .directory_observation_policy()
+            .expect("configured explicit fixture policy");
+        self.relay
+            .apply_directory(&event, &evidence, &policy)
+            .expect("actual owner-qualified source CAS")
     }
     fn attempts(&mut self) -> Vec<(directory::Event, Committed<directory::Transition>)> {
         self.hash()
@@ -802,8 +992,9 @@ fn catalogue_dirty_then_normal_live_publication_acknowledges_only_after_complete
         .relay
         .begin_directory_observation(&record.metadata.machine)
         .expect("actual incomplete observation fence");
+    let incomplete_source = bus.directory_owner.capture(&incomplete, None);
     assert!(
-        matches!(bus.relay.publish_directory(&record.metadata.machine, incomplete, &[]),
+        matches!(bus.relay.publish_directory(&incomplete, &incomplete_source, &[]),
         Err(Error::Machine(ref refusal)) if refusal.code == RejectionCode::EvidenceUnknown)
     );
     assert_eq!(
@@ -900,7 +1091,7 @@ fn superseded_catalogue_is_consumed_but_stale_publication_cannot_ack_new_live_wo
         .maintain_directory(&first.metadata.machine)
         .expect("consumed source does not generate another disposition");
     assert_eq!(bus.hash(), before);
-    let revision = bus.publish(
+    let (attempt, source_frame) = bus.publish(
         &first.metadata.machine,
         std::slice::from_ref(&first.metadata),
     );
@@ -937,8 +1128,8 @@ fn superseded_catalogue_is_consumed_but_stale_publication_cannot_ack_new_live_wo
     assert!(
         bus.relay
             .publish_directory(
-                &first.metadata.machine,
-                revision,
+                &attempt,
+                &source_frame,
                 std::slice::from_ref(&first.metadata)
             )
             .expect("exact original publication replay returns its original disposition")
@@ -1213,4 +1404,557 @@ fn catalogue_consumption_compares_current_registration_at_its_actual_m15_commit(
     );
     assert_published_ack(&mut bus, &record, &dirty);
     assert_eq!(originals(&mut bus, &record), mail);
+}
+
+#[test]
+#[trace("FR-1575-AC-1", "FR-1575-AC-2", "FR-1575-AC-4", "FR-1576-AC-4")]
+fn qualified_failed_acquisition_finishes_only_its_admitted_refresh_and_keeps_dirty_work_pending() {
+    let mut bus = Bus::new("actual-source-failure", policies());
+    let record = NativeRecord::new(bus.relay.relay_now_ms().expect("Redis TIME"), "lead");
+    let catalogue = bus.verified(&record);
+    bus.relay
+        .maintain_directory(&record.metadata.machine)
+        .expect("normal catalogue consumer");
+    let directory_dirty = dirty_effect(&mut bus, &catalogue);
+    let native_dirty = bus.live(&record);
+    let mail = queue_originals(&mut bus, &record);
+    bus.relay
+        .request_directory_refresh(&record.metadata.machine)
+        .expect("actual owning M15-T05 refresh producer");
+    assert!(bus.directory_receipts().iter().any(|(_, receipt)| {
+        receipt
+            .result
+            .as_ref()
+            .is_ok_and(|transition| transition.source == "M15-T05")
+    }));
+    assert!(matches!(
+        bus.relay
+            .directory_recipient(&record.request.address)
+            .expect("normal original lookup"),
+        DirectoryRead::Unavailable
+    ));
+    let foreign_address = "foreign-fixture:effects:lead"
+        .parse()
+        .expect("foreign host lane");
+    assert!(matches!(
+        bus.relay
+            .directory_recipient(&foreign_address)
+            .expect("foreign original lookup"),
+        DirectoryRead::Unavailable
+    ));
+    let pending: Vec<_> = bus
+        .outboxes()
+        .into_iter()
+        .filter(|record| {
+            matches!(&record.output,
+        Output::DirectoryEffect(effect) if effect.kind == D::RequestRefresh)
+        })
+        .collect();
+    assert_eq!(pending.len(), 2);
+    let exact = pending.iter().find(|record| matches!(&record.output, Output::DirectoryEffect(effect)
+        if effect.refresh.as_ref().is_some_and(|refresh| refresh.host == "directory-fixture".parse::<MachineName>().expect("host")))).expect("exact admitted refresh").clone();
+    let foreign = pending
+        .iter()
+        .find(|record| record.identity != exact.identity)
+        .expect("independent foreign refresh")
+        .clone();
+    let admitted = bus
+        .publication(&record)
+        .expect("T05 owning host projection");
+    assert_eq!(admitted.state, directory::State::RefreshRequested);
+    let attempt = bus
+        .relay
+        .begin_directory_observation(&record.metadata.machine)
+        .expect("qualified local attempt");
+    assert_eq!(attempt.refresh, admitted.refresh);
+    let source = bus.directory_owner.capture(
+        &attempt,
+        Some(EvidenceGap {
+            cause: "actual_provider_read_failed".into(),
+            owner: "independent component source".into(),
+            subject: Some(attempt.subject.clone()),
+        }),
+    );
+    let observation = bus
+        .directory_owner
+        .qualify(&ObservationRequest {
+            attempt: attempt.clone(),
+            source: source.clone(),
+        })
+        .expect("actual immutable failed frame");
+    let ObservationResult::Failed { gap } = &observation.result else {
+        panic!("actual failed source")
+    };
+    let gap = gap.clone();
+    let mut changed_payload = directory::Event {
+        identity: attempt.event.clone(),
+        actor: Actor::Watcher,
+        actor_identity: attempt.local.watcher.clone(),
+        subject: attempt.subject.clone(),
+        expected_revision: attempt.expected_revision,
+        model_revision: SPEC_REVISION.into(),
+        input: directory::Input::DirectoryRefreshFailed(directory::RefreshFailure {
+            host: attempt.local.host.clone(),
+            refresh: attempt
+                .refresh
+                .as_ref()
+                .map(|refresh| refresh.identity.clone()),
+            publication_generation: attempt.publication_generation,
+            deadline: None,
+            gap: gap.clone(),
+        }),
+    };
+    let directory::Input::DirectoryRefreshFailed(failure) = &mut changed_payload.input else {
+        panic!("failure input")
+    };
+    failure.gap.cause = "caller_changed_payload".into();
+    let evidence = directory::Evidence {
+        observation: Some(observation),
+        refresh_failure: None,
+        publication_owner: None,
+        actor: None,
+        clock: None,
+        observation_fence: None,
+        registrations: directory::RegistrationCut::Unavailable { gap },
+        references: Vec::new(),
+    };
+    let before = bus.hash();
+    assert!(
+        matches!(bus.relay.apply_directory(&changed_payload, &evidence, &policies().directory.expect("owning policy")), Err(Error::Machine(ref refusal)) if refusal.code == RejectionCode::EvidenceUnknown)
+    );
+    assert_eq!(
+        bus.hash(),
+        before,
+        "caller payload cannot replace independently acquired failure"
+    );
+    for wrong in ["issuer", "source", "host", "refresh", "source-instance"] {
+        let mut changed = attempt.clone();
+        let mut frame = source.clone();
+        match wrong {
+            "issuer" => changed.event.issuer = "foreign-watcher".into(),
+            "source" => frame.id = "never-acquired".into(),
+            "host" => changed.local.host = "foreign-fixture".parse().expect("host"),
+            "refresh" => {
+                changed.refresh.as_mut().expect("refresh").identity.id = "another-refresh".into()
+            }
+            "source-instance" => changed.local.source_instance.id = "another-process".into(),
+            _ => unreachable!(),
+        }
+        let before = bus.hash();
+        assert!(
+            matches!(bus.relay.fail_directory_observation(&changed, &frame), Err(Error::Machine(ref refusal)) if refusal.code == RejectionCode::EvidenceUnknown),
+            "{wrong}"
+        );
+        assert_eq!(bus.hash(), before, "unobserved {wrong} grants no effects");
+    }
+    bus.relay
+        .fail_directory_observation(&attempt, &source)
+        .expect("normal genuine failed acquisition");
+    let receipt_bytes = bus.receipt(&attempt.event);
+    let receipt = value(&receipt_bytes);
+    assert_eq!(receipt["context"]["schema_version"], 3);
+    let event: directory::Event =
+        serde_json::from_value(receipt["envelope"].clone()).expect("canonical T07 input");
+    let committed: Committed<directory::Transition> =
+        serde_json::from_value(receipt["committed"].clone()).expect("canonical T07 disposition");
+    let transition = committed.result.expect("actual T07");
+    assert_eq!(transition.source, "M15-T07");
+    assert_eq!(
+        transition
+            .effects
+            .iter()
+            .map(|effect| effect.kind)
+            .collect::<Vec<_>>(),
+        [D::FinishRefresh]
+    );
+    assert_eq!(transition.emitted_events.len(), 1);
+    assert_eq!(
+        transition.emitted_events[0].kind,
+        directory::EmissionKind::DirectoryRefreshFailed
+    );
+    assert_eq!(transition.emitted_events[0].causation, event.identity);
+    let mut ended = admitted
+        .refresh
+        .as_ref()
+        .expect("admitted original")
+        .deadline
+        .clone();
+    ended.ended_by = Some(attempt.event.clone());
+    assert_eq!(transition.clock_changes, [ended]);
+    assert!(transition.next_state.refresh.is_none());
+    let acknowledged = bus
+        .relay
+        .machine_outbox(&exact.identity)
+        .expect("exact request readback")
+        .expect("original retained");
+    let mut expected = exact;
+    expected.acknowledgement = Some(EvidenceRef {
+        identity: attempt.event.clone(),
+        subject: attempt.subject.clone(),
+        revision: transition.next_state.revision,
+        generation: None,
+    });
+    assert_eq!(acknowledged, expected);
+    for pending in [&foreign, &native_dirty, &directory_dirty] {
+        assert_eq!(
+            bus.relay
+                .machine_outbox(&pending.identity)
+                .expect("pending original"),
+            Some(pending.clone())
+        );
+    }
+    let terminal: Vec<_> = bus
+        .directory_receipts()
+        .into_iter()
+        .filter(|(_, result)| {
+            result
+                .result
+                .as_ref()
+                .is_ok_and(|transition| transition.source == "M15-T17")
+        })
+        .collect();
+    assert_eq!(
+        terminal.len(),
+        1,
+        "only exact admitted caller consumes E133"
+    );
+    assert!(
+        terminal[0]
+            .1
+            .result
+            .as_ref()
+            .expect("terminal")
+            .clock_changes
+            .is_empty()
+    );
+    assert!(
+        bus.relay
+            .take_directory_refresh(&record.metadata.machine)
+            .expect("dirty work survives failure")
+    );
+    let before = bus.hash();
+    bus.restart(policies());
+    bus.relay
+        .fail_directory_observation(&attempt, &source)
+        .expect("canonical failure replay after restart");
+    assert_eq!(bus.hash(), before);
+    assert_eq!(bus.receipt(&attempt.event), receipt_bytes);
+    assert_eq!(originals(&mut bus, &record), mail);
+    bus.publish(
+        &record.metadata.machine,
+        std::slice::from_ref(&record.metadata),
+    );
+    assert_published_ack(&mut bus, &record, &native_dirty);
+    assert_eq!(
+        bus.relay
+            .machine_outbox(&foreign.identity)
+            .expect("foreign request pending"),
+        Some(foreign)
+    );
+}
+
+#[test]
+#[trace("FR-1575-AC-1", "FR-1575-AC-4")]
+fn missing_or_unobserved_source_stays_unknown_without_publication_or_failed_refresh_effects() {
+    let mut bus = Bus::new("source-unavailable", policies());
+    let host = "directory-fixture".parse().expect("local host");
+    let address = "directory-fixture:effects:missing"
+        .parse()
+        .expect("caller address");
+    assert!(matches!(
+        bus.relay
+            .directory_recipient(&address)
+            .expect("actual admitted refresh"),
+        DirectoryRead::Unavailable
+    ));
+    let attempt = bus
+        .relay
+        .begin_directory_observation(&host)
+        .expect("qualified source binding");
+    let never_read = id("source_frame", "topology-owner", "never-read");
+    let before = bus.hash();
+    assert!(
+        matches!(bus.relay.fail_directory_observation(&attempt, &never_read), Err(Error::Machine(ref refusal)) if refusal.code == RejectionCode::EvidenceUnknown)
+    );
+    assert!(
+        matches!(bus.relay.publish_directory(&attempt, &never_read, &[]), Err(Error::Machine(ref refusal)) if refusal.code == RejectionCode::EvidenceUnknown)
+    );
+    assert_eq!(bus.hash(), before);
+    bus.relay.install_directory_owner(Arc::new(
+        relay_core::directory_observation::UnavailableDirectoryOwner,
+    ));
+    assert!(
+        matches!(bus.relay.begin_directory_observation(&host), Err(Error::Machine(ref refusal)) if refusal.code == RejectionCode::EvidenceUnknown)
+    );
+    assert!(
+        matches!(bus.relay.fail_directory_observation(&attempt, &never_read), Err(Error::Machine(ref refusal)) if refusal.code == RejectionCode::EvidenceUnknown)
+    );
+    assert_eq!(bus.hash(), before);
+    assert!(!bus.directory_receipts().iter().any(|(_, committed)| {
+        committed
+            .result
+            .as_ref()
+            .is_ok_and(|transition| transition.source == "M15-T07")
+    }));
+    assert!(
+        bus.relay
+            .take_directory_refresh(&host)
+            .expect("unqualified source cannot settle admitted work")
+    );
+}
+
+#[test]
+#[trace("FR-1575-AC-1", "FR-1575-AC-2", "FR-1575-AC-4", "NFR-002")]
+fn repeated_actual_m15_publications_keep_current_record_bounded_and_old_t07_replay_unchanged() {
+    let mut configured = policies();
+    configured
+        .directory
+        .as_mut()
+        .expect("directory policy")
+        .publication_lease
+        .as_mut()
+        .expect("P13")
+        .duration_ms = 86_400_000;
+    configured
+        .directory
+        .as_mut()
+        .expect("directory policy")
+        .refresh
+        .as_mut()
+        .expect("P14")
+        .duration_ms = 86_400_000;
+    let mut bus = Bus::new("bounded-original-clocks", configured.clone());
+    let host: MachineName = "directory-fixture".parse().expect("source host");
+    let address = "directory-fixture:effects:original"
+        .parse()
+        .expect("original caller lane");
+    bus.relay
+        .request_directory_refresh(&host)
+        .expect("actual M15-T05 before caller join");
+    assert!(bus.directory_receipts().iter().any(|(_, receipt)| {
+        receipt
+            .result
+            .as_ref()
+            .is_ok_and(|transition| transition.source == "M15-T05")
+    }));
+    assert!(matches!(
+        bus.relay
+            .directory_recipient(&address)
+            .expect("real T16/T05 producer"),
+        DirectoryRead::Unavailable
+    ));
+    let attempt = bus
+        .relay
+        .begin_directory_observation(&host)
+        .expect("real failed acquisition attempt");
+    let source = bus.directory_owner.capture(
+        &attempt,
+        Some(EvidenceGap {
+            cause: "actual_read_failure".into(),
+            owner: "independent component source".into(),
+            subject: Some(attempt.subject.clone()),
+        }),
+    );
+    let frame = bus
+        .directory_owner
+        .qualify(&ObservationRequest {
+            attempt: attempt.clone(),
+            source: source.clone(),
+        })
+        .expect("actual failed read");
+    let ObservationResult::Failed { gap } = frame.result else {
+        panic!("actual failure frame");
+    };
+    let failed = bus.apply_acquired(
+        &attempt,
+        &source,
+        directory::Input::DirectoryRefreshFailed(directory::RefreshFailure {
+            host: host.clone(),
+            refresh: attempt
+                .refresh
+                .as_ref()
+                .map(|refresh| refresh.identity.clone()),
+            publication_generation: attempt.publication_generation,
+            deadline: None,
+            gap,
+        }),
+    );
+    assert_eq!(failed.result.expect("actual T07").source, "M15-T07");
+    let original = bus.receipt(&attempt.event);
+    let awaiting = bus
+        .directory_receipts()
+        .into_iter()
+        .find(|(_, committed)| {
+            committed.result.as_ref().is_ok_and(|transition| {
+                transition.next_state.state == directory::State::AwaitingRefresh
+            })
+        })
+        .expect("actual original caller remains awaiting its independently scheduled Resolver");
+    let mut ended_bytes = 0;
+    let mut closed_originals = Vec::new();
+    let mut cycles = 0;
+    while ended_bytes <= 1024 * 1024 {
+        cycles += 1;
+        assert!(
+            cycles <= 4096,
+            "history boundary reached within bounded fixture cycles"
+        );
+        let publication = bus
+            .relay
+            .begin_directory_observation(&host)
+            .expect("actual publication scope");
+        let source = bus.directory_owner.capture(&publication, None);
+        let frame = bus
+            .directory_owner
+            .qualify(&ObservationRequest {
+                attempt: publication.clone(),
+                source: source.clone(),
+            })
+            .expect("independent complete source");
+        let policy = bus
+            .relay
+            .directory_observation_policy()
+            .expect("fixture policy");
+        let deadline = relay_core::machine::Deadline::try_start(
+            relay_core::machine::derived_identity(&publication.event, "P13-original"),
+            publication.subject.clone(),
+            None,
+            relay_core::machine::ClockPurpose::Publication,
+            publication.event.clone(),
+            publication.expected_revision + 1,
+            policy.publication_lease.expect("explicit P13"),
+            relay_core::machine::ClockEvidence {
+                authority: policy.clock.expect("actual clock binding"),
+                domain: policy.clock_domain.expect("clock domain"),
+                now_ms: bus.relay.relay_now_ms().expect("actual Redis TIME"),
+            },
+        )
+        .expect("actual original publication clock");
+        let committed = bus.apply_acquired(
+            &publication,
+            &source,
+            directory::Input::DirectoryPublished(Box::new(directory::PublicationSnapshot {
+                host: host.clone(),
+                generation: publication.generation,
+                watcher: publication.local.watcher.clone(),
+                coverage: directory::Coverage::Complete {
+                    host: host.clone(),
+                    proof: frame.reference,
+                },
+                bindings: Vec::new(),
+                deadline,
+            })),
+        );
+        assert!(!committed.replay);
+        let raw = bus.receipt(&publication.event);
+        let receipt = value(&raw);
+        let committed: Committed<directory::Transition> =
+            serde_json::from_value(receipt["committed"].clone())
+                .expect("actual publication receipt");
+        let transition = committed.result.expect("real publication cycle");
+        assert_eq!(
+            transition.source,
+            if cycles == 1 { "M15-T01" } else { "M15-T02" }
+        );
+        for closed in &transition.clock_changes {
+            ended_bytes += serde_json::to_vec(closed)
+                .expect("original ended clock")
+                .len()
+                + usize::from(!closed_originals.is_empty());
+            closed_originals.push(closed.clone());
+        }
+        let current = bus
+            .relay
+            .directory_state(&attempt.subject)
+            .expect("actual current record")
+            .expect("publication state");
+        assert!(
+            serde_json::to_vec(&current)
+                .expect("bounded current encoding")
+                .len()
+                < 8192
+        );
+        assert_eq!(current, transition.next_state);
+    }
+    assert!(cycles > 1);
+    assert!(
+        serde_json::to_vec(&closed_originals)
+            .expect("actual former deadline history representation")
+            .len()
+            > 1024 * 1024
+    );
+    assert_eq!(
+        bus.relay
+            .directory_state(&awaiting.0.subject)
+            .expect("actual caller cut")
+            .expect("caller")
+            .state,
+        directory::State::AwaitingRefresh
+    );
+    bus.relay.install_directory_owner(Arc::new(
+        relay_core::directory_observation::UnavailableDirectoryOwner,
+    ));
+    bus.relay.maintain_directory(&host).expect(
+        "Resolver consumes exact old T07 after later host cycles without a provider reread",
+    );
+    let terminal = bus
+        .directory_receipts()
+        .into_iter()
+        .find(|(_, receipt)| {
+            receipt.result.as_ref().is_ok_and(|transition| {
+                transition.source == "M15-T17"
+                    && transition.next_state.subject == awaiting.0.subject
+            })
+        })
+        .expect("actual late original-failure completion");
+    let terminal_bytes = bus.receipt(&terminal.0.identity);
+    assert_eq!(
+        terminal
+            .1
+            .result
+            .as_ref()
+            .expect("actual T17")
+            .next_state
+            .state,
+        directory::State::Unavailable
+    );
+    assert_eq!(bus.receipt(&attempt.event), original);
+    let before = bus.hash();
+    bus.restart(configured);
+    bus.relay
+        .fail_directory_observation(&attempt, &source)
+        .expect("old original failure replay beyond former record limit");
+    assert_eq!(
+        bus.hash(),
+        before,
+        "replay adds no lease, clock, result, or receipt"
+    );
+    assert_eq!(bus.receipt(&attempt.event), original);
+    assert_eq!(bus.receipt(&terminal.0.identity), terminal_bytes);
+    let replay = bus
+        .relay
+        .apply_directory(
+            &terminal.0,
+            &directory::Evidence {
+                observation: None,
+                refresh_failure: None,
+                publication_owner: None,
+                actor: None,
+                clock: None,
+                observation_fence: None,
+                registrations: directory::RegistrationCut::Unavailable {
+                    gap: EvidenceGap {
+                        cause: "replay_needs_no_new_source".into(),
+                        owner: "fixture".into(),
+                        subject: None,
+                    },
+                },
+                references: Vec::new(),
+            },
+            &policies().directory.expect("exact owning policy"),
+        )
+        .expect("canonical caller replay uses original receipt");
+    assert!(replay.replay);
+    assert_eq!(replay.result, terminal.1.result);
+    assert_eq!(bus.hash(), before);
 }

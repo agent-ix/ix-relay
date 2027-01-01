@@ -407,7 +407,7 @@ fn tc_012_07_peek_as_resolves_only_a_unique_verified_address() {
     let revision = relay.begin_directory_observation(&machine).unwrap();
     assert!(
         relay
-            .publish_directory(&machine, revision, std::slice::from_ref(&first))
+            .publish_directory(&revision, &revision.event, std::slice::from_ref(&first))
             .unwrap()
     );
 
@@ -442,7 +442,7 @@ fn tc_012_07_peek_as_resolves_only_a_unique_verified_address() {
     let revision = relay.begin_directory_observation(&machine).unwrap();
     assert!(
         relay
-            .publish_directory(&machine, revision, &[first, second])
+            .publish_directory(&revision, &revision.event, &[first, second])
             .unwrap()
     );
     let mut cmd = support::base_cmd(&["inbox", "--peek", "--as", "hub:EA:code"], None);

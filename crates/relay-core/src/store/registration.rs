@@ -730,6 +730,7 @@ impl<'a> Snapshot<'a> {
             .into());
         };
         if recorded.event.identity != *identity
+            || recorded.event.model_revision != machine::SPEC_REVISION
             || receipt.committed.event != *identity
             || !receipt
                 .committed
@@ -1239,7 +1240,10 @@ impl Snapshot<'_> {
                 _ => {}
             }
             evidence.actor = Some(qualified.authority.clone());
-            evidence.references.push(qualified.reference.clone());
+            evidence.references = vec![
+                qualified.authority.reference.clone(),
+                qualified.reference.clone(),
+            ];
             self.directory_observation = Some(qualified.clone());
             evidence.observation = Some(qualified);
         }

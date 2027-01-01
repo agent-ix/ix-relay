@@ -195,7 +195,7 @@ fn setup_session(test: &str, recipient_session: &str) -> Option<(Bus, Registrati
         .unwrap();
     assert!(
         bus.relay
-            .publish_directory(&receiver.machine, rev, &[receiver.clone(), sender.clone()])
+            .publish_directory(&rev, &rev.event, &[receiver.clone(), sender.clone()])
             .unwrap()
     );
     Some((bus, receiver, sender))

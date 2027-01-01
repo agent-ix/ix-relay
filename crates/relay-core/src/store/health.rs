@@ -487,22 +487,17 @@ impl Relay {
         Ok(out)
     }
 
-    /// Sets `name`'s `last_seen_ms` to `now_ms`, but only if the registration is
-    /// still exactly the one the caller read (its `last_seen_ms` was
-    /// `seen_last_seen_ms`) and `now_ms` is newer. Returns whether it changed
-    /// anything: `false` when `name` is gone (a pruned lead is never brought
-    /// back), was registered again meanwhile (that registration is fresher) or
-    /// is already as fresh.
-    ///
-    /// Compare-and-set on the stored JSON, like [`Relay::refresh_place`]: the
-    /// new value is spliced into what was read, so members a newer binary wrote
-    /// survive. The script is the guard against a prune or a re-registration
-    /// between the read and the write.
+    /// Qualify native presence for the exact owning registration and diagnostic
+    /// snapshot identified by `seen_last_seen_ms`. The owning row commits its
+    /// approved lease and actual Redis-time diagnostic stamp together. Caller
+    /// `now_ms` supplies no clock or presence authority. Returns false if the
+    /// binding/metadata changed before CAS or no current registration exists.
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Redis`] when Redis fails or times out; [`crate::Error::Decode`] when the
-    /// stored record is not a registration.
+    /// Typed owning-evidence refusal when native/policy qualification is unknown;
+    /// Redis/codec errors when the exact current cut cannot be read.
+    #[implements("FR-042-AC-3", "FR-042-AC-6", "FR-1576-AC-2")]
     pub fn touch_last_seen(
         &mut self,
         name: &AgentName,
@@ -512,9 +507,9 @@ impl Relay {
         self.touch_last_seen_between(name, seen_last_seen_ms, now_ms, |_| Ok(()))
     }
 
-    /// [`Relay::touch_last_seen`] running `between` after the read and before the
-    /// script: the seam a test uses to change the registration in exactly the
-    /// window the script guards.
+    /// Run `between` after the read; the owning CAS still compares the complete
+    /// original binding and metadata after qualification.
+    #[implements("FR-042-AC-6", "FR-1576-AC-2")]
     fn touch_last_seen_between(
         &mut self,
         name: &AgentName,

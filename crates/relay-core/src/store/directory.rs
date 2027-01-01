@@ -80,9 +80,16 @@ impl Relay {
             let event = self
                 .directory_original_event(&attempt.event)?
                 .ok_or_else(|| unknown("failed acquisition original input is missing"))?;
+            if !matches!(event.input, directory::Input::DirectoryRefreshFailed(_)) {
+                return Err(Rejection::new(
+                    RejectionCode::IdentityConflict,
+                    "failed acquisition changed its original input kind",
+                )
+                .into());
+            }
             self.apply_directory(&event, &evidence(&event), &policy)?
                 .result?;
-            return self.maintain_directory(&attempt.local.host);
+            return Ok(());
         }
         let observation = self
             .directory_owner
@@ -485,12 +492,14 @@ impl Relay {
         let mut source = evidence(&event);
         source.actor = Some(observation.authority.clone());
         source.observation = Some(observation);
-        let result = self.apply_directory(&event, &source, &policy)?.result?;
+        let committed = self.apply_directory(&event, &source, &policy)?;
+        let replay = committed.replay;
+        let result = committed.result?;
         let written = result
             .effects
             .iter()
             .any(|effect| effect.kind == directory::EffectKind::WritePublication);
-        if written {
+        if written && !replay {
             self.maintain_directory(machine)?;
         }
         Ok(written)
@@ -854,6 +863,7 @@ impl Relay {
         )))
     }
     /// Allocate the shared monotonic fence before querying local Herdr.
+    #[implements("FR-1575-AC-1", "FR-1575-AC-4")]
     pub fn begin_directory_observation(
         &mut self,
         machine: &MachineName,

@@ -3732,3 +3732,56 @@ fn original_admission_and_clock_producer_reads_require_exact_canonical_scope() {
         );
     }
 }
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4")]
+fn accepted_and_refused_originals_replay_without_fresh_policy_or_evidence_upgrade() {
+    let state = at(Status::Live);
+    let (event, evidence, policy) = inputs(
+        &state,
+        Kind::RegistrationRenewed,
+        Actor::Watcher,
+        "canonical-refused-replay",
+    );
+    let mut missing = evidence.clone();
+    missing.native = None;
+    let refusal = registration::transition(&state, &event, &missing, &policy)
+        .expect_err("actual native gap refuses this input");
+    assert_eq!(refusal.code, RejectionCode::EvidenceUnknown);
+    let accepted = registration::transition(&state, &event, &evidence, &policy)
+        .expect("counterfactual fresh input with qualified evidence would renew");
+    let mut original = evidence.clone();
+    original.original = OriginalLookup::Rejected {
+        event: Box::new(event.clone()),
+        rejection: refusal.clone(),
+    };
+    assert_eq!(
+        registration::transition(&state, &event, &original, &policy)
+            .expect_err("later evidence cannot rewrite its canonical refusal"),
+        refusal
+    );
+    let mut changed = event.clone();
+    changed.actor_identity.id.push_str("-changed");
+    assert_eq!(
+        registration::transition(&state, &changed, &original, &policy)
+            .expect_err("same ID changed refused envelope")
+            .code,
+        RejectionCode::IdentityConflict
+    );
+    original.original = OriginalLookup::Present(Box::new(RecordedEvent {
+        event: Box::new(event.clone()),
+        disposition: accepted.disposition.clone(),
+    }));
+    let mut unavailable = policy;
+    unavailable.model_revision = "current-policy-unavailable".into();
+    unavailable.heartbeat = None;
+    unavailable.roles.clear();
+    let replay = registration::transition(&accepted.next, &event, &original, &unavailable)
+        .expect("canonical accepted readback needs no new approval/effects");
+    assert!(replay.replay);
+    assert_eq!(replay.next, accepted.next);
+    assert_eq!(replay.disposition, accepted.disposition);
+    assert!(
+        replay.effects.is_empty() && replay.emissions.is_empty() && replay.clock_changes.is_empty()
+    );
+}

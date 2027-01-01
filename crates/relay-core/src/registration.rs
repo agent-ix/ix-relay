@@ -219,6 +219,13 @@ pub enum OriginalLookup {
     },
     /// Exact immutable accepted envelope and original disposition.
     Present(Box<RecordedEvent>),
+    /// Exact immutable refused envelope and diagnostic from the same ledger.
+    Rejected {
+        /// Original normalized input whose exact refusal was committed.
+        event: Box<Event>,
+        /// Original typed refusal, never upgraded by later evidence/policy.
+        rejection: Rejection,
+    },
 }
 
 /// Exact immutable replacement-business phase read at the owning cut.
@@ -2662,10 +2669,29 @@ pub fn transition(
     evidence: &Evidence,
     policy: &Policy,
 ) -> Result<Transition, Rejection> {
-    validate(state, event, policy)?;
+    if let OriginalLookup::Rejected {
+        event: original,
+        rejection,
+    } = &evidence.original
+    {
+        if original.identity != event.identity || original.subject != state.binding.identity {
+            return Err(Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "refused original lookup names a foreign event or subject",
+            ));
+        }
+        if !original.same_envelope(event)? {
+            return Err(Rejection::new(
+                RejectionCode::IdentityConflict,
+                "event identity changed its original refused envelope",
+            ));
+        }
+        return Err(rejection.clone());
+    }
     if let OriginalLookup::Present(recorded) = &evidence.original {
         if recorded.event.identity != event.identity
             || recorded.event.subject != state.binding.identity
+            || recorded.event.model_revision != machine::SPEC_REVISION
         {
             return Err(Rejection::new(
                 RejectionCode::EvidenceUnknown,
@@ -2698,6 +2724,7 @@ pub fn transition(
             "exact original-event absence was not read at the owning cut",
         ));
     }
+    validate(state, event, policy)?;
     if evidence.producers.len() > 5
         || state.admission.as_ref().is_some_and(|reference| {
             evidence

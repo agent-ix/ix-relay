@@ -86,7 +86,7 @@ impl Bus {
             relay_ops::enrollment::enroll(&mut relay, &registration).unwrap();
             let revision = relay.begin_directory_observation(&machine).unwrap();
             relay
-                .publish_directory(&machine, revision, &[registration])
+                .publish_directory(&revision, &revision.event, &[registration])
                 .unwrap();
         }
         Self {
@@ -655,7 +655,7 @@ fn sender_and_status_query_expose_mid_turn_age_and_transport_acknowledgement() {
     let machine = "hub".parse().unwrap();
     let revision = bus.relay.begin_directory_observation(&machine).unwrap();
     bus.relay
-        .publish_directory(&machine, revision, &[])
+        .publish_directory(&revision, &revision.event, &[])
         .unwrap();
     let gone = query();
     let value: serde_json::Value = serde_json::from_str(&gone.stdout).unwrap();

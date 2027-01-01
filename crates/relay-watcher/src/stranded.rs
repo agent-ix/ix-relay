@@ -737,6 +737,7 @@ pub(crate) mod tests {
         pub(crate) struct QualifiedBus {
             pub(crate) bus: Bus,
             pub(crate) owner: Arc<Owner>,
+            pub(crate) directory: Arc<relay_test_support::directory::DirectorySource>,
         }
         impl QualifiedBus {
             pub(crate) fn new(label: &str) -> Self {
@@ -747,15 +748,59 @@ pub(crate) mod tests {
                     Bus::connect(label).expect("explicit test Redis; no skipped contract");
                 bus.prefix = format!("test:qualified-watcher:{label}:{}:", Uuid::new_v4());
                 let owner = Arc::new(Owner::default());
+                let directory = Arc::new(relay_test_support::directory::DirectorySource::new(
+                    relay_core::directory_observation::LocalWatcherBinding {
+                        host: "hub".parse().unwrap(),
+                        watcher: self::owner("directory-watcher"),
+                        topology_owner: self::owner("topology-owner"),
+                        source_instance: id(
+                            "source_instance",
+                            "topology-owner",
+                            &Uuid::new_v4().to_string(),
+                        ),
+                    },
+                    self::owner("native-owner"),
+                ));
                 bus.relay = Relay::connect(&bus.url, Duration::from_secs(3))
                     .expect("test Relay")
                     .with_prefix(bus.prefix.clone())
                     .with_machine_policies(policies())
-                    .with_registration_owner(owner.clone());
-                Self { bus, owner }
+                    .with_registration_owner(owner.clone())
+                    .with_directory_owner(directory.clone());
+                Self {
+                    bus,
+                    owner,
+                    directory,
+                }
             }
             pub(crate) fn set_source(&self, record: &NativeRecord) {
                 self.owner.set_source(record);
+                let session = record.native.subject.id.parse().unwrap();
+                let (Ok(pane), Some(address)) = (
+                    relay_core::registration::pane_projection(&record.metadata),
+                    record.metadata.full_address(),
+                ) else {
+                    self.directory.unresolved(
+                        session,
+                        EvidenceGap {
+                            cause: "independent_source_location_unknown".into(),
+                            owner: "controlled watcher source".into(),
+                            subject: Some(record.subject.clone()),
+                        },
+                    );
+                    return;
+                };
+                self.directory
+                    .observe(relay_core::directory_observation::SourceAssociation {
+                        domain: if pane.is_some() {
+                            relay_core::directory_observation::SourceDomain::Herdr
+                        } else {
+                            relay_core::directory_observation::SourceDomain::Native
+                        },
+                        session,
+                        address,
+                        pane,
+                    });
             }
             pub(crate) fn state(&mut self, record: &NativeRecord) -> State {
                 self.bus
@@ -782,6 +827,31 @@ pub(crate) mod tests {
                     })
                     .collect()
             }
+            pub(crate) fn transition(
+                &mut self,
+                state: &State,
+            ) -> relay_core::registration::Transition {
+                let original = self
+                    .bus
+                    .relay
+                    .registration_revision_original(&state.binding.identity, state.binding.revision)
+                    .unwrap()
+                    .unwrap();
+                let field = format!(
+                    "event/{}",
+                    serde_json::to_string(&original.event.identity).unwrap()
+                );
+                let raw = self
+                    .hash()
+                    .remove(&field)
+                    .expect("actual canonical original receipt");
+                let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                let transition: relay_core::registration::Transition =
+                    serde_json::from_value(receipt["value"]["committed"]["result"]["Ok"].clone())
+                        .unwrap();
+                assert_eq!(transition.disposition, original.disposition);
+                transition
+            }
             pub(crate) fn verified(&mut self, record: &NativeRecord) -> State {
                 self.set_source(record);
                 self.bus
@@ -791,7 +861,8 @@ pub(crate) mod tests {
                 let pending = self.state(record);
                 assert_eq!(pending.binding.status, Status::Pending);
                 assert_eq!(pending.binding.revision, 1);
-                assert_eq!(pending.deadlines.len(), 1);
+                assert_eq!(pending.deadlines().count(), 1);
+                let original_deadline = pending.clocks.verification.clone().unwrap();
                 self.bus
                     .relay
                     .observe_registration_topology(&record.metadata)
@@ -799,17 +870,17 @@ pub(crate) mod tests {
                 let verified = self.state(record);
                 assert_eq!(verified.binding.status, Status::Verified);
                 assert_eq!(verified.binding.revision, 2);
-                assert_eq!(
-                    verified.deadlines[0].identity,
-                    pending.deadlines[0].identity
-                );
-                let cause = &verified
-                    .processed
-                    .last()
-                    .expect("actual verification input")
-                    .event
-                    .identity;
-                assert_eq!(verified.deadlines[0].ended_by.as_ref(), Some(cause));
+                assert!(verified.clocks.verification.is_none());
+                let original = self
+                    .bus
+                    .relay
+                    .registration_revision_original(
+                        &verified.binding.identity,
+                        verified.binding.revision,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let cause = &original.event.identity;
                 let outputs: Vec<_> = self
                     .outboxes()
                     .into_iter()
@@ -819,6 +890,9 @@ pub(crate) mod tests {
                 for kind in [F::BindRegistration, F::CancelVerificationDeadline] {
                     assert_eq!(outputs.iter().filter(|item| matches!(&item.output, Output::RegistrationEffect(effect) if effect.kind == kind && effect.binding == verified.binding)).count(), 1);
                 }
+                let mut closed = original_deadline;
+                closed.ended_by = Some(cause.clone());
+                assert_eq!(outputs.iter().filter(|item| matches!(&item.output, Output::RegistrationEffect(effect) if effect.kind == F::CancelVerificationDeadline && effect.deadline.as_ref() == Some(&closed))).count(), 1);
                 assert_eq!(outputs.iter().filter(|item| matches!(&item.output, Output::RegistrationEvent(event) if event.kind == relay_core::registration::EmissionKind::RegistrationVerified && event.binding == verified.binding)).count(), 1);
                 verified
             }
@@ -836,17 +910,15 @@ pub(crate) mod tests {
                 assert_eq!(live.binding.status, Status::Live);
                 assert_eq!(live.binding.revision, 3);
                 assert_eq!(live.binding.native, record.native);
-                assert_eq!(live.request, verified.request);
-                assert_eq!(
-                    live.deadlines[..verified.deadlines.len()],
-                    verified.deadlines
-                );
-                let cause = &live
-                    .processed
-                    .last()
-                    .expect("actual first-presence input")
-                    .event
-                    .identity;
+                assert_eq!(live.admission, verified.admission);
+                assert_eq!(live.clocks, verified.clocks);
+                let original = self
+                    .bus
+                    .relay
+                    .registration_revision_original(&live.binding.identity, live.binding.revision)
+                    .unwrap()
+                    .unwrap();
+                let cause = &original.event.identity;
                 let outputs: Vec<_> = self
                     .outboxes()
                     .into_iter()
@@ -930,7 +1002,8 @@ pub(crate) mod tests {
                     .expect("new qualified client")
                     .with_prefix(self.bus.prefix.clone())
                     .with_machine_policies(policies())
-                    .with_registration_owner(self.owner.clone());
+                    .with_registration_owner(self.owner.clone())
+                    .with_directory_owner(self.directory.clone());
             }
             pub(crate) fn native_v1(&mut self) {
                 self.bus.relay = Relay::connect(&self.bus.url, Duration::from_secs(3))
@@ -1226,8 +1299,8 @@ pub(crate) mod tests {
         expected.status = Status::Unverified;
         expected.revision = 4;
         assert_eq!(held.binding, expected);
-        assert_eq!(held.request, live.request);
-        assert_eq!(held.deadlines, live.deadlines);
+        assert_eq!(held.admission, live.admission);
+        assert_eq!(held.clocks, live.clocks);
         let intent = held.replacement.as_ref().expect("actual produced hold");
         assert_eq!(intent.request, request);
         assert_eq!(
@@ -1236,12 +1309,13 @@ pub(crate) mod tests {
         );
         assert_eq!(held.fence.as_ref(), Some(&intent.fence));
         assert_eq!(bus.state(&candidate), verified);
-        let cause = &held
-            .processed
-            .last()
-            .expect("actual replacement observation")
-            .event
-            .identity;
+        let original = bus
+            .bus
+            .relay
+            .registration_revision_original(&held.binding.identity, held.binding.revision)
+            .unwrap()
+            .unwrap();
+        let cause = &original.event.identity;
         let outputs: Vec<_> = bus
             .outboxes()
             .into_iter()

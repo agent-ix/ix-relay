@@ -3753,7 +3753,7 @@ mod tests {
         relay.claim_socket_placement(&displaced, &claimed).unwrap();
         let revision = relay.begin_directory_observation(&machine).unwrap();
         relay
-            .publish_directory(&machine, revision, std::slice::from_ref(&claimed))
+            .publish_directory(&revision, &revision.event, std::slice::from_ref(&claimed))
             .unwrap();
 
         relay.request_directory_refresh(&machine).unwrap();
@@ -3872,7 +3872,7 @@ mod tests {
         }
         let revision = relay.begin_directory_observation(&machine).unwrap();
         relay
-            .publish_directory(&machine, revision, &registrations)
+            .publish_directory(&revision, &revision.event, &registrations)
             .unwrap();
         let before = relay.directory_entries(&machine).unwrap().unwrap();
         assert_eq!(before.len(), 2);

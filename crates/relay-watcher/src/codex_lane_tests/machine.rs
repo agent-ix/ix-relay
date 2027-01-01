@@ -326,7 +326,7 @@ impl Fleet {
             .unwrap();
         let published = self
             .relay
-            .publish_directory(&self.machine, revision, &self.lanes);
+            .publish_directory(&revision, &revision.event, &self.lanes);
         assert!(published.unwrap());
     }
 }

@@ -1468,10 +1468,9 @@ mod tests {
                     status: RegistrationStatus::Absent,
                     lease: None,
                 },
-                request: None,
-                deadlines: Vec::new(),
+                admission: None,
+                clocks: crate::registration::RegistrationClocks::default(),
                 fence: None,
-                processed: Vec::new(),
                 home: None,
                 replacement: None,
                 pane: None,
@@ -1508,8 +1507,19 @@ mod tests {
             let live = relay.registration_state(&self.subject).unwrap().unwrap();
             assert_eq!(live.binding.status, RegistrationStatus::Live);
             assert_eq!(live.binding.native, self.native);
-            assert_eq!(live.deadlines[0].identity, pending.deadlines[0].identity);
-            assert_eq!(live.deadlines[0], verified.deadlines[0]);
+            let original = pending.clocks.verification.as_ref().unwrap();
+            assert!(verified.clocks.verification.is_none());
+            assert!(live.clocks.verification.is_none());
+            let producer = relay
+                .registration_revision_original(
+                    &verified.binding.identity,
+                    verified.binding.revision,
+                )
+                .unwrap()
+                .unwrap();
+            let mut closed = original.clone();
+            closed.ended_by = Some(producer.event.identity.clone());
+            assert!(resume_outbox(relay, &producer.event.identity).iter().any(|entry| matches!(&entry.output, crate::machine::Output::RegistrationEffect(effect) if effect.kind == crate::registration::EffectKind::CancelVerificationDeadline && effect.deadline.as_ref() == Some(&closed))));
             live
         }
     }
@@ -1747,6 +1757,43 @@ mod tests {
         (observed, seen, place)
     }
 
+    fn resume_directory_source(
+        observed: &WorkBinding,
+        place: &Place,
+    ) -> Arc<crate::directory_observation::fixture::DirectorySource> {
+        use crate::directory_observation::{
+            LocalWatcherBinding, SourceAssociation, SourceDomain, fixture::DirectorySource,
+        };
+        let expected = resume_policies();
+        let policy = expected.directory.unwrap();
+        let source = Arc::new(DirectorySource::new(
+            LocalWatcherBinding {
+                host: observed.machine.clone(),
+                watcher: policy.watcher.unwrap(),
+                topology_owner: policy.topology_owner.unwrap(),
+                source_instance: identity(
+                    "source_instance",
+                    "resume-topology",
+                    &uuid::Uuid::new_v4().to_string(),
+                ),
+            },
+            expected.registration.unwrap().native_owner.unwrap(),
+        ));
+        let ids = place.herdr_ids.as_ref().unwrap();
+        source.observe(SourceAssociation {
+            domain: SourceDomain::Herdr,
+            session: observed.session.clone(),
+            address: observed.address.parse().unwrap(),
+            pane: Some(crate::registration::PaneLocator {
+                machine: observed.machine.clone(),
+                workspace: ids.workspace.clone(),
+                tab: ids.tab.clone(),
+                pane: observed.pane.clone(),
+            }),
+        });
+        source
+    }
+
     fn resume_outbox(relay: &mut Relay, cause: &IdentityRef) -> Vec<crate::machine::OutboxRecord> {
         let fields: std::collections::BTreeMap<String, String> = relay
             .conn
@@ -1770,6 +1817,8 @@ mod tests {
         let bus = Bus::connect(&format!("resume-qualified-{}", uuid::Uuid::new_v4())).unwrap();
         let mut relay = local_connection(&bus).with_machine_policies(resume_policies());
         let (observed, mut registration, place) = resume_observation(relay.relay_now_ms().unwrap());
+        let directory_source = resume_directory_source(&observed, &place);
+        relay.install_directory_owner(directory_source.clone());
         registration.place = Some(place.clone());
         let owner = Arc::new(ResumeOwner::new(registration.clone()));
         relay = relay.with_registration_owner(owner.clone());
@@ -1783,7 +1832,8 @@ mod tests {
         let held = relay.registration_state(&owner.subject).unwrap().unwrap();
         assert_eq!(held.binding.status, RegistrationStatus::Unverified);
         assert_eq!(held.binding.native, live.binding.native);
-        assert_eq!(held.deadlines, live.deadlines);
+        assert_eq!(held.clocks, live.clocks);
+        assert_eq!(held.binding.lease, live.binding.lease);
         assert!(
             relay
                 .current_registration(&registration.name)
@@ -1812,11 +1862,12 @@ mod tests {
         assert_eq!(candidate.binding.identity, live.binding.identity);
         assert_eq!(candidate.binding.native, live.binding.native);
         assert_eq!(candidate.binding.queue, live.binding.queue);
-        assert_eq!(candidate.metadata, registration);
-        assert_eq!(committed.request, held.request);
-        assert_eq!(committed.deadlines.len(), held.deadlines.len() + 1);
-        assert_eq!(committed.deadlines[0], held.deadlines[0]);
-        assert_eq!(committed.deadlines[1].identity, held.deadlines[1].identity);
+        let lease = candidate.binding.lease.as_ref().unwrap();
+        let mut expected_metadata = registration.clone();
+        expected_metadata.last_seen_ms = lease.started.now_ms;
+        assert_eq!(candidate.metadata, expected_metadata);
+        assert_eq!(committed.admission, held.admission);
+        assert_eq!(committed.clocks, held.clocks);
         assert_eq!(
             committed.home.as_ref().unwrap().canonical,
             held.home.as_ref().unwrap().canonical
@@ -1826,18 +1877,30 @@ mod tests {
             held.home.as_ref().unwrap().qualification
         );
         assert!(committed.fence.is_none());
-        let lease = candidate.binding.lease.as_ref().unwrap();
         assert_eq!(lease.generation.as_ref(), Some(&owner.native));
         assert_eq!(lease.ends_at_ms - lease.started.now_ms, 60_000);
         let observation = owner.observations.lock().unwrap().last().unwrap().clone();
         assert_eq!(observation.purpose, RegistrationObservationKind::Topology);
         assert_eq!(observation.registration, registration);
         assert_eq!(lease.start_event, observation.identity);
+        let original_receipt: String = relay
+            .conn
+            .hget(
+                relay.keys.machine_authority_key(),
+                format!(
+                    "event/{}",
+                    serde_json::to_string(&observation.identity).unwrap()
+                ),
+            )
+            .unwrap();
+        let original_receipt: serde_json::Value = serde_json::from_str(&original_receipt).unwrap();
+        let mut ended = held.binding.lease.clone().unwrap();
+        ended.ended_by = Some(observation.identity.clone());
         assert_eq!(
-            committed.deadlines[1].ended_by.as_ref(),
-            Some(&observation.identity)
+            original_receipt["value"]["committed"]["result"]["Ok"]["clock_changes"],
+            serde_json::to_value(vec![ended]).unwrap()
         );
-        assert_eq!(committed.deadlines.last(), Some(lease));
+        assert_eq!(committed.binding.lease.as_ref(), Some(lease));
         let outbox = resume_outbox(&mut relay, &observation.identity);
         let effects: Vec<_> = outbox
             .iter()
@@ -1872,11 +1935,12 @@ mod tests {
         let revision = relay
             .begin_directory_observation(&registration.machine)
             .unwrap();
+        let source = directory_source.acquire(&revision).unwrap();
         assert!(
             relay
                 .publish_directory(
-                    &registration.machine,
-                    revision,
+                    &revision,
+                    &source,
                     std::slice::from_ref(&candidate.metadata)
                 )
                 .unwrap()
@@ -1888,7 +1952,7 @@ mod tests {
         };
         assert_eq!(published.proof.binding.as_ref(), Some(&candidate.binding));
         assert_eq!(published.registration, candidate.metadata);
-        assert_eq!(published.revision(), revision);
+        assert_eq!(published.revision(), revision.generation);
         assert!(relay.codex_wake_session_current(&observed).unwrap());
         // M15 alone still cannot manufacture an original scoped lease/scope.
         assert!(
@@ -2228,6 +2292,8 @@ mod tests {
         let bus = Bus::connect(&format!("codex-wake-commit-age-{}", uuid::Uuid::new_v4())).unwrap();
         let mut relay = local_connection(&bus).with_machine_policies(resume_policies());
         let (observed, mut metadata, place) = resume_observation(relay.relay_now_ms().unwrap());
+        let directory_source = resume_directory_source(&observed, &place);
+        relay.install_directory_owner(directory_source.clone());
         metadata.place = Some(place);
         let owner = Arc::new(ResumeOwner::new(metadata.clone()));
         relay = relay.with_registration_owner(owner.clone());
@@ -2237,7 +2303,11 @@ mod tests {
             .unwrap();
         assert!(
             relay
-                .publish_directory(&metadata.machine, revision, std::slice::from_ref(&metadata))
+                .publish_directory(
+                    &revision,
+                    &directory_source.acquire(&revision).unwrap(),
+                    std::slice::from_ref(&metadata)
+                )
                 .unwrap()
         );
         let cut = relay
@@ -2311,6 +2381,8 @@ mod tests {
         heartbeat.duration_ms = 10_000;
         let mut relay = local_connection(&bus).with_machine_policies(policies);
         let (observed, mut metadata, place) = resume_observation(relay.relay_now_ms().unwrap());
+        let directory_source = resume_directory_source(&observed, &place);
+        relay.install_directory_owner(directory_source.clone());
         metadata.place = Some(place);
         let owner = Arc::new(ResumeOwner::new(metadata.clone()));
         relay = relay.with_registration_owner(owner.clone());
@@ -2321,7 +2393,11 @@ mod tests {
             .unwrap();
         assert!(
             relay
-                .publish_directory(&metadata.machine, revision, std::slice::from_ref(&metadata))
+                .publish_directory(
+                    &revision,
+                    &directory_source.acquire(&revision).unwrap(),
+                    std::slice::from_ref(&metadata)
+                )
                 .unwrap()
         );
         relay
