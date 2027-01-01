@@ -49,11 +49,17 @@ impl Relay {
         let unresolved = self.keys.codex_fleet_unresolved_key(agent, session);
         let owner = fleet_owner(batch, claims);
         if let Some(prior) = self.conn.get::<_, Option<String>>(&unresolved)? {
-            if prior != owner { return Err(INVALID_CLAIM); }
+            if prior != owner {
+                return Err(INVALID_CLAIM);
+            }
             for claim in claims {
-                let saved = self.codex_fleet_receipt(agent, claim)?.ok_or(INVALID_CLAIM)?;
+                let saved = self
+                    .codex_fleet_receipt(agent, claim)?
+                    .ok_or(INVALID_CLAIM)?;
                 require_receipt(&saved, batch, session)?;
-                let held = self.held_fleet_row(agent, batch, session, claim)?.ok_or(INVALID_CLAIM)?;
+                let held = self
+                    .held_fleet_row(agent, batch, session, claim)?
+                    .ok_or(INVALID_CLAIM)?;
                 held_body(&held, agent, batch, claim)?;
             }
             return Ok(());
@@ -201,18 +207,38 @@ impl Relay {
         let owner = fleet_owner(batch, claims);
         let mut complete = true;
         for claim in claims {
-            let saved = self.codex_fleet_receipt(agent, claim)?.ok_or(INVALID_CLAIM)?;
+            let saved = self
+                .codex_fleet_receipt(agent, claim)?
+                .ok_or(INVALID_CLAIM)?;
             require_receipt(&saved, batch, session)?;
             if let Some(previous) = &saved.submission {
-                if previous != submission { return Err(INVALID_CLAIM); }
-            } else { complete = false; }
+                if previous != submission {
+                    return Err(INVALID_CLAIM);
+                }
+            } else {
+                complete = false;
+            }
         }
-        if complete { return Ok(()); }
+        if complete {
+            return Ok(());
+        }
         let current = self.current_registration(agent)?.ok_or(INVALID_CLAIM)?;
-        let crate::DirectoryRead::Unique(directory) = self.directory_recipient(&current.binding.address)? else { return Err(INVALID_CLAIM); };
-        if directory.registration.name != *agent || directory.registration.session_id.as_ref() != Some(session) { return Err(INVALID_CLAIM); }
+        let crate::DirectoryRead::Unique(directory) =
+            self.directory_recipient(&current.binding.address)?
+        else {
+            return Err(INVALID_CLAIM);
+        };
+        if directory.registration.name != *agent
+            || directory.registration.session_id.as_ref() != Some(session)
+        {
+            return Err(INVALID_CLAIM);
+        }
         let mut keys = self.fleet_receipt_keys(agent, claims);
-        keys.extend([unresolved.clone(), self.keys.codex_fleet_key(agent), self.keys.machine_authority_key()]);
+        keys.extend([
+            unresolved.clone(),
+            self.keys.codex_fleet_key(agent),
+            self.keys.machine_authority_key(),
+        ]);
         self.watched_handoff(&keys, |relay| {
             relay.require_delivery_session(&directory)?;
             let current: Option<String> = relay.conn.get(&unresolved)?;
@@ -250,9 +276,19 @@ impl Relay {
                     .held_fleet_row(agent, batch, session, claim)?
                     .ok_or(INVALID_CLAIM)?;
                 let body = held_body(&held, agent, batch, claim)?;
-                let (_, metadata) = super::receipts::decode_delivery_entry(body).map_err(|_| INVALID_CLAIM)?;
-                let admitted = metadata.ok_or(INVALID_CLAIM)?.binding()?.ok_or(INVALID_CLAIM)?;
-                if directory.proof.binding.as_ref().is_none_or(|current| current.identity != admitted.identity || current.native != admitted.native || current.queue != admitted.queue) { return Err(INVALID_CLAIM); }
+                let (_, metadata) =
+                    super::receipts::decode_delivery_entry(body).map_err(|_| INVALID_CLAIM)?;
+                let admitted = metadata
+                    .ok_or(INVALID_CLAIM)?
+                    .binding()?
+                    .ok_or(INVALID_CLAIM)?;
+                if directory.proof.binding.as_ref().is_none_or(|current| {
+                    current.identity != admitted.identity
+                        || current.native != admitted.native
+                        || current.queue != admitted.queue
+                }) {
+                    return Err(INVALID_CLAIM);
+                }
                 relay.watch_assignment_proofs([body])?;
                 if relay.check_fleet_body(agent, session, body)? && record.managed.is_none() {
                     return Err(INVALID_CLAIM);

@@ -1083,11 +1083,17 @@ return added
         {
             return Ok(None);
         }
-        let destination = self.current_registration(sender)?.ok_or_else(|| Error::UnknownAgent(sender.clone()))?;
-        let crate::DirectoryRead::Unique(destination) = self.directory_recipient(&destination.binding.address)? else {
+        let destination = self
+            .current_registration(sender)?
+            .ok_or_else(|| Error::UnknownAgent(sender.clone()))?;
+        let crate::DirectoryRead::Unique(destination) =
+            self.directory_recipient(&destination.binding.address)?
+        else {
             return Err(Error::DirectoryChanged);
         };
-        if destination.registration.name != *sender { return Err(Error::DirectoryChanged); }
+        if destination.registration.name != *sender {
+            return Err(Error::DirectoryChanged);
+        }
         let mut publications = source.fences;
         publications.extend(destination.fences);
         if self.enqueue_receipted(
