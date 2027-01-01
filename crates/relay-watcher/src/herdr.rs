@@ -529,70 +529,157 @@ pub(super) struct NativeFailureDiagnostic {
 }
 
 #[implements("FR-19430-AC-4")]
+fn native_diagnostic_record_is_sensitive(text: &str, withheld: &[&str], depth: usize) -> bool {
+    if depth >= 16 || withheld.iter().any(|value| text.contains(value)) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    if [
+        "auth",
+        "token",
+        "login",
+        "synthetic-",
+        "bearer",
+        "api_key",
+        "api-key",
+        "apikey",
+        "password",
+        "credential",
+        "secret",
+        "cookie",
+        "private key",
+        "environment",
+        "env_vars",
+        "envvars",
+        "env_dump",
+        "process.env",
+        "sk-",
+        "ghp_",
+        "xoxb-",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return true;
+    }
+    let assignment = text.match_indices('=').any(|(index, _)| {
+        let prefix =
+            text[..index].trim_end_matches(|c: char| c.is_whitespace() || c == '\'' || c == '"');
+        let key = prefix
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        key.bytes()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    });
+    if assignment
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '_'))
+            .any(|word| word.starts_with("eyj"))
+    {
+        return true;
+    }
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::String(value)) => {
+            native_diagnostic_record_is_sensitive(&value, withheld, depth + 1)
+        }
+        Ok(value) => native_diagnostic_value_is_sensitive(&value, withheld, depth + 1),
+        Err(_) => text.trim_start().starts_with(&['{', '[', '"'][..]),
+    }
+}
+
+#[implements("FR-19430-AC-4")]
+fn native_diagnostic_value_is_sensitive(
+    value: &serde_json::Value,
+    withheld: &[&str],
+    depth: usize,
+) -> bool {
+    if depth >= 16 {
+        return true;
+    }
+    match value {
+        serde_json::Value::Object(fields) => fields.iter().any(|(key, value)| {
+            let normalized: String = key
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            let environment_key = key
+                .bytes()
+                .next()
+                .is_some_and(|first| first.is_ascii_uppercase() || first == b'_')
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+            environment_key
+                || [
+                    "auth",
+                    "token",
+                    "login",
+                    "password",
+                    "credential",
+                    "secret",
+                    "cookie",
+                    "apikey",
+                    "privatekey",
+                ]
+                .iter()
+                .any(|marker| normalized.contains(marker))
+                || normalized.starts_with("env")
+                || normalized.starts_with("processenv")
+                || native_diagnostic_value_is_sensitive(value, withheld, depth + 1)
+        }),
+        serde_json::Value::Array(values) => values
+            .iter()
+            .any(|value| native_diagnostic_value_is_sensitive(value, withheld, depth + 1)),
+        serde_json::Value::String(value) => {
+            native_diagnostic_record_is_sensitive(value, withheld, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+#[implements("FR-19430-AC-4")]
 fn native_diagnostic_output(
     bytes: &[u8],
     text: &str,
     env: &[relay_core::OpenShellExecEnv],
     limit: usize,
 ) -> NativeDiagnosticOutput {
-    let mut redactions: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
-    redactions.extend(
+    let mut withheld: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
+    withheld.extend(
         env.iter()
             .map(|value| value.value.as_str())
             .filter(|value| !value.is_empty()),
     );
     let mut safe = String::new();
     let mut truncated = false;
-    for line in String::from_utf8_lossy(bytes).lines() {
-        let mut line = line.to_owned();
-        for value in &redactions {
-            line = line.replace(value, "[redacted]");
-            if let Ok(encoded) = serde_json::to_string(value) {
-                let escaped = &encoded[1..encoded.len() - 1];
-                if !escaped.is_empty() {
-                    line = line.replace(escaped, "[redacted]");
+    for record in bytes.split_inclusive(|byte| *byte == b'\n') {
+        let filtered = if !record.ends_with(b"\n") {
+            truncated = true;
+            "[incomplete output record withheld]"
+        } else {
+            match std::str::from_utf8(record) {
+                Ok(record)
+                    if !native_diagnostic_record_is_sensitive(
+                        record.trim_end_matches(['\r', '\n']),
+                        &withheld,
+                        0,
+                    ) =>
+                {
+                    record.trim_end_matches(['\r', '\n'])
                 }
+                _ => "[sensitive or unreadable output record withheld]",
             }
-        }
-        let lower = line.to_ascii_lowercase();
-        let assignment = line.split_once('=').is_some_and(|(key, _)| {
-            !key.is_empty()
-                && key
-                    .bytes()
-                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-        });
-        if assignment
-            || [
-                "authorization",
-                "auth",
-                "token",
-                "login",
-                "synthetic-",
-                "bearer ",
-                "api_key",
-                "apikey",
-                "access_token",
-                "refresh_token",
-                "password",
-                "credential",
-                "secret",
-                "cookie:",
-                "set-cookie",
-                "private key",
-                "environment:",
-                "process.env",
-                "\"env\"",
-                "\"environment\"",
-            ]
-            .iter()
-            .any(|marker| lower.contains(marker))
-        {
-            line = "[sensitive output line omitted]".into();
-        }
+        };
         if !safe.is_empty() {
             safe.push('\n');
         }
-        safe.push_str(&line);
+        safe.push_str(filtered);
         if safe.len() > limit {
             let mut end = limit;
             while !safe.is_char_boundary(end) {
@@ -608,6 +695,21 @@ fn native_diagnostic_output(
         text: safe,
         truncated,
     }
+}
+
+#[implements("FR-19430-AC-4")]
+fn native_diagnostic_detail(
+    message: &str,
+    text: &str,
+    env: &[relay_core::OpenShellExecEnv],
+) -> NativeDiagnosticOutput {
+    let record = match serde_json::to_string(message) {
+        Ok(record) => format!("{record}\n"),
+        Err(_) => "\"[diagnostic detail encoding unavailable]\"\n".into(),
+    };
+    let mut diagnostic = native_diagnostic_output(record.as_bytes(), text, env, 512);
+    diagnostic.bytes = message.len();
+    diagnostic
 }
 
 impl NativeFailureDiagnostic {
@@ -632,7 +734,7 @@ impl NativeFailureDiagnostic {
             category,
             status,
             timeout_secs,
-            detail: native_diagnostic_output(error.to_string().as_bytes(), text, env, 512),
+            detail: native_diagnostic_detail(&error.to_string(), text, env),
             stdout: None,
             stderr: None,
         }
@@ -653,7 +755,7 @@ impl NativeFailureDiagnostic {
             },
             status: Some(output.status_code),
             timeout_secs: None,
-            detail: native_diagnostic_output(detail.to_string().as_bytes(), text, env, 512),
+            detail: native_diagnostic_detail(&detail.to_string(), text, env),
             stdout: Some(native_diagnostic_output(&output.stdout, text, env, 4096)),
             stderr: Some(native_diagnostic_output(&output.stderr, text, env, 4096)),
         }
@@ -1173,7 +1275,7 @@ mod tests {
                     "x".repeat(5000)
                 )
                 .into_bytes();
-                outputs[1].stderr = b"Authorization: Bearer undisclosed\nPATH=/private/environment\nactual native failure".to_vec();
+                outputs[1].stderr = b"Authorization: Bearer undisclosed\nPATH=/private/environment\nactual native failure\n".to_vec();
             }
             let mut observations = Vec::new();
             let result = deliver_openshell_recorded_with_runner(
@@ -1222,17 +1324,98 @@ mod tests {
             }
         }
         let crossing = native_diagnostic_output(
-            format!("{}synthetic-private-value", "x".repeat(4090)).as_bytes(),
+            format!("{}synthetic-private-value\n", "x".repeat(4090)).as_bytes(),
             prompt,
             &env,
             4096,
         );
-        assert!(crossing.truncated);
-        assert_eq!(crossing.text.len(), 4096);
+        assert_eq!(
+            crossing.text,
+            "[sensitive or unreadable output record withheld]"
+        );
         assert!(
             !crossing.text.contains("synthe"),
             "a secret crossing the byte limit must be redacted before truncation"
         );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn openshell_diagnostic_withholds_embedded_and_escaped_environment_records() {
+        let records = [
+            serde_json::json!({"type":"item.completed","item":{"type":"command_execution","aggregated_output":"SERVICE_KEY=OPAQUE_VALUE"}}).to_string(),
+            "[2027-01-01T00:00:00Z] SERVICE_KEY=OPAQUE_VALUE".into(),
+            serde_json::json!({"env_vars":{"arbitrary_service_setting":"OPAQUE_VALUE"}}).to_string(),
+            serde_json::json!({"output":serde_json::json!({"aggregated_output":"SERVICE_KEY=OPAQUE_VALUE"}).to_string()}).to_string(),
+            r#"{"aggregated_output":"SERVICE\u005fKEY\u003dOPAQUE_VALUE"}"#.into(),
+            serde_json::json!({"aggregated_output":"first safe-looking line\nSERVICE_KEY=OPAQUE_VALUE\nlast line"}).to_string(),
+            serde_json::json!({"payload":{"environmentVariables":{"unknown_name":"OPAQUE_VALUE"}}}).to_string(),
+            serde_json::json!({"SERVICE_SETTING":"OPAQUE_VALUE"}).to_string(),
+        ];
+        for record in records {
+            let bytes = format!("{record}\nsafe native failure\n");
+            let full = native_diagnostic_output(bytes.as_bytes(), "", &[], 4096);
+            assert_eq!(
+                full.text, "[sensitive or unreadable output record withheld]\nsafe native failure",
+                "embedded record was not withheld"
+            );
+            for limit in [1, 8, 24, 48, 128, 4096] {
+                let bounded = native_diagnostic_output(bytes.as_bytes(), "", &[], limit);
+                assert!(bounded.text.len() <= limit);
+                assert!(!bounded.text.contains("OPAQUE"));
+                assert!(!bounded.text.contains("SERVICE"));
+            }
+        }
+        let malformed =
+            native_diagnostic_output(b"{\"aggregated_output\":\"OPAQUE_VALUE\n", "", &[], 4096);
+        assert_eq!(
+            malformed.text,
+            "[sensitive or unreadable output record withheld]"
+        );
+        let detail = native_diagnostic_detail("SERVICE_KEY=\nOPAQUE_VALUE", "", &[]);
+        assert_eq!(
+            detail.text, "[sensitive or unreadable output record withheld]",
+            "one multiline error must remain one filtered logical record"
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn openshell_diagnostic_withholds_incomplete_tails_and_filters_whole_records_before_caps() {
+        let value = "synthetic-private-value";
+        let env = [relay_core::OpenShellExecEnv {
+            name: "SWM1465_FIXTURE_TOKEN".into(),
+            value: value.into(),
+        }];
+        for length in 1..=value.len() {
+            let bytes = format!("safe native failure\n{}", &value[..length]);
+            let observed = native_diagnostic_output(bytes.as_bytes(), "", &env, 4096);
+            assert_eq!(
+                observed.text, "safe native failure\n[incomplete output record withheld]",
+                "partial tail length {length}"
+            );
+            assert!(observed.truncated);
+        }
+        for tail in [
+            "SERVICE_KEY=OPA",
+            "{\"env_vars\":{\"name\":\"OPAQUE",
+            "unlabelled opaque tail",
+        ] {
+            let observed = native_diagnostic_output(tail.as_bytes(), "", &[], 4096);
+            assert_eq!(observed.text, "[incomplete output record withheld]");
+        }
+        let long_record = serde_json::json!({"aggregated_output":format!("{} SERVICE_KEY=OPAQUE_VALUE", "x".repeat(4090))}).to_string();
+        for limit in [8, 32, 4096, long_record.len() - 2] {
+            let observed =
+                native_diagnostic_output(format!("{long_record}\n").as_bytes(), "", &[], limit);
+            assert!("[sensitive or unreadable output record withheld]".starts_with(&observed.text));
+            assert!(!observed.text.contains("OPAQUE"));
+            assert!(observed.text.len() <= limit);
+        }
+        let safe =
+            native_diagnostic_output(format!("{}\n", "x".repeat(5000)).as_bytes(), "", &[], 4096);
+        assert_eq!(safe.text.len(), 4096);
+        assert!(safe.truncated);
     }
 
     #[test]
