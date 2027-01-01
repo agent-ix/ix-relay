@@ -123,13 +123,57 @@ fn attempt_state(path: &Path) -> &'static str {
     }
 }
 
+fn candidate_agent_msg() -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .expect("actual hook requires this admitted Cargo job's explicit CARGO_TARGET_DIR");
+    let binary = std::path::PathBuf::from(target).join("debug/agent-msg");
+    assert!(
+        binary.is_file(),
+        "same Cargo plan must build agent-msg: {}",
+        binary.display()
+    );
+    let source_directory = std::env::current_dir().expect("this Cargo job's source directory");
+    let source = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&source_directory)
+        .output()
+        .expect("read this Cargo job's source revision");
+    assert!(source.status.success(), "source revision unavailable");
+    let source = String::from_utf8(source.stdout).expect("source revision UTF-8");
+    let source = source.trim();
+    assert!(source.len() == 40 && source.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let mut file = std::fs::File::open(&binary).expect("same-job candidate executable");
+    let mut digest = Sha256::new();
+    let mut bytes = [0; 64 * 1024];
+    loop {
+        let length = file.read(&mut bytes).expect("hash candidate executable");
+        if length == 0 {
+            break;
+        }
+        digest.update(&bytes[..length]);
+    }
+    eprintln!(
+        "{}",
+        json!({
+            "evidence_kind": "same_job_candidate_hook",
+            "candidate_binary": binary,
+            "candidate_sha256": format!("{:x}", digest.finalize()),
+            "source_commit": source,
+        "source_directory": source_directory,
+        })
+    );
+    binary
+}
+
 impl Fleet {
     /// Execute the candidate public hook producer with a genuine cached enrollment.
     /// This observes its real flushed pipe output and Redis settlement, not a
     /// reconstructed pop/ack or a fabricated native turn.
     fn hook_stop(&mut self) -> Value {
-        let binary = std::env::var_os("IX_RELAY_TEST_AGENT_MSG")
-            .expect("private hook lane requires IX_RELAY_TEST_AGENT_MSG candidate binary");
+        let binary = candidate_agent_msg();
         let lane = self.lanes[0].clone();
         relay_ops::enrollment::enroll(&mut self.relay, &lane).unwrap();
         let mut child = Command::new(binary)
@@ -615,7 +659,7 @@ fn hook_stop_delivers_real_flushed_output_and_settles_once() {
     );
     let settled = receipts.len();
     // A second producer invocation has no output and no new settlement.
-    let binary = std::env::var_os("IX_RELAY_TEST_AGENT_MSG").unwrap();
+    let binary = candidate_agent_msg();
     let output = Command::new(binary)
         .args(["hook", "codex"])
         .env("HERDR_ENV", "1")
