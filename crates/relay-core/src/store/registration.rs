@@ -223,6 +223,13 @@ struct Receipt<E, R> {
 }
 
 #[derive(Serialize)]
+struct ClockAdmission<'a> {
+    event: &'a registration::Event,
+    deadline: &'a machine::Deadline,
+    authority: &'a machine::AuthorityEvidence,
+}
+
+#[derive(Serialize)]
 struct Check {
     field: String,
     value: Option<String>,
@@ -1595,9 +1602,9 @@ impl Relay {
             .read(&field("active-lookups", host)?)?
             .unwrap_or_default())
     }
-    /// Request qualification of an original persisted M16 deadline. The owner
-    /// returns its exact deadline identity and current M26 evidence; Rust and
-    /// the store compare the original policy/clock/current CAS before effects.
+    /// Qualify ordinary expiry from the Relay's configured clock and actual
+    /// persisted original. Displaced expiry additionally requires current
+    /// native-end owner evidence through the separate qualification port.
     #[implements("FR-1576-AC-1", "FR-1576-AC-2", "FR-1576-AC-4")]
     pub fn observe_registration_clock(&mut self, queue: &AgentName) -> Result<()> {
         let Some(metadata) = self.machine_metadata(queue)? else {
@@ -1617,14 +1624,61 @@ impl Relay {
             .deadlines
             .iter()
             .chain(displaced_wait.iter().map(|wait| &wait.deadline))
-            .find(|deadline| {
+            .filter(|deadline| {
                 deadline.ended_by.is_none()
-                    && deadline.purpose != machine::ClockPurpose::Stale
                     && deadline.ends_at_ms <= now
+                    && match state.binding.status {
+                        RegistrationStatus::Pending => deadline.purpose == machine::ClockPurpose::Verification,
+                        RegistrationStatus::Live | RegistrationStatus::Unverified => deadline.purpose == machine::ClockPurpose::Registration,
+                        RegistrationStatus::Relinking => matches!(deadline.purpose, machine::ClockPurpose::Registration | machine::ClockPurpose::Relink),
+                        RegistrationStatus::Displaced => deadline.purpose == machine::ClockPurpose::Displaced,
+                        _ => false,
+                    }
             })
+            .min_by_key(|deadline| deadline.ends_at_ms)
         else {
             return Ok(());
         };
+        if deadline.purpose != machine::ClockPurpose::Displaced {
+            let policy = self.machine_policies.registration.clone().ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "ordinary expiry has no configured M16 clock policy"))?;
+            let (Some(clock), Some(domain), Some(policy_owner)) = (&policy.clock_authority, &policy.clock_domain, &policy.policy_owner) else {
+                return Err(Rejection::new(RejectionCode::EvidenceUnknown, "ordinary expiry clock binding or policy owner is unavailable").into());
+            };
+            let mut owners = policy.roles.iter().filter(|owner| owner.role == machine::Actor::Clock);
+            let owner = owners.next().ok_or_else(|| Rejection::new(RejectionCode::EvidenceUnknown, "ordinary expiry has no configured Clock role authority"))?;
+            if owners.next().is_some() || clock.validate().is_err() || owner.identity.validate().is_err() || policy_owner.validate().is_err() || policy.scope.validate().is_err()
+                || domain.is_empty() || policy.model_revision != machine::SPEC_REVISION
+                || deadline.policy.model_revision != machine::SPEC_REVISION
+                || deadline.policy.approval.issuer != policy_owner.id
+                || deadline.started.authority != *clock || deadline.started.domain != *domain
+            {
+                return Err(Rejection::new(RejectionCode::EvidenceUnknown, "ordinary expiry has a foreign, unsupported or unqualified original clock binding").into());
+            }
+            let mut identity = machine::derived_identity(&deadline.identity, "M16/original-expiry");
+            identity.issuer = clock.id.clone();
+            let event = registration::Event {
+                identity, subject: state.binding.identity.clone(), expected_revision: state.binding.revision,
+                model_revision: machine::SPEC_REVISION.into(),
+                kind: match deadline.purpose {
+                    machine::ClockPurpose::Verification => registration::Kind::VerificationDeadlineElapsed,
+                    machine::ClockPurpose::Registration => registration::Kind::RegistrationDeadlineElapsed,
+                    machine::ClockPurpose::Relink => registration::Kind::RelinkDeadlineElapsed,
+                    _ => return Err(Rejection::new(RejectionCode::InvalidInput, "ordinary clock cannot normalize this deadline purpose").into()),
+                },
+                actor: machine::Actor::Clock, actor_identity: clock.clone(), native: state.binding.native.clone(),
+                request: None, deadline: Some(deadline.identity.clone()), resolution: None, replacement: None,
+            };
+            let mut proof_identity = machine::derived_identity(&event.identity, "M16/clock-source");
+            proof_identity.issuer = owner.identity.id.clone();
+            let authority = machine::AuthorityEvidence {
+                reference: EvidenceRef { identity: proof_identity, subject: state.binding.identity.clone(), revision: state.binding.revision, generation: Some(state.binding.native.clone()) },
+                actor: clock.clone(), role: machine::Actor::Clock, scope: policy.scope.clone(),
+            };
+            let evidence = registration::Evidence { authority: Some(authority.clone()), clock: Some(ClockEvidence { authority: clock.clone(), domain: domain.clone(), now_ms: now }), ..registration::Evidence::default() };
+            let envelope = ClockAdmission { event: &event, deadline, authority: &authority };
+            self.apply_registration_input(&event, &evidence, &policy, None, None, &envelope)?.result?;
+            return Ok(());
+        }
         let mut observation = crate::native_start::RegistrationObservation::without_generation(
             crate::native_start::RegistrationObservationKind::Clock,
             &metadata,

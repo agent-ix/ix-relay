@@ -446,7 +446,8 @@ impl Relay {
                     original.event.kind == crate::registration::Kind::RegistrationRetired
                         && original.event.native == state.binding.native
                         && original.disposition.source == "M16-T19"
-                        && original.disposition.status == crate::machine::RegistrationStatus::Retired
+                        && original.disposition.status
+                            == crate::machine::RegistrationStatus::Retired
                 })
         }) {
             return Ok((true, 0, 0));
