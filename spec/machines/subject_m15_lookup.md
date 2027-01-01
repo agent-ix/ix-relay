@@ -10,11 +10,22 @@ The owning M15/M16 specification binds these fields to exact issuing authorities
 
 ## Properties
 
-| Field | Type | Multiplicity | Constraints | Description |
-|---|---|---|---|---|
-| lookup | JsonObject | 1..1 |  | Issuer-qualified original lookup identity |
-| address | String | 1..1 |  | Exact canonical three-part address |
-| host | JsonObject | 1..1 |  | Requested host |
-| revision | Integer | 1..1 |  | Current lookup revision |
-| selected_publication | JsonObject | 1..1 |  | Exact selected host publication |
-| deadline | JsonObject | 1..1 |  | Original approved caller deadline |
+| Field | Type | Multiplicity | Constraints |
+|---|---|---|---|
+| lookup | m15_m16_identity_ref | 1..1 | identity |
+| address | String | 1..1 | |
+| host | JsonObject | 1..1 | |
+| revision | Integer | 1..1 | |
+| selected_publication | JsonObject | 1..1 | |
+| deadline | JsonObject | 1..1 | |
+
+## Property meanings
+
+| Field | Meaning |
+|---|---|
+| lookup | Issuer-qualified original lookup identity |
+| address | Exact canonical three-part address |
+| host | Requested host |
+| revision | Current lookup revision |
+| selected_publication | Exact selected host publication |
+| deadline | Original approved caller deadline |

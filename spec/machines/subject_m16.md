@@ -10,12 +10,26 @@ The owning M15/M16 specification binds these fields to exact issuing authorities
 
 ## Properties
 
-| Field | Type | Multiplicity | Constraints | Description |
-|---|---|---|---|---|
-| native_session | JsonObject | 1..1 |  | Issuer-qualified native session |
-| session_generation | JsonObject | 1..1 |  | M26-issued generation; not a location epoch |
-| address | String | 1..1 |  | Exact canonical lane |
-| home | JsonObject | 1..1 |  | Canonical declaration and native proof |
-| original_request | JsonObject | 1..1 |  | Stable original business request and immutable payload |
-| revision | Integer | 1..1 |  | Current committed registration revision |
-| deadlines | JsonObject | 1..1 |  | Purpose-scoped original deadlines and cancellation/consumption |
+| Field | Type | Multiplicity | Constraints |
+|---|---|---|---|
+| identity | m15_m16_identity_ref | 1..1 | identity |
+| native_session | JsonObject | 1..1 | |
+| session_generation | JsonObject | 1..1 | |
+| address | String | 1..1 | |
+| home | JsonObject | 1..1 | |
+| original_request | JsonObject | 1..1 | |
+| revision | Integer | 1..1 | |
+| deadlines | JsonObject | 1..1 | |
+
+## Property meanings
+
+| Field | Meaning |
+|---|---|
+| identity | Existing immutable RegistrationBindingRef.identity issued by the registration owner; never derived from session, address or time |
+| native_session | Issuer-qualified native session |
+| session_generation | M26-issued generation; not a location epoch |
+| address | Exact canonical lane |
+| home | Canonical declaration and native proof |
+| original_request | Stable original business request and immutable payload |
+| revision | Current committed registration revision |
+| deadlines | Purpose-scoped original deadlines and cancellation/consumption |
