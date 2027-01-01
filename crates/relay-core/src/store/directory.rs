@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 //! Watcher/resolver adapters for the sole M15 authority.
-use std::time::Duration;
+use super::{PublicationFence, Relay};
+use crate::{
+    Address, AgentName, Error, MachineName, Message, Registration, Result, Target, directory,
+    machine::{
+        self, Actor, AuthorityEvidence, ClockPurpose, Deadline, EvidenceRef, IdentityRef,
+        Rejection, RejectionCode,
+    },
+};
 use ix_trace_rs::implements;
 use redis::Commands;
-use super::{PublicationFence, Relay};
-use crate::{Address, AgentName, Error, MachineName, Message, Registration, Result, Target, directory,
-    machine::{self, Actor, AuthorityEvidence, ClockPurpose, Deadline, EvidenceRef, IdentityRef, Rejection, RejectionCode}};
+use std::time::Duration;
 /// Existing P13; activation also requires its approval binding.
 pub const DIRECTORY_LEASE: Duration = Duration::from_secs(90);
 /// Exact result of an authoritative M15 lookup.
@@ -37,7 +42,9 @@ pub struct DirectoryRecipient {
 impl DirectoryRecipient {
     /// Generation of the owning publication.
     #[must_use]
-    pub const fn revision(&self) -> u64 { self.revision }
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 fn unknown(reason: &'static str) -> Error {
     Rejection::new(RejectionCode::EvidenceUnknown, reason).into()
@@ -46,57 +53,145 @@ fn unknown(reason: &'static str) -> Error {
 impl Relay {
     /// Normalize complete local topology through M15 with exact M16 references.
     #[implements("FR-036-AC-9", "FR-1575-AC-1", "FR-1575-AC-4")]
-    pub fn publish_directory(&mut self, machine: &MachineName, revision: u64, registrations: &[Registration]) -> Result<bool> {
+    pub fn publish_directory(
+        &mut self,
+        machine: &MachineName,
+        revision: u64,
+        registrations: &[Registration],
+    ) -> Result<bool> {
         let policy = self.directory_policy()?;
-        let watcher = policy.watcher.as_ref().ok_or_else(|| unknown("watcher authority unavailable"))?;
-        let topology = policy.topology_owner.as_ref().ok_or_else(|| unknown("complete topology authority unavailable"))?;
+        let watcher = policy
+            .watcher
+            .as_ref()
+            .ok_or_else(|| unknown("watcher authority unavailable"))?;
+        let topology = policy
+            .topology_owner
+            .as_ref()
+            .ok_or_else(|| unknown("complete topology authority unavailable"))?;
         let (subject, current) = self.directory_subject_record(machine, &policy)?;
-        let event_identity = identity(watcher, "directory_publication", format!("{machine}/{revision}"));
+        let event_identity = identity(
+            watcher,
+            "directory_publication",
+            format!("{machine}/{revision}"),
+        );
         let original = self.directory_original_event(&event_identity)?;
         let mut bindings = Vec::new();
         for observed in registrations {
-            let session = observed.session_id.as_ref().ok_or_else(|| unknown("topology lacks genuine native session"))?;
-            if observed.machine != *machine || observed.name != AgentName::for_session(machine, session)
-                || observed.verified_place().is_none() { return Err(unknown("topology is not a genuine local session cut")); }
-            let state = self.registration_for_queue(&observed.name)?.ok_or_else(|| unknown("topology session has no qualified M16 generation"))?;
-            if state.binding.address != observed.full_address().ok_or_else(|| unknown("topology address unavailable"))?
-                || state.binding.native.subject.id != session.as_str() { return Err(unknown("topology and M16 generation disagree")); }
+            let session = observed
+                .session_id
+                .as_ref()
+                .ok_or_else(|| unknown("topology lacks genuine native session"))?;
+            if observed.machine != *machine
+                || observed.name != AgentName::for_session(machine, session)
+                || observed.verified_place().is_none()
+            {
+                return Err(unknown("topology is not a genuine local session cut"));
+            }
+            let state = self
+                .registration_for_queue(&observed.name)?
+                .ok_or_else(|| unknown("topology session has no qualified M16 generation"))?;
+            if state.binding.address
+                != observed
+                    .full_address()
+                    .ok_or_else(|| unknown("topology address unavailable"))?
+                || state.binding.native.subject.id != session.as_str()
+            {
+                return Err(unknown("topology and M16 generation disagree"));
+            }
             bindings.push(state.binding);
         }
         let event = if let Some(original) = original {
-            let directory::Input::DirectoryPublished(candidate) = &original.input else { return Err(unknown("publication original has another kind")); };
-            if candidate.host != *machine || candidate.generation != revision || candidate.bindings != bindings {
-                return Err(Rejection::new(RejectionCode::IdentityConflict, "original publication changed payload").into());
+            let directory::Input::DirectoryPublished(candidate) = &original.input else {
+                return Err(unknown("publication original has another kind"));
+            };
+            if candidate.host != *machine
+                || candidate.generation != revision
+                || candidate.bindings != bindings
+            {
+                return Err(Rejection::new(
+                    RejectionCode::IdentityConflict,
+                    "original publication changed payload",
+                )
+                .into());
             }
             original
         } else {
             let expected_revision = current.as_ref().map_or(0, |record| record.revision);
-            let next_revision = expected_revision.checked_add(1).ok_or_else(|| unknown("publication revision exhausted"))?;
-            let duration = policy.publication_lease.clone().ok_or_else(|| unknown("approved P13 evidence unavailable"))?;
-            let deadline = Deadline::try_start(identity(watcher, "deadline", format!("{machine}/{revision}/P13")),
-                subject.clone(), None, ClockPurpose::Publication, event_identity.clone(), next_revision, duration, self.machine_clock(&policy)?)?;
-            directory::Event { identity: event_identity, actor: Actor::Watcher, actor_identity: watcher.clone(),
-                subject: subject.clone(), expected_revision, model_revision: machine::SPEC_REVISION.into(),
-                input: directory::Input::DirectoryPublished(Box::new(directory::PublicationSnapshot {
-                    host: machine.clone(), generation: revision, watcher: watcher.clone(),
-                    coverage: directory::Coverage::Complete { host: machine.clone(), proof: EvidenceRef {
-                        identity: identity(topology, "complete_topology", format!("{machine}/{revision}")),
-                        subject, revision, generation: None,
-                    } }, bindings, deadline,
-                })),
+            let next_revision = expected_revision
+                .checked_add(1)
+                .ok_or_else(|| unknown("publication revision exhausted"))?;
+            let duration = policy
+                .publication_lease
+                .clone()
+                .ok_or_else(|| unknown("approved P13 evidence unavailable"))?;
+            let deadline = Deadline::try_start(
+                identity(watcher, "deadline", format!("{machine}/{revision}/P13")),
+                subject.clone(),
+                None,
+                ClockPurpose::Publication,
+                event_identity.clone(),
+                next_revision,
+                duration,
+                self.machine_clock(&policy)?,
+            )?;
+            directory::Event {
+                identity: event_identity,
+                actor: Actor::Watcher,
+                actor_identity: watcher.clone(),
+                subject: subject.clone(),
+                expected_revision,
+                model_revision: machine::SPEC_REVISION.into(),
+                input: directory::Input::DirectoryPublished(Box::new(
+                    directory::PublicationSnapshot {
+                        host: machine.clone(),
+                        generation: revision,
+                        watcher: watcher.clone(),
+                        coverage: directory::Coverage::Complete {
+                            host: machine.clone(),
+                            proof: EvidenceRef {
+                                identity: identity(
+                                    topology,
+                                    "complete_topology",
+                                    format!("{machine}/{revision}"),
+                                ),
+                                subject,
+                                revision,
+                                generation: None,
+                            },
+                        },
+                        bindings,
+                        deadline,
+                    },
+                )),
             }
         };
-        let result = self.apply_directory(&event, &evidence(&event), &policy)?.result?;
-        Ok(result.effects.iter().any(|effect| effect.kind == directory::EffectKind::WritePublication))
+        let result = self
+            .apply_directory(&event, &evidence(&event), &policy)?
+            .result?;
+        Ok(result
+            .effects
+            .iter()
+            .any(|effect| effect.kind == directory::EffectKind::WritePublication))
     }
     /// Incomplete socket topology cannot authorize an M15 publication.
     #[implements("FR-1575-AC-1", "FR-1575-AC-2")]
-    pub fn publish_directory_if_absent(&mut self, _machine: &MachineName, _revision: u64, _registrations: &[Registration]) -> Result<bool> {
-        Err(unknown("socket-only topology has no complete M15 publication evidence"))
+    pub fn publish_directory_if_absent(
+        &mut self,
+        _machine: &MachineName,
+        _revision: u64,
+        _registrations: &[Registration],
+    ) -> Result<bool> {
+        Err(unknown(
+            "socket-only topology has no complete M15 publication evidence",
+        ))
     }
 }
 fn identity(owner: &IdentityRef, kind: &str, name: String) -> IdentityRef {
-    IdentityRef { kind: kind.into(), issuer: owner.id.clone(), id: name }
+    IdentityRef {
+        kind: kind.into(),
+        issuer: owner.id.clone(),
+        id: name,
+    }
 }
 impl Relay {
     /// Select an individual exact-address lookup using Redis owner readbacks.
@@ -104,38 +199,84 @@ impl Relay {
     pub fn directory_recipient(&mut self, address: &Address) -> Result<DirectoryRead> {
         let machine: MachineName = address.server().parse()?;
         let policy = self.directory_policy()?;
-        let resolver = policy.resolver.as_ref().ok_or_else(|| unknown("resolver authority unavailable"))?;
-        let lookup = identity(resolver, "directory_lookup", uuid::Uuid::new_v4().to_string());
+        let resolver = policy
+            .resolver
+            .as_ref()
+            .ok_or_else(|| unknown("resolver authority unavailable"))?;
+        let lookup = identity(
+            resolver,
+            "directory_lookup",
+            uuid::Uuid::new_v4().to_string(),
+        );
         let event_identity = machine::derived_identity(&lookup, "request");
         let deadline = if let Some(duration) = &policy.refresh {
-            Some(Deadline::try_start(machine::derived_identity(&lookup, "caller-deadline"), lookup.clone(), None,
-                ClockPurpose::Lookup, event_identity.clone(), 1, duration.clone(), self.machine_clock(&policy)?)?)
-        } else { None };
-        let event = directory::Event { identity: event_identity, actor: Actor::Resolver, actor_identity: resolver.clone(),
-            subject: lookup.clone(), expected_revision: 0, model_revision: machine::SPEC_REVISION.into(),
-            input: directory::Input::LookupRequested(directory::Lookup { identity: lookup, address: address.to_string(), host: machine, deadline, refresh: None }),
+            Some(Deadline::try_start(
+                machine::derived_identity(&lookup, "caller-deadline"),
+                lookup.clone(),
+                None,
+                ClockPurpose::Lookup,
+                event_identity.clone(),
+                1,
+                duration.clone(),
+                self.machine_clock(&policy)?,
+            )?)
+        } else {
+            None
         };
-        let result = self.apply_directory(&event, &evidence(&event), &policy)?.result?;
-        let Some(resolved) = result.next_state.resolved else { return Ok(DirectoryRead::Unavailable); };
+        let event = directory::Event {
+            identity: event_identity,
+            actor: Actor::Resolver,
+            actor_identity: resolver.clone(),
+            subject: lookup.clone(),
+            expected_revision: 0,
+            model_revision: machine::SPEC_REVISION.into(),
+            input: directory::Input::LookupRequested(directory::Lookup {
+                identity: lookup,
+                address: address.to_string(),
+                host: machine,
+                deadline,
+                refresh: None,
+            }),
+        };
+        let result = self
+            .apply_directory(&event, &evidence(&event), &policy)?
+            .result?;
+        let Some(resolved) = result.next_state.resolved else {
+            return Ok(DirectoryRead::Unavailable);
+        };
         match resolved.status {
             directory::ResolutionStatus::Absent => Ok(DirectoryRead::Absent),
             directory::ResolutionStatus::Ambiguous => Ok(DirectoryRead::Ambiguous),
             directory::ResolutionStatus::Unavailable => Ok(DirectoryRead::Unavailable),
             directory::ResolutionStatus::Unique => {
-                let Some(publication) = result.next_state.publication else { return Ok(DirectoryRead::Unavailable); };
-                Ok(self.machine_recipient(&resolved, &publication)?.map_or(DirectoryRead::Unavailable, |recipient| DirectoryRead::Unique(Box::new(recipient))))
+                let Some(publication) = result.next_state.publication else {
+                    return Ok(DirectoryRead::Unavailable);
+                };
+                Ok(self
+                    .machine_recipient(&resolved, &publication)?
+                    .map_or(DirectoryRead::Unavailable, |recipient| {
+                        DirectoryRead::Unique(Box::new(recipient))
+                    }))
             }
         }
     }
     /// Discover only entries M15 resolves uniquely at a current M16 cut.
-    pub fn directory_entries(&mut self, machine: &MachineName) -> Result<Option<Vec<Registration>>> {
+    pub fn directory_entries(
+        &mut self,
+        machine: &MachineName,
+    ) -> Result<Option<Vec<Registration>>> {
         let policy = self.directory_policy()?;
         let (_, record) = self.directory_subject_record(machine, &policy)?;
-        let Some(publication) = record.and_then(|record| record.publication) else { return Ok(None); };
+        let Some(publication) = record.and_then(|record| record.publication) else {
+            return Ok(None);
+        };
         let mut entries = Vec::new();
         for binding in publication.bindings {
             if let DirectoryRead::Unique(recipient) = self.directory_recipient(&binding.address)?
-                && recipient.registration.name == binding.queue { entries.push(recipient.registration); }
+                && recipient.registration.name == binding.queue
+            {
+                entries.push(recipient.registration);
+            }
         }
         Ok(Some(entries))
     }
@@ -143,33 +284,63 @@ impl Relay {
     pub fn directory_available(&mut self, machine: &MachineName) -> Result<bool> {
         let policy = self.directory_policy()?;
         let (_, record) = self.directory_subject_record(machine, &policy)?;
-        let Some(record) = record else { return Ok(false); };
-        let Some(publication) = record.publication else { return Ok(false); };
-        Ok(!record.dirty && publication.deadline.ended_by.is_none() && publication.deadline.elapsed(&self.machine_clock(&policy)?) == machine::Truth::False)
+        let Some(record) = record else {
+            return Ok(false);
+        };
+        let Some(publication) = record.publication else {
+            return Ok(false);
+        };
+        Ok(!record.dirty
+            && publication.deadline.ended_by.is_none()
+            && publication.deadline.elapsed(&self.machine_clock(&policy)?) == machine::Truth::False)
     }
     /// Resolve one genuine session through M15, preserving ambiguity.
-    pub fn directory_session(&mut self, machine: &MachineName, session: &crate::SessionId) -> Result<Option<Registration>> {
+    pub fn directory_session(
+        &mut self,
+        machine: &MachineName,
+        session: &crate::SessionId,
+    ) -> Result<Option<Registration>> {
         let queue = AgentName::for_session(machine, session);
-        let Some(current) = self.current_registration(&queue)? else { return Ok(None); };
+        let Some(current) = self.current_registration(&queue)? else {
+            return Ok(None);
+        };
         match self.directory_recipient(&current.binding.address)? {
-            DirectoryRead::Unique(recipient) if recipient.registration.name == queue => Ok(Some(recipient.registration)),
+            DirectoryRead::Unique(recipient) if recipient.registration.name == queue => {
+                Ok(Some(recipient.registration))
+            }
             _ => Ok(None),
         }
     }
 }
 fn evidence(event: &directory::Event) -> directory::Evidence {
     let reference = EvidenceRef {
-        identity: identity(&event.actor_identity, "authority_observation", event.identity.id.clone()),
-        subject: event.subject.clone(), revision: event.expected_revision, generation: None,
+        identity: identity(
+            &event.actor_identity,
+            "authority_observation",
+            event.identity.id.clone(),
+        ),
+        subject: event.subject.clone(),
+        revision: event.expected_revision,
+        generation: None,
     };
     directory::Evidence {
         publication_owner: None,
-        actor: Some(AuthorityEvidence { reference: reference.clone(), actor: event.actor_identity.clone(),
-            role: event.actor, scope: event.subject.clone() }),
-        clock: None, observation_fence: None,
+        actor: Some(AuthorityEvidence {
+            reference: reference.clone(),
+            actor: event.actor_identity.clone(),
+            role: event.actor,
+            scope: event.subject.clone(),
+        }),
+        clock: None,
+        observation_fence: None,
         registrations: directory::RegistrationCut::Unavailable {
-            gap: machine::EvidenceGap { cause: "current_M16_cut_not_read".into(), owner: "M16".into(), subject: Some(event.subject.clone()) },
-        }, references: vec![reference],
+            gap: machine::EvidenceGap {
+                cause: "current_M16_cut_not_read".into(),
+                owner: "M16".into(),
+                subject: Some(event.subject.clone()),
+            },
+        },
+        references: vec![reference],
     }
 }
 impl Relay {
@@ -177,21 +348,52 @@ impl Relay {
     #[implements("FR-033-AC-5", "FR-1575-AC-1", "FR-1575-AC-4")]
     pub fn request_directory_refresh(&mut self, machine: &MachineName) -> Result<()> {
         let policy = self.directory_policy()?;
-        let resolver = policy.resolver.as_ref().ok_or_else(|| unknown("resolver authority unavailable"))?;
-        let duration = policy.refresh.clone().ok_or_else(|| unknown("approved P14 evidence unavailable"))?;
+        let resolver = policy
+            .resolver
+            .as_ref()
+            .ok_or_else(|| unknown("resolver authority unavailable"))?;
+        let duration = policy
+            .refresh
+            .clone()
+            .ok_or_else(|| unknown("approved P14 evidence unavailable"))?;
         let (subject, record) = self.directory_subject_record(machine, &policy)?;
         let expected_revision = record.as_ref().map_or(0, |record| record.revision);
-        let event_identity = identity(resolver, "directory_refresh_request", uuid::Uuid::new_v4().to_string());
+        let event_identity = identity(
+            resolver,
+            "directory_refresh_request",
+            uuid::Uuid::new_v4().to_string(),
+        );
         let refresh_identity = machine::derived_identity(&event_identity, "refresh");
-        let deadline = Deadline::try_start(machine::derived_identity(&refresh_identity, "deadline"), subject.clone(), None,
-            ClockPurpose::Refresh, event_identity.clone(), expected_revision.checked_add(1).ok_or_else(|| unknown("refresh revision exhausted"))?,
-            duration, self.machine_clock(&policy)?)?;
-        let event = directory::Event { identity: event_identity, actor: Actor::Resolver, actor_identity: resolver.clone(),
-            subject, expected_revision, model_revision: machine::SPEC_REVISION.into(),
-            input: directory::Input::DirectoryRefreshRequested(directory::Refresh { identity: refresh_identity, host: machine.clone(),
-                publication_generation: record.and_then(|record| record.publication).map(|publication| publication.generation), deadline }),
+        let deadline = Deadline::try_start(
+            machine::derived_identity(&refresh_identity, "deadline"),
+            subject.clone(),
+            None,
+            ClockPurpose::Refresh,
+            event_identity.clone(),
+            expected_revision
+                .checked_add(1)
+                .ok_or_else(|| unknown("refresh revision exhausted"))?,
+            duration,
+            self.machine_clock(&policy)?,
+        )?;
+        let event = directory::Event {
+            identity: event_identity,
+            actor: Actor::Resolver,
+            actor_identity: resolver.clone(),
+            subject,
+            expected_revision,
+            model_revision: machine::SPEC_REVISION.into(),
+            input: directory::Input::DirectoryRefreshRequested(directory::Refresh {
+                identity: refresh_identity,
+                host: machine.clone(),
+                publication_generation: record
+                    .and_then(|record| record.publication)
+                    .map(|publication| publication.generation),
+                deadline,
+            }),
         };
-        self.apply_directory(&event, &evidence(&event), &policy)?.result?;
+        self.apply_directory(&event, &evidence(&event), &policy)?
+            .result?;
         Ok(())
     }
     /// Read pending original refresh without clearing it before watcher success.
@@ -207,16 +409,26 @@ impl Relay {
     }
     /// Broadcast with ordinary validity measured by the Relay clock.
     #[implements("FR-081-AC-6", "FR-1575-AC-2")]
-    pub fn send_directory_broadcast_with_validity(&mut self, msg: &Message, valid_for: crate::validity::ValidFor) -> Result<Vec<AgentName>> {
+    pub fn send_directory_broadcast_with_validity(
+        &mut self,
+        msg: &Message,
+        valid_for: crate::validity::ValidFor,
+    ) -> Result<Vec<AgentName>> {
         Self::validate_external_message(msg)?;
         Self::validate_message(msg)?;
-        if msg.to != Target::All { return Err(unknown("broadcast requires all target")); }
+        if msg.to != Target::All {
+            return Err(unknown("broadcast requires all target"));
+        }
         let mut recipients = std::collections::BTreeSet::new();
         let mut fences = Vec::new();
         for host in self.machine_hosts()? {
             for registration in self.directory_entries(&host)?.unwrap_or_default() {
-                let Some(address) = registration.full_address() else { continue; };
-                if address.to_string().eq_ignore_ascii_case(msg.from.as_str()) { continue; }
+                let Some(address) = registration.full_address() else {
+                    continue;
+                };
+                if address.to_string().eq_ignore_ascii_case(msg.from.as_str()) {
+                    continue;
+                }
                 if let DirectoryRead::Unique(recipient) = self.directory_recipient(&address)? {
                     recipients.insert(recipient.registration.name);
                     fences.extend(recipient.fences);
@@ -224,23 +436,42 @@ impl Relay {
             }
         }
         let recipients: Vec<_> = recipients.into_iter().collect();
-        if !self.enqueue_receipted_with_validity(msg, &recipients, &fences, None, valid_for)? { return Err(Error::DirectoryChanged); }
+        if !self.enqueue_receipted_with_validity(msg, &recipients, &fences, None, valid_for)? {
+            return Err(Error::DirectoryChanged);
+        }
         Ok(recipients)
     }
     /// Enqueue only while exact owning cut and original leases hold.
     #[implements("FR-081-AC-2", "FR-1575-AC-2")]
-    pub fn send_directory(&mut self, msg: &Message, recipient: &DirectoryRecipient) -> Result<Vec<AgentName>> {
+    pub fn send_directory(
+        &mut self,
+        msg: &Message,
+        recipient: &DirectoryRecipient,
+    ) -> Result<Vec<AgentName>> {
         self.send_directory_with_validity(msg, recipient, Default::default())
     }
     /// Enqueue ordinary validity under the authoritative recipient cut.
     #[implements("FR-081-AC-6", "FR-1575-AC-2")]
-    pub fn send_directory_with_validity(&mut self, msg: &Message, recipient: &DirectoryRecipient, valid_for: crate::validity::ValidFor) -> Result<Vec<AgentName>> {
+    pub fn send_directory_with_validity(
+        &mut self,
+        msg: &Message,
+        recipient: &DirectoryRecipient,
+        valid_for: crate::validity::ValidFor,
+    ) -> Result<Vec<AgentName>> {
         Self::validate_external_message(msg)?;
         Self::validate_message(msg)?;
-        if msg.to != Target::Agent(recipient.registration.name.clone()) { return Err(unknown("message target differs from exact M15 selection")); }
+        if msg.to != Target::Agent(recipient.registration.name.clone()) {
+            return Err(unknown("message target differs from exact M15 selection"));
+        }
         let mut stored = msg.clone();
         stored.to = Target::Agent(recipient.proof.address.to_string().parse()?);
-        if !self.enqueue_receipted_with_validity(&stored, std::slice::from_ref(&recipient.registration.name), &recipient.fences, None, valid_for)? {
+        if !self.enqueue_receipted_with_validity(
+            &stored,
+            std::slice::from_ref(&recipient.registration.name),
+            &recipient.fences,
+            None,
+            valid_for,
+        )? {
             return Err(Error::DirectoryChanged);
         }
         Ok(vec![recipient.registration.name.clone()])
@@ -248,27 +479,52 @@ impl Relay {
 }
 impl Relay {
     fn directory_policy(&self) -> Result<directory::Policy> {
-        self.machine_policies.directory.clone().ok_or_else(|| unknown("qualified M15 policy binding unavailable"))
+        self.machine_policies
+            .directory
+            .clone()
+            .ok_or_else(|| unknown("qualified M15 policy binding unavailable"))
     }
-    fn directory_subject_record(&mut self, machine: &MachineName, policy: &directory::Policy) -> Result<(IdentityRef, Option<directory::Record>)> {
-        let watcher = policy.watcher.as_ref().ok_or_else(|| unknown("owning watcher authority unavailable"))?;
+    fn directory_subject_record(
+        &mut self,
+        machine: &MachineName,
+        policy: &directory::Policy,
+    ) -> Result<(IdentityRef, Option<directory::Record>)> {
+        let watcher = policy
+            .watcher
+            .as_ref()
+            .ok_or_else(|| unknown("owning watcher authority unavailable"))?;
         let subject = directory::publication_subject(machine, watcher);
         let record = self.directory_state(&subject)?;
         Ok((subject, record))
     }
     /// Return original bounds while all publication and M16 fields remain current.
     #[implements("FR-033-AC-5", "FR-033-AC-6", "FR-1575-AC-2")]
-    pub fn directory_proof_times(&mut self, receipt: &DirectoryRecipient) -> Result<Option<(Registration, i64, i64)>> {
+    pub fn directory_proof_times(
+        &mut self,
+        receipt: &DirectoryRecipient,
+    ) -> Result<Option<(Registration, i64, i64)>> {
         let policy = self.directory_policy()?;
         let (_, record) = self.directory_subject_record(&receipt.machine, &policy)?;
-        let Some(publication) = record.and_then(|record| record.publication) else { return Ok(None); };
-        let Some(current) = self.machine_recipient(&receipt.proof, &publication)? else { return Ok(None); };
-        if current.revision != receipt.revision || current.fences != receipt.fences { return Ok(None); }
-        Ok(Some((current.registration, current.observed_at_ms, current.expires_at_ms)))
+        let Some(publication) = record.and_then(|record| record.publication) else {
+            return Ok(None);
+        };
+        let Some(current) = self.machine_recipient(&receipt.proof, &publication)? else {
+            return Ok(None);
+        };
+        if current.revision != receipt.revision || current.fences != receipt.fences {
+            return Ok(None);
+        }
+        Ok(Some((
+            current.registration,
+            current.observed_at_ms,
+            current.expires_at_ms,
+        )))
     }
     /// Allocate the shared monotonic fence before querying local Herdr.
     pub fn begin_directory_observation(&mut self, machine: &MachineName) -> Result<u64> {
         self.directory_policy()?;
-        Ok(self.conn.incr(self.keys.directory_sequence_key(machine), 1)?)
+        Ok(self
+            .conn
+            .incr(self.keys.directory_sequence_key(machine), 1)?)
     }
 }

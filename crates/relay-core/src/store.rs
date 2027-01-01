@@ -827,18 +827,25 @@ impl Relay {
         let mut registrations = Vec::new();
         for host in self.machine_hosts()? {
             for queue in self.machine_host_queues(&host)? {
-                if let Some(current) = self.current_registration(&queue)? { registrations.push(current.metadata); }
+                if let Some(current) = self.current_registration(&queue)? {
+                    registrations.push(current.metadata);
+                }
             }
         }
         registrations.sort_by(|a, b| a.name.cmp(&b.name));
         registrations.dedup_by(|a, b| a.name == b.name);
-        Ok(AgentList { registrations, skipped: Vec::new() })
+        Ok(AgentList {
+            registrations,
+            skipped: Vec::new(),
+        })
     }
 
     /// Current Live M16 metadata; legacy registry rows grant no authority.
     #[implements("FR-1576-AC-1", "FR-1576-AC-2")]
     pub fn agent(&mut self, name: &AgentName) -> Result<Option<Registration>> {
-        Ok(self.current_registration(name)?.map(|current| current.metadata))
+        Ok(self
+            .current_registration(name)?
+            .map(|current| current.metadata))
     }
 
     /// [`Relay::agent`] that tells "registered but unreadable" from an error:
@@ -1140,18 +1147,26 @@ return added
     /// Send ordinary mail with a sender duration measured from Relay admission.
     #[implements("FR-081-AC-6")]
     pub fn send_with_validity(
-        &mut self, msg: &Message, valid_for: crate::validity::ValidFor,
+        &mut self,
+        msg: &Message,
+        valid_for: crate::validity::ValidFor,
     ) -> Result<Vec<AgentName>> {
         Self::validate_external_message(msg)?;
         Self::validate_message(msg)?;
         match &msg.to {
             Target::All => self.send_directory_broadcast_with_validity(msg, valid_for),
             Target::Agent(queue) => {
-                let current = self.current_registration(queue)?.ok_or_else(|| Error::UnknownAgent(queue.clone()))?;
-                let DirectoryRead::Unique(recipient) = self.directory_recipient(&current.binding.address)? else {
+                let current = self
+                    .current_registration(queue)?
+                    .ok_or_else(|| Error::UnknownAgent(queue.clone()))?;
+                let DirectoryRead::Unique(recipient) =
+                    self.directory_recipient(&current.binding.address)?
+                else {
                     return Err(Error::DirectoryChanged);
                 };
-                if recipient.registration.name != *queue { return Err(Error::DirectoryChanged); }
+                if recipient.registration.name != *queue {
+                    return Err(Error::DirectoryChanged);
+                }
                 self.send_directory_with_validity(msg, &recipient, valid_for)
             }
         }
@@ -1176,11 +1191,17 @@ return added
                 reason: "idempotent relay send requires one direct target".into(),
             });
         };
-        let current = self.current_registration(name)?.ok_or_else(|| Error::UnknownAgent(name.clone()))?;
-        let DirectoryRead::Unique(recipient) = self.directory_recipient(&current.binding.address)? else {
+        let current = self
+            .current_registration(name)?
+            .ok_or_else(|| Error::UnknownAgent(name.clone()))?;
+        let DirectoryRead::Unique(recipient) =
+            self.directory_recipient(&current.binding.address)?
+        else {
             return Err(Error::DirectoryChanged);
         };
-        if recipient.registration.name != *name { return Err(Error::DirectoryChanged); }
+        if recipient.registration.name != *name {
+            return Err(Error::DirectoryChanged);
+        }
         let mut stored = msg.clone();
         stored.to = Target::Agent(recipient.proof.address.to_string().parse()?);
         self.enqueue_receipted(
