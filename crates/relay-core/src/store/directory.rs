@@ -87,18 +87,22 @@ impl Relay {
             {
                 return Err(unknown("topology is not a genuine local session cut"));
             }
-            let state = self
-                .registration_for_queue(&observed.name)?
-                .ok_or_else(|| unknown("topology session has no qualified M16 generation"))?;
-            if state.binding.address
+            let binding = if let Some(directory::Event { input: directory::Input::DirectoryPublished(candidate), .. }) = &original {
+                candidate.bindings.iter().find(|binding| binding.queue == observed.name).cloned()
+                    .ok_or_else(|| Rejection::new(RejectionCode::IdentityConflict, "original topology session changed"))?
+            } else {
+                self.registration_for_queue(&observed.name)?
+                    .ok_or_else(|| unknown("topology session has no qualified M16 generation"))?.binding
+            };
+            if binding.address
                 != observed
                     .full_address()
                     .ok_or_else(|| unknown("topology address unavailable"))?
-                || state.binding.native.subject.id != session.as_str()
+                || binding.native.subject.id != session.as_str()
             {
                 return Err(unknown("topology and M16 generation disagree"));
             }
-            bindings.push(state.binding);
+            bindings.push(binding);
         }
         let event = if let Some(original) = original {
             let directory::Input::DirectoryPublished(candidate) = &original.input else {

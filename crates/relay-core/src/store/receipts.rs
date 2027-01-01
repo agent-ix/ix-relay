@@ -311,6 +311,9 @@ impl Relay {
                 PublicationFence::ClockBefore(until) => {
                     command.arg("before").arg("").arg(until);
                 }
+                PublicationFence::ClockNotBefore(since) => {
+                    command.arg("since").arg("").arg(since);
+                }
             }
         }
         command.arg(entry).arg(LOG_CAP).arg("");

@@ -82,7 +82,7 @@ impl OpenShellClientProfile {
 
 /// Lifecycle state from an authenticated exact-sandbox read, or a transport
 /// failure reaching its recorded gateway.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum OpenShellLifecycleState {
     /// Provider reports the sandbox is active; it cannot be retired with in-flight mail.
     Active,
@@ -95,7 +95,7 @@ pub enum OpenShellLifecycleState {
 }
 
 /// Exact provider coordinates and state read back before native unregister.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OpenShellLifecycleProof {
     /// Gateway read from the provider command scope.
     pub gateway: String,

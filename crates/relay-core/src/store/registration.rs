@@ -241,6 +241,7 @@ struct Snapshot<'a> {
     external: BTreeMap<String, Option<String>>,
     not_before: Option<i64>,
     before: Option<i64>,
+    eligibility_since: Option<i64>,
 }
 
 impl<'a> Snapshot<'a> {
@@ -253,6 +254,7 @@ impl<'a> Snapshot<'a> {
             external: BTreeMap::new(),
             not_before: None,
             before: None,
+            eligibility_since: None,
         }
     }
 
@@ -539,12 +541,13 @@ impl Snapshot<'_> {
             || lease.ended_by.is_some()
             || lease.elapsed(&clock) != machine::Truth::False
             || clock.now_ms < lease.started.now_ms
-            || policy.model_revision.as_deref() != Some(machine::SPEC_REVISION)
+            || policy.model_revision != machine::SPEC_REVISION
             || policy.heartbeat.as_ref() != Some(&lease.policy)
         {
             return Ok(None);
         }
         self.before(lease.ends_at_ms);
+        self.eligibility_since = Some(self.eligibility_since.map_or(lease.started.now_ms, |since| since.max(lease.started.now_ms)));
         let Some(index): Option<AddressIndex> = self.read(&index_field(&state.binding.address)?)?
         else {
             return Ok(None);
@@ -617,6 +620,9 @@ impl Snapshot<'_> {
                 self.key.clone(),
                 super::PublicationFence::ClockBefore(until),
             ));
+        }
+        if let Some(since) = self.eligibility_since {
+            fences.push((self.key.clone(), super::PublicationFence::ClockNotBefore(since)));
         }
         fences
     }
@@ -1411,6 +1417,7 @@ impl Relay {
             return Ok(None);
         }
         snapshot.before(publication.deadline.ends_at_ms);
+        snapshot.eligibility_since = Some(publication.deadline.started.now_ms);
         let Some(current) = snapshot.eligible(&binding.queue)? else {
             return Ok(None);
         };
@@ -1465,6 +1472,11 @@ impl Relay {
             .into());
         }
         Ok(metadata)
+    }
+
+    pub(super) fn machine_native_target(&mut self, queue: &AgentName) -> Result<Option<crate::OpenShellRegistration>> {
+        let Some(state) = self.machine_binding_for_queue(queue)? else { return Ok(None); };
+        Snapshot::new(self).read(&field("native-target", &state.binding.identity)?)
     }
 
     /// Return eligibility only from current M16 state, original P15 and sole

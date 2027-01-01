@@ -1,170 +1,47 @@
-//! Mail stranded in the inbox of a registration whose session left its pane
-//! (FR-053): handed to the registration that now holds the address, or
-//! dead-lettered with the registration when nothing does.
-//!
-//! Both moves are one script each, a compare-and-set against the registrations
-//! the caller read (as a relink is, FR-043) that follows the store's script
-//! discipline (`lua/common.lua`, FR-020): it checks the type of every key it may
-//! write before its first write and writes the destination before it deletes the
-//! source, so a script that fails part-way leaves a message twice, never in none.
-
-use std::sync::LazyLock;
-
-use redis::Commands;
-
-use super::{DEAD_LETTER_CAP, Relay, Result, decode_bytes, inflight::script};
-use crate::{error::Error, message::Registration};
-
-pub(super) static FORWARD: LazyLock<redis::Script> = LazyLock::new(|| {
-    redis::Script::new(&script(
-        include_str!("lua/common.lua"),
-        include_str!("lua/forward.lua"),
-    ))
-});
-
-pub(super) static BURY: LazyLock<redis::Script> = LazyLock::new(|| {
-    redis::Script::new(&script(
-        include_str!("lua/common.lua"),
-        include_str!("lua/bury.lua"),
-    ))
-});
-
-/// What [`Relay::dead_letter_stranded`] did.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+//! Stranded observations request owning lifecycle/custody decisions.
+//! M22 alone confirms an original's delivery settlement.
+use super::{Relay, Result};
+use crate::{Registration, machine::{Rejection, RejectionCode}, native_start::RegistrationObservationKind};
+/// Readback of original custody handling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Buried {
-    /// The mail is in the dead-letter list (this many messages) and the
-    /// registration is pruned.
+    /// M22 confirmed the originals' final disposition.
     Done(usize),
-    /// The registration was pruned or registered again since it was read: nothing
-    /// changed.
+    /// No original custody completion has been confirmed.
     Changed,
-    /// A batch of the lead is in flight: nothing changed, and the lease will return
-    /// it to the inbox.
+    /// Original custody includes an open attempt.
     InFlight,
 }
-
 impl Relay {
-    /// Reads the stored record of `seen`, and returns its bytes only if it still
-    /// decodes to exactly `seen`: the first half of the compare-and-set, the script
-    /// being the second.
-    fn unchanged_record(&mut self, seen: &Registration) -> Result<Option<Vec<u8>>> {
-        let key = self.keys.agents_key();
-        let raw: Option<Vec<u8>> = self.conn.hget(&key, seen.name.as_str())?;
-        let Some(raw) = raw else {
-            return Ok(None);
-        };
-        let stored: Registration = decode_bytes(&key, &raw)?;
-        Ok((stored == *seen).then_some(raw))
-    }
-
-    /// Moves every queued message of `from` to the front of `to`'s inbox, in
-    /// order, each marked as sent to a prior session of this address
-    /// ([`crate::Message::forwarded`]), and returns how many moved. Messages in
-    /// flight are not queued and stay (their lease returns them to `from`'s inbox).
-    ///
-    /// Compare-and-set against both registrations as the caller read them:
-    /// `None`, with nothing changed, when either was pruned or changed since.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Redis`] when Redis fails or times out; [`Error::Decode`] when a stored
-    /// record is not a registration; [`Error::MoveUnreadable`] when a key of either
-    /// lead holds the wrong type (nothing changed).
-    pub fn forward_stranded(
-        &mut self,
-        from: &Registration,
-        to: &Registration,
-    ) -> Result<Option<usize>> {
+    /// Observe a successor without forwarding or recreating an original.
+    #[ix_trace_rs::implements("FR-1576-AC-1", "FR-1576-AC-3")]
+    pub fn forward_stranded(&mut self, from: &Registration, to: &Registration) -> Result<Option<usize>> {
         self.forward_stranded_between(from, to, |_| Ok(()))
     }
-
-    /// [`Relay::forward_stranded`] running `between` after the read and before the
-    /// script: the seam a test uses to change a registration in exactly the window
-    /// the script guards.
-    pub(super) fn forward_stranded_between(
-        &mut self,
-        from: &Registration,
-        to: &Registration,
-        between: impl FnOnce(&mut Self) -> Result<()>,
-    ) -> Result<Option<usize>> {
-        if from.name == to.name {
-            return Ok(None);
-        }
-        let (Some(from_raw), Some(to_raw)) =
-            (self.unchanged_record(from)?, self.unchanged_record(to)?)
-        else {
-            return Ok(None);
-        };
+    pub(super) fn forward_stranded_between(&mut self, from: &Registration, to: &Registration, between: impl FnOnce(&mut Self) -> Result<()>) -> Result<Option<usize>> {
+        if from.name == to.name { return Ok(None); }
+        let Some(current) = self.machine_metadata(&from.name)? else { return Ok(None); };
+        if current != *from { return Ok(None); }
         between(self)?;
-        let (status, moved): (i64, usize) = FORWARD
-            .key(self.keys.agents_key())
-            .key(self.keys.inbox_key(&from.name))
-            .key(self.keys.inbox_key(&to.name))
-            .arg(from.name.as_str())
-            .arg(from_raw)
-            .arg(to.name.as_str())
-            .arg(to_raw)
-            .invoke(&mut self.conn)?;
-        match status {
-            1 => Ok(Some(moved)),
-            0 => Ok(None),
-            -1 => Err(Error::MoveUnreadable {
-                lead: from.name.clone(),
-            }),
-            other => Err(Error::UnexpectedScriptReply {
-                script: "forward_stranded",
-                reply: other.to_string(),
-            }),
-        }
+        // A display address is no replacement intent. The owner must establish
+        // the actual successor before reserving its exact M22 custody request.
+        self.normalize_registration_observation(RegistrationObservationKind::Topology, from)?;
+        Err(Rejection::new(RejectionCode::EvidenceUnknown,
+            "M22 original successor-custody acknowledgement unavailable").into())
     }
-
-    /// Moves every queued message of `seen` to its dead-letter list, byte for byte
-    /// (the reason, `recipient-pruned`, is the caller's to record: the list has no
-    /// reason field), and prunes the registration, as one compare-and-set against
-    /// the registration the caller read.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Redis`] when Redis fails or times out; [`Error::Decode`] when the
-    /// stored record is not a registration; [`Error::MoveUnreadable`] when a key of
-    /// the lead holds the wrong type: nothing is moved and nothing pruned.
+    /// Ask retention for final custody evidence; last-seen grants none.
+    #[ix_trace_rs::implements("FR-1576-AC-1", "FR-1576-AC-3")]
     pub fn dead_letter_stranded(&mut self, seen: &Registration) -> Result<Buried> {
         self.dead_letter_stranded_between(seen, |_| Ok(()))
     }
-
-    /// [`Relay::dead_letter_stranded`] running `between` after the read and before
-    /// the script.
-    pub(super) fn dead_letter_stranded_between(
-        &mut self,
-        seen: &Registration,
-        between: impl FnOnce(&mut Self) -> Result<()>,
-    ) -> Result<Buried> {
-        let Some(raw) = self.unchanged_record(seen)? else {
-            return Ok(Buried::Changed);
-        };
+    pub(super) fn dead_letter_stranded_between(&mut self, seen: &Registration, between: impl FnOnce(&mut Self) -> Result<()>) -> Result<Buried> {
+        let Some(current) = self.machine_metadata(&seen.name)? else { return Ok(Buried::Changed); };
+        if current != *seen { return Ok(Buried::Changed); }
         between(self)?;
-        let (status, moved): (i64, usize) = BURY
-            .key(self.keys.agents_key())
-            .key(self.keys.inbox_key(&seen.name))
-            .key(self.keys.inflight_key(&seen.name))
-            .key(self.keys.dead_letter_key(&seen.name))
-            .arg(seen.name.as_str())
-            .arg(raw)
-            .arg(DEAD_LETTER_CAP)
-            .arg(self.keys.receipt_stream_key())
-            .arg(self.keys.receipt_meta_key())
-            .invoke(&mut self.conn)?;
-        match status {
-            1 => Ok(Buried::Done(moved)),
-            0 => Ok(Buried::Changed),
-            2 => Ok(Buried::InFlight),
-            -1 => Err(Error::MoveUnreadable {
-                lead: seen.name.clone(),
-            }),
-            other => Err(Error::UnexpectedScriptReply {
-                script: "dead_letter_stranded",
-                reply: other.to_string(),
-            }),
-        }
+        self.normalize_registration_observation(RegistrationObservationKind::Prune, seen)?;
+        // A pruned registration does not settle an original mail operation.
+        Ok(Buried::Changed)
     }
 }

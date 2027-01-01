@@ -516,48 +516,23 @@ impl Relay {
     /// script: the seam a test uses to change the registration in exactly the
     /// window the script guards.
     fn touch_last_seen_between(
-        &mut self,
-        name: &AgentName,
-        seen_last_seen_ms: i64,
-        now_ms: i64,
+        &mut self, name: &AgentName, _seen_last_seen_ms: i64, _now_ms: i64,
         between: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<bool> {
-        /// Replaces the field only if it still holds the JSON we read.
-        const SCRIPT: &str = r"
-            if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then
-                redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
-                return 1
-            end
-            return 0";
-        if now_ms <= seen_last_seen_ms {
-            return Ok(false);
-        }
-        let key = self.keys.agents_key();
-        let raw: Option<Vec<u8>> = self.conn.hget(&key, name.as_str())?;
-        let Some(raw) = raw else {
-            return Ok(false);
-        };
-        let reg: Registration = decode_bytes(&key, &raw)?;
-        if reg.last_seen_ms != seen_last_seen_ms {
-            return Ok(false);
-        }
-        let mut stored: serde_json::Value = decode_bytes(&key, &raw)?;
-        let Some(members) = stored.as_object_mut() else {
-            return Ok(false);
-        };
-        members.insert("last_seen_ms".to_owned(), serde_json::Value::from(now_ms));
+        let Some(metadata) = self.machine_metadata(name)? else { return Ok(false); };
+        let before = self.registration_for_queue(name)?;
         between(self)?;
-        let swapped: i64 = redis::Script::new(SCRIPT)
-            .key(&key)
-            .arg(name.as_str())
-            .arg(&raw)
-            .arg(encode(&stored))
-            .invoke(&mut self.conn)?;
-        Ok(swapped == 1)
+        self.normalize_registration_observation(crate::native_start::RegistrationObservationKind::NativePresence, &metadata)?;
+        let after = self.registration_for_queue(name)?;
+        Ok(matches!((before, after), (Some(before), Some(after))
+            if before.binding.identity == after.binding.identity
+                && before.binding.native == after.binding.native
+                && after.binding.revision > before.binding.revision
+                && after.binding.status == crate::machine::RegistrationStatus::Live))
     }
 }
 
-/// One inbox's `LLEN` and `LINDEX 0` replies as an [`InboxOverview`].
+/// One inbox's length and first pending original.
 fn overview_of(
     len: redis::RedisResult<redis::Value>,
     oldest: redis::RedisResult<redis::Value>,

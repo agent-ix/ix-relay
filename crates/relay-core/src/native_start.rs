@@ -30,6 +30,10 @@ pub struct RegistrationObservation {
     pub admission: Option<RegistrationAdmission>,
     /// Exact native provider handle, when this observation supplies one.
     pub native_target: Option<crate::OpenShellRegistration>,
+    /// Exact provider readback at retirement; unknown state is not ProviderGone.
+    pub retirement: Option<crate::OpenShellLifecycleProof>,
+    /// Qualified nonsecret withdrawal proof, never a credential or verifier.
+    pub withdrawal: Option<crate::machine::EvidenceRef>,
     /// Attributable failure of the actual owning port, never a false guard bit.
     pub unavailable: Option<crate::machine::EvidenceGap>,
 }
@@ -69,6 +73,8 @@ impl RegistrationObservation {
             registration: registration.clone(),
             admission: None,
             native_target: None,
+            retirement: None,
+            withdrawal: None,
             unavailable: None,
         }
     }
@@ -77,6 +83,11 @@ impl RegistrationObservation {
 /// Qualified owning input port used by native hooks, watchers, operators and
 /// retention. It produces the shared Event/Evidence; it cannot select a row.
 pub trait RegistrationOwnerPort: Send + Sync {
+    /// Verify a transient credential at its owner; retain only nonsecret proof.
+    fn verify_withdrawal(&self, _recipient: &crate::OpenShellRecipient, _credential: &str)
+        -> Result<crate::machine::EvidenceRef, crate::machine::EvidenceGap> {
+        Err(crate::machine::EvidenceGap { cause: "owner_withdrawal_verification_unavailable".into(), owner: "native run credential owner".into(), subject: None })
+    }
     /// Obtain attributable current native/actor/topology/home/custody records
     /// for this actual boundary and original observation. Missing owner data
     /// returns a named gap instead of reconstructing it from legacy metadata.

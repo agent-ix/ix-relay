@@ -29,6 +29,12 @@ for i = 1, fences do
         local until_ms = ARGV[base + 2]
         if #current > #until_ms or (#current == #until_ms and current >= until_ms) then return 0 end
         actual = until_ms
+    elseif ARGV[base] == 'since' then
+        local time = redis.call('TIME')
+        local current = time[1] .. string.format('%03d', math.floor(tonumber(time[2]) / 1000))
+        local since_ms = ARGV[base + 2]
+        if #current < #since_ms or (#current == #since_ms and current < since_ms) then return 0 end
+        actual = since_ms
     else
         return redis.error_reply('publication fence has unknown kind')
     end
