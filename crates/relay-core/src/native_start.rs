@@ -99,7 +99,11 @@ pub trait RegistrationOwnerPort: Send + Sync {
         _recipient: &crate::OpenShellRecipient,
         _binding: &crate::machine::RegistrationBindingRef,
     ) -> Result<crate::machine::EvidenceRef, crate::machine::EvidenceGap> {
-        Err(crate::machine::EvidenceGap { cause: "native_credential_owner_qualification_unavailable".into(), owner: "native credential qualification owner".into(), subject: None })
+        Err(crate::machine::EvidenceGap {
+            cause: "native_credential_owner_qualification_unavailable".into(),
+            owner: "native credential qualification owner".into(),
+            subject: None,
+        })
     }
     /// Verify a transient credential at its owner; retain only nonsecret proof.
     fn verify_withdrawal(

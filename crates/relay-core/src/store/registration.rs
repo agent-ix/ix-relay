@@ -2000,11 +2000,33 @@ impl Relay {
         Snapshot::new(self).read(&field("native-target", &state.binding.identity)?)
     }
 
-    pub(super) fn native_credential_cut(&mut self, queue: &AgentName) -> Result<Option<(RegistrationBindingRef, Vec<(String, super::PublicationFence)>)>> {
+    pub(super) fn native_credential_cut(
+        &mut self,
+        queue: &AgentName,
+    ) -> Result<
+        Option<(
+            RegistrationBindingRef,
+            Vec<(String, super::PublicationFence)>,
+        )>,
+    > {
         let mut snapshot = Snapshot::new(self);
-        let Some(subject): Option<IdentityRef> = snapshot.read(&field("queue", queue)?)? else { return Ok(None); };
-        let Some(state): Option<registration::State> = snapshot.read(&registration_field(&subject)?)? else { return Ok(None); };
-        if state.binding.identity != subject || state.binding.queue != *queue || matches!(state.binding.status, RegistrationStatus::Absent | RegistrationStatus::Pruned) { return Ok(None); }
+        let Some(subject): Option<IdentityRef> = snapshot.read(&field("queue", queue)?)? else {
+            return Ok(None);
+        };
+        let Some(state): Option<registration::State> =
+            snapshot.read(&registration_field(&subject)?)?
+        else {
+            return Ok(None);
+        };
+        if state.binding.identity != subject
+            || state.binding.queue != *queue
+            || matches!(
+                state.binding.status,
+                RegistrationStatus::Absent | RegistrationStatus::Pruned
+            )
+        {
+            return Ok(None);
+        }
         Ok(Some((state.binding, snapshot.enqueue_fences())))
     }
 

@@ -127,13 +127,22 @@ pub(super) struct RecoveryCut<'a> {
 }
 
 fn valid_request(req: &RecoveryRequest, binding: &WorkBinding, idle: bool, now: i64) -> bool {
-    req.version == 1 && crate::program::is_program_name(&req.program)
+    req.version == 1
+        && crate::program::is_program_name(&req.program)
         && req.lane.eq_ignore_ascii_case(&binding.address)
-        && req.process_id == binding.process_id && req.pane == binding.pane && req.session == binding.session
-        && req.scope_set_at_ms > 0 && req.scope_set_at_ms <= req.observed_at_ms
+        && req.process_id == binding.process_id
+        && req.pane == binding.pane
+        && req.session == binding.session
+        && req.scope_set_at_ms > 0
+        && req.scope_set_at_ms <= req.observed_at_ms
         && (0..=10_000).contains(&now.saturating_sub(req.observed_at_ms))
-        && req.claim.len() == 64 && req.claim.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && req.ticket.parse::<crate::TicketId>().is_ok() && req.assigned.contains(&req.ticket)
+        && req.claim.len() == 64
+        && req
+            .claim
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && req.ticket.parse::<crate::TicketId>().is_ok()
+        && req.assigned.contains(&req.ticket)
         && (req.mode == RecoveryMode::Claim || idle)
 }
 
@@ -170,15 +179,34 @@ impl Relay {
         wake_delivery: Option<WakeDelivery<'_>>,
     ) -> Result<RecoveryOutcome> {
         binding.validate()?;
-        if !valid_request(req, binding, idle, self.relay_now_ms()?) { return Ok(RecoveryOutcome::Refused); }
+        if !valid_request(req, binding, idle, self.relay_now_ms()?) {
+            return Ok(RecoveryOutcome::Refused);
+        }
         let address = crate::assignment::lane_address(&binding.address)?;
-        let DirectoryRead::Unique(recipient) = self.directory_recipient(&address)? else { return Ok(RecoveryOutcome::Refused); };
-        self.recover_work_at_cut_inner(req, binding, idle, watched, wake_delivery, RecoveryCut { recipient: &recipient, fences: &recipient.fences })
+        let DirectoryRead::Unique(recipient) = self.directory_recipient(&address)? else {
+            return Ok(RecoveryOutcome::Refused);
+        };
+        self.recover_work_at_cut_inner(
+            req,
+            binding,
+            idle,
+            watched,
+            wake_delivery,
+            RecoveryCut {
+                recipient: &recipient,
+                fences: &recipient.fences,
+            },
+        )
     }
 
     pub(super) fn recover_work_at_cut_inner(
-        &mut self, req: &RecoveryRequest, binding: &WorkBinding, idle: bool,
-        watched: bool, wake_delivery: Option<WakeDelivery<'_>>, cut: RecoveryCut<'_>,
+        &mut self,
+        req: &RecoveryRequest,
+        binding: &WorkBinding,
+        idle: bool,
+        watched: bool,
+        wake_delivery: Option<WakeDelivery<'_>>,
+        cut: RecoveryCut<'_>,
     ) -> Result<RecoveryOutcome> {
         use RecoveryOutcome::{Claimed, Duplicate, Eligible, Queued, Refused};
         binding.validate()?;

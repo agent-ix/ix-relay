@@ -115,8 +115,8 @@ mod keys;
 mod lane;
 mod machine_commit;
 mod moves;
-mod native_operation;
 mod native_credentials;
+mod native_operation;
 mod orders;
 #[cfg(test)]
 mod pop_budget_tests;

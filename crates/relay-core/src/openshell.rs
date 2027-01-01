@@ -41,7 +41,8 @@ pub struct OpenShellRegistration {
 
 impl std::fmt::Debug for OpenShellRegistration {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("OpenShellRegistration")
+        formatter
+            .debug_struct("OpenShellRegistration")
             .field("recipient", &self.recipient)
             .field("run_token_verifier", &"[redacted]")
             .field("client_profile", &"[private]")
