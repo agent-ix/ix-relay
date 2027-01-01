@@ -47,6 +47,40 @@ pub(crate) const WEIGHT_SLACK: usize = SIGNATURE_PREFIX.len()
     + MESSAGE_SEPARATOR
     - MIN_STORED_FIXED_BYTES;
 
+/// One message read back out of rendered text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderedMessage<'a> {
+    /// Everything between the signature prefix and the text: the sender, its
+    /// marks and the delivery notice.
+    pub signature: &'a str,
+    /// The first line of the sender's text.
+    pub first_line: &'a str,
+}
+
+/// The messages in `text`, when all of it was rendered by the relay: it starts
+/// with a signature. Empty for any other text.
+///
+/// Rendering indents every continuation line, so a line that starts with the
+/// signature prefix is always a message of its own, never a sender's text.
+#[must_use]
+#[implements("FR-075-AC-12")]
+pub fn rendered_messages(text: &str) -> Vec<RenderedMessage<'_>> {
+    if !text.starts_with(SIGNATURE_PREFIX) {
+        return Vec::new();
+    }
+    text.lines()
+        .filter_map(|line| {
+            let (signature, first_line) = line
+                .strip_prefix(SIGNATURE_PREFIX)?
+                .split_once(SIGNATURE_END)?;
+            Some(RenderedMessage {
+                signature,
+                first_line,
+            })
+        })
+        .collect()
+}
+
 /// One message from one lead to one lead or to all of them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,7 +104,37 @@ pub struct Message {
     pub assignment: Option<Box<crate::delivery::ManagedAssignmentStamp>>,
 }
 
+/// What a message is, read from its typed envelope and never from its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    /// Mail from one lead to another: a question, reply, notice, report or wake.
+    /// What an older sender, or one that writes an assignment as text, sends.
+    Message,
+    /// Mail sent to a prior session of the recipient's address and moved here.
+    Forwarded,
+    /// The managed assignment order that [`crate::Relay::assign`] alone can write.
+    AssignmentOrder,
+}
+
+impl EventKind {
+    /// Every kind, for a caller that must decide about each one.
+    pub const ALL: [Self; 3] = [Self::Message, Self::Forwarded, Self::AssignmentOrder];
+}
+
 impl Message {
+    /// This message's [`EventKind`].
+    #[must_use]
+    #[implements("FR-075-AC-16")]
+    pub fn event_kind(&self) -> EventKind {
+        if self.assignment.is_some() {
+            EventKind::AssignmentOrder
+        } else if self.forwarded {
+            EventKind::Forwarded
+        } else {
+            EventKind::Message
+        }
+    }
+
     /// The line an agent sees. It is signed, because text injected into a session
     /// otherwise reads as if the user typed it.
     ///

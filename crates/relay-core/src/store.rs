@@ -57,7 +57,8 @@ fn openshell_run_token_verifier(token: &str) -> String {
     verifier.push_str("sha256:");
     for byte in digest {
         use std::fmt::Write as _;
-        write!(&mut verifier, "{byte:02x}").expect("writing into String cannot fail");
+        // Writing into a String cannot fail.
+        let _ = write!(&mut verifier, "{byte:02x}");
     }
     verifier
 }
@@ -347,10 +348,13 @@ mod inflight_fault_tests;
 mod keys;
 mod lane;
 mod moves;
+mod native_operation;
+mod orders;
 #[cfg(test)]
 mod pop_budget_tests;
 mod program;
 mod recovery;
+mod validity;
 pub use recovery::{RecoveryMode, RecoveryOutcome, RecoveryRequest};
 pub(crate) mod receipts;
 mod scan;
@@ -373,6 +377,7 @@ pub use inflight::{
 };
 use keys::Keys;
 pub use moves::{Moves, PanesReplaced, PlaceRefresh};
+pub use orders::{ClaimedOrder, WaitingOrder};
 pub use scan::ScanCut;
 pub use status::ReplyOutcome;
 use status::StatusStore;
@@ -391,6 +396,7 @@ type Connection = crate::test_support::ObservedConnection;
 
 /// A connection to the bus.
 pub struct Relay {
+    delivery_observer: Option<crate::delivery_observation::DeliveryObserver>,
     conn: Connection,
     keys: Keys,
     /// Routing hints only. A connection without a hint reads the persisted attempt.
@@ -404,6 +410,29 @@ pub struct Relay {
 }
 
 impl Relay {
+    /// Attach a per-connection observer for actual delivery producer boundaries.
+    pub fn with_delivery_observer(
+        mut self,
+        observer: crate::delivery_observation::DeliveryObserver,
+    ) -> Self {
+        self.delivery_observer = Some(observer);
+        self
+    }
+
+    pub(super) fn observe_delivery_phase(
+        &self,
+        batch: BatchId,
+        phase: crate::delivery_observation::DeliveryPhase,
+        claims: Vec<crate::delivery::DeliveryClaim>,
+    ) {
+        if let Some(observer) = &self.delivery_observer {
+            observer.observe(crate::delivery_observation::DeliveryObservation {
+                batch,
+                phase,
+                claims,
+            });
+        }
+    }
     /// Connects to `url` (e.g. `redis://127.0.0.1:6379`). `timeout` bounds the
     /// connect and every later read and write, so a dead tunnel fails fast instead
     /// of stalling the hook that called us.
@@ -422,6 +451,7 @@ impl Relay {
         #[cfg(feature = "test-support")]
         let conn = Connection::new(conn);
         Ok(Self {
+            delivery_observer: None,
             conn,
             keys: Keys::new(DEFAULT_PREFIX),
             handoff_batches: std::collections::BTreeMap::new(),
@@ -1261,6 +1291,16 @@ return added
     )]
     #[implements("FR-081-AC-2")]
     pub fn send(&mut self, msg: &Message) -> Result<Vec<AgentName>> {
+        self.send_with_validity(msg, Default::default())
+    }
+
+    /// Send ordinary mail with a sender duration measured from Relay admission.
+    #[implements("FR-081-AC-6")]
+    pub fn send_with_validity(
+        &mut self,
+        msg: &Message,
+        valid_for: crate::validity::ValidFor,
+    ) -> Result<Vec<AgentName>> {
         Self::validate_external_message(msg)?;
         Self::validate_message(msg)?;
         let agents_key = self.keys.agents_key();
@@ -1303,7 +1343,7 @@ return added
         {
             stored.to = Target::Agent(address.to_string().parse()?);
         }
-        self.enqueue_receipted(&stored, &recipients, &[], None)?;
+        self.enqueue_receipted_with_validity(&stored, &recipients, &[], None, valid_for)?;
         Ok(recipients)
     }
 
@@ -1577,6 +1617,7 @@ return added
                 })?;
             Self::validate_external_message(&original)?;
             Self::validate_external_message(&entry.message)?;
+            self.validate_restored_validity(&entry.stored)?;
         }
         if messages.is_empty() {
             return Ok(());
@@ -1724,7 +1765,12 @@ return added
             .iter()
             .rev()
             .filter_map(|entry| entry.get::<String>("msg"))
-            .map(|json| decode(&key, &json))
+            .map(|json| {
+                receipts::decode_message(json.as_bytes()).map_err(|source| Error::Decode {
+                    key: key.clone(),
+                    source,
+                })
+            })
             .collect()
     }
 
@@ -1744,7 +1790,12 @@ return added
             .ids
             .iter()
             .filter_map(|entry| entry.get::<String>("msg"))
-            .map(|json| decode(&key, &json))
+            .map(|json| {
+                receipts::decode_message(json.as_bytes()).map_err(|source| Error::Decode {
+                    key: key.clone(),
+                    source,
+                })
+            })
             .collect()
     }
 

@@ -62,14 +62,6 @@ pub enum CodexReason {
     SearchUnfinished,
     /// A complete search of queue and history did not find the recorded attempt.
     NotFound,
-    /// A complete authenticated read showed acceptance without the native turn by the deadline.
-    AcceptedNotConsumed,
-    /// Available evidence did not establish acceptance of the Fleet submission.
-    FleetAcceptanceUnverified,
-    /// Available evidence did not establish Fleet native turn consumption by the deadline.
-    ConsumptionUnverified,
-    /// The exact Fleet native turn was first observed after the deadline.
-    TurnObservedLate,
 }
 
 impl CodexReason {
@@ -90,18 +82,6 @@ impl CodexReason {
                 "the queue and history search for a recorded attempt continues next tick"
             }
             Self::NotFound => "a recorded attempt is not yet visible in queue or history",
-            Self::AcceptedNotConsumed => {
-                "Codex accepted the Fleet assignment but no exact native turn was observed by the deadline"
-            }
-            Self::FleetAcceptanceUnverified => {
-                "Fleet queue acceptance could not be verified by the deadline"
-            }
-            Self::ConsumptionUnverified => {
-                "Fleet consumption could not be verified by the deadline"
-            }
-            Self::TurnObservedLate => {
-                "the exact Fleet native turn was first observed after the deadline"
-            }
         }
     }
 }

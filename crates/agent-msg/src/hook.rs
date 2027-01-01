@@ -58,6 +58,19 @@ pub struct HookInput {
     /// A `Stop`'s final assistant message, read only to classify it.
     #[serde(default, deserialize_with = "lenient_string")]
     pub last_assistant_message: Option<String>,
+    /// A `UserPromptSubmit`'s text, read only to tell a prompt the relay wrote from a
+    /// person's.
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub prompt: Option<String>,
+}
+
+impl HookInput {
+    /// Whether the relay put this prompt into the session.
+    pub fn prompt_from_relay(&self) -> bool {
+        self.prompt
+            .as_deref()
+            .is_some_and(|text| !relay_core::rendered_messages(text).is_empty())
+    }
 }
 
 /// A field that is text reads as text; anything else reads as absent. Optional

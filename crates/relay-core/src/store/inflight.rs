@@ -308,6 +308,11 @@ impl Claim {
     pub const fn lease(&self) -> Duration {
         self.lease
     }
+
+    /// The popper as an in-flight row names it.
+    pub(super) fn popper_letter(self) -> String {
+        self.popper.letter().to_string()
+    }
 }
 
 /// The id of one popped batch: what an acknowledgement names.
@@ -527,7 +532,25 @@ impl Relay {
                 .unzip()
         };
         let batch = (id != 0 && !raw.is_empty()).then_some(BatchId(id));
+        let observation_claims = raw
+            .iter()
+            .filter_map(|entry| {
+                let (_, metadata) = super::receipts::decode_delivery_entry(entry).ok()?;
+                let metadata = metadata?;
+                Some(crate::delivery::DeliveryClaim {
+                    original_id: metadata.original,
+                    attempt_id: metadata.attempt?,
+                })
+            })
+            .collect();
         let (messages, redelivered, original_ids, rejected) = decode_claimed(&key, raw, &counts);
+        if let Some(batch) = batch {
+            self.observe_delivery_phase(
+                batch,
+                crate::delivery_observation::DeliveryPhase::Claimed,
+                observation_claims,
+            );
+        }
         Ok(BudgetPopResult {
             messages,
             redelivered,

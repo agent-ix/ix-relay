@@ -94,7 +94,7 @@ pub(super) struct QueueAddResult {
     pub(super) queued_submission: QueuedSubmission,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct QueuedSubmission {
     pub(super) id: String,
@@ -117,7 +117,21 @@ pub(super) struct ThreadParams<'a> {
     pub(super) cursor: Option<&'a str>,
 }
 
-/// One page of `thread/queue/list` or `thread/turns/list`.
+#[derive(Debug, Serialize)]
+#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct QueueDeleteParams<'a> {
+    pub(super) thread_id: &'a str,
+    pub(super) queued_submission_id: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct QueueDeleteResult {
+    /// False when the item had already left the queue.
+    pub(super) deleted: bool,
+}
+
+/// One page of `thread/queue/list`, `thread/turns/list` or `thread/items/list`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RowsResult<T> {
@@ -128,10 +142,75 @@ pub(super) struct RowsResult<T> {
     pub(super) _backwards_cursor: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ThreadReadParams<'a> {
+    pub(super) thread_id: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ThreadReadResult {
+    pub(super) thread: ThreadRow,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ThreadRow {
+    pub(super) status: ThreadStatus,
+}
+
+/// Whether the daemon holds a thread, and what the thread does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub(super) enum ThreadStatus {
+    NotLoaded,
+    Idle,
+    Active,
+    /// A failed thread, or a status a later release adds.
+    #[serde(other)]
+    Other,
+}
+
+/// Adds input to a running turn. The daemon refuses it when another turn, or none, runs.
+#[derive(Debug, Serialize)]
+#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TurnSteerParams<'a> {
+    pub(super) thread_id: &'a str,
+    pub(super) expected_turn_id: &'a str,
+    pub(super) input: [QueueInput<'a>; 1],
+    pub(super) client_user_message_id: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TurnSteerResult {
+    pub(super) turn_id: String,
+}
+
+/// Asks for one page of everything a turn holds, oldest first.
+#[derive(Debug, Serialize)]
+#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ItemsParams<'a> {
+    pub(super) thread_id: &'a str,
+    pub(super) turn_id: &'a str,
+    pub(super) limit: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) cursor: Option<&'a str>,
+}
+
+/// One row of `thread/items/list`.
+#[derive(Debug, Deserialize)]
+pub(super) struct ItemRow {
+    pub(super) item: Value,
+}
+
 /// One turn of `thread/turns/list`, newest first by default.
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct TurnRow {
+    /// Absent from rows that carry only items.
     #[serde(default)]
     pub(super) id: Option<String>,
     pub(super) items: Vec<Value>,

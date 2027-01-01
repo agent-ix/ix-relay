@@ -68,8 +68,8 @@ impl EpisodeKind {
             Self::GetFailed => "herdr agent get failing",
             Self::NotifyFailed => "blocked, notification failing",
             Self::InflightFull => "in-flight cap reached",
-            Self::SocketHeld => "mail held by Claude Code for approval",
-            Self::SocketWaiting => "mail waiting for the inbox socket",
+            Self::SocketHeld => "mail held until the session takes it",
+            Self::SocketWaiting => "mail waiting for its recipient",
             Self::HerdrShape => "mail waiting for a readable herdr",
         }
     }

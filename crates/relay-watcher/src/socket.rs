@@ -46,8 +46,11 @@ use relay_ops::work::WorkObservation;
 
 use crate::{
     codex::CodexDeliverer,
-    deliver::{BatchTarget, DeliverError, Deliverer, RegisteredLead, Route, Settlement},
-    herdr::{AgentGet, CheckJob, Herdr, Layout, ProcessError},
+    deliver::{
+        BatchTarget, DeliverError, Deliverer, Readiness, RegisteredLead, Route, RunningTurn,
+        Settlement,
+    },
+    herdr::{AgentGet, CheckJob, Herdr, HomeJob, Layout, OrderPane, PaneJob, ProcessError},
 };
 
 /// Which socket transport the watcher runs with.
@@ -134,6 +137,11 @@ impl<H> Routed<H> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn herdr(&self) -> &H {
+        &self.herdr
+    }
+
     /// `herdr` alone: the operator switched sockets off.
     pub fn herdr_only(herdr: H) -> Self {
         Self {
@@ -194,7 +202,17 @@ impl<H: Herdr> Herdr for Routed<H> {
     fn get(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
         self.herdr.get(pane)
     }
-    fn codex_home(&self, pane: &PaneId, session: &SessionId) -> Result<PathBuf, DeliverError> {
+    fn get_job(&self, pane: &PaneId) -> PaneJob {
+        self.herdr.get_job(pane)
+    }
+    fn codex_home_job(&self, pane: &PaneId, session: &SessionId) -> HomeJob {
+        self.herdr.codex_home_job(pane, session)
+    }
+    fn codex_home(
+        &self,
+        pane: &PaneId,
+        session: &SessionId,
+    ) -> Result<Option<PathBuf>, DeliverError> {
         self.herdr.codex_home(pane, session)
     }
     fn notify(&self, title: &str, body: &str) -> Result<(), ProcessError> {
@@ -248,7 +266,13 @@ impl<H: Deliverer> Deliverer for Routed<H> {
             .codex
             .as_ref()
             .ok_or_else(|| DeliverError::NotSent("no Codex app-server transport".into()))?;
-        codex.deliver_with_fleet_reservation(target, home, prepare, reserve)?;
+        codex
+            .deliver_with_fleet_reservation(target, home, prepare, reserve)
+            .map_err(|error| match error {
+                // Its settlement finds out what became of it.
+                DeliverError::Ambiguous(why) => DeliverError::Pending(why),
+                error => error,
+            })?;
         Ok(DeliveryEvidence::CodexQueued)
     }
 
@@ -270,6 +294,10 @@ impl<H: Deliverer> Deliverer for Routed<H> {
     #[implements("FR-014-AC-5")]
     fn accepts_midturn_input(&self, kind: &str) -> bool {
         self.herdr.accepts_midturn_input(kind)
+    }
+
+    fn shared_codex_home(&self) -> Option<PathBuf> {
+        self.codex.as_ref().map(|codex| codex.home().to_owned())
     }
 
     #[implements("FR-075-AC-1", "FR-075-AC-5")]
@@ -344,6 +372,7 @@ impl<H: Deliverer> Deliverer for Routed<H> {
         Ok(DeliveryEvidence::CodexQueued)
     }
 
+    #[cfg(test)]
     fn deliver_openshell(
         &self,
         recipient: &relay_core::OpenShellRecipient,
@@ -384,6 +413,73 @@ impl<H: Deliverer> Deliverer for Routed<H> {
         }
     }
 
+    #[implements("FR-075-AC-13")]
+    fn codex_readiness(
+        &self,
+        lead: &str,
+        session: &SessionId,
+        home: Option<&Path>,
+        pane: &dyn Fn() -> crate::herdr::PaneJob,
+        order_waiting: &mut dyn FnMut() -> bool,
+    ) -> Readiness {
+        match &self.codex {
+            Some(codex) => codex.readiness(session, home, pane, order_waiting),
+            None => self
+                .herdr
+                .codex_readiness(lead, session, home, pane, order_waiting),
+        }
+    }
+
+    fn order_due(&self, lead: &str) -> bool {
+        self.codex
+            .as_ref()
+            .is_some_and(|codex| codex.order_due(lead))
+    }
+
+    fn order_unsent(&self, lead: &str) {
+        if let Some(codex) = &self.codex {
+            codex.order_unsent(lead);
+        }
+    }
+
+    #[implements("FR-075-AC-17")]
+    fn order_prepared(
+        &self,
+        target: &BatchTarget<'_>,
+        home: Option<&Path>,
+        turn: (&RunningTurn, &PaneId),
+        prepare: &mut crate::deliver::Preparation<'_>,
+    ) -> Result<DeliveryEvidence, DeliverError> {
+        let codex = self
+            .codex
+            .as_ref()
+            .ok_or_else(|| DeliverError::NotSent("no Codex app-server transport".into()))?;
+        codex.order(
+            target,
+            home,
+            turn,
+            &|pane| self.herdr.order_pane(pane),
+            prepare,
+        )?;
+        Ok(DeliveryEvidence::CodexQueued)
+    }
+
+    fn order_pane(&self, pane: &PaneId) -> Option<Box<dyn OrderPane>> {
+        self.herdr.order_pane(pane)
+    }
+
+    fn codex_home_of(
+        &self,
+        pane: &PaneId,
+        session: &SessionId,
+        read: HomeJob,
+    ) -> Result<Option<PathBuf>, DeliverError> {
+        match &self.codex {
+            Some(codex) => codex.home_of(pane, session, read),
+            None => read(),
+        }
+    }
+
     fn registry_read(&self, registered: &[RegisteredLead<'_>]) {
         if let Some(socket) = self.socket() {
             socket.registry_read(registered);
@@ -393,10 +489,7 @@ impl<H: Deliverer> Deliverer for Routed<H> {
     #[implements("FR-075-AC-3")]
     fn holds(&self, lead: &str, session: Option<&SessionId>) -> bool {
         self.socket().is_some_and(|s| s.holds(lead, session))
-            || self
-                .codex
-                .as_ref()
-                .is_some_and(|codex| codex.holds(lead, session))
+            || self.codex.as_ref().is_some_and(|codex| codex.holds(lead))
     }
 
     fn rotates(&self) -> bool {
@@ -408,7 +501,7 @@ impl<H: Deliverer> Deliverer for Routed<H> {
             || self
                 .codex
                 .as_ref()
-                .is_some_and(|codex| codex.holds(lead, None))
+                .is_some_and(|codex| codex.unsettled(lead))
     }
 
     fn alerts(&self) -> Vec<(String, String)> {
@@ -444,7 +537,7 @@ impl<H: Deliverer> Deliverer for Routed<H> {
             .map(SocketDeliverer::settle)
             .unwrap_or_default();
         if let Some(codex) = &self.codex {
-            settlements.extend(codex.settle());
+            settlements.extend(codex.settle_with(&|pane| self.herdr.order_pane(pane)));
         }
         settlements
     }

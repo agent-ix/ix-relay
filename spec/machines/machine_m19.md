@@ -981,6 +981,15 @@ This draft binds catalogue events through the merged SWM-1545 operating contract
 
 ## Properties
 
+For this Block, m19 evidence binds FR-1582's original pre-entry managed P4.
+T15/T20 probes cannot extend it; T22 reuses it, T24 projects M20 Failed once
+without releasing the possible-effect fence. R03 missing queue/thread/home or
+deleted input alone is unknown. R04 requires the original qualified M34
+reservation and remains disabled absent qualification. R11 availability loss
+before possible exec is NotSent/Undeliverable only with affirmative no-operation
+proof; after possible exec it is Ambiguous for the original operation, with
+retirement recorded separately and completed original output/reply intent retained.
+
 | Field | Type | Multiplicity | Constraints |
 |---|---|---|---|
 | evidence_001 | Boolean | 0..1 | |
@@ -1558,7 +1567,7 @@ Pre: m19_guard_013
 
 ### m19_step_014
 
-Source `M19-T15`. Actor Route adapter. Trigger E099 `message.delivery_uncertain`. The applied evidence is **none**. Source effects: Start P8; search for proof. The owning requirements specify the permitted effect and its proof obligations.
+Source `M19-T15`. Actor Route adapter. Trigger E099 `message.delivery_uncertain`. Probe P8 within original managed P4; preserve original operation and deadline. No acceptance/probe/restart extends the clock or grants restoration.
 
 Pre: m19_guard_014
 

@@ -29,11 +29,13 @@ use relay_ops::{
     herdr_check::HerdrCheck,
     work::WorkObservation,
 };
+use serde::Serialize;
 
 use crate::deliver::{DeliverError, Deliverer};
 
-#[cfg(target_os = "linux")]
 pub(crate) mod codex_home;
+mod composer;
+pub use composer::Composer;
 
 /// How long to wait for one `herdr` invocation before killing it and
 /// reporting [`herdr_cli::ProcessError::Timeout`]. A hung herdr call would
@@ -136,12 +138,27 @@ pub trait Herdr {
     /// Reads a pane's agent state. `Ok(None)` means herdr reports no agent in
     /// that pane (exited, replaced, or never one there).
     fn get(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError>;
-    /// Verifies the current embedded Codex process, session, and queue home.
-    /// This is a freshness check only: delivery must still use the stored home.
-    fn codex_home(&self, _pane: &PaneId, _session: &SessionId) -> Result<PathBuf, DeliverError> {
+    /// [`Herdr::get`] as a job for another thread. The default reads the pane now.
+    fn get_job(&self, pane: &PaneId) -> PaneJob {
+        let read = self.get(pane);
+        Box::new(move || read)
+    }
+    /// Verifies the current Codex process and session of a pane and names the home that
+    /// process works in, or `None` when this host cannot tell. A registration that names a
+    /// home is still delivered through that home only.
+    fn codex_home(
+        &self,
+        _pane: &PaneId,
+        _session: &SessionId,
+    ) -> Result<Option<PathBuf>, DeliverError> {
         Err(DeliverError::Deferred(
             "Codex recovery cannot verify the current foreground process".into(),
         ))
+    }
+    /// [`Herdr::codex_home`] as a job for another thread. The default reads it now.
+    fn codex_home_job(&self, pane: &PaneId, session: &SessionId) -> HomeJob {
+        let home = self.codex_home(pane, session);
+        Box::new(move || home)
     }
     /// Shows a desktop notification so the operator notices something needs them.
     fn notify(&self, title: &str, body: &str) -> Result<(), ProcessError>;
@@ -194,6 +211,35 @@ pub trait Herdr {
 /// A herdr check to run off the watcher's loop.
 pub type CheckJob = Box<dyn FnOnce() -> HerdrCheck + Send>;
 
+/// A read of one pane to run off the watcher's loop.
+pub type PaneJob = Box<dyn FnOnce() -> Result<Option<AgentGet>, ProcessError> + Send>;
+
+/// A read of the Codex home of a pane's process, to run off the watcher's loop.
+pub type HomeJob = Box<dyn FnOnce() -> Result<Option<PathBuf>, DeliverError> + Send>;
+
+/// The calls that put an order into the running turn of one Codex terminal, for a thread
+/// of their own.
+pub trait OrderPane: Send {
+    /// The pane's agent state, as [`Herdr::get`] gives it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Herdr::get`].
+    fn state(&self) -> Result<Option<AgentGet>, ProcessError>;
+    /// What the input line of the terminal holds.
+    fn composer(&self) -> Composer;
+    /// Types `text` and submits it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Deliverer::deliver`].
+    fn type_order(&self, text: &str) -> Result<(), DeliverError>;
+}
+
+/// How long each look at a pane before an order is typed may take: what it shows must
+/// still be true when the order is typed.
+const ORDER_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// How long each herdr call of the version and shape check may take. Shorter
 /// than [`HERDR_CALL_TIMEOUT`]: the check makes up to three, and runs on the
 /// watcher's own thread.
@@ -222,6 +268,22 @@ impl RealHerdr {
         }
         result
     }
+
+    fn pane_state(
+        &self,
+        result: Result<GetResult, ProcessError>,
+    ) -> Result<Option<AgentGet>, ProcessError> {
+        match self.note_if_undecodable(result) {
+            Ok(GetResult { agent }) => Ok(Some(AgentGet {
+                status: AgentStatus::parse(&agent.agent_status),
+                state_change_seq: agent.state_change_seq,
+                // A value that is not a session id cannot be the registered one.
+                session_id: agent.agent_session.and_then(|s| s.session_id()),
+            })),
+            Err(ProcessError::Reported { code, .. }) if code == AGENT_NOT_FOUND => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// herdr's code for "no agent in that pane" (`herdr agent get`). Reported as
@@ -240,31 +302,26 @@ impl Herdr for RealHerdr {
             &["agent", "get", pane.as_str()],
             HERDR_CALL_TIMEOUT,
         );
-        match self.note_if_undecodable(result) {
-            Ok(GetResult { agent }) => Ok(Some(AgentGet {
-                status: AgentStatus::parse(&agent.agent_status),
-                state_change_seq: agent.state_change_seq,
-                // A value that is not a session id cannot be the registered one.
-                session_id: agent.agent_session.and_then(|s| s.session_id()),
-            })),
-            Err(ProcessError::Reported { code, .. }) if code == AGENT_NOT_FOUND => Ok(None),
-            Err(e) => Err(e),
-        }
+        self.pane_state(result)
+    }
+
+    fn get_job(&self, pane: &PaneId) -> PaneJob {
+        let (herdr, pane) = (self.clone(), pane.clone());
+        Box::new(move || herdr.get(&pane))
+    }
+
+    fn codex_home_job(&self, pane: &PaneId, session: &SessionId) -> HomeJob {
+        let (herdr, pane, session) = (self.clone(), pane.clone(), session.clone());
+        Box::new(move || herdr.codex_home(&pane, &session))
     }
 
     #[implements("FR-075-AC-10")]
-    fn codex_home(&self, pane: &PaneId, session: &SessionId) -> Result<PathBuf, DeliverError> {
-        #[cfg(target_os = "linux")]
-        {
-            codex_home::resolve_registered(&herdr_cli::RealProcessRunner, pane, session)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (pane, session);
-            Err(DeliverError::Deferred(
-                "Codex recovery cannot verify the current foreground process on this host".into(),
-            ))
-        }
+    fn codex_home(
+        &self,
+        pane: &PaneId,
+        session: &SessionId,
+    ) -> Result<Option<PathBuf>, DeliverError> {
+        codex_home::resolve_registered(&herdr_cli::RealProcessRunner, pane, session)
     }
 
     fn layout(&self, machine: &MachineName) -> Result<Layout, ProcessError> {
@@ -324,6 +381,35 @@ impl Herdr for RealHerdr {
     }
 }
 
+struct RealOrderPane {
+    herdr: RealHerdr,
+    pane: PaneId,
+}
+
+#[implements("FR-075-AC-17")]
+impl OrderPane for RealOrderPane {
+    fn state(&self) -> Result<Option<AgentGet>, ProcessError> {
+        self.herdr.pane_state(herdr_cli::call::<GetResult>(
+            &herdr_cli::RealProcessRunner,
+            "herdr",
+            &["agent", "get", self.pane.as_str()],
+            ORDER_CALL_TIMEOUT,
+        ))
+    }
+
+    fn composer(&self) -> Composer {
+        composer::read(
+            &herdr_cli::RealProcessRunner,
+            &self.pane,
+            ORDER_CALL_TIMEOUT,
+        )
+    }
+
+    fn type_order(&self, text: &str) -> Result<(), DeliverError> {
+        self.herdr.deliver(&self.pane, text)
+    }
+}
+
 /// The one transport today: `herdr agent prompt`.
 impl Deliverer for RealHerdr {
     #[implements("FR-014-AC-5")]
@@ -344,6 +430,14 @@ impl Deliverer for RealHerdr {
         .map_err(DeliverError::from)
     }
 
+    fn order_pane(&self, pane: &PaneId) -> Option<Box<dyn OrderPane>> {
+        Some(Box::new(RealOrderPane {
+            herdr: self.clone(),
+            pane: pane.clone(),
+        }))
+    }
+
+    #[cfg(test)]
     fn deliver_openshell(
         &self,
         recipient: &relay_core::OpenShellRecipient,
@@ -353,6 +447,7 @@ impl Deliverer for RealHerdr {
         deliver_openshell_with_runner(&herdr_cli::RealProcessRunner, recipient, exec_env, text)
     }
 
+    #[cfg(test)]
     #[implements("FR-081-AC-5")]
     fn deliver_openshell_prepared(
         &self,
@@ -369,6 +464,7 @@ impl Deliverer for RealHerdr {
     }
 }
 
+#[cfg(test)]
 #[implements("FR-19430-AC-2", "FR-19430-AC-5")]
 pub(super) fn deliver_openshell_with_runner(
     runner: &impl herdr_cli::ProcessRunner,
@@ -381,12 +477,301 @@ pub(super) fn deliver_openshell_with_runner(
     })
 }
 
+#[cfg(test)]
 #[implements("FR-081-AC-5", "FR-19430-AC-2", "FR-19430-AC-5")]
 pub(super) fn deliver_openshell_prepared_with_runner(
     runner: &impl herdr_cli::ProcessRunner,
     recipient: &relay_core::OpenShellRecipient,
     exec_env: &[relay_core::OpenShellExecEnv],
     prepare: &mut crate::deliver::Preparation<'_>,
+) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
+    deliver_openshell_recorded_with_runner(
+        runner,
+        recipient,
+        exec_env,
+        prepare,
+        &mut |_| Ok(()),
+        &mut |_| Ok(()),
+        &mut |_| {},
+    )
+}
+
+/// The actual process or output failure observed at the native exec boundary.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NativeFailureCategory {
+    Spawn,
+    Timeout,
+    Reported,
+    UnexpectedExit,
+    BadOutput,
+    NonzeroExit,
+    IncompleteOutput,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct NativeDiagnosticOutput {
+    bytes: usize,
+    text: String,
+    truncated: bool,
+}
+
+/// Observed native failure only; it carries no settlement or retry authority.
+#[derive(Debug, Serialize)]
+pub(super) struct NativeFailureDiagnostic {
+    category: NativeFailureCategory,
+    status: Option<i32>,
+    timeout_secs: Option<u64>,
+    detail: NativeDiagnosticOutput,
+    // The shared runner does not return partial streams on process errors.
+    stdout: Option<NativeDiagnosticOutput>,
+    stderr: Option<NativeDiagnosticOutput>,
+}
+
+#[implements("FR-19430-AC-4")]
+fn native_diagnostic_record_is_sensitive(text: &str, withheld: &[&str], depth: usize) -> bool {
+    if depth >= 16 || withheld.iter().any(|value| text.contains(value)) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    if [
+        "auth",
+        "token",
+        "login",
+        "synthetic-",
+        "bearer",
+        "api_key",
+        "api-key",
+        "apikey",
+        "password",
+        "credential",
+        "secret",
+        "cookie",
+        "private key",
+        "environment",
+        "env_vars",
+        "envvars",
+        "env_dump",
+        "process.env",
+        "sk-",
+        "ghp_",
+        "xoxb-",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return true;
+    }
+    let assignment = text.match_indices('=').any(|(index, _)| {
+        let prefix =
+            text[..index].trim_end_matches(|c: char| c.is_whitespace() || c == '\'' || c == '"');
+        let key = prefix
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        key.bytes()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    });
+    if assignment
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '_'))
+            .any(|word| word.starts_with("eyj"))
+    {
+        return true;
+    }
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::String(value)) => {
+            native_diagnostic_record_is_sensitive(&value, withheld, depth + 1)
+        }
+        Ok(value) => native_diagnostic_value_is_sensitive(&value, withheld, depth + 1),
+        Err(_) => text.trim_start().starts_with(&['{', '[', '"'][..]),
+    }
+}
+
+#[implements("FR-19430-AC-4")]
+fn native_diagnostic_value_is_sensitive(
+    value: &serde_json::Value,
+    withheld: &[&str],
+    depth: usize,
+) -> bool {
+    if depth >= 16 {
+        return true;
+    }
+    match value {
+        serde_json::Value::Object(fields) => fields.iter().any(|(key, value)| {
+            let normalized: String = key
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            let environment_key = key
+                .bytes()
+                .next()
+                .is_some_and(|first| first.is_ascii_uppercase() || first == b'_')
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+            environment_key
+                || [
+                    "auth",
+                    "token",
+                    "login",
+                    "password",
+                    "credential",
+                    "secret",
+                    "cookie",
+                    "apikey",
+                    "privatekey",
+                ]
+                .iter()
+                .any(|marker| normalized.contains(marker))
+                || normalized.starts_with("env")
+                || normalized.starts_with("processenv")
+                || native_diagnostic_value_is_sensitive(value, withheld, depth + 1)
+        }),
+        serde_json::Value::Array(values) => values
+            .iter()
+            .any(|value| native_diagnostic_value_is_sensitive(value, withheld, depth + 1)),
+        serde_json::Value::String(value) => {
+            native_diagnostic_record_is_sensitive(value, withheld, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+#[implements("FR-19430-AC-4")]
+fn native_diagnostic_output(
+    bytes: &[u8],
+    text: &str,
+    env: &[relay_core::OpenShellExecEnv],
+    limit: usize,
+) -> NativeDiagnosticOutput {
+    let mut withheld: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
+    withheld.extend(
+        env.iter()
+            .map(|value| value.value.as_str())
+            .filter(|value| !value.is_empty()),
+    );
+    let mut safe = String::new();
+    let mut truncated = false;
+    for record in bytes.split_inclusive(|byte| *byte == b'\n') {
+        let filtered = if !record.ends_with(b"\n") {
+            truncated = true;
+            "[incomplete output record withheld]"
+        } else {
+            match std::str::from_utf8(record) {
+                Ok(record)
+                    if !native_diagnostic_record_is_sensitive(
+                        record.trim_end_matches(['\r', '\n']),
+                        &withheld,
+                        0,
+                    ) =>
+                {
+                    record.trim_end_matches(['\r', '\n'])
+                }
+                _ => "[sensitive or unreadable output record withheld]",
+            }
+        };
+        if !safe.is_empty() {
+            safe.push('\n');
+        }
+        safe.push_str(filtered);
+        if safe.len() > limit {
+            let mut end = limit;
+            while !safe.is_char_boundary(end) {
+                end -= 1;
+            }
+            safe.truncate(end);
+            truncated = true;
+            break;
+        }
+    }
+    NativeDiagnosticOutput {
+        bytes: bytes.len(),
+        text: safe,
+        truncated,
+    }
+}
+
+#[implements("FR-19430-AC-4")]
+fn native_diagnostic_detail(
+    message: &str,
+    text: &str,
+    env: &[relay_core::OpenShellExecEnv],
+) -> NativeDiagnosticOutput {
+    let record = match serde_json::to_string(message) {
+        Ok(record) => format!("{record}\n"),
+        Err(_) => "\"[diagnostic detail encoding unavailable]\"\n".into(),
+    };
+    let mut diagnostic = native_diagnostic_output(record.as_bytes(), text, env, 512);
+    diagnostic.bytes = message.len();
+    diagnostic
+}
+
+impl NativeFailureDiagnostic {
+    #[implements("FR-19430-AC-4")]
+    pub(super) fn process(
+        error: &ProcessError,
+        text: &str,
+        env: &[relay_core::OpenShellExecEnv],
+    ) -> Self {
+        let (category, status, timeout_secs) = match error {
+            ProcessError::Spawn { .. } => (NativeFailureCategory::Spawn, None, None),
+            ProcessError::Timeout { secs, .. } => {
+                (NativeFailureCategory::Timeout, None, Some(*secs))
+            }
+            ProcessError::Reported { .. } => (NativeFailureCategory::Reported, None, None),
+            ProcessError::UnexpectedExit { status, .. } => {
+                (NativeFailureCategory::UnexpectedExit, Some(*status), None)
+            }
+            ProcessError::BadOutput { .. } => (NativeFailureCategory::BadOutput, None, None),
+        };
+        Self {
+            category,
+            status,
+            timeout_secs,
+            detail: native_diagnostic_detail(&error.to_string(), text, env),
+            stdout: None,
+            stderr: None,
+        }
+    }
+
+    #[implements("FR-19430-AC-4")]
+    fn output(
+        output: &herdr_cli::Output,
+        detail: &DeliverError,
+        text: &str,
+        env: &[relay_core::OpenShellExecEnv],
+    ) -> Self {
+        Self {
+            category: if output.success {
+                NativeFailureCategory::IncompleteOutput
+            } else {
+                NativeFailureCategory::NonzeroExit
+            },
+            status: Some(output.status_code),
+            timeout_secs: None,
+            detail: native_diagnostic_detail(&detail.to_string(), text, env),
+            stdout: Some(native_diagnostic_output(&output.stdout, text, env, 4096)),
+            stderr: Some(native_diagnostic_output(&output.stderr, text, env, 4096)),
+        }
+    }
+}
+
+/// Record attributable completed output before querying recipient availability.
+#[implements("FR-19430-AC-2", "FR-19430-AC-4", "FR-19430-AC-5", "FR-19430-AC-7")]
+pub(super) fn deliver_openshell_recorded_with_runner(
+    runner: &impl herdr_cli::ProcessRunner,
+    recipient: &relay_core::OpenShellRecipient,
+    exec_env: &[relay_core::OpenShellExecEnv],
+    prepare: &mut crate::deliver::Preparation<'_>,
+    record: &mut dyn FnMut(&crate::deliver::OpenShellDelivery) -> Result<(), DeliverError>,
+    availability: &mut dyn FnMut(&str) -> Result<(), DeliverError>,
+    diagnostic: &mut dyn FnMut(&NativeFailureDiagnostic),
 ) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
     recipient
         .validate()
@@ -476,7 +861,7 @@ pub(super) fn deliver_openshell_prepared_with_runner(
         "sandbox".to_owned(),
         "exec".to_owned(),
         recipient.sandbox_name.clone(),
-        "--no-tty".to_owned(),
+        "--tty".to_owned(),
         "--no-login-shell".to_owned(),
         "--workdir".to_owned(),
         "/sandbox/work".to_owned(),
@@ -493,10 +878,12 @@ pub(super) fn deliver_openshell_prepared_with_runner(
         "--".to_owned(),
         "codex".to_owned(),
         "exec".to_owned(),
+        "--color".to_owned(),
+        "never".to_owned(),
         "resume".to_owned(),
         "--json".to_owned(),
         recipient.thread_id.clone(),
-        text,
+        text.clone(),
     ];
     let env_insert_at = exec
         .iter()
@@ -517,32 +904,55 @@ pub(super) fn deliver_openshell_prepared_with_runner(
     let output = runner
         .run("openshell", &exec_args, Duration::from_secs(30))
         .map_err(|error| {
+            diagnostic(&NativeFailureDiagnostic::process(&error, &text, exec_env));
             if matches!(error, ProcessError::Spawn { .. }) {
                 DeliverError::NotSent(error.to_string())
             } else {
                 DeliverError::Ambiguous(error.to_string())
             }
         })?;
-    if let Err(error) = require_identity(true) {
-        return Err(match error {
-            DeliverError::Undeliverable(detail) => DeliverError::Undeliverable(detail),
-            other => DeliverError::Ambiguous(format!(
-                "OpenShell post-exec identity check is uncertain: {other:?}"
-            )),
-        });
-    }
-    if !output.success {
+    // The output belongs to the original operation even if its recipient retires
+    // between completion and this separate availability read.
+    let completed = parse_completed_codex_turn(&output.stdout, &recipient.thread_id);
+    if !output.success && completed.is_err() {
+        if let Err(error) = &completed {
+            diagnostic(&NativeFailureDiagnostic::output(
+                &output, error, &text, exec_env,
+            ));
+        }
+        if let Err(error) = require_identity(true) {
+            availability(&error.to_string())?;
+        }
         let detail = String::from_utf8_lossy(&output.stderr).into_owned();
         return Err(DeliverError::Ambiguous(format!(
             "OpenShell Codex resume exited {}: {detail}",
             output.status_code
         )));
     }
-    let reply = parse_completed_codex_turn(&output.stdout, &recipient.thread_id)?;
-    Ok(crate::deliver::OpenShellDelivery {
+    let reply = match completed {
+        Ok(reply) => reply,
+        Err(error) => {
+            diagnostic(&NativeFailureDiagnostic::output(
+                &output, &error, &text, exec_env,
+            ));
+            if let Err(identity) = require_identity(true) {
+                availability(&identity.to_string())?;
+            }
+            return Err(error);
+        }
+    };
+    let mut delivery = crate::deliver::OpenShellDelivery {
         evidence: relay_core::receipts::DeliveryEvidence::CodexQueued,
         reply,
-    })
+        output: output.stdout,
+        recipient_unavailable: None,
+    };
+    record(&delivery)?;
+    delivery.recipient_unavailable = require_identity(true).err().map(|error| error.to_string());
+    if let Some(detail) = &delivery.recipient_unavailable {
+        availability(detail)?;
+    }
+    Ok(delivery)
 }
 
 #[implements("FR-19430-AC-4")]
@@ -760,6 +1170,13 @@ mod tests {
             .unwrap();
         let gateway_scope = calls[1].iter().position(|arg| arg == "--gateway").unwrap();
         assert!(thread_env < gateway_scope);
+        assert!(calls[1].iter().any(|arg| arg == "--tty"));
+        assert!(!calls[1].iter().any(|arg| arg == "--no-tty"));
+        assert!(
+            calls[1]
+                .windows(4)
+                .any(|args| args == ["exec", "--color", "never", "resume"])
+        );
         assert!(
             calls[1]
                 .windows(2)
@@ -777,6 +1194,272 @@ mod tests {
         }
         assert!(calls[0].iter().any(|arg| arg == "get"));
         assert!(calls[2].iter().any(|arg| arg == "get"));
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-2", "FR-19430-AC-4", "FR-19430-AC-7")]
+    fn openshell_completed_original_is_recorded_before_retired_identity_read() {
+        let recipient = openshell_recipient();
+        let runner = runner(
+            r#"{"id":"sandbox-123","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#,
+        );
+        runner.outputs.borrow_mut()[2].stdout = br#"{"id":"replacement","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#.to_vec();
+        let mut recorded = None;
+        let mut record = |delivery: &crate::deliver::OpenShellDelivery| {
+            assert_eq!(
+                runner.calls.borrow().len(),
+                2,
+                "completed output must be durable before post-exec get"
+            );
+            recorded = Some(delivery.clone());
+            Ok(())
+        };
+        let result = deliver_openshell_recorded_with_runner(
+            &runner,
+            &recipient,
+            &[],
+            &mut || Ok(Some("original message".to_owned().into())),
+            &mut record,
+            &mut |_| Ok(()),
+            &mut |_| {},
+        )
+        .unwrap();
+        let recorded = recorded.unwrap();
+        assert_eq!(recorded.reply, "acknowledged");
+        assert!(!recorded.output.is_empty());
+        assert!(recorded.recipient_unavailable.is_none());
+        assert_eq!(result.reply, recorded.reply);
+        assert_eq!(result.output, recorded.output);
+        assert!(result.recipient_unavailable.is_some());
+        assert_eq!(runner.calls.borrow().len(), 3);
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-2", "FR-19430-AC-5", "FR-19430-AC-7")]
+    fn openshell_incomplete_original_after_exec_never_becomes_undeliverable() {
+        let recipient = openshell_recipient();
+        let runner = runner(
+            r#"{"id":"sandbox-123","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#,
+        );
+        runner.outputs.borrow_mut()[1].stdout =
+            br#"{"thread_id":"01a2c006-b93d-7671-b427-f0970a5fc1c3","type":"thread.started"}"#
+                .to_vec();
+        runner.outputs.borrow_mut()[2].stdout = br#"{"id":"replacement","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#.to_vec();
+        let result = deliver_openshell_with_runner(&runner, &recipient, &[], "original message");
+        assert!(
+            matches!(result, Err(DeliverError::Ambiguous(_))),
+            "post-exec identity replacement cannot prove no execution: {result:?}"
+        );
+        assert_eq!(runner.calls.borrow().len(), 3);
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4", "FR-19430-AC-5")]
+    fn openshell_failure_diagnostic_preserves_status_and_redacts_before_output_bounds() {
+        let recipient = openshell_recipient();
+        let prompt = "private prompt first line\nprivate prompt second line";
+        let env = [relay_core::OpenShellExecEnv {
+            name: "SWM1465_FIXTURE_TOKEN".into(),
+            value: "synthetic-private-value".into(),
+        }];
+        for success in [false, true] {
+            let runner = runner(
+                r#"{"id":"sandbox-123","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#,
+            );
+            {
+                let mut outputs = runner.outputs.borrow_mut();
+                outputs[1].status_code = if success { 0 } else { 23 };
+                outputs[1].success = success;
+                outputs[1].stdout = format!(
+                    "not JSON {prompt} synthetic-private-value\n{}",
+                    "x".repeat(5000)
+                )
+                .into_bytes();
+                outputs[1].stderr = b"Authorization: Bearer undisclosed\nPATH=/private/environment\nactual native failure\n".to_vec();
+            }
+            let mut observations = Vec::new();
+            let result = deliver_openshell_recorded_with_runner(
+                &runner,
+                &recipient,
+                &env,
+                &mut || Ok(Some(prompt.to_owned().into())),
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+                &mut |diagnostic| observations.push(serde_json::to_value(diagnostic).unwrap()),
+            );
+            assert!(
+                matches!(result, Err(DeliverError::Ambiguous(_))),
+                "diagnostics cannot change possible-exec custody"
+            );
+            assert_eq!(observations.len(), 1);
+            let observed = &observations[0];
+            assert_eq!(
+                observed["category"],
+                if success {
+                    "incomplete_output"
+                } else {
+                    "nonzero_exit"
+                }
+            );
+            assert_eq!(observed["status"], if success { 0 } else { 23 });
+            assert_eq!(observed["stdout"]["truncated"], true);
+            assert!(observed["stdout"]["text"].as_str().unwrap().len() <= 4096);
+            assert!(
+                observed["stderr"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("actual native failure")
+            );
+            let encoded = serde_json::to_string(observed).unwrap();
+            for withheld in [
+                "private prompt",
+                "synthetic-private-value",
+                "undisclosed",
+                "/private/environment",
+            ] {
+                assert!(
+                    !encoded.contains(withheld),
+                    "sensitive input leaked: {withheld}"
+                );
+            }
+        }
+        let crossing = native_diagnostic_output(
+            format!("{}synthetic-private-value\n", "x".repeat(4090)).as_bytes(),
+            prompt,
+            &env,
+            4096,
+        );
+        assert_eq!(
+            crossing.text,
+            "[sensitive or unreadable output record withheld]"
+        );
+        assert!(
+            !crossing.text.contains("synthe"),
+            "a secret crossing the byte limit must be redacted before truncation"
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn openshell_diagnostic_withholds_embedded_and_escaped_environment_records() {
+        let records = [
+            serde_json::json!({"type":"item.completed","item":{"type":"command_execution","aggregated_output":"SERVICE_KEY=OPAQUE_VALUE"}}).to_string(),
+            "[2027-01-01T00:00:00Z] SERVICE_KEY=OPAQUE_VALUE".into(),
+            serde_json::json!({"env_vars":{"arbitrary_service_setting":"OPAQUE_VALUE"}}).to_string(),
+            serde_json::json!({"output":serde_json::json!({"aggregated_output":"SERVICE_KEY=OPAQUE_VALUE"}).to_string()}).to_string(),
+            r#"{"aggregated_output":"SERVICE\u005fKEY\u003dOPAQUE_VALUE"}"#.into(),
+            serde_json::json!({"aggregated_output":"first safe-looking line\nSERVICE_KEY=OPAQUE_VALUE\nlast line"}).to_string(),
+            serde_json::json!({"payload":{"environmentVariables":{"unknown_name":"OPAQUE_VALUE"}}}).to_string(),
+            serde_json::json!({"SERVICE_SETTING":"OPAQUE_VALUE"}).to_string(),
+        ];
+        for record in records {
+            let bytes = format!("{record}\nsafe native failure\n");
+            let full = native_diagnostic_output(bytes.as_bytes(), "", &[], 4096);
+            assert_eq!(
+                full.text, "[sensitive or unreadable output record withheld]\nsafe native failure",
+                "embedded record was not withheld"
+            );
+            for limit in [1, 8, 24, 48, 128, 4096] {
+                let bounded = native_diagnostic_output(bytes.as_bytes(), "", &[], limit);
+                assert!(bounded.text.len() <= limit);
+                assert!(!bounded.text.contains("OPAQUE"));
+                assert!(!bounded.text.contains("SERVICE"));
+            }
+        }
+        let malformed =
+            native_diagnostic_output(b"{\"aggregated_output\":\"OPAQUE_VALUE\n", "", &[], 4096);
+        assert_eq!(
+            malformed.text,
+            "[sensitive or unreadable output record withheld]"
+        );
+        let detail = native_diagnostic_detail("SERVICE_KEY=\nOPAQUE_VALUE", "", &[]);
+        assert_eq!(
+            detail.text, "[sensitive or unreadable output record withheld]",
+            "one multiline error must remain one filtered logical record"
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn openshell_diagnostic_withholds_incomplete_tails_and_filters_whole_records_before_caps() {
+        let value = "synthetic-private-value";
+        let env = [relay_core::OpenShellExecEnv {
+            name: "SWM1465_FIXTURE_TOKEN".into(),
+            value: value.into(),
+        }];
+        for length in 1..=value.len() {
+            let bytes = format!("safe native failure\n{}", &value[..length]);
+            let observed = native_diagnostic_output(bytes.as_bytes(), "", &env, 4096);
+            assert_eq!(
+                observed.text, "safe native failure\n[incomplete output record withheld]",
+                "partial tail length {length}"
+            );
+            assert!(observed.truncated);
+        }
+        for tail in [
+            "SERVICE_KEY=OPA",
+            "{\"env_vars\":{\"name\":\"OPAQUE",
+            "unlabelled opaque tail",
+        ] {
+            let observed = native_diagnostic_output(tail.as_bytes(), "", &[], 4096);
+            assert_eq!(observed.text, "[incomplete output record withheld]");
+        }
+        let long_record = serde_json::json!({"aggregated_output":format!("{} SERVICE_KEY=OPAQUE_VALUE", "x".repeat(4090))}).to_string();
+        for limit in [8, 32, 4096, long_record.len() - 2] {
+            let observed =
+                native_diagnostic_output(format!("{long_record}\n").as_bytes(), "", &[], limit);
+            assert!("[sensitive or unreadable output record withheld]".starts_with(&observed.text));
+            assert!(!observed.text.contains("OPAQUE"));
+            assert!(observed.text.len() <= limit);
+        }
+        let safe =
+            native_diagnostic_output(format!("{}\n", "x".repeat(5000)).as_bytes(), "", &[], 4096);
+        assert_eq!(safe.text.len(), 4096);
+        assert!(safe.truncated);
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4", "FR-19430-AC-5")]
+    fn openshell_timeout_diagnostic_reports_observed_category_without_invented_streams() {
+        struct TimeoutRunner(std::cell::Cell<usize>);
+        impl herdr_cli::ProcessRunner for TimeoutRunner {
+            fn run(
+                &self,
+                _: &str,
+                _: &[&str],
+                _: Duration,
+            ) -> Result<herdr_cli::Output, ProcessError> {
+                let call = self.0.get();
+                self.0.set(call + 1);
+                if call == 0 {
+                    Ok(herdr_cli::Output { status_code: 0, success: true,
+                        stdout: br#"{"id":"sandbox-123","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#.to_vec(), stderr: Vec::new() })
+                } else {
+                    Err(ProcessError::Timeout {
+                        program: "openshell".into(),
+                        secs: 30,
+                    })
+                }
+            }
+        }
+        let runner = TimeoutRunner(std::cell::Cell::new(0));
+        let mut observations = Vec::new();
+        let result = deliver_openshell_recorded_with_runner(
+            &runner,
+            &openshell_recipient(),
+            &[],
+            &mut || Ok(Some("original prompt".to_owned().into())),
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+            &mut |diagnostic| observations.push(serde_json::to_value(diagnostic).unwrap()),
+        );
+        assert!(matches!(result, Err(DeliverError::Ambiguous(_))));
+        assert_eq!(runner.0.get(), 2);
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0]["category"], "timeout");
+        assert_eq!(observations[0]["timeout_secs"], 30);
+        assert!(observations[0]["status"].is_null());
+        assert!(observations[0]["stdout"].is_null() && observations[0]["stderr"].is_null());
     }
 
     #[test]

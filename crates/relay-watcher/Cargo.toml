@@ -25,6 +25,7 @@ relay-ops.workspace = true
 herdr-cli.workspace = true
 host-probe.workspace = true
 clap.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10.9"

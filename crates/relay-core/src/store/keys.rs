@@ -224,6 +224,14 @@ impl Keys {
         format!("{}receipt-meta", self.prefix)
     }
 
+    pub(super) fn native_operations_key(&self) -> String {
+        format!("{}native-operations", self.prefix)
+    }
+
+    pub(super) fn validity_notices_key(&self) -> String {
+        format!("{}validity-notices", self.prefix)
+    }
+
     /// Expiring reservation and committed reference for one protected operation.
     #[implements("FR-067-AC-13")]
     pub(super) fn handoff_operation_key(&self, operation: &HandoffOperationId<'_>) -> String {
@@ -418,6 +426,8 @@ mod tests {
             ("log_key", relay.log_key()),
             ("receipt_stream_key", relay.receipt_stream_key()),
             ("receipt_meta_key", relay.receipt_meta_key()),
+            ("native_operations_key", relay.native_operations_key()),
+            ("validity_notices_key", relay.validity_notices_key()),
             (
                 "handoff_operation_key",
                 relay.handoff_operation_key(&sample_operation()),
@@ -490,6 +500,8 @@ mod tests {
             ("log_key", "p:log"),
             ("receipt_stream_key", "p:receipts"),
             ("receipt_meta_key", "p:receipt-meta"),
+            ("native_operations_key", "p:native-operations"),
+            ("validity_notices_key", "p:validity-notices"),
             (
                 "handoff_operation_key",
                 "p:handoff-operation:0123456789abcdef0123456789abcdef",
@@ -583,6 +595,8 @@ mod tests {
             other.log_key(),
             other.receipt_stream_key(),
             other.receipt_meta_key(),
+            other.native_operations_key(),
+            other.validity_notices_key(),
             other.handoff_operation_key(&sample_operation()),
             other.health_hooks_key(),
             other.health_hooks_shipped_key(),

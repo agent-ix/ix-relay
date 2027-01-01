@@ -85,6 +85,8 @@ pub struct DeliverySnapshot {
     pub claims: Vec<Option<DeliveryClaim>>,
     /// Entries removed with a supersession receipt, never a delivery receipt.
     pub suppressed: usize,
+    /// Ordinary entries removed after their immutable validity deadline.
+    pub expired: usize,
     /// Uncertain-recipient entries retained for later verification.
     pub withheld: usize,
     /// Relay observation clock; absence is explicitly unknown.

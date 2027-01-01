@@ -364,7 +364,7 @@ fn queued_request_reconciles_admission_and_wakes_once_after_rebind() {
     );
     assert_eq!(
         bus.relay.recovery_spent(LANE).unwrap(),
-        [renewed.claim.clone()]
+        std::slice::from_ref(&renewed.claim)
     );
     assert_eq!(queued(&mut bus, &recipient), 0);
     let mut scoped_inbox = bus.another_connection().with_prefix(prefix);

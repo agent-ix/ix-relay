@@ -11,6 +11,9 @@ use crate::{
 /// Everything that can go wrong talking to the bus.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// Sender validity or Relay admission arithmetic was refused before enqueue.
+    #[error(transparent)]
+    Validity(#[from] crate::validity::ValidityError),
     /// Only the atomic FR-072 writer may supply managed assignment metadata.
     #[error("externally supplied managed assignment stamp refused; nothing queued")]
     ExternalAssignmentStamp,
@@ -346,6 +349,7 @@ impl Error {
             Self::Redis(e) => e.is_io_error() || e.is_unrecoverable_error(),
             Self::HandoffOutcomeUnknown { cause, .. } => cause.is_connection(),
             Self::Work(_)
+            | Self::Validity(_)
             | Self::ExternalAssignmentStamp
             | Self::DeliveryPreparation(_)
             | Self::Assign(_)

@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
+//! The Codex home of the process in a pane, read from that process.
+
 use std::path::{Path, PathBuf};
 
 use herdr_cli::{ProcessRunner, call};
 use ix_trace_rs::implements;
-use relay_core::{PaneId, SessionId, work::WorkBinding};
+#[cfg(target_os = "linux")]
+use relay_core::work::WorkBinding;
+use relay_core::{PaneId, SessionId};
 use serde::Deserialize;
 
 use super::{GetResult, HERDR_CALL_TIMEOUT};
@@ -28,11 +32,28 @@ struct ForegroundProcess {
     argv: Option<Vec<String>>,
 }
 
+/// A foreground Codex process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Foreground {
+    pid: u32,
+    /// Whether it runs its own app server and not the shared daemon's.
+    embedded: bool,
+}
+
+/// The home a Codex process works in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProcessHome {
+    path: PathBuf,
+    /// Whether the process names it in `CODEX_HOME`; without that variable Codex uses the
+    /// standard `~/.codex`.
+    declared: bool,
+}
+
 fn deferred(reason: &str) -> DeliverError {
     DeliverError::Deferred(reason.into())
 }
 
-fn process_id(runner: &impl ProcessRunner, pane: &PaneId) -> Result<Option<u32>, DeliverError> {
+fn foreground(runner: &impl ProcessRunner, pane: &PaneId) -> Result<Foreground, DeliverError> {
     let result: ProcessResult = call(
         runner,
         "herdr",
@@ -40,51 +61,75 @@ fn process_id(runner: &impl ProcessRunner, pane: &PaneId) -> Result<Option<u32>,
         HERDR_CALL_TIMEOUT,
     )
     .map_err(|_| deferred("Codex recovery could not read the foreground process"))?;
-    let [process] = result.process_info.foreground_processes.as_slice() else {
+    let is_codex = |argv: &Vec<String>| {
+        argv.first().is_some_and(|arg| {
+            Path::new(arg)
+                .file_name()
+                .is_some_and(|name| name == "codex")
+        })
+    };
+    // Codex may share the foreground with the launcher that started it.
+    let mut codexes = result
+        .process_info
+        .foreground_processes
+        .into_iter()
+        .filter_map(|process| {
+            let argv = process.argv.or_else(|| arguments(process.pid))?;
+            is_codex(&argv).then_some((process.pid, argv))
+        });
+    let (pid, argv) = codexes
+        .next()
+        .ok_or_else(|| deferred("Codex recovery could not verify the foreground executable"))?;
+    if codexes.next().is_some() {
         return Err(deferred(
             "Codex recovery found ambiguous foreground processes",
         ));
-    };
-    let argv = process
-        .argv
-        .as_deref()
-        .filter(|args| {
-            args.first().is_some_and(|arg| {
-                Path::new(arg)
-                    .file_name()
-                    .is_some_and(|name| name == "codex")
-            })
-        })
-        .ok_or_else(|| deferred("Codex recovery could not verify the foreground executable"))?;
-    if result.process_info.pane_id != *pane || process.pid == 0 {
+    }
+    if result.process_info.pane_id != *pane || pid == 0 {
         return Err(deferred(
             "Codex recovery could not verify the foreground pane",
         ));
     }
-    Ok(argv
-        .iter()
-        .skip(1)
-        .take_while(|arg| *arg != "--")
-        .any(|arg| arg == "--no-daemon")
-        .then_some(process.pid))
+    Ok(Foreground {
+        pid,
+        embedded: argv
+            .iter()
+            .skip(1)
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--no-daemon"),
+    })
 }
 
-/// Verifies the currently foreground embedded process, Herdr session, and its
-/// queue home for a registered Codex recipient. The returned home is evidence
-/// for the caller to compare with the persisted registration; it is not a
-/// fallback routing home.
+/// The arguments of a process, for a Herdr that does not report them.
+fn arguments(pid: u32) -> Option<Vec<String>> {
+    let line = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(
+        line.split(|&byte| byte == 0)
+            .map(|arg| String::from_utf8_lossy(arg).into_owned())
+            .collect(),
+    )
+}
+
+/// Verifies the foreground Codex process and Herdr session of a registered recipient and
+/// returns the home that process works in, or `None` on a host where the home of a process
+/// cannot be read.
+///
+/// # Errors
+///
+/// [`DeliverError::Deferred`] when the process or its session is not verified: that says
+/// nothing about its home.
 #[implements("FR-075-AC-10")]
 pub(crate) fn resolve_registered(
     runner: &impl ProcessRunner,
     pane: &PaneId,
     session: &SessionId,
-) -> Result<PathBuf, DeliverError> {
-    resolve_with(runner, pane, session, None, process_home, || false)?.ok_or_else(|| {
-        deferred("Codex recovery found no dedicated embedded queue home for the foreground process")
-    })
+) -> Result<Option<PathBuf>, DeliverError> {
+    let home = resolve_with(runner, pane, session, None, process_home, || false)?;
+    Ok(home.map(|home| home.path))
 }
 
 /// Rechecks the exact idle embedded process named by a scoped queue's lease.
+#[cfg(target_os = "linux")]
 #[implements("FR-078-AC-6")]
 pub(crate) fn resolve_scoped(
     runner: &impl ProcessRunner,
@@ -118,6 +163,8 @@ pub(crate) fn resolve_scoped(
             })
         },
     )?
+    .filter(|home| home.declared)
+    .map(|home| home.path)
     .ok_or_else(|| deferred("scoped wake requires a verified embedded Codex queue home"))
 }
 
@@ -126,16 +173,14 @@ fn resolve_with(
     pane: &PaneId,
     session: &SessionId,
     expected: Option<(u32, bool)>,
-    observe_home: impl FnOnce(u32) -> Result<Option<PathBuf>, DeliverError>,
+    observe_home: impl FnOnce(Foreground) -> Result<Option<ProcessHome>, DeliverError>,
     same_declared_resume: impl FnOnce() -> bool,
-) -> Result<Option<PathBuf>, DeliverError> {
-    let Some(pid) = process_id(runner, pane)? else {
-        return Ok(None);
-    };
-    if expected.is_some_and(|(expected_pid, _)| expected_pid != pid) {
+) -> Result<Option<ProcessHome>, DeliverError> {
+    let process = foreground(runner, pane)?;
+    if expected.is_some_and(|(expected_pid, _)| expected_pid != process.pid || !process.embedded) {
         return Err(deferred("scoped wake recipient process changed"));
     }
-    let home = observe_home(pid)?;
+    let home = observe_home(process)?;
     let result: GetResult = call(
         runner,
         "herdr",
@@ -155,7 +200,7 @@ fn resolve_with(
         Some(state) => state.session_id().as_ref() == Some(session),
         None => expected.is_some() && same_declared_resume(),
     };
-    if !matches || process_id(runner, pane)? != Some(pid) {
+    if !matches || foreground(runner, pane)? != process {
         return Err(deferred(
             "Codex recovery session or foreground process changed",
         ));
@@ -163,11 +208,17 @@ fn resolve_with(
     Ok(home)
 }
 
-fn process_home(pid: u32) -> Result<Option<PathBuf>, DeliverError> {
-    use std::{fs::File, io::Read, os::unix::ffi::OsStrExt};
+#[cfg(not(target_os = "linux"))]
+fn process_home(_process: Foreground) -> Result<Option<ProcessHome>, DeliverError> {
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn process_home(process: Foreground) -> Result<Option<ProcessHome>, DeliverError> {
+    use std::{fs::File, io::Read};
     const LIMIT: u64 = 64 * 1024;
     let mut environment = Vec::new();
-    File::open(format!("/proc/{pid}/environ"))
+    File::open(format!("/proc/{}/environ", process.pid))
         .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut environment))
         .map_err(|_| {
             deferred("Codex recovery could not read the foreground process's queue home")
@@ -177,25 +228,45 @@ fn process_home(pid: u32) -> Result<Option<PathBuf>, DeliverError> {
             "Codex recovery process environment exceeds the read bound",
         ));
     }
-    let mut homes = environment
-        .split(|&byte| byte == 0)
-        .filter_map(|entry| entry.strip_prefix(b"CODEX_HOME="));
-    let Some(home) = homes.next() else {
-        return Ok(None);
-    };
-    let home = Path::new(std::ffi::OsStr::from_bytes(home));
-    if !home.is_absolute() || homes.next().is_some() {
-        return Err(deferred("Codex recovery queue home is ambiguous"));
-    }
-    let home = home
-        .canonicalize()
-        .map_err(|_| deferred("Codex recovery queue home cannot be resolved"))?;
-    if !crate::codex::uses_queue_home(pid, &home) {
+    let home = home_in(&environment)?;
+    if process.embedded && home.declared && !crate::codex::uses_queue_home(process.pid, &home.path)
+    {
         return Err(deferred(
             "Codex recovery process has no verified queue in its declared home",
         ));
     }
     Ok(Some(home))
+}
+
+/// The Codex home that a process with this environment uses.
+#[cfg(any(target_os = "linux", test))]
+#[implements("FR-075-AC-10")]
+fn home_in(environment: &[u8]) -> Result<ProcessHome, DeliverError> {
+    use std::os::unix::ffi::OsStrExt;
+    let values = |name: &'static [u8]| {
+        environment
+            .split(|&byte| byte == 0)
+            .filter_map(move |entry| entry.strip_prefix(name))
+            .map(|value| Path::new(std::ffi::OsStr::from_bytes(value)))
+    };
+    let mut homes = values(b"CODEX_HOME=");
+    let declared = homes.next();
+    let path = match declared {
+        Some(home) => home.to_owned(),
+        None => values(b"HOME=")
+            .next()
+            .map(|home| home.join(".codex"))
+            .ok_or_else(|| deferred("Codex recovery process has no home directory"))?,
+    };
+    if !path.is_absolute() || homes.next().is_some() {
+        return Err(deferred("Codex recovery queue home is ambiguous"));
+    }
+    Ok(ProcessHome {
+        path: path
+            .canonicalize()
+            .map_err(|_| deferred("Codex recovery queue home cannot be resolved"))?,
+        declared: declared.is_some(),
+    })
 }
 
 #[cfg(test)]
@@ -234,9 +305,12 @@ mod tests {
             json!({"agent":{"agent":"codex","pane_id":pane,"agent_status":"done","state_change_seq":8943,
             "agent_session":{"agent":"codex","kind":"id","value":session}}})
         };
-        let home = PathBuf::from("/fixture/coder-home");
-        let observe = |pid| {
-            assert_eq!(pid, 2610599);
+        let home = ProcessHome {
+            path: PathBuf::from("/fixture/coder-home"),
+            declared: true,
+        };
+        let observe = |process: Foreground| {
+            assert_eq!(process.pid, 2610599);
             Ok(Some(home.clone()))
         };
         for (observed, process, accepted) in [
@@ -256,6 +330,74 @@ mod tests {
                 accepted.then(|| home.clone())
             );
         }
+    }
+
+    #[test]
+    #[trace("FR-075-AC-10")]
+    fn the_one_codex_among_the_foreground_processes_is_the_lanes_process() {
+        struct Processes(Value);
+        impl ProcessRunner for Processes {
+            fn run(&self, _: &str, _: &[&str], _: Duration) -> Result<Output, ProcessError> {
+                let result = json!({"process_info": {
+                    "pane_id": "w1:p1", "foreground_processes": self.0
+                }});
+                Ok(Output {
+                    status_code: 0,
+                    success: true,
+                    stdout: serde_json::to_vec(&json!({"id": "fixture", "result": result}))
+                        .unwrap(),
+                    stderr: vec![],
+                })
+            }
+        }
+        let pane: PaneId = "w1:p1".parse().unwrap();
+        let codex = json!({"pid": 7, "argv": ["/opt/bin/codex", "--no-daemon"]});
+        let launcher = json!({"pid": 6, "argv": ["node", "/opt/bin/codex", "--no-daemon"]});
+        let found = |processes: Value| foreground(&Processes(processes), &pane).ok();
+        let lane = Foreground {
+            pid: 7,
+            embedded: true,
+        };
+        assert_eq!(found(json!([codex, launcher])), Some(lane));
+        assert_eq!(found(json!([launcher])), None);
+        assert_eq!(found(json!([])), None);
+        let second = json!({"pid": 8, "argv": ["codex", "exec"]});
+        assert_eq!(found(json!([codex, second])), None);
+        // A Herdr that gives no arguments: they are read from the process itself, and this
+        // test is not Codex.
+        assert_eq!(found(json!([{"pid": std::process::id()}])), None);
+        #[cfg(target_os = "linux")]
+        assert!(arguments(std::process::id()).is_some_and(|args| args.len() > 1));
+    }
+
+    #[test]
+    #[trace("FR-075-AC-10")]
+    fn a_process_without_a_declared_home_works_in_the_standard_one() {
+        let user = tempfile::tempdir().unwrap();
+        let standard = user.path().join(".codex");
+        let own = user.path().join("own");
+        std::fs::create_dir(&standard).unwrap();
+        std::fs::create_dir(&own).unwrap();
+        let environment = |codex: &str| {
+            format!("PATH=/bin\0HOME={}\0{codex}", user.path().display()).into_bytes()
+        };
+        assert_eq!(
+            home_in(&environment("")).unwrap(),
+            ProcessHome {
+                path: standard.canonicalize().unwrap(),
+                declared: false,
+            }
+        );
+        let declared = format!("CODEX_HOME={}\0", own.display());
+        assert_eq!(
+            home_in(&environment(&declared)).unwrap(),
+            ProcessHome {
+                path: own.canonicalize().unwrap(),
+                declared: true,
+            }
+        );
+        assert!(home_in(&environment("CODEX_HOME=relative\0")).is_err());
+        assert!(home_in(b"PATH=/bin\0").is_err());
     }
 
     #[test]
@@ -300,7 +442,7 @@ mod tests {
                 &pane,
                 &session,
                 Some((2610599, true)),
-                |_| { Ok(Some(PathBuf::from("/fixture/coder-home"))) },
+                |_| Ok(None),
                 || false
             )
             .is_err()

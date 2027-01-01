@@ -49,7 +49,7 @@ The generic `OTEL_*` variables belong to other emitters on the host, and Claude 
 
 A bad value in the relay's own settings stops `relay-watcher` at start-up with exit 1. The message names the variable, or the file's key with its line and column, and never a header value. `agent-msg` and the hooks ignore the bad value, so delivery continues, and `doctor` warns `watcher_otlp_config_invalid`. Set the endpoint in the config file so that the generic variables are never consulted.
 
-The resource attributes are `service.name`, `host.name` (the machine's bus name), `service.version` and any pairs from `OTEL_RESOURCE_ATTRIBUTES`. `service.name` comes from `OTEL_SERVICE_NAME`, then from `OTEL_RESOURCE_ATTRIBUTES`, then defaults to `ix-relay-watcher`.
+The resource attributes are `service.name`, `host.name` and `service.instance.id` (both the machine's bus name), `service.version` and any pairs from `OTEL_RESOURCE_ATTRIBUTES`. `service.name` comes from `OTEL_SERVICE_NAME`, then from `OTEL_RESOURCE_ATTRIBUTES`, then defaults to `ix-relay-watcher`.
 
 ## Series
 

@@ -13,7 +13,7 @@ use relay_core::{
         assignment_state,
     },
     receipts::{
-        CodexQueueAcceptance, CodexTurn, DeadLetterReason, DeliveryEvidence, InboxEntry,
+        CodexQueueAcceptance, CodexTurn, DeliveryEvidence, FleetRelease, InboxEntry,
         ReceiptOutcome, ReceiptRequest,
     },
 };
@@ -336,6 +336,7 @@ fn codex_fleet_custody_survives_reaping_and_old_readers() {
         turn: uuid::Uuid::from_u128(91),
         client_message: uuid::Uuid::from_u128(92),
         first_observed_at_ms: observed,
+        input_sha256: Some([7; 32]),
     };
     let acceptance = CodexQueueAcceptance {
         session: turn.session,
@@ -344,8 +345,35 @@ fn codex_fleet_custody_survives_reaping_and_old_readers() {
         first_observed_at_ms: observed,
     };
     bus.relay
+        .bind_codex_fleet_submission(
+            agent,
+            batch,
+            session,
+            &claims,
+            &relay_core::receipts::CodexSubmission {
+                client_message: acceptance.client_message,
+                input_sha256: [7; 32],
+                home: "/fixture/original-home".into(),
+            },
+        )
+        .unwrap();
+    bus.relay
         .record_codex_fleet_acceptance(agent, batch, session, &claims, acceptance)
         .unwrap();
+    let mut wrong_turn = turn;
+    wrong_turn.client_message = uuid::Uuid::from_u128(99);
+    assert!(
+        bus.relay
+            .settle_codex_fleet(agent, batch, session, &claims, wrong_turn)
+            .is_err()
+    );
+    wrong_turn = turn;
+    wrong_turn.input_sha256 = Some([8; 32]);
+    assert!(
+        bus.relay
+            .settle_codex_fleet(agent, batch, session, &claims, wrong_turn)
+            .is_err()
+    );
     bus.relay
         .send(&message(agent, "old Hook sees this unrelated mail"))
         .unwrap();
@@ -461,13 +489,13 @@ fn codex_fleet_custody_survives_reaping_and_old_readers() {
     let (mut dropping, proxy) = redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", || true);
     assert!(
         dropping
-            .settle_codex_fleet(agent, batch, session, &claims, Ok(turn))
+            .settle_codex_fleet(agent, batch, session, &claims, turn)
             .is_err()
     );
     proxy.join().unwrap();
     assert_eq!(
         bus.relay
-            .settle_codex_fleet(agent, batch, session, &claims, Ok(turn))
+            .settle_codex_fleet(agent, batch, session, &claims, turn)
             .unwrap(),
         1
     );
@@ -476,15 +504,15 @@ fn codex_fleet_custody_survives_reaping_and_old_readers() {
         .codex_fleet_receipt(agent, &claims[0])
         .unwrap()
         .unwrap();
-    assert_eq!(status.schema, 1);
+    assert_eq!(status.schema, 2);
     assert_eq!(status.acceptance, Some(acceptance));
     assert_eq!(status.consumed, Some(turn));
     assert_eq!(bus.raw.llen::<_, usize>(&inbox).unwrap(), 4097);
 }
 
 #[test]
-#[trace("FR-075-AC-11")]
-fn codex_fleet_unresolved_guard_defers_only_managed_mail_until_late_proof() {
+#[trace("FR-075-AC-11", "FR-075-AC-14")]
+fn codex_fleet_possible_submission_is_never_restored_from_unread_observations() {
     let Some((mut bus, receiver, _)) = setup_session(
         "fleet-unresolved-guard",
         "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
@@ -515,17 +543,18 @@ fn codex_fleet_unresolved_guard_defers_only_managed_mail_until_late_proof() {
         .unwrap();
     assert!(
         bus.relay
-            .release_unsent_codex_fleet(
+            .release_codex_fleet(
                 agent,
                 relay_core::BatchId::new(batch.get() + 1),
                 session,
-                &claims
+                &claims,
+                FleetRelease::Unsent
             )
             .is_err()
     );
     assert_eq!(
         bus.relay
-            .release_unsent_codex_fleet(agent, batch, session, &claims)
+            .release_codex_fleet(agent, batch, session, &claims, FleetRelease::Unsent)
             .unwrap(),
         1
     );
@@ -546,12 +575,24 @@ fn codex_fleet_unresolved_guard_defers_only_managed_mail_until_late_proof() {
     // A lost reply to the older unsent release cannot clear the successor's ownership.
     assert_eq!(
         bus.relay
-            .release_unsent_codex_fleet(agent, batch, session, &claims)
+            .release_codex_fleet(agent, batch, session, &claims, FleetRelease::Unsent)
             .unwrap(),
         1
     );
     let (batch, claims) = (successor, successor_claims);
-    let reason = DeadLetterReason::CodexAcceptanceUnverified;
+    bus.relay
+        .bind_codex_fleet_submission(
+            agent,
+            batch,
+            session,
+            &claims,
+            &relay_core::receipts::CodexSubmission {
+                client_message: uuid::Uuid::from_u128(95),
+                input_sha256: [7; 32],
+                home: "/fixture/original-home".into(),
+            },
+        )
+        .unwrap();
     bus.relay
         .assign(
             LANE,
@@ -569,12 +610,6 @@ fn codex_fleet_unresolved_guard_defers_only_managed_mail_until_late_proof() {
         .unwrap();
     assert_eq!(plain.messages.len(), 1);
     assert_eq!(plain.messages[0].text, "unrelated remains deliverable");
-    assert_eq!(
-        bus.relay
-            .settle_codex_fleet(agent, batch, session, &claims, Err(reason))
-            .unwrap(),
-        1
-    );
     bus.relay
         .send(&message(agent, "unrelated watcher mail"))
         .unwrap();
@@ -587,18 +622,26 @@ fn codex_fleet_unresolved_guard_defers_only_managed_mail_until_late_proof() {
     assert_eq!(prepared.messages.len(), 1);
     assert_eq!(prepared.messages[0].text, "unrelated watcher mail");
     assert!(bus.relay.ack(agent, next, Popper::Watcher).unwrap());
-    let turn = CodexTurn {
+    let acceptance = CodexQueueAcceptance {
         session: session.as_str().parse().unwrap(),
-        turn: uuid::Uuid::from_u128(94),
+        queued_submission: uuid::Uuid::from_u128(94),
         client_message: uuid::Uuid::from_u128(95),
         first_observed_at_ms: bus.relay.relay_now_ms().unwrap(),
     };
+    bus.relay
+        .record_codex_fleet_acceptance(agent, batch, session, &claims, acceptance)
+        .unwrap();
+    assert!(
+        bus.relay
+            .release_codex_fleet(agent, batch, session, &claims, FleetRelease::Unsent)
+            .is_err(),
+        "an accepted item was sent"
+    );
     for _ in 0..2 {
-        assert_eq!(
+        assert!(
             bus.relay
-                .record_late_codex_fleet_turn(agent, batch, session, &claims, reason, turn)
-                .unwrap(),
-            1
+                .release_codex_fleet(agent, batch, session, &claims, FleetRelease::Unread)
+                .is_err()
         );
     }
     let record = bus
@@ -606,20 +649,66 @@ fn codex_fleet_unresolved_guard_defers_only_managed_mail_until_late_proof() {
         .codex_fleet_receipt(agent, &claims[0])
         .unwrap()
         .unwrap();
-    assert_eq!(record.acceptance, None);
+    assert_eq!(record.acceptance, Some(acceptance));
     assert_eq!(record.consumed, None);
+    assert_eq!(record.failure, None);
+    let original_deadline = record.managed.as_ref().unwrap().deadline_ms;
     assert_eq!(
-        record.failure.as_deref(),
-        Some("codex_acceptance_unverified")
+        bus.relay
+            .expire_codex_fleet(agent, batch, session, &claims)
+            .unwrap(),
+        0
     );
-    assert_eq!(record.observed_late, Some(turn));
+    let mut expired = record.clone();
+    expired.managed.as_mut().unwrap().deadline_ms = bus.relay.relay_now_ms().unwrap();
+    expired.managed.as_mut().unwrap().submitted_at_ms =
+        expired.managed.as_ref().unwrap().deadline_ms - 45_000;
+    let key = bus.key(&format!(
+        "codex-fleet-receipt:v1:{agent}:{}/{}",
+        claims[0].original_id, claims[0].attempt_id
+    ));
+    let _: () = bus
+        .raw
+        .set(&key, serde_json::to_string(&expired).unwrap())
+        .unwrap();
+    assert_eq!(
+        bus.relay
+            .expire_codex_fleet(agent, batch, session, &claims)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        bus.relay
+            .expire_codex_fleet(agent, batch, session, &claims)
+            .unwrap(),
+        0
+    );
+    let failed = bus
+        .relay
+        .codex_fleet_receipt(agent, &claims[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        failed.managed.as_ref().unwrap().disposition,
+        relay_core::receipts::ManagedDisposition::Failed
+    );
+    assert!(failed.managed.as_ref().unwrap().may_still_execute);
+    let ttl: i64 = bus.raw.pttl(&key).unwrap();
+    assert_eq!(
+        ttl, -1,
+        "a possible original effect must not lose its clock/history to retention expiry"
+    );
+    assert!(original_deadline > expired.managed.as_ref().unwrap().deadline_ms);
     let resumed = claim(&mut bus, &receiver).batch.unwrap();
     let prepared = bus
         .relay
         .prepare_delivery(agent, resumed, Popper::Watcher)
         .unwrap();
-    assert_eq!(prepared.withheld, 0);
-    assert_eq!(prepared.messages[0].text, "second Fleet order");
+    assert_eq!((prepared.withheld, prepared.suppressed), (1, 0));
+    assert!(
+        prepared.messages.is_empty(),
+        "a possible original effect still fences later managed work"
+    );
 }
 
 #[test]
@@ -1339,4 +1428,407 @@ fn a_legacy_opaque_claim_retry_keeps_the_original_scope_without_restamping_old_m
         queued.messages[0].assignment.is_none(),
         "retry must not invent provenance for old mail"
     );
+}
+
+#[test]
+#[trace("FR-075-AC-17")]
+fn only_the_current_order_is_taken_and_the_rest_of_the_inbox_keeps_its_order() {
+    let Some((mut bus, receiver, _sender)) = setup("current-order") else {
+        return;
+    };
+    let send = |bus: &mut Bus, text: &str| {
+        bus.relay.send(&message(&receiver.name, text)).unwrap();
+    };
+    assert!(
+        bus.relay
+            .waiting_order(&receiver.name, &LANE.parse().unwrap())
+            .unwrap()
+            .is_none()
+    );
+    send(&mut bus, "notice 1");
+    for (revision, order) in ["order A", "order B", "order C"].into_iter().enumerate() {
+        bus.relay
+            .assign(
+                LANE,
+                &scope(AUTHOR, &format!("A-{revision}")),
+                &message(&receiver.name, order),
+                u64::try_from(revision).unwrap(),
+            )
+            .unwrap();
+        send(&mut bus, &format!("notice after {order}"));
+    }
+    let order = bus
+        .relay
+        .waiting_order(&receiver.name, &LANE.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(order.message.text, "order C");
+    let claimed = bus
+        .relay
+        .claim_order(&receiver.name, &order, Claim::new(Popper::Watcher))
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.message.text, "order C");
+    assert!(
+        bus.relay
+            .claim_order(&receiver.name, &order, Claim::new(Popper::Watcher))
+            .unwrap()
+            .is_none(),
+        "an order is taken once"
+    );
+    assert!(
+        bus.relay
+            .waiting_order(&receiver.name, &LANE.parse().unwrap())
+            .unwrap()
+            .is_none()
+    );
+    let snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, claimed.batch, Popper::Watcher)
+        .unwrap();
+    assert_eq!(snapshot.messages.len(), 1);
+    assert_eq!(snapshot.states, [AssignmentState::Current]);
+    assert!(
+        bus.relay
+            .ack_delivered(
+                &receiver.name,
+                claimed.batch,
+                Popper::Watcher,
+                DeliveryEvidence::CodexQueued
+            )
+            .unwrap()
+    );
+    let rest = claim(&mut bus, &receiver);
+    let snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, rest.batch.unwrap(), Popper::Watcher)
+        .unwrap();
+    assert_eq!(snapshot.suppressed, 2, "orders A and B are never delivered");
+    assert_eq!(
+        snapshot
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "notice 1",
+            "notice after order A",
+            "notice after order B",
+            "notice after order C"
+        ]
+    );
+}
+
+#[test]
+#[trace("FR-075-AC-16", "FR-075-AC-17")]
+fn an_order_counts_only_from_the_orchestrator_of_a_program_that_holds_the_lane() {
+    let Some((mut bus, receiver, _sender)) = setup("order-authority") else {
+        return;
+    };
+    let text = "ASSIGNMENT for lane fixture:work:code: do A-9 now";
+    bus.relay.send(&message(&receiver.name, text)).unwrap();
+    assert!(
+        bus.relay
+            .waiting_order(&receiver.name, &LANE.parse().unwrap())
+            .unwrap()
+            .is_none(),
+        "assignment text is not an assignment order"
+    );
+    bus.relay
+        .assign(
+            LANE,
+            &scope(AUTHOR, "A-1"),
+            &message(&receiver.name, "take A-1"),
+            0,
+        )
+        .unwrap();
+    let order = bus
+        .relay
+        .waiting_order(&receiver.name, &LANE.parse().unwrap())
+        .unwrap()
+        .unwrap()
+        .message;
+    let mut allowed = |name: &str, orchestrator: &str, lane: &str| {
+        bus.relay
+            .put_program_doc(
+                name,
+                None,
+                &serde_json::json!({"orchestrator": orchestrator, "lanes": [{"address": lane}]}),
+                AUTHOR,
+            )
+            .unwrap();
+        bus.relay.order_from_orchestrator(&order).unwrap()
+    };
+    assert!(!allowed("OTHER-ORCHESTRATOR", "fixture:work:other", LANE));
+    assert!(!allowed("OTHER-LANE", AUTHOR, "fixture:work:docs"));
+    assert!(allowed("OWNER", AUTHOR, LANE));
+    let mut relayed = order.clone();
+    relayed.from = "fixture:work:docs".parse().unwrap();
+    assert!(
+        !bus.relay.order_from_orchestrator(&relayed).unwrap(),
+        "another sender's order is refused"
+    );
+    let mut plain = order;
+    plain.assignment = None;
+    assert!(!bus.relay.order_from_orchestrator(&plain).unwrap());
+}
+
+/// Assignments that may not be delivered now go back before the mail that came after them,
+/// and never keep a pop from reaching that mail.
+#[test]
+#[trace("FR-081-AC-4", "FR-081-AC-5")]
+fn withheld_assignments_keep_their_place_and_hold_no_other_mail_back() {
+    let Some((mut bus, receiver, _)) = setup("managed-withheld-order") else {
+        return;
+    };
+    let agent = &receiver.name;
+    for (version, text) in ["first order", "second order"].into_iter().enumerate() {
+        let scope = scope(AUTHOR, &format!("A-{version}"));
+        bus.relay
+            .assign(LANE, &scope, &message(agent, text), version as u64)
+            .unwrap();
+    }
+    bus.relay.send(&message(agent, "mail")).unwrap();
+    let _: usize = bus.raw.del(bus.key("directory:fixture")).unwrap();
+    let waiting = |bus: &mut Bus| -> Vec<String> {
+        let waiting = bus
+            .relay
+            .peek_inbox(agent, NonZeroUsize::new(20).unwrap())
+            .unwrap();
+        waiting.messages.iter().map(|m| m.text.clone()).collect()
+    };
+    let pop = |bus: &mut Bus, count: usize| {
+        let taken = bus.relay.pop_inbox_budget(
+            agent,
+            NonZeroUsize::new(count).unwrap(),
+            16 * 1024,
+            Claim::new(Popper::Watcher),
+        );
+        let batch = taken.unwrap().batch.unwrap();
+        let prepared = bus
+            .relay
+            .prepare_delivery(agent, batch, Popper::Watcher)
+            .unwrap();
+        bus.relay.ack(agent, batch, Popper::Watcher).unwrap();
+        prepared
+    };
+
+    // The pop has room for the assignments only.
+    let prepared = pop(&mut bus, 2);
+    assert_eq!((prepared.withheld, prepared.messages.len()), (2, 0));
+    assert_eq!(waiting(&mut bus), ["mail", "first order", "second order"]);
+    // Everything was popped: nothing else waits.
+    bus.relay.send(&message(agent, "later mail")).unwrap();
+    let prepared = pop(&mut bus, 3);
+    assert_eq!((prepared.withheld, prepared.messages.len()), (2, 1));
+    assert_eq!(
+        waiting(&mut bus),
+        ["first order", "second order", "later mail"]
+    );
+}
+
+#[test]
+#[trace("FR-081-AC-6", "FR-081-AC-7", "FR-081-AC-8")]
+fn ordinary_validity_preserves_valid_mixed_survivors_and_expires_without_ack() {
+    let Some((mut bus, receiver, sender)) = setup("ordinary-validity-mixed") else {
+        return;
+    };
+    let agent = &receiver.name;
+    let now = bus.relay.relay_now_ms().unwrap();
+    let mut old_sender_clock = message(agent, "valid mail with old sender clock");
+    old_sender_clock.sent_at_ms = now - 25 * 3_600_000;
+    bus.relay.send(&old_sender_clock).unwrap();
+    bus.relay
+        .send_with_validity(&message(agent, "expired mail"), "1ms".parse().unwrap())
+        .unwrap();
+    bus.relay.send(&message(agent, "valid later mail")).unwrap();
+    let inbox = bus.key(&format!("inbox:{agent}"));
+    let rows: Vec<String> = bus.raw.lrange(&inbox, 0, -1).unwrap();
+    let first: serde_json::Value = serde_json::from_str(&rows[0]).unwrap();
+    assert_eq!(
+        first["_validity"]["expires_at_ms"].as_i64().unwrap()
+            - first["_validity"]["admitted_at_ms"].as_i64().unwrap(),
+        relay_core::validity::DEFAULT_VALIDITY_MS
+    );
+    let mut expires: serde_json::Value = serde_json::from_str(&rows[1]).unwrap();
+    expires["_validity"]["expires_at_ms"] = serde_json::json!(now);
+    let original = expires["_relay"]["original"].as_str().unwrap().to_owned();
+    let _: () = bus
+        .raw
+        .lset(&inbox, 1, serde_json::to_string(&expires).unwrap())
+        .unwrap();
+    let batch = claim(&mut bus, &receiver).batch.unwrap();
+    let prepared = bus
+        .relay
+        .prepare_delivery(agent, batch, Popper::Watcher)
+        .unwrap();
+    assert_eq!(prepared.expired, 1);
+    assert_eq!(
+        prepared
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        ["valid mail with old sender clock", "valid later mail"]
+    );
+    assert!(prepared.render(&AddressBook::default()).contains("STALE"));
+    assert!(bus.relay.ack(agent, batch, Popper::Watcher).unwrap());
+    let checked_at = bus.relay.relay_now_ms().unwrap();
+    let exported = bus
+        .relay
+        .receipt_export(&ReceiptRequest {
+            since_ms: 0,
+            until_ms: checked_at,
+            now_ms: checked_at,
+            page_size: 1000,
+            after: None,
+        })
+        .unwrap();
+    let events: Vec<_> = exported
+        .events
+        .iter()
+        .filter(|row| row.event.original_id == original)
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|row| row.event.outcome == ReceiptOutcome::Removed
+                && row.event.reason.as_deref() == Some("validity_expired"))
+    );
+    assert!(!events.iter().any(|row| matches!(
+        row.event.outcome,
+        ReceiptOutcome::Delivered | ReceiptOutcome::Acknowledged
+    )));
+    let notices: usize = bus.raw.hlen(bus.key("validity-notices")).unwrap();
+    assert_eq!(notices, 1);
+    assert_eq!(bus.relay.publish_validity_notices().unwrap(), 1);
+    assert_eq!(bus.relay.publish_validity_notices().unwrap(), 0);
+    let notices = bus
+        .relay
+        .peek_inbox(&sender.name, NonZeroUsize::new(20).unwrap())
+        .unwrap();
+    assert_eq!(notices.messages.len(), 1);
+    assert!(notices.messages[0].text.contains(&original));
+}
+
+#[test]
+#[trace("FR-1581-AC-4", "FR-1583-AC-4", "FR-081-AC-4")]
+fn verified_takeback_fails_managed_original_and_requeues_only_ordinary_survivors() {
+    use relay_core::receipts::{CodexQueueTakeBack, ManagedDisposition, ManagedFailure};
+    let Some((mut bus, receiver, sender)) = setup_session(
+        "fleet-verified-takeback",
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    ) else {
+        return;
+    };
+    let session = receiver.session_id.as_ref().unwrap();
+    let agent = &receiver.name;
+    bus.relay
+        .assign(
+            LANE,
+            &scope(AUTHOR, "A-1"),
+            &message(agent, "managed original"),
+            0,
+        )
+        .unwrap();
+    bus.relay
+        .send(&message(agent, "ordinary survivor"))
+        .unwrap();
+    let batch = claim(&mut bus, &receiver).batch.unwrap();
+    let prepared = bus
+        .relay
+        .prepare_delivery(agent, batch, Popper::Watcher)
+        .unwrap();
+    let claims: Vec<_> = prepared.claims.into_iter().collect::<Option<_>>().unwrap();
+    assert_eq!(claims.len(), 2);
+    bus.relay
+        .reserve_codex_fleet(agent, batch, session, &claims)
+        .unwrap();
+    let now = bus.relay.relay_now_ms().unwrap();
+    let acceptance = CodexQueueAcceptance {
+        session: session.as_str().parse().unwrap(),
+        queued_submission: uuid::Uuid::from_u128(180),
+        client_message: uuid::Uuid::from_u128(181),
+        first_observed_at_ms: now,
+    };
+    bus.relay
+        .bind_codex_fleet_submission(
+            agent,
+            batch,
+            session,
+            &claims,
+            &relay_core::receipts::CodexSubmission {
+                client_message: acceptance.client_message,
+                input_sha256: [7; 32],
+                home: "/fixture/original-home".into(),
+            },
+        )
+        .unwrap();
+    bus.relay
+        .record_codex_fleet_acceptance(agent, batch, session, &claims, acceptance)
+        .unwrap();
+    let proof = CodexQueueTakeBack {
+        session: acceptance.session,
+        queued_submission: acceptance.queued_submission,
+        client_message: acceptance.client_message,
+        removed_at_ms: now,
+        readback_at_ms: now,
+    };
+    let mut wrong = proof;
+    wrong.queued_submission = uuid::Uuid::from_u128(182);
+    assert!(
+        bus.relay
+            .release_codex_fleet(
+                agent,
+                batch,
+                session,
+                &claims,
+                FleetRelease::VerifiedTakeBack(wrong)
+            )
+            .is_err()
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            bus.relay
+                .release_codex_fleet(
+                    agent,
+                    batch,
+                    session,
+                    &claims,
+                    FleetRelease::VerifiedTakeBack(proof)
+                )
+                .unwrap(),
+            2
+        );
+    }
+    let failed = bus
+        .relay
+        .codex_fleet_receipt(agent, &claims[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.takeback, Some(proof));
+    let managed = failed.managed.unwrap();
+    assert_eq!(managed.disposition, ManagedDisposition::Failed);
+    assert_eq!(managed.reason, Some(ManagedFailure::VerifiedTakeBack));
+    assert!(!managed.may_still_execute);
+    assert!(failed.consumed.is_none());
+    let ordinary = bus
+        .relay
+        .codex_fleet_receipt(agent, &claims[1])
+        .unwrap()
+        .unwrap();
+    assert!(
+        ordinary.managed.is_none(),
+        "ordinary mail must not inherit the managed clock"
+    );
+    let inbox = bus
+        .relay
+        .peek_inbox(agent, NonZeroUsize::new(20).unwrap())
+        .unwrap();
+    assert_eq!(inbox.messages.len(), 1);
+    assert_eq!(inbox.messages[0].text, "ordinary survivor");
+    assert!(!inbox.messages[0].text.contains("managed original"));
+    assert_eq!(bus.relay.publish_validity_notices().unwrap(), 1);
+    assert_eq!(bus.relay.publish_validity_notices().unwrap(), 0);
+    assert_eq!(bus.relay.inbox_len(&sender.name).unwrap(), 1);
 }

@@ -60,6 +60,21 @@ pub struct CodexTurn {
     pub client_message: uuid::Uuid,
     /// Watcher observation time. The time the turn started can differ.
     pub first_observed_at_ms: i64,
+    /// Verified original native input digest; absent legacy evidence is historical only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_sha256: Option<[u8; 32]>,
+}
+
+/// Original native submission identity bound by the store before provider entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexSubmission {
+    /// Stable original client reference, never replaced after an uncertain answer.
+    pub client_message: uuid::Uuid,
+    /// Fingerprint of the exact prepared native input.
+    pub input_sha256: [u8; 32],
+    /// Original verified native home used for submission and every readback.
+    pub home: std::path::PathBuf,
 }
 
 /// Exact native queue evidence independent of turn consumption.
@@ -74,6 +89,22 @@ pub struct CodexQueueAcceptance {
     pub client_message: uuid::Uuid,
     /// Watcher observation time. The provider acceptance time is unknown.
     pub first_observed_at_ms: i64,
+}
+
+/// Owning adapter proof that the exact original queue item was removed and cannot act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexQueueTakeBack {
+    /// Original native thread, never a replacement.
+    pub session: uuid::Uuid,
+    /// Exact positively deleted queue operation.
+    pub queued_submission: uuid::Uuid,
+    /// Original stable Relay submission reference.
+    pub client_message: uuid::Uuid,
+    /// Positive deletion observation before authoritative absence readback.
+    pub removed_at_ms: i64,
+    /// Complete queue and relevant native-history readback after deletion.
+    pub readback_at_ms: i64,
 }
 
 /// Versioned Fleet readback carried separately from legacy Relay receipts.
@@ -92,12 +123,109 @@ pub struct CodexFleetReceipt {
     pub claim: crate::delivery::DeliveryClaim,
     /// Exact queue acceptance, when verified.
     pub acceptance: Option<CodexQueueAcceptance>,
-    /// Exact native turn first verified within the window, when known.
+    /// Exact native turn that holds the assignment, when known.
     pub consumed: Option<CodexTurn>,
-    /// Named refusal when on-time consumption was not established.
+    /// Why this attempt ended without a native turn, when it did.
     pub failure: Option<String>,
-    /// Exact native turn first verified after the deadline, when known.
-    pub observed_late: Option<CodexTurn>,
+    /// Authoritative original proof clock and managed disposition.
+    /// Legacy records without this evidence remain quarantined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed: Option<ManagedDelivery>,
+    /// Exact affirmative pre-submission restoration already committed.
+    #[serde(default)]
+    pub restored_unsent: bool,
+    /// Verified no-late-application take-back, independent of managed disposition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeback: Option<CodexQueueTakeBack>,
+    /// Immutable native input binding captured before possible submission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<CodexSubmission>,
+}
+
+/// One managed result, retained with the original custody record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedDisposition {
+    /// An affirmative pre-submission refusal released this exact reservation.
+    NotSubmitted,
+    /// The original submission still awaits current native consumption proof.
+    ConsumptionPending,
+    /// Exact, timely and current native consumption was committed.
+    Consumed,
+    /// No current consumption authority remains; possible original effects stay fenced.
+    Failed,
+}
+
+/// Stable reason for terminal managed failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedFailure {
+    /// The original P4 deadline elapsed without current consumption proof.
+    ProofDeadlineElapsed,
+    /// The adapter positively removed the original and proved no late application.
+    VerifiedTakeBack,
+}
+
+/// Shared M20 projection stored once alongside the original Fleet receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedDelivery {
+    /// Relay time persisted before possible original submission.
+    pub submitted_at_ms: i64,
+    /// One immutable P4 deadline; acceptance and probes never replace it.
+    pub deadline_ms: i64,
+    /// The current logical result.
+    pub disposition: ManagedDisposition,
+    /// Typed failure, independent of rendered diagnostics.
+    pub reason: Option<ManagedFailure>,
+    /// A failed original can still act until authoritative no-effect proof exists.
+    pub may_still_execute: bool,
+    /// Bounded exact native proof observed after failure or scope loss.
+    pub historical_turn: Option<CodexTurn>,
+}
+
+impl ManagedDelivery {
+    /// Create the original conservative 45-second proof clock.
+    #[implements("FR-1583-AC-2")]
+    pub fn submitted(now_ms: i64) -> Option<Self> {
+        Some(Self {
+            submitted_at_ms: now_ms,
+            deadline_ms: now_ms.checked_add(45_000)?,
+            disposition: ManagedDisposition::ConsumptionPending,
+            reason: None,
+            may_still_execute: true,
+            historical_turn: None,
+        })
+    }
+
+    /// Whether current proof can still commit at this Relay cut.
+    #[must_use]
+    #[implements("FR-1583-AC-2")]
+    pub fn proof_live(&self, now_ms: i64) -> bool {
+        self.disposition == ManagedDisposition::ConsumptionPending && now_ms < self.deadline_ms
+    }
+}
+
+/// Why a Fleet submission returns to the inbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetRelease {
+    /// It never reached the Codex queue.
+    Unsent,
+    /// Its item left the Codex queue and no turn holds it.
+    Unread,
+    /// Positive deletion plus owning-adapter authoritative no-late-application proof.
+    VerifiedTakeBack(CodexQueueTakeBack),
+}
+
+impl FleetRelease {
+    #[implements("FR-075-AC-11")]
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Unsent => "codex_submission_not_sent",
+            Self::Unread => "codex_item_left_unread",
+            Self::VerifiedTakeBack(_) => "codex_item_taken_back_verified",
+        }
+    }
 }
 
 /// A transport observation, never evidence that a recipient read the content.
@@ -141,39 +269,16 @@ pub enum DeadLetterReason {
     Undeliverable,
     /// The receiver's approval hold expired unanswered.
     HoldExpired,
-    /// Codex accepted the Fleet item, and complete native history did not show its turn by the deadline.
-    CodexAcceptedNotConsumed,
-    /// Codex queue acceptance was not verified by the Fleet deadline.
-    CodexAcceptanceUnverified,
-    /// Codex turn consumption could not be verified by the Fleet deadline.
-    CodexConsumptionUnverified,
-    /// The exact native turn was first observed after the Fleet deadline.
-    CodexTurnObservedLate,
     /// Persisted settlement evidence did not retain a more specific cause.
     Unknown,
 }
 
 impl DeadLetterReason {
-    /// Whether this reason requires a protected Fleet settlement.
-    pub fn codex_fleet(self) -> bool {
-        matches!(
-            self,
-            Self::CodexAcceptedNotConsumed
-                | Self::CodexAcceptanceUnverified
-                | Self::CodexConsumptionUnverified
-                | Self::CodexTurnObservedLate
-        )
-    }
-
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::ReceiverDenied => "receiver_denied",
             Self::Undeliverable => "undeliverable",
             Self::HoldExpired => "hold_expired",
-            Self::CodexAcceptedNotConsumed => "codex_accepted_not_consumed",
-            Self::CodexAcceptanceUnverified => "codex_acceptance_unverified",
-            Self::CodexConsumptionUnverified => "codex_consumption_unverified",
-            Self::CodexTurnObservedLate => "codex_turn_observed_late",
             Self::Unknown => "unknown",
         }
     }

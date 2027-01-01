@@ -554,7 +554,13 @@ impl Relay {
                 to: Target::Agent(recipient_lane.parse()?),
                 ..message.clone()
             };
-            let mut entry = serde_json::to_value(&stored)
+            let admitted = super::receipts::admitted_entry(
+                &stored,
+                now,
+                Default::default(),
+                Some(sender.registration.name.clone()),
+            )?;
+            let mut entry: serde_json::Value = serde_json::from_str(&admitted)
                 .map_err(|_| Error::HandoffRejected("could not encode message"))?;
             entry["_relay"] = serde_json::json!({
                 "original":original,
@@ -595,7 +601,7 @@ impl Relay {
                 .arg(LOG_CAP)
                 .arg(&log_id)
                 .arg("msg")
-                .arg(encode(&stored))
+                .arg(&admitted)
                 .ignore()
                 .rpush(&inbox, encode(&entry))
                 .ignore();

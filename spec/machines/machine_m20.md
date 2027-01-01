@@ -884,8 +884,17 @@ This draft binds catalogue events through the merged SWM-1545 operating contract
 
 ## Properties
 
+Managed disposition is committed by the existing store with M18 custody/receipt,
+M22 projection and durable notification intent. The original Relay P4 is persisted
+before possible provider entry. Evidence for current consumption includes exact
+original/native/scope attribution AND time strictly before its immutable deadline.
+Equality, failed disposition and stale scope make proof historical. Failure keeps
+the original possible-effect fence; no operation here restores managed Inbox.
+
 | Field | Type | Multiplicity | Constraints |
 |---|---|---|---|
+| original_p4_live | Boolean | 0..1 | |
+| original_failure_due | Boolean | 0..1 | |
 | evidence_001 | Boolean | 0..1 | |
 | evidence_002 | Boolean | 0..1 | |
 | evidence_003 | Boolean | 0..1 | |
@@ -1000,13 +1009,13 @@ self.evidence_009 = true
 ### m20_guard_010
 
 ```filament
-self.evidence_010 = true and self.assignment_scope_current = true and self.consumption_proof_mode = "non_r04"
+self.evidence_010 = true and self.original_p4_live = true and self.assignment_scope_current = true and self.consumption_proof_mode = "non_r04"
 ```
 
 ### m20_guard_011
 
 ```filament
-self.evidence_011 = true and self.deadline_scope = "delivery"
+self.evidence_011 = true and self.deadline_scope = "delivery" and self.original_failure_due = true
 ```
 
 ### m20_guard_012
@@ -1252,25 +1261,25 @@ self.scope_after_submit = true and (self.authority_result = "assignment_scope_mi
 ### m20_guard_052
 
 ```filament
-self.r04_consumption_without_ack = true and self.assignment_scope_current = true and self.consumption_proof_mode = "r04_recovered"
+self.r04_consumption_without_ack = true and self.original_p4_live = true and self.assignment_scope_current = true and self.consumption_proof_mode = "r04_recovered"
 ```
 
 ### m20_guard_053
 
 ```filament
-self.r04_consumption_without_ack = true and self.assignment_scope_current = true and self.consumption_proof_mode = "r04_recovered"
+self.r04_consumption_without_ack = true and self.original_p4_live = true and self.assignment_scope_current = true and self.consumption_proof_mode = "r04_recovered"
 ```
 
 ### m20_guard_054
 
 ```filament
-self.assignment_scope_current = true and self.consumption_proof_mode = "r04_recovered"
+self.original_p4_live = true and self.assignment_scope_current = true and self.consumption_proof_mode = "r04_recovered"
 ```
 
 ### m20_guard_055
 
 ```filament
-self.assignment_scope_current = true and self.consumption_proof_mode = "r04_acknowledged"
+self.original_p4_live = true and self.assignment_scope_current = true and self.consumption_proof_mode = "r04_acknowledged"
 ```
 
 ## Operations
@@ -1319,13 +1328,13 @@ Pre: m20_guard_007
 
 ### m20_step_008
 
-Source `M20-T10`. Actor Route adapter. Trigger E098 `message.delivered`. The applied evidence is **none**. Source effects: Start P4. The owning requirements specify the permitted effect and its proof obligations.
+Source `M20-T10`. Actor Route adapter. Trigger E098 `message.delivered`. Reuse the original pre-entry P4; acceptance is not consumption and never starts another clock. Late acceptance is historical.
 
 Pre: m20_guard_008
 
 ### m20_step_009
 
-Source `M20-T11`. Actor Route adapter. Trigger E099 `message.delivery_uncertain`. The applied evidence is **none**. Source effects: Start P4; acceptance recorded as unverified. The owning requirements specify the permitted effect and its proof obligations.
+Source `M20-T11`. Actor Route adapter. Trigger E099 `message.delivery_uncertain`. Reuse original pre-entry P4; acceptance stays unverified. Missing clock evidence holds/quarantines, never starts a fresh deadline.
 
 Pre: m20_guard_009
 

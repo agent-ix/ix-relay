@@ -232,6 +232,13 @@ impl Relay {
             assignment: Some(Box::new(stamp)),
             ..message.clone()
         };
+        let sender_queue = self.original_sender_queue(&public.from)?;
+        let entry = super::receipts::admitted_entry(
+            &public,
+            self.relay_now_ms()?,
+            Default::default(),
+            sender_queue,
+        )?;
         let scope_key = self.keys.lane_scope_key();
         let reply = redis::cmd("EVAL")
             .arg(ASSIGN.as_str())
@@ -246,7 +253,7 @@ impl Relay {
             .arg(self.keys.scope_versions_key())
             .arg(0)
             .arg(1)
-            .arg(encode(&public))
+            .arg(entry)
             .arg(LOG_CAP)
             .arg("")
             .arg(target.as_str())

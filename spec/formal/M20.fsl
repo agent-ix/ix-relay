@@ -77,5 +77,22 @@ function declaredScopeCases using v(): Boolean pure {
 }
 
 function checkNativeConsumption using v(): Boolean pure {
-  checkNativeReceipt() and declaredScopeCases()
+  checkNativeReceipt() and declaredScopeCases() and originalDeadlineCases()
+}
+
+// Bounded original-clock cases; these are model obligations, not execution evidence.
+enum ManagedResult { Pending, Consumed, Failed, Historical }
+function managedResult using v(now: Integer, originalDeadline: Integer, failed: Boolean,
+                              exactConsumption: Boolean, takebackProven: Boolean): ManagedResult pure {
+  if failed then ManagedResult::Historical
+  else if now >= originalDeadline or takebackProven then ManagedResult::Failed
+  else if exactConsumption then ManagedResult::Consumed
+  else ManagedResult::Pending
+}
+function originalDeadlineCases using v(): Boolean pure {
+  managedResult(44, 45, false, true, false) = ManagedResult::Consumed
+    and managedResult(45, 45, false, true, false) = ManagedResult::Failed
+    and managedResult(46, 45, true, true, false) = ManagedResult::Historical
+    and managedResult(12, 45, false, false, true) = ManagedResult::Failed
+    and managedResult(44, 45, false, false, false) = ManagedResult::Pending
 }
