@@ -3273,7 +3273,12 @@ fn corrupt_current_records_are_reported_without_hiding_healthy_registrations() {
         let mut bus = Bus::new("corrupt-current-inventory", policies(60_000), false);
         let now = bus.relay.relay_now_ms().unwrap();
         let healthy = NativeRecord::new(now, "healthy", false);
-        let bad = NativeRecord::new(now, "bad", false);
+        let bad = relocated(
+            &NativeRecord::new(now, "bad", false),
+            "w2",
+            "w2:t1",
+            "w2:p1",
+        );
         let healthy_live = bus.live(&healthy);
         bus.live(&bad);
         queue_original(&mut bus, &bad);
