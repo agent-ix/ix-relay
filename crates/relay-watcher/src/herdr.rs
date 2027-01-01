@@ -23,13 +23,16 @@ use std::{
 
 pub use herdr_cli::ProcessError;
 use ix_trace_rs::implements;
+use relay_core::native_operation::{
+    NATIVE_DIAGNOSTIC_DETAIL_BYTES, NATIVE_DIAGNOSTIC_STREAM_BYTES, NativeDiagnosticOutput,
+    NativeFailureCategory, NativeFailureDiagnostic,
+};
 use relay_core::{Address, MachineName, PaneId, Place, SessionId};
 use relay_ops::{
     find::{AgentGetResult as GetResult, MachineView},
     herdr_check::HerdrCheck,
     work::WorkObservation,
 };
-use serde::Serialize;
 
 use crate::deliver::{DeliverError, Deliverer};
 
@@ -496,38 +499,6 @@ pub(super) fn deliver_openshell_prepared_with_runner(
     )
 }
 
-/// The actual process or output failure observed at the native exec boundary.
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum NativeFailureCategory {
-    Spawn,
-    Timeout,
-    Reported,
-    UnexpectedExit,
-    BadOutput,
-    NonzeroExit,
-    IncompleteOutput,
-}
-
-#[derive(Debug, Serialize)]
-pub(super) struct NativeDiagnosticOutput {
-    bytes: usize,
-    text: String,
-    truncated: bool,
-}
-
-/// Observed native failure only; it carries no settlement or retry authority.
-#[derive(Debug, Serialize)]
-pub(super) struct NativeFailureDiagnostic {
-    category: NativeFailureCategory,
-    status: Option<i32>,
-    timeout_secs: Option<u64>,
-    detail: NativeDiagnosticOutput,
-    // The shared runner does not return partial streams on process errors.
-    stdout: Option<NativeDiagnosticOutput>,
-    stderr: Option<NativeDiagnosticOutput>,
-}
-
 #[implements("FR-19430-AC-4")]
 fn native_diagnostic_record_is_sensitive(text: &str, withheld: &[&str], depth: usize) -> bool {
     if depth >= 16 || withheld.iter().any(|value| text.contains(value)) {
@@ -691,7 +662,7 @@ fn native_diagnostic_output(
         }
     }
     NativeDiagnosticOutput {
-        bytes: bytes.len(),
+        bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
         text: safe,
         truncated,
     }
@@ -707,58 +678,65 @@ fn native_diagnostic_detail(
         Ok(record) => format!("{record}\n"),
         Err(_) => "\"[diagnostic detail encoding unavailable]\"\n".into(),
     };
-    let mut diagnostic = native_diagnostic_output(record.as_bytes(), text, env, 512);
-    diagnostic.bytes = message.len();
+    let mut diagnostic =
+        native_diagnostic_output(record.as_bytes(), text, env, NATIVE_DIAGNOSTIC_DETAIL_BYTES);
+    diagnostic.bytes = u64::try_from(message.len()).unwrap_or(u64::MAX);
     diagnostic
 }
 
-impl NativeFailureDiagnostic {
-    #[implements("FR-19430-AC-4")]
-    pub(super) fn process(
-        error: &ProcessError,
-        text: &str,
-        env: &[relay_core::OpenShellExecEnv],
-    ) -> Self {
-        let (category, status, timeout_secs) = match error {
-            ProcessError::Spawn { .. } => (NativeFailureCategory::Spawn, None, None),
-            ProcessError::Timeout { secs, .. } => {
-                (NativeFailureCategory::Timeout, None, Some(*secs))
-            }
-            ProcessError::Reported { .. } => (NativeFailureCategory::Reported, None, None),
-            ProcessError::UnexpectedExit { status, .. } => {
-                (NativeFailureCategory::UnexpectedExit, Some(*status), None)
-            }
-            ProcessError::BadOutput { .. } => (NativeFailureCategory::BadOutput, None, None),
-        };
-        Self {
-            category,
-            status,
-            timeout_secs,
-            detail: native_diagnostic_detail(&error.to_string(), text, env),
-            stdout: None,
-            stderr: None,
+#[implements("FR-19430-AC-4")]
+pub(super) fn native_process_diagnostic(
+    error: &ProcessError,
+    text: &str,
+    env: &[relay_core::OpenShellExecEnv],
+) -> NativeFailureDiagnostic {
+    let (category, status, timeout_secs) = match error {
+        ProcessError::Spawn { .. } => (NativeFailureCategory::Spawn, None, None),
+        ProcessError::Timeout { secs, .. } => (NativeFailureCategory::Timeout, None, Some(*secs)),
+        ProcessError::Reported { .. } => (NativeFailureCategory::Reported, None, None),
+        ProcessError::UnexpectedExit { status, .. } => {
+            (NativeFailureCategory::UnexpectedExit, Some(*status), None)
         }
+        ProcessError::BadOutput { .. } => (NativeFailureCategory::BadOutput, None, None),
+    };
+    NativeFailureDiagnostic {
+        category,
+        status,
+        timeout_secs,
+        detail: native_diagnostic_detail(&error.to_string(), text, env),
+        stdout: None,
+        stderr: None,
     }
+}
 
-    #[implements("FR-19430-AC-4")]
-    fn output(
-        output: &herdr_cli::Output,
-        detail: &DeliverError,
-        text: &str,
-        env: &[relay_core::OpenShellExecEnv],
-    ) -> Self {
-        Self {
-            category: if output.success {
-                NativeFailureCategory::IncompleteOutput
-            } else {
-                NativeFailureCategory::NonzeroExit
-            },
-            status: Some(output.status_code),
-            timeout_secs: None,
-            detail: native_diagnostic_detail(&detail.to_string(), text, env),
-            stdout: Some(native_diagnostic_output(&output.stdout, text, env, 4096)),
-            stderr: Some(native_diagnostic_output(&output.stderr, text, env, 4096)),
-        }
+#[implements("FR-19430-AC-4")]
+fn native_output_diagnostic(
+    output: &herdr_cli::Output,
+    detail: &DeliverError,
+    text: &str,
+    env: &[relay_core::OpenShellExecEnv],
+) -> NativeFailureDiagnostic {
+    NativeFailureDiagnostic {
+        category: if output.success {
+            NativeFailureCategory::IncompleteOutput
+        } else {
+            NativeFailureCategory::NonzeroExit
+        },
+        status: Some(output.status_code),
+        timeout_secs: None,
+        detail: native_diagnostic_detail(&detail.to_string(), text, env),
+        stdout: Some(native_diagnostic_output(
+            &output.stdout,
+            text,
+            env,
+            NATIVE_DIAGNOSTIC_STREAM_BYTES,
+        )),
+        stderr: Some(native_diagnostic_output(
+            &output.stderr,
+            text,
+            env,
+            NATIVE_DIAGNOSTIC_STREAM_BYTES,
+        )),
     }
 }
 
@@ -904,7 +882,7 @@ pub(super) fn deliver_openshell_recorded_with_runner(
     let output = runner
         .run("openshell", &exec_args, Duration::from_secs(30))
         .map_err(|error| {
-            diagnostic(&NativeFailureDiagnostic::process(&error, &text, exec_env));
+            diagnostic(&native_process_diagnostic(&error, &text, exec_env));
             if matches!(error, ProcessError::Spawn { .. }) {
                 DeliverError::NotSent(error.to_string())
             } else {
@@ -916,9 +894,7 @@ pub(super) fn deliver_openshell_recorded_with_runner(
     let completed = parse_completed_codex_turn(&output.stdout, &recipient.thread_id);
     if !output.success && completed.is_err() {
         if let Err(error) = &completed {
-            diagnostic(&NativeFailureDiagnostic::output(
-                &output, error, &text, exec_env,
-            ));
+            diagnostic(&native_output_diagnostic(&output, error, &text, exec_env));
         }
         if let Err(error) = require_identity(true) {
             availability(&error.to_string())?;
@@ -932,9 +908,7 @@ pub(super) fn deliver_openshell_recorded_with_runner(
     let reply = match completed {
         Ok(reply) => reply,
         Err(error) => {
-            diagnostic(&NativeFailureDiagnostic::output(
-                &output, &error, &text, exec_env,
-            ));
+            diagnostic(&native_output_diagnostic(&output, &error, &text, exec_env));
             if let Err(identity) = require_identity(true) {
                 availability(&identity.to_string())?;
             }
@@ -955,14 +929,29 @@ pub(super) fn deliver_openshell_recorded_with_runner(
     Ok(delivery)
 }
 
-#[implements("FR-19430-AC-4")]
+#[implements("FR-19430-AC-4", "FR-19430-AC-9")]
 fn parse_completed_codex_turn(output: &[u8], thread_id: &str) -> Result<String, DeliverError> {
+    #[derive(PartialEq, Eq)]
+    enum Stage {
+        Thread,
+        Turn,
+        Active,
+        Complete,
+    }
+    #[derive(PartialEq, Eq)]
+    enum Phase {
+        Unphased,
+        Commentary,
+        Final,
+    }
+    let refuse = |reason: &str| DeliverError::Ambiguous(reason.to_owned());
+    if output.len() > relay_core::native_operation::MAX_NATIVE_OUTPUT_BYTES {
+        return Err(refuse("Codex output exceeds original evidence bound"));
+    }
     let text = std::str::from_utf8(output)
         .map_err(|error| DeliverError::Ambiguous(format!("Codex output is not UTF-8: {error}")))?;
-    let mut started = false;
-    let mut turn_started = false;
-    let mut turn_completed = false;
-    let mut final_reply = None;
+    let mut stage = Stage::Thread;
+    let mut last_message: Option<(String, Phase)> = None;
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let event: serde_json::Value = serde_json::from_str(line).map_err(|error| {
             DeliverError::Ambiguous(format!("Codex emitted invalid JSONL: {error}"))
@@ -970,27 +959,18 @@ fn parse_completed_codex_turn(output: &[u8], thread_id: &str) -> Result<String, 
         let event_type = event.get("type").and_then(serde_json::Value::as_str);
         if event
             .get("thread_id")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|observed| observed != thread_id)
+            .is_some_and(|observed| observed.as_str() != Some(thread_id))
         {
             return Err(DeliverError::Ambiguous(
                 "Codex output included an event for a different thread".into(),
             ));
         }
-        if (!started && event_type != Some("thread.started"))
-            || (started
-                && !turn_started
-                && !turn_completed
-                && !matches!(event_type, Some("thread.started" | "turn.started")))
-        {
-            return Err(DeliverError::Ambiguous(
-                "Codex output did not begin with one thread and turn start".into(),
-            ));
+        if stage == Stage::Complete {
+            return Err(refuse("Codex emitted events after the completed turn"));
         }
         match event_type {
             Some("thread.started") => {
-                if started
-                    || turn_started
+                if stage != Stage::Thread
                     || event.get("thread_id").and_then(serde_json::Value::as_str) != Some(thread_id)
                 {
                     return Err(DeliverError::Ambiguous(
@@ -998,69 +978,110 @@ fn parse_completed_codex_turn(output: &[u8], thread_id: &str) -> Result<String, 
                             .into(),
                     ));
                 }
-                started = true;
+                stage = Stage::Turn;
             }
             Some("turn.started") => {
-                if !started || turn_started || turn_completed {
+                if stage != Stage::Turn {
                     return Err(DeliverError::Ambiguous(
                         "Codex turn start was missing its thread or duplicated".into(),
                     ));
                 }
-                turn_started = true;
+                stage = Stage::Active;
             }
             Some("turn.completed") => {
-                if !turn_started || turn_completed || final_reply.is_none() {
+                if stage != Stage::Active || last_message.is_none() {
                     return Err(DeliverError::Ambiguous(
                         "Codex turn completed without one active turn and final answer".into(),
                     ));
                 }
-                turn_completed = true;
+                stage = Stage::Complete;
             }
-            Some("item.completed")
-                if event
-                    .pointer("/item/type")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("agent_message")
-                    && event
-                        .pointer("/item/phase")
-                        .and_then(serde_json::Value::as_str)
-                        == Some("final_answer") =>
-            {
-                if !turn_started || turn_completed {
-                    return Err(DeliverError::Ambiguous(
-                        "Codex final answer was outside the active turn".into(),
-                    ));
+            Some("error" | "turn.failed") => {
+                return Err(refuse("Codex reported an error or failed turn"));
+            }
+            Some("item.started" | "item.updated" | "item.completed") => {
+                let item = event
+                    .get("item")
+                    .ok_or_else(|| refuse("Codex item missing"))?;
+                if item
+                    .get("thread_id")
+                    .is_some_and(|observed| observed.as_str() != Some(thread_id))
+                {
+                    return Err(refuse("Codex item has a conflicting thread identity"));
                 }
-                let Some(reply) = event
-                    .pointer("/item/text")
-                    .and_then(serde_json::Value::as_str)
-                else {
-                    return Err(DeliverError::Ambiguous(
-                        "Codex final answer has no text".into(),
-                    ));
-                };
-                if final_reply.replace(reply.to_owned()).is_some() {
-                    return Err(DeliverError::Ambiguous(
-                        "Codex emitted more than one final answer".into(),
-                    ));
+                match item.get("type").and_then(serde_json::Value::as_str) {
+                    Some("error") => {
+                        if stage == Stage::Thread
+                            || event_type != Some("item.completed")
+                            || item.get("severity").and_then(serde_json::Value::as_str)
+                                != Some("warning")
+                            || !item
+                                .get("message")
+                                .is_some_and(serde_json::Value::is_string)
+                        {
+                            return Err(refuse(
+                                "Codex error item is not an attributable nonfatal warning",
+                            ));
+                        }
+                    }
+                    Some("agent_message") => {
+                        if stage != Stage::Active || event_type != Some("item.completed") {
+                            return Err(refuse("Codex agent message is outside the active turn"));
+                        }
+                        let phase = match item.get("phase") {
+                            None => Phase::Unphased,
+                            Some(value) if value.as_str() == Some("commentary") => {
+                                Phase::Commentary
+                            }
+                            Some(value) if value.as_str() == Some("final_answer") => Phase::Final,
+                            Some(_) => {
+                                return Err(refuse("Codex agent message has an invalid phase"));
+                            }
+                        };
+                        let reply = item
+                            .get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| refuse("Codex agent message has no text"))?;
+                        if last_message
+                            .as_ref()
+                            .is_some_and(|(_, phase)| *phase == Phase::Final)
+                        {
+                            return Err(refuse("Codex emitted conflicting final answers"));
+                        }
+                        last_message = Some((reply.to_owned(), phase));
+                    }
+                    Some(
+                        "reasoning"
+                        | "command_execution"
+                        | "file_change"
+                        | "mcp_tool_call"
+                        | "tool_call"
+                        | "function_call_output"
+                        | "hook_prompt"
+                        | "sub_agent_activity"
+                        | "collab_tool_call"
+                        | "web_search"
+                        | "todo_list",
+                    ) if stage == Stage::Active => {}
+                    _ => return Err(refuse("Codex emitted an unknown or out-of-order item")),
                 }
             }
-            _ => {}
-        }
-        if turn_completed && event_type != Some("turn.completed") {
-            return Err(DeliverError::Ambiguous(
-                "Codex emitted events after the completed turn".into(),
-            ));
+            _ => return Err(refuse("Codex emitted an unknown lifecycle event")),
         }
     }
-    if !started || !turn_started || !turn_completed {
+    if stage != Stage::Complete {
         return Err(DeliverError::Ambiguous(
             "Codex output lacks one complete thread and turn lifecycle".into(),
         ));
     }
-    final_reply
-        .filter(|reply| !reply.trim().is_empty())
-        .ok_or_else(|| DeliverError::Ambiguous("Codex completed without a final answer".into()))
+    let (reply, phase) = last_message.ok_or_else(|| refuse("Codex completed without an answer"))?;
+    if phase == Phase::Commentary
+        || reply.trim().is_empty()
+        || reply.len() > relay_core::MAX_MESSAGE_BYTES
+    {
+        return Err(refuse("Codex completed without one bounded final answer"));
+    }
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -1551,6 +1572,161 @@ mod tests {
             "{{\"thread_id\":\"{thread}\",\"type\":\"thread.started\"}}\n{{\"type\":\"turn.started\"}}\n{{\"type\":\"turn.started\"}}\n"
         );
         assert!(parse_completed_codex_turn(duplicate_turn.as_bytes(), thread).is_err());
+    }
+
+    fn stock_exec_stream(items: &[serde_json::Value]) -> Vec<u8> {
+        let mut events = vec![
+            serde_json::json!({"type":"thread.started","thread_id":openshell_recipient().thread_id}),
+            serde_json::json!({"type":"item.completed","item":{"id":"warning","type":"error","severity":"warning","message":"nonfatal metadata warning"}}),
+            serde_json::json!({"type":"turn.started"}),
+        ];
+        events.extend_from_slice(items);
+        events.push(serde_json::json!({"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":0}}));
+        events
+            .into_iter()
+            .map(|event| format!("{event}\n"))
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn openshell_stock_exec_optional_phase_selects_last_message_after_success_only() {
+        use serde_json::json;
+        let thread = openshell_recipient().thread_id;
+        for items in [
+            vec![
+                json!({"type":"item.completed","item":{"id":"reply","type":"agent_message","text":"stock final"}}),
+            ],
+            vec![
+                json!({"type":"item.completed","item":{"id":"progress","type":"agent_message","text":"working"}}),
+                json!({"type":"item.completed","item":{"id":"reply","type":"agent_message","text":"stock final"}}),
+            ],
+            vec![
+                json!({"type":"item.completed","item":{"id":"progress","type":"agent_message","phase":"commentary","text":"working"}}),
+                json!({"type":"item.completed","item":{"id":"reply","type":"agent_message","phase":"final_answer","text":"stock final"}}),
+            ],
+        ] {
+            let output = stock_exec_stream(&items);
+            assert_eq!(
+                parse_completed_codex_turn(&output, &thread).unwrap(),
+                "stock final"
+            );
+            let runner = runner(
+                r#"{"id":"sandbox-123","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#,
+            );
+            runner.outputs.borrow_mut()[1].stdout = output;
+            let mut recorded = Vec::new();
+            let delivered = deliver_openshell_recorded_with_runner(
+                &runner,
+                &openshell_recipient(),
+                &[],
+                &mut || Ok(Some("original".to_owned().into())),
+                &mut |delivery| {
+                    recorded.push(delivery.reply.clone());
+                    Ok(())
+                },
+                &mut |_| Ok(()),
+                &mut |_| panic!("valid stock output cannot be a diagnostic"),
+            )
+            .unwrap();
+            assert_eq!(delivered.reply, "stock final");
+            assert_eq!(recorded, ["stock final"]);
+            assert_eq!(
+                runner.calls.borrow().len(),
+                3,
+                "one exec between scoped identity reads"
+            );
+        }
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4", "FR-19430-AC-5", "FR-19430-AC-9")]
+    fn openshell_stock_exec_refuses_warnings_errors_conflicts_and_incomplete_evidence() {
+        use serde_json::json;
+        let thread = openshell_recipient().thread_id;
+        let reply = json!({"type":"item.completed","item":{"type":"agent_message","text":"reply"}});
+        let base = String::from_utf8(stock_exec_stream(std::slice::from_ref(&reply))).unwrap();
+        let mut invalid = vec![
+            stock_exec_stream(&[]),
+            base.replace("\"severity\":\"warning\"", "\"severity\":\"fatal\"")
+                .into_bytes(),
+            base.replace("\"severity\":\"warning\",", "").into_bytes(),
+            base.replace("\"turn.completed\"", "\"turn.failed\"")
+                .into_bytes(),
+            base.replace("\"turn.completed\"", "\"error\"").into_bytes(),
+            base.replace("\"turn.started\"", "\"unknown\"").into_bytes(),
+            base.replace(&thread, "different-thread").into_bytes(),
+            base.replace(&format!("\"thread_id\":\"{thread}\""), "\"thread_id\":null")
+                .into_bytes(),
+            base.replace(
+                "\"text\":\"reply\"",
+                "\"text\":\"reply\",\"thread_id\":\"different-thread\"",
+            )
+            .into_bytes(),
+            format!("{base}{{\"type\":\"turn.started\"}}\n").into_bytes(),
+            base.lines()
+                .filter(|line| !line.contains("turn.completed"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes(),
+            format!("{base}{{").into_bytes(),
+            vec![0xff],
+            vec![b' '; relay_core::native_operation::MAX_NATIVE_OUTPUT_BYTES + 1],
+        ];
+        for item in [
+            json!({"type":"agent_message","text":"reply","phase":null}),
+            json!({"type":"agent_message","text":"reply","phase":"invented"}),
+            json!({"type":"agent_message","text":17}),
+            json!({"type":"agent_message","text":"only commentary","phase":"commentary"}),
+            json!({"type":"agent_message","text":"  "}),
+            json!({"type":"agent_message","text":"x".repeat(relay_core::MAX_MESSAGE_BYTES + 1)}),
+        ] {
+            invalid.push(stock_exec_stream(&[
+                json!({"type":"item.completed","item":item}),
+            ]));
+        }
+        invalid.push(stock_exec_stream(&[
+            reply.clone(),
+            json!({"type":"error","message":"fatal"}),
+        ]));
+        let explicit = json!({"type":"item.completed","item":{"type":"agent_message","text":"final","phase":"final_answer"}});
+        invalid.push(stock_exec_stream(&[explicit.clone(), explicit.clone()]));
+        invalid.push(stock_exec_stream(&[explicit, reply.clone()]));
+        invalid.push(stock_exec_stream(&[
+            reply,
+            json!({"type":"item.completed","item":{"type":"agent_message","text":""}}),
+        ]));
+        for output in invalid {
+            assert!(
+                matches!(
+                    parse_completed_codex_turn(&output, &thread),
+                    Err(DeliverError::Ambiguous(_))
+                ),
+                "invalid evidence granted completion"
+            );
+            let runner = runner(
+                r#"{"id":"sandbox-123","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#,
+            );
+            runner.outputs.borrow_mut()[1].stdout = output;
+            let mut observations = 0;
+            let result = deliver_openshell_recorded_with_runner(
+                &runner,
+                &openshell_recipient(),
+                &[],
+                &mut || Ok(Some("original".to_owned().into())),
+                &mut |_| panic!("refused completion cannot record or settle the original"),
+                &mut |_| Ok(()),
+                &mut |_| observations += 1,
+            );
+            assert!(matches!(result, Err(DeliverError::Ambiguous(_))));
+            assert_eq!(observations, 1);
+            assert_eq!(
+                runner.calls.borrow().len(),
+                3,
+                "no second provider exec on ambiguous output"
+            );
+        }
     }
 
     #[test]
