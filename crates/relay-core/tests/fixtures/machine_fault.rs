@@ -25,7 +25,7 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Exactly one fault at the protected machine write boundary.
 #[derive(Clone, Copy)]
-#[expect(
+#[allow(
     dead_code,
     reason = "the shared fixture modes are used by separate contract test binaries"
 )]

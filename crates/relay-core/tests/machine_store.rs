@@ -607,7 +607,7 @@ fn enroll(bus: &mut Bus, label: &str, live: bool, policy: &Policy) -> State {
         )
         .next;
     let after = bus.relay.relay_now_ms().expect("after authoritative start");
-    let clock = &pending
+    let clock = pending
         .clocks
         .verification
         .as_ref()

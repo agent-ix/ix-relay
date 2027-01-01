@@ -3784,7 +3784,7 @@ mod tests {
         };
         assert_eq!(current.registration, claimed);
         assert!(
-            current.revision() > revision,
+            current.revision() > revision.generation,
             "requested refresh ran inside the normal cadence"
         );
         assert!(!relay.take_directory_refresh(&machine).unwrap());
