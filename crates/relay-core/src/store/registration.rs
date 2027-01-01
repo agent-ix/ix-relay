@@ -1768,9 +1768,16 @@ impl Relay {
 
     /// Exact original displaced-end clock for an owning clock adapter. Reading
     /// it grants no expiry, successor, retirement or custody authority.
-    pub fn registration_displaced_wait(&mut self, queue: &AgentName) -> Result<Option<registration::DisplacedWaitEvidence>> {
-        let Some(state) = self.machine_binding_for_queue(queue)? else { return Ok(None); };
-        if state.binding.status != RegistrationStatus::Displaced { return Ok(None); }
+    pub fn registration_displaced_wait(
+        &mut self,
+        queue: &AgentName,
+    ) -> Result<Option<registration::DisplacedWaitEvidence>> {
+        let Some(state) = self.machine_binding_for_queue(queue)? else {
+            return Ok(None);
+        };
+        if state.binding.status != RegistrationStatus::Displaced {
+            return Ok(None);
+        }
         Snapshot::new(self).read(&displaced_wait_field(&state)?)
     }
 
