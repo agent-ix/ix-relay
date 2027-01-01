@@ -23,6 +23,23 @@ the key followed.
 
 ## Behavior
 
+The registration and directory authority in [FR-1576](../machines/FR-1576.md)
+and [FR-1575](../machines/FR-1575.md) governs the behaviors below. Topology
+classifications supply owner observations; last-seen and kind strings cannot
+renew P15, clear a fence or reclaim a displaced generation.
+
+An admitted M16 move reserves its exact MoveEvent diagnostic and replacement
+marker in the same expected-revision commit as state and original disposition.
+Readers combine committed diagnostics with historical stream records; a
+diagnostic producer cannot write a second lifecycle. The projection retains
+at most 1,000 moves, existing five-minute rename suppression and the existing
+seven-day replaced-marker display interval. Missing policy or M26/home/topology
+proof refuses the move and its diagnostic.
+
+The exact old/new-address scope-follow request remains accountable after a
+move; its owning adapter retries idempotently and retains the existing standing
+defect on failure. No diagnostic or scope movement proves custody settlement.
+
 - Once per place-refresh period, from the one `agent list` the refresh already reads,
   the watcher shall look at each registration on its machine that has a session id and
   a pane.
