@@ -2763,7 +2763,9 @@ impl Relay {
         } else {
             directory::transition(&record, event, &evidence, policy)
         };
-        if let Ok(transition) = &result {
+        if let Ok(transition) = &result
+            && transition.next.binding.revision != state.binding.revision
+        {
             snapshot.persist_directory(event, transition, policy)?;
             let deadline = match &event.input {
                 directory::Input::PublicationDeadlineElapsed(identity) => record
