@@ -100,7 +100,7 @@ Source `M16-T11`. Actors watcher; inputs directory_published; guard actor_author
 
 ### relink
 
-Source `M16-T12`. Actors watcher; inputs registration_relinked; guard actor_authorized and topology_verified and same_session_moved and current_generation and live_admission_available; target live; effects update_place, cancel_relink_deadline, admit_live; emitted registration_relinked. Attributable source records are defined by FR-1576.
+Source `M16-T12`. Actors watcher; inputs registration_relinked; guard actor_authorized and topology_verified and same_session_moved and current_generation and live_admission_available and heartbeat_current and heartbeat_policy and unfenced_registration; target live; effects update_place, cancel_relink_deadline, admit_live, renew_registration_lease; emitted registration_relinked. Attributable source records are defined by FR-1576.
 
 ### relink_expired
 
@@ -132,7 +132,7 @@ Source `M16-T18`. Actors watcher; inputs registration_replaced; guard actor_auth
 
 ### retire
 
-Source `M16-T19`. Actors watcher, launcher; inputs registration_retired; guard actor_authorized and retirement_verified; target retired; effects fence_generation, cancel_registration_deadlines, request_retired_custody; emitted registration_retired. Attributable source records are defined by FR-1576.
+Source `M16-T19`. Actors watcher, launcher; inputs registration_retired; guard actor_authorized and retirement_verified and replacement_retirement_finality; target retired; effects fence_generation, finalize_replacement_admission, cancel_registration_deadlines, request_retired_custody; emitted registration_retired. Attributable source records are defined by FR-1576.
 
 ### native_ended
 
@@ -140,11 +140,11 @@ Source `M16-T20`. Actors native_owner; inputs native_session_ended; guard actor_
 
 ### prune
 
-Source `M16-T21`. Actors retention; inputs prune_requested; guard actor_authorized and stale_age_elapsed and custody_accounted; target pruned; effects remove_binding; emitted registration_pruned. Attributable source records are defined by FR-1576.
+Source `M16-T21`. Actors retention; inputs prune_requested; guard actor_authorized and stale_age_elapsed and custody_accounted and replacement_obligations_final; target pruned; effects remove_binding; emitted registration_pruned. Attributable source records are defined by FR-1576.
 
 ### prune_refused
 
-Source `M16-T22`. Actors retention; inputs prune_requested; guard actor_authorized and stale_age_elapsed and not custody_accounted; target unchanged; effects refuse_custody; emitted none. Attributable source records are defined by FR-1576.
+Source `M16-T22`. Actors retention; inputs prune_requested; guard actor_authorized and stale_age_elapsed and not custody_accounted and replacement_obligations_final; target unchanged; effects refuse_custody; emitted none. Attributable source records are defined by FR-1576.
 
 ### request_duplicate
 
@@ -198,7 +198,7 @@ Source `M16-T10`. Actors watcher; inputs registration_verified; guard actor_auth
 | unverified | stale | registration_expired | actor_authorized and registration_deadline_current and deadline_elapsed | registration_expired |
 | stale | live | stale_reverify | actor_authorized and topology_verified and current_generation and home_verified and same_session and live_admission_available and unfenced_registration and heartbeat_current and heartbeat_policy | registration_verified |
 | live | relinking | move_observed | actor_authorized and same_session_moved and current_generation and relink_policy |  |
-| relinking | live | relink | actor_authorized and topology_verified and same_session_moved and current_generation and live_admission_available | registration_relinked |
+| relinking | live | relink | actor_authorized and topology_verified and same_session_moved and current_generation and live_admission_available and heartbeat_current and heartbeat_policy and unfenced_registration | registration_relinked |
 | relinking | unverified | relink_expired | actor_authorized and relink_deadline_current and deadline_elapsed |  |
 | live | displaced | claim | actor_authorized and claim_authorized and claim_other_session and claim_successor_qualified | registration_claimed |
 | displaced | replaced | displaced_replaced | actor_authorized and successor_verified and prior_fenced and replacement_intent_current | registration_replaced |
@@ -211,13 +211,13 @@ Source `M16-T10`. Actors watcher; inputs registration_verified; guard actor_auth
 | stale | unverified | replacement_observed | actor_authorized and replacement_observation_verified and no_active_replacement |  |
 | unverified | replaced | replace | actor_authorized and successor_verified and prior_fenced and replacement_intent_current | registration_replaced |
 | stale | replaced | replace | actor_authorized and successor_verified and prior_fenced and replacement_intent_current | registration_replaced |
-| live | retired | retire | actor_authorized and retirement_verified | registration_retired |
-| unverified | retired | retire | actor_authorized and retirement_verified | registration_retired |
-| stale | retired | retire | actor_authorized and retirement_verified | registration_retired |
-| displaced | retired | retire | actor_authorized and retirement_verified | registration_retired |
+| live | retired | retire | actor_authorized and retirement_verified and replacement_retirement_finality | registration_retired |
+| unverified | retired | retire | actor_authorized and retirement_verified and replacement_retirement_finality | registration_retired |
+| stale | retired | retire | actor_authorized and retirement_verified and replacement_retirement_finality | registration_retired |
+| displaced | retired | retire | actor_authorized and retirement_verified and replacement_retirement_finality | registration_retired |
 | live | unverified | native_ended | actor_authorized and native_end_verified and current_generation |  |
-| stale | pruned | prune | actor_authorized and stale_age_elapsed and custody_accounted | registration_pruned |
-| stale | stale | prune_refused | actor_authorized and stale_age_elapsed and not custody_accounted |  |
+| stale | pruned | prune | actor_authorized and stale_age_elapsed and custody_accounted and replacement_obligations_final | registration_pruned |
+| stale | stale | prune_refused | actor_authorized and stale_age_elapsed and not custody_accounted and replacement_obligations_final |  |
 | pending | pending | request_duplicate | actor_authorized and same_business_request |  |
 | verified | verified | request_duplicate | actor_authorized and same_business_request |  |
 | live | live | request_duplicate | actor_authorized and same_business_request |  |
@@ -238,6 +238,7 @@ Source `M16-T10`. Actors watcher; inputs registration_verified; guard actor_auth
 | pruned | pruned | stale_evidence | actor_authorized and old_generation |  |
 | unverified | unverified | replacement_cancel_authorized | actor_authorized and claim_authorized and replacement_cancellation_verified |  |
 | stale | stale | replacement_cancel_authorized | actor_authorized and claim_authorized and replacement_cancellation_verified |  |
+| displaced | displaced | replacement_cancel_authorized | actor_authorized and claim_authorized and replacement_cancellation_verified |  |
 | unverified | live | replacement_reverified | actor_authorized and topology_verified and current_generation and home_verified and replacement_reclaim_authorized and live_admission_available and heartbeat_current and heartbeat_policy | registration_verified |
 | stale | live | stale_replacement_reverified | actor_authorized and topology_verified and current_generation and home_verified and same_session and replacement_reclaim_authorized and live_admission_available and heartbeat_current and heartbeat_policy | registration_verified |
 ## Source completeness

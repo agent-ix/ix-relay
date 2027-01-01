@@ -496,13 +496,26 @@
         {
           "fact": "live_admission_available",
           "expected": true
+        },
+        {
+          "fact": "heartbeat_current",
+          "expected": true
+        },
+        {
+          "fact": "heartbeat_policy",
+          "expected": true
+        },
+        {
+          "fact": "unfenced_registration",
+          "expected": true
         }
       ],
       "target": "live",
       "effects": [
         "update_place",
         "cancel_relink_deadline",
-        "admit_live"
+        "admit_live",
+        "renew_registration_lease"
       ],
       "emits": [
         "registration_relinked"
@@ -845,11 +858,16 @@
         {
           "fact": "retirement_verified",
           "expected": true
+        },
+        {
+          "fact": "replacement_retirement_finality",
+          "expected": true
         }
       ],
       "target": "retired",
       "effects": [
         "fence_generation",
+        "finalize_replacement_admission",
         "cancel_registration_deadlines",
         "request_retired_custody"
       ],
@@ -915,6 +933,10 @@
         {
           "fact": "custody_accounted",
           "expected": true
+        },
+        {
+          "fact": "replacement_obligations_final",
+          "expected": true
         }
       ],
       "target": "pruned",
@@ -950,6 +972,10 @@
         {
           "fact": "custody_accounted",
           "expected": false
+        },
+        {
+          "fact": "replacement_obligations_final",
+          "expected": true
         }
       ],
       "target": null,
@@ -1039,7 +1065,8 @@
       "projection": "registration",
       "from": [
         "unverified",
-        "stale"
+        "stale",
+        "displaced"
       ],
       "events": [
         "replacement_cancelled"
