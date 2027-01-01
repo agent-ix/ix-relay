@@ -438,16 +438,18 @@ impl Relay {
                 reason: "retirement target changed native generation".into(),
             });
         }
-        if self.registration_for_queue(&name)?.is_some_and(|state| {
-            state.binding.status == crate::machine::RegistrationStatus::Retired
-                && state.processed.iter().any(|original| {
+        if let Some(state) = self.registration_for_queue(&name)?
+            && state.binding.status == crate::machine::RegistrationStatus::Retired
+            && self
+                .registration_revision_original(&state.binding.identity, state.binding.revision)?
+                .is_some_and(|original| {
                     original.event.kind == crate::registration::Kind::RegistrationRetired
                         && original.event.native == state.binding.native
                         && original.disposition.source == "M16-T19"
                         && original.disposition.status
                             == crate::machine::RegistrationStatus::Retired
                 })
-        }) {
+        {
             return Ok((true, 0, 0));
         }
         let mut observation = crate::native_start::RegistrationObservation::without_generation(

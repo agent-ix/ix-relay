@@ -163,6 +163,34 @@ pub struct BusinessRequestRecord {
     pub unresolved: Option<Rejection>,
     /// Producing Pending revision, absent for unresolved admission.
     pub admission_revision: Option<u64>,
+    /// Actual accepted Pending-producing input, distinct from an earlier refusal.
+    pub pending_event: Option<IdentityRef>,
+}
+
+/// Bounded pointer to the one existing canonical business admission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionRef {
+    /// Immutable business original.
+    pub original: IdentityRef,
+    /// Original authenticated input, including an unresolved admission.
+    pub event: IdentityRef,
+    /// Actual accepted Pending producer when separately resolved/admitted.
+    pub pending_event: Option<IdentityRef>,
+    /// Actual Pending revision, absent before admission.
+    pub pending_revision: Option<u64>,
+}
+
+impl BusinessRequestRecord {
+    /// Exact bounded reference used by the current owning state.
+    pub fn reference(&self) -> AdmissionRef {
+        AdmissionRef {
+            original: self.request.original.clone(),
+            event: self.original_event.identity.clone(),
+            pending_event: self.pending_event.clone(),
+            pending_revision: self.admission_revision,
+        }
+    }
 }
 
 /// Exact accepted event and its original result.
@@ -175,26 +203,92 @@ pub struct RecordedEvent {
     pub disposition: Disposition,
 }
 
+/// Exact readback from the canonical original-event ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum OriginalLookup {
+    /// No qualified readback was supplied.
+    #[default]
+    Unknown,
+    /// Absence of this exact event and subject was included in the owning CAS.
+    Absent {
+        /// Exact input identity whose ledger key was read.
+        event: IdentityRef,
+        /// Exact owning subject.
+        subject: IdentityRef,
+    },
+    /// Exact immutable accepted envelope and original disposition.
+    Present(Box<RecordedEvent>),
+}
+
+/// Exact immutable replacement-business phase read at the owning cut.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ReplacementOriginalLookup {
+    /// No qualified phase-key readback.
+    #[default]
+    Unknown,
+    /// This exact intent/kind/actor has no canonical original yet.
+    Absent {
+        /// Stable original business intent.
+        intent: IdentityRef,
+        /// Closed normalized input kind.
+        kind: Kind,
+        /// Authenticated role defining the phase.
+        actor: Actor,
+    },
+    /// Exact immutable original for this phase.
+    Present(Box<RecordedEvent>),
+}
+
+/// Fixed current non-registration clock slots; originals remain in receipts.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationClocks {
+    /// Current original P17, if still active.
+    pub verification: Option<Deadline>,
+    /// Current original relink deadline, if still active.
+    pub relink: Option<Deadline>,
+    /// Current original stale age, if still active.
+    pub stale: Option<Deadline>,
+}
+
 /// Immutable registration snapshot loaded by an adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
     /// Shared authoritative status, address, queue, native identity and revision.
     pub binding: RegistrationBindingRef,
-    /// Original business admission, retained throughout the lifecycle.
-    pub request: Option<BusinessRequestRecord>,
-    /// Original clock history; cancellation never erases a clock.
-    pub deadlines: Vec<Deadline>,
+    /// Exact reference to the canonical original business admission.
+    pub admission: Option<AdmissionRef>,
+    /// Fixed current clocks, excluding binding.lease and the separate displaced wait.
+    pub clocks: RegistrationClocks,
     /// Exact current generation fence, if any.
     pub fence: Option<IdentityRef>,
-    /// Accepted immutable event dispositions, committed with their effects.
-    pub processed: Vec<RecordedEvent>,
     /// Last qualified process/thread/home binding; never a path-only assertion.
     pub home: Option<HomeEvidence>,
     /// Original held/completed replacement, projected from the M16 intent ledger.
     pub replacement: Option<ReplacementIntent>,
     /// Sole committed physical location, bound by the qualified topology owner.
     pub pane: Option<PaneLocator>,
+}
+
+impl State {
+    /// Current owning clocks only, never accumulated creation/closure history.
+    pub fn deadlines(&self) -> impl Iterator<Item = &Deadline> {
+        self.clocks
+            .verification
+            .iter()
+            .chain(self.clocks.relink.iter())
+            .chain(self.clocks.stale.iter())
+            .chain(self.binding.lease.iter())
+    }
+
+    /// Current exact clock for a purpose owned by this state.
+    pub fn deadline(&self, purpose: ClockPurpose) -> Option<&Deadline> {
+        self.deadlines()
+            .find(|deadline| deadline.purpose == purpose && deadline.ended_by.is_none())
+    }
 }
 
 /// Source-issued physical coordinates, independent of labels and observation time.
@@ -632,6 +726,14 @@ pub struct DisplacedWaitEvidence {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
+    /// Exact accepted original or proven absent input key in the current CAS.
+    pub original: OriginalLookup,
+    /// Matching canonical original business admission, never another State.
+    pub admission: Option<BusinessRequestRecord>,
+    /// Exact current clock producers, at most five and no embedded old State.
+    pub producers: Vec<RecordedEvent>,
+    /// Matching replacement kind/actor phase original from the canonical ledger.
+    pub replacement_original: ReplacementOriginalLookup,
     /// Verified producer authority.
     pub authority: Option<AuthorityEvidence>,
     /// Genuine native start/launch correlation.
@@ -968,6 +1070,8 @@ pub struct Transition {
     pub disposition: Disposition,
     /// Exact-envelope replay returns original result without any new effects.
     pub replay: bool,
+    /// Finite exact clock closures produced by this move, retained in its receipt.
+    pub clock_changes: Vec<Deadline>,
 }
 
 /// Runtime reader of the one pinned normalized owning table.
@@ -1165,7 +1269,7 @@ impl Context<'_> {
     }
 
     fn new_request(&self) -> Truth {
-        match &self.state.request {
+        match &self.evidence.admission {
             None => Truth::known(self.event.kind == Kind::RegistrationRequested),
             Some(original)
                 if original.disposition.is_none()
@@ -1316,7 +1420,7 @@ impl Context<'_> {
         let (Some(home), Some(native), Some(request)) = (
             &self.evidence.home,
             &self.evidence.native,
-            &self.state.request,
+            &self.evidence.admission,
         ) else {
             return unknown("home_unverified", "D-049");
         };
@@ -1353,16 +1457,7 @@ impl Context<'_> {
                 .as_ref()
                 .map(|wait| &wait.deadline);
         }
-        let mut found = self
-            .state
-            .deadlines
-            .iter()
-            .filter(|deadline| deadline.purpose == purpose && deadline.ended_by.is_none());
-        let deadline = found.next()?;
-        if found.next().is_some() {
-            return None;
-        }
-        Some(deadline)
+        self.state.deadline(purpose)
     }
 
     fn deadline_current(&self, purpose: ClockPurpose) -> Truth {
@@ -1415,8 +1510,8 @@ impl Context<'_> {
         }
         if matches!(purpose, ClockPurpose::Relink | ClockPurpose::Registration) {
             let producer = self
-                .state
-                .processed
+                .evidence
+                .producers
                 .iter()
                 .find(|recorded| recorded.event.identity == deadline.start_event);
             let valid = producer.is_some_and(|recorded| match purpose {
@@ -1433,21 +1528,36 @@ impl Context<'_> {
                 _ => false,
             });
             if !valid {
-                return Truth::False;
+                return unknown(
+                    "original_clock_producer_unavailable",
+                    "M16 canonical original ledger",
+                );
             }
         }
         if purpose == ClockPurpose::Verification {
-            let Some(request) = &self.state.request else {
-                return Truth::False;
+            let Some(request) = &self.evidence.admission else {
+                return unknown("original_admission_unavailable", "M16 canonical admission");
             };
             if request.admission_revision != Some(deadline.start_revision)
-                || deadline.start_event != request.original_event.identity
+                || request.pending_event.as_ref() != Some(&deadline.start_event)
                 || request
                     .disposition
                     .as_ref()
                     .is_none_or(|result| result.source != "M16-T01")
             {
                 return Truth::False;
+            }
+            if !self.evidence.producers.iter().any(|producer| {
+                producer.event.identity == deadline.start_event
+                    && producer.event.subject == self.state.binding.identity
+                    && producer.event.native == self.state.binding.native
+                    && producer.disposition.source == "M16-T01"
+                    && producer.disposition.revision == deadline.start_revision
+            }) {
+                return unknown(
+                    "pending_producer_unavailable",
+                    "M16 canonical original ledger",
+                );
             }
         }
         let Some(owner) = &self.policy.policy_owner else {
@@ -1465,8 +1575,7 @@ impl Context<'_> {
         };
         let deadline = self
             .state
-            .deadlines
-            .iter()
+            .deadlines()
             .find(|deadline| &deadline.identity == reference)
             .or_else(|| {
                 self.evidence
@@ -2058,8 +2167,8 @@ impl Context<'_> {
                     return unknown("stale_start_unverified", "P16");
                 };
                 let producer = self
-                    .state
-                    .processed
+                    .evidence
+                    .producers
                     .iter()
                     .find(|recorded| recorded.event.identity == deadline.start_event);
                 let Some(owner) = &self.policy.policy_owner else {
@@ -2120,7 +2229,7 @@ impl Context<'_> {
                     },
                 ),
             },
-            Guard::SameBusinessRequest => match (&self.state.request, &self.event.request) {
+            Guard::SameBusinessRequest => match (&self.evidence.admission, &self.event.request) {
                 (Some(original), Some(request)) => Truth::known(&original.request == request),
                 _ => Truth::False,
             },
@@ -2287,7 +2396,8 @@ pub fn unresolved_admission(
 ) -> Result<BusinessRequestRecord, Rejection> {
     validate(state, event, policy)?;
     if state.binding.status != RegistrationStatus::Absent
-        || state.request.is_some()
+        || state.admission.is_some()
+        || evidence.admission.is_some()
         || event.kind != Kind::RegistrationRequested
         || rejection.code != RejectionCode::EvidenceUnknown
         || event.expected_revision != state.binding.revision
@@ -2333,6 +2443,7 @@ pub fn unresolved_admission(
         disposition: None,
         unresolved: Some(rejection.clone()),
         admission_revision: None,
+        pending_event: None,
     })
 }
 
@@ -2512,13 +2623,25 @@ fn create_deadline(
     )
 }
 
-fn cancel_deadlines(state: &mut State, event: &Event, purpose: Option<ClockPurpose>) {
-    for deadline in &mut state.deadlines {
-        if deadline.generation.as_ref() == Some(&state.binding.native)
-            && deadline.ended_by.is_none()
-            && purpose.is_none_or(|purpose| purpose == deadline.purpose)
+fn cancel_deadlines(
+    state: &mut State,
+    event: &Event,
+    purpose: Option<ClockPurpose>,
+    changes: &mut Vec<Deadline>,
+) {
+    for slot in [
+        &mut state.clocks.verification,
+        &mut state.clocks.relink,
+        &mut state.clocks.stale,
+    ] {
+        if slot.as_ref().is_some_and(|deadline| {
+            deadline.generation.as_ref() == Some(&state.binding.native)
+                && deadline.ended_by.is_none()
+                && purpose.is_none_or(|purpose| purpose == deadline.purpose)
+        }) && let Some(mut ended) = slot.take()
         {
-            deadline.ended_by = Some(event.identity.clone());
+            ended.ended_by = Some(event.identity.clone());
+            changes.push(ended);
         }
     }
     if let Some(lease) = &mut state.binding.lease
@@ -2526,6 +2649,7 @@ fn cancel_deadlines(state: &mut State, event: &Event, purpose: Option<ClockPurpo
         && lease.ended_by.is_none()
     {
         lease.ended_by = Some(event.identity.clone());
+        changes.push(lease.clone());
     }
 }
 
@@ -2539,11 +2663,15 @@ pub fn transition(
     policy: &Policy,
 ) -> Result<Transition, Rejection> {
     validate(state, event, policy)?;
-    if let Some(recorded) = state
-        .processed
-        .iter()
-        .find(|recorded| recorded.event.identity == event.identity)
-    {
+    if let OriginalLookup::Present(recorded) = &evidence.original {
+        if recorded.event.identity != event.identity
+            || recorded.event.subject != state.binding.identity
+        {
+            return Err(Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "original lookup names a foreign event or subject",
+            ));
+        }
         if !recorded.event.same_envelope(event)? {
             return Err(Rejection::new(
                 RejectionCode::IdentityConflict,
@@ -2557,10 +2685,63 @@ pub fn transition(
             effects: Vec::new(),
             emissions: Vec::new(),
             evidence: Vec::new(),
-            original: state.request.clone(),
+            original: evidence.admission.clone(),
             disposition: recorded.disposition.clone(),
             replay: true,
+            clock_changes: Vec::new(),
         });
+    }
+    if !matches!(&evidence.original, OriginalLookup::Absent { event: original, subject } if original == &event.identity && subject == &state.binding.identity)
+    {
+        return Err(Rejection::new(
+            RejectionCode::EvidenceUnknown,
+            "exact original-event absence was not read at the owning cut",
+        ));
+    }
+    if evidence.producers.len() > 5
+        || state.admission.as_ref().is_some_and(|reference| {
+            evidence
+                .admission
+                .as_ref()
+                .map(BusinessRequestRecord::reference)
+                .as_ref()
+                != Some(reference)
+        })
+        || (state.admission.is_none()
+            && evidence.admission.is_some()
+            && state.binding.status != RegistrationStatus::Absent)
+    {
+        return Err(Rejection::new(
+            RejectionCode::EvidenceUnknown,
+            "canonical admission or bounded clock-producer cut is unavailable",
+        ));
+    }
+    for (slot, purpose) in [
+        (&state.clocks.verification, ClockPurpose::Verification),
+        (&state.clocks.relink, ClockPurpose::Relink),
+        (&state.clocks.stale, ClockPurpose::Stale),
+    ] {
+        if slot
+            .as_ref()
+            .is_some_and(|deadline| deadline.purpose != purpose || deadline.ended_by.is_some())
+        {
+            return Err(Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "current clock slot has a foreign purpose or closed original",
+            ));
+        }
+    }
+    if evidence.admission.as_ref().is_some_and(|record| {
+        record.request.native != state.binding.native
+            || record.original_event.subject != state.binding.identity
+    }) || evidence.producers.iter().any(|producer| {
+        producer.event.subject != state.binding.identity
+            || producer.event.native != state.binding.native
+    }) {
+        return Err(Rejection::new(
+            RejectionCode::EvidenceUnknown,
+            "canonical original evidence has a foreign subject or generation",
+        ));
     }
     if event.expected_revision != state.binding.revision {
         return Err(Rejection::new(
@@ -2574,25 +2755,40 @@ pub fn transition(
         evidence,
         policy,
     };
-    if let (Some(original), Some(request)) = (&state.replacement, &event.replacement)
-        && original.request.identity == request.identity
-    {
+    if let Some(request) = &event.replacement {
         reject_truth(context.authority(), "replacement actor is unverified")?;
-        if original.request != *request || event.native != original.request.old.native {
+        if state.replacement.as_ref().is_some_and(|original| {
+            original.request.identity == request.identity && original.request != *request
+        }) || event.native != request.old.native
+        {
             return Err(Rejection::new(
                 RejectionCode::IdentityConflict,
                 "replacement business identity changed its original payload",
             ));
         }
-        let disposition = state
-            .processed
-            .iter()
-            .find(|recorded| {
-                recorded.event.kind == event.kind
+        let disposition = match &evidence.replacement_original {
+            ReplacementOriginalLookup::Absent {
+                intent,
+                kind,
+                actor,
+            } if intent == &request.identity && kind == &event.kind && actor == &event.actor => {
+                None
+            }
+            ReplacementOriginalLookup::Present(recorded)
+                if recorded.event.subject == state.binding.identity
+                    && recorded.event.kind == event.kind
                     && recorded.event.actor == event.actor
-                    && recorded.event.replacement.as_ref() == Some(request)
-            })
-            .map(|recorded| recorded.disposition.clone());
+                    && recorded.event.replacement.as_ref() == Some(request) =>
+            {
+                Some(recorded.disposition.clone())
+            }
+            _ => {
+                return Err(Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "exact replacement-business phase original is unavailable",
+                ));
+            }
+        };
         if let Some(disposition) = disposition {
             return Ok(Transition {
                 next: state.clone(),
@@ -2601,13 +2797,14 @@ pub fn transition(
                 effects: Vec::new(),
                 emissions: Vec::new(),
                 evidence: Vec::new(),
-                original: state.request.clone(),
+                original: evidence.admission.clone(),
                 disposition,
                 replay: true,
+                clock_changes: Vec::new(),
             });
         }
     }
-    if let (Some(original), Some(request)) = (&state.request, &event.request) {
+    if let (Some(original), Some(request)) = (&evidence.admission, &event.request) {
         reject_truth(context.authority(), "request actor is unverified")?;
         if request.scope == original.request.scope
             && request.native == original.request.native
@@ -2640,7 +2837,7 @@ pub fn transition(
         |guard| context.evaluate(guard),
     )?;
     if row.effects.as_slice() == [EffectKind::ReturnOriginalDisposition] {
-        let original = state.request.as_ref().ok_or_else(|| {
+        let original = evidence.admission.as_ref().ok_or_else(|| {
             Rejection::new(
                 RejectionCode::EvidenceUnknown,
                 "original business admission unavailable",
@@ -2677,6 +2874,7 @@ pub fn transition(
             original: Some(original.clone()),
             disposition,
             replay: false,
+            clock_changes: Vec::new(),
         });
     }
     if row.effects.contains(&EffectKind::AdmitLive) {
@@ -2735,6 +2933,8 @@ pub fn transition(
     }
     let refs = evidence_refs(evidence);
     let mut next = state.clone();
+    let mut original = evidence.admission.clone();
+    let mut clock_changes = Vec::new();
     let protected = row.effects.iter().any(|kind| {
         !matches!(
             kind,
@@ -2755,17 +2955,16 @@ pub fn transition(
         next.binding.status = status;
     }
     if row.effects.contains(&EffectKind::StartStaleAge) {
-        cancel_deadlines(&mut next, event, Some(ClockPurpose::Registration));
+        cancel_deadlines(
+            &mut next,
+            event,
+            Some(ClockPurpose::Registration),
+            &mut clock_changes,
+        );
         if let Some(wait) = &evidence.displaced_wait {
             let mut consumed = wait.deadline.clone();
             consumed.ended_by = Some(event.identity.clone());
-            if !next
-                .deadlines
-                .iter()
-                .any(|clock| clock.identity == consumed.identity)
-            {
-                next.deadlines.push(consumed);
-            }
+            clock_changes.push(consumed);
         }
     }
     let mut effects = Vec::new();
@@ -2776,17 +2975,20 @@ pub fn transition(
                 let request = event.request.clone().ok_or_else(|| {
                     Rejection::new(RejectionCode::InvalidInput, "missing original request")
                 })?;
-                let original_event = next
-                    .request
+                let original_event = original
                     .as_ref()
                     .map(|record| record.original_event.clone())
                     .unwrap_or_else(|| Box::new(event.clone()));
-                next.request = Some(BusinessRequestRecord {
+                let unresolved = original
+                    .as_ref()
+                    .and_then(|record| record.unresolved.clone());
+                original = Some(BusinessRequestRecord {
                     request,
                     original_event,
                     disposition: None,
-                    unresolved: None,
+                    unresolved,
                     admission_revision: Some(next.binding.revision),
+                    pending_event: Some(event.identity.clone()),
                 });
             }
             EffectKind::StartVerificationDeadline
@@ -2805,17 +3007,20 @@ pub fn transition(
                         ));
                     }
                 };
-                cancel_deadlines(&mut next, event, Some(purpose));
-                let mut created = create_deadline(&context, purpose, next.binding.revision)?;
-                if purpose == ClockPurpose::Verification
-                    && let Some(request) = &next.request
-                {
-                    created.start_event = request.original_event.identity.clone();
+                cancel_deadlines(&mut next, event, Some(purpose), &mut clock_changes);
+                let created = create_deadline(&context, purpose, next.binding.revision)?;
+                match purpose {
+                    ClockPurpose::Verification => next.clocks.verification = Some(created.clone()),
+                    ClockPurpose::Relink => next.clocks.relink = Some(created.clone()),
+                    ClockPurpose::Stale => next.clocks.stale = Some(created.clone()),
+                    ClockPurpose::Registration => next.binding.lease = Some(created.clone()),
+                    _ => {
+                        return Err(Rejection::new(
+                            RejectionCode::InvalidInput,
+                            "non-current purpose in owning clock effect",
+                        ));
+                    }
                 }
-                if purpose == ClockPurpose::Registration {
-                    next.binding.lease = Some(created.clone());
-                }
-                next.deadlines.push(created.clone());
                 deadline = Some(created);
             }
             EffectKind::CancelVerificationDeadline | EffectKind::CancelRelinkDeadline => {
@@ -2833,9 +3038,8 @@ pub fn transition(
                         "original producing clock unavailable",
                     ));
                 }
-                cancel_deadlines(&mut next, event, Some(purpose));
-                deadline = next
-                    .deadlines
+                cancel_deadlines(&mut next, event, Some(purpose), &mut clock_changes);
+                deadline = clock_changes
                     .iter()
                     .find(|clock| {
                         clock.purpose == purpose && clock.ended_by.as_ref() == Some(&event.identity)
@@ -2843,13 +3047,16 @@ pub fn transition(
                     .cloned();
             }
             EffectKind::ConsumeDeadline => {
-                if let Some(clock) = next
-                    .deadlines
-                    .iter_mut()
+                let purpose = next
+                    .deadlines()
                     .find(|clock| event.deadline.as_ref() == Some(&clock.identity))
-                {
-                    clock.ended_by = Some(event.identity.clone());
-                    deadline = Some(clock.clone());
+                    .map(|clock| clock.purpose);
+                if let Some(purpose) = purpose {
+                    cancel_deadlines(&mut next, event, Some(purpose), &mut clock_changes);
+                    deadline = clock_changes
+                        .iter()
+                        .find(|clock| event.deadline.as_ref() == Some(&clock.identity))
+                        .cloned();
                 }
             }
             EffectKind::UpdatePlace => {
@@ -2959,9 +3166,16 @@ pub fn transition(
                     ));
                 }
             }
-            EffectKind::CancelRegistrationDeadlines => cancel_deadlines(&mut next, event, None),
+            EffectKind::CancelRegistrationDeadlines => {
+                cancel_deadlines(&mut next, event, None, &mut clock_changes)
+            }
             EffectKind::AdmitLive => {
-                cancel_deadlines(&mut next, event, Some(ClockPurpose::Stale));
+                cancel_deadlines(
+                    &mut next,
+                    event,
+                    Some(ClockPurpose::Stale),
+                    &mut clock_changes,
+                );
                 if evidence.home.is_some() {
                     next.home = evidence.home.clone();
                 }
@@ -2992,8 +3206,7 @@ pub fn transition(
             ),
             kind: *kind,
             binding: next.binding.clone(),
-            original_request: next
-                .request
+            original_request: original
                 .as_ref()
                 .map(|request| request.request.original.clone()),
             deadline,
@@ -3056,9 +3269,10 @@ pub fn transition(
             .collect(),
     };
     if row.effects.contains(&EffectKind::PersistRequest)
-        && let Some(request) = &mut next.request
+        && let Some(request) = &mut original
     {
         request.disposition = Some(disposition.clone());
+        next.admission = Some(request.reference());
     }
     if row
         .effects
@@ -3070,12 +3284,8 @@ pub fn transition(
             effect.replacement = Some(intent.clone());
         }
     }
-    next.processed.push(RecordedEvent {
-        event: Box::new(event.clone()),
-        disposition: disposition.clone(),
-    });
     Ok(Transition {
-        original: next.request.clone(),
+        original,
         disposition,
         next,
         source: row.source.clone(),
@@ -3084,5 +3294,6 @@ pub fn transition(
         emissions,
         evidence: refs,
         replay: false,
+        clock_changes,
     })
 }

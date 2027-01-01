@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 /// Immutable common-contract revision used by the two Relay machines.
 pub const COMMON_REVISION: &str = "aba3ce767b18eb268c1bbbb18876d9297d0da7a9";
 /// Immutable normalized owning-spec revision preceding this implementation.
-pub const SPEC_REVISION: &str = "cca37e78beffe8868df49f167638cd5922627f5c";
+pub const SPEC_REVISION: &str = "e56077666559b0deafd500abd610856705e5295b";
 
 /// Role named by the operating table; identity and authority are separate facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,7 +386,7 @@ pub struct ReceiptContext {
 impl ReceiptContext {
     /// Validate a retained context without upgrading unknown producer time.
     pub fn validate(&self) -> Result<(), Rejection> {
-        if self.schema_version != 2
+        if self.schema_version != 3
             || self.observed_at.len() > 64
             || self.observed_at.parse::<jiff::Timestamp>().is_err()
         {

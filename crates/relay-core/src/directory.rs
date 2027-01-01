@@ -409,8 +409,6 @@ pub struct Record {
     pub dirty: bool,
     /// Original terminal lookup outcome, never replaced by late publication.
     pub resolved: Option<Resolved>,
-    /// Cancelled/replaced original clocks retained for exact recovery.
-    pub retired_deadlines: Vec<Deadline>,
 }
 
 /// Explicit version-2 lookup status.
@@ -494,6 +492,8 @@ pub struct Emission {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Transition {
+    /// Finite exact clock closures retained with this canonical original.
+    pub clock_changes: Vec<Deadline>,
     /// Original source row.
     pub source: String,
     /// Normalized variant selected by all applicable guards.
@@ -817,7 +817,7 @@ fn committed_watcher_failure(
             failure.refresh.as_ref() == Some(&refresh.identity)
                 && failure.host == refresh.host
                 && failure.publication_generation == refresh.publication_generation
-                && result.next_state.retired_deadlines.iter().any(|deadline| {
+                && result.clock_changes.iter().any(|deadline| {
                     deadline.identity == refresh.deadline.identity
                         && deadline.ended_by.as_ref() == Some(&source.identity)
                 })
@@ -1203,6 +1203,7 @@ pub fn transition(
         return Err(refusal);
     }
     let mut next = record.clone();
+    let mut clock_changes = Vec::new();
     next.state = row.target.unwrap_or(record.state);
     next.revision = record
         .revision
@@ -1223,7 +1224,7 @@ pub fn transition(
                 if let Some(previous) = &next.publication {
                     let mut ended = previous.deadline.clone();
                     ended.ended_by = Some(event.identity.clone());
-                    next.retired_deadlines.push(ended);
+                    clock_changes.push(ended);
                 }
                 next.publication = Some(publication.as_ref().clone());
                 next.dirty = false;
@@ -1282,7 +1283,7 @@ pub fn transition(
                 if let Some(previous) = &next.refresh {
                     let mut ended = previous.deadline.clone();
                     ended.ended_by = Some(event.identity.clone());
-                    next.retired_deadlines.push(ended);
+                    clock_changes.push(ended);
                 }
                 next.refresh = None;
             }
@@ -1364,6 +1365,7 @@ pub fn transition(
         })
         .collect();
     Ok(Transition {
+        clock_changes,
         source: row.source.clone(),
         row: row.id.clone(),
         next_state: next,

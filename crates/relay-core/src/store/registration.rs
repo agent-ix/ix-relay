@@ -20,7 +20,7 @@ use crate::{
     registration::{self, ReplacementAdmissionHold, ReplacementIntent, ReplacementPhase},
 };
 
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 3;
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const DISPATCH_BATCH: usize = 64;
 const CUT_BOUNDS: &str = r#"
@@ -255,6 +255,15 @@ struct BusinessBinding {
 struct ReplacementOriginal {
     request: registration::ReplacementRequest,
     rejection: Option<Rejection>,
+    phases: Vec<ReplacementPhaseOriginal>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplacementPhaseOriginal {
+    kind: registration::Kind,
+    actor: machine::Actor,
+    event: IdentityRef,
 }
 
 type MoveHistory = Vec<(IdentityRef, crate::moves::MoveEvent)>;
@@ -350,6 +359,7 @@ struct Receipt<E, R> {
     source: Option<IdentityRef>,
     envelope: E,
     committed: R,
+    registration: Option<registration::RecordedEvent>,
 }
 
 #[derive(Serialize)]
@@ -693,6 +703,65 @@ impl<'a> Snapshot<'a> {
                 source: None,
                 envelope,
                 committed,
+                registration: None,
+            },
+        )
+    }
+
+    fn recorded_registration(
+        &mut self,
+        identity: &IdentityRef,
+    ) -> Result<Option<registration::RecordedEvent>> {
+        let Some(receipt): Option<Receipt<serde_json::Value, Committed<registration::Transition>>> =
+            self.read(&event_field(identity)?)?
+        else {
+            return Ok(None);
+        };
+        receipt.context.validate()?;
+        let Some(recorded) = receipt.registration else {
+            return Err(Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "canonical input has no accepted registration disposition",
+            )
+            .into());
+        };
+        if recorded.event.identity != *identity
+            || receipt.committed.event != *identity
+            || !receipt
+                .committed
+                .result
+                .as_ref()
+                .is_ok_and(|result| result.disposition == recorded.disposition)
+        {
+            return Err(Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "canonical registration producer and original receipt disagree",
+            )
+            .into());
+        }
+        Ok(Some(recorded))
+    }
+
+    fn finish_registration<E: Serialize>(
+        &mut self,
+        envelope: &E,
+        event: &registration::Event,
+        committed: &Committed<registration::Transition>,
+    ) -> Result<()> {
+        let context = self.context()?;
+        self.write(
+            event_field(&committed.event)?,
+            &Receipt {
+                context,
+                source: None,
+                envelope,
+                committed,
+                registration: committed.result.as_ref().ok().map(|result| {
+                    registration::RecordedEvent {
+                        event: Box::new(event.clone()),
+                        disposition: result.disposition.clone(),
+                    }
+                }),
             },
         )
     }
@@ -2029,7 +2098,6 @@ fn empty_directory(subject: &IdentityRef, lookup: bool) -> directory::Record {
         lookup: None,
         dirty: false,
         resolved: None,
-        retired_deadlines: Vec::new(),
     }
 }
 
@@ -2075,8 +2143,7 @@ impl Relay {
                 None
             };
         let Some(deadline) = state
-            .deadlines
-            .iter()
+            .deadlines()
             .chain(displaced_wait.iter().map(|wait| &wait.deadline))
             .filter(|deadline| {
                 deadline.ended_by.is_none()
@@ -3036,6 +3103,7 @@ impl Relay {
                     source: Some(signal.clone()),
                     envelope: event,
                     committed: &committed,
+                    registration: None,
                 },
             )?;
         } else {
@@ -3066,6 +3134,45 @@ impl Relay {
                 })?);
         }
         Ok(state)
+    }
+
+    /// Read an exact accepted normalized input from its canonical original receipt.
+    pub fn registration_original(
+        &mut self,
+        event: &IdentityRef,
+    ) -> Result<Option<registration::RecordedEvent>> {
+        event.validate()?;
+        Snapshot::new(self).recorded_registration(event)
+    }
+
+    /// Read the immutable canonical producer of an exact owning revision.
+    /// The index and original receipt are projections of the same M16 CAS.
+    pub fn registration_revision_original(
+        &mut self,
+        subject: &IdentityRef,
+        revision: u64,
+    ) -> Result<Option<registration::RecordedEvent>> {
+        subject.validate()?;
+        let mut snapshot = Snapshot::new(self);
+        let Some(event): Option<IdentityRef> =
+            snapshot.read(&field("revision-original", &(subject, revision))?)?
+        else {
+            return Ok(None);
+        };
+        let original = snapshot.recorded_registration(&event)?.ok_or_else(|| {
+            Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "owning revision canonical original is missing",
+            )
+        })?;
+        if original.event.subject != *subject || original.disposition.revision != revision {
+            return Err(Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "owning revision canonical original changed scope",
+            )
+            .into());
+        }
+        Ok(Some(original))
     }
 
     /// Select M16 against current durable state/index/time and atomically retain
@@ -3128,10 +3235,9 @@ impl Relay {
                         status: RegistrationStatus::Absent,
                         lease: None,
                     },
-                    request: None,
-                    deadlines: Vec::new(),
+                    admission: None,
+                    clocks: registration::RegistrationClocks::default(),
                     fence: None,
-                    processed: Vec::new(),
                     home: None,
                     replacement: None,
                     pane: None,
@@ -3150,9 +3256,6 @@ impl Relay {
                 "observed native binding or diagnostic metadata changed before renewal",
             )
             .into());
-        }
-        if state.binding.status == RegistrationStatus::Absent {
-            state.request = snapshot.read(&admission_field(&event.subject)?)?;
         }
         let replacement_original =
             if registration::qualified_replacement_origin(&state, event, source, policy).is_ok() {
@@ -3201,6 +3304,40 @@ impl Relay {
             .into());
         }
         let mut evidence = source.clone();
+        // These are Relay-owned canonical ledger reads, never native-owner assertions.
+        evidence.original = registration::OriginalLookup::Absent {
+            event: event.identity.clone(),
+            subject: event.subject.clone(),
+        };
+        evidence.admission = snapshot.read(&admission_field(&event.subject)?)?;
+        evidence.producers.clear();
+        evidence.replacement_original = registration::ReplacementOriginalLookup::Unknown;
+        if let Some(request) = &event.replacement {
+            let original: Option<ReplacementOriginal> =
+                snapshot.read(&field("replacement-business", &request.identity)?)?;
+            evidence.replacement_original = match original.as_ref().and_then(|original| {
+                original
+                    .phases
+                    .iter()
+                    .find(|phase| phase.kind == event.kind && phase.actor == event.actor)
+            }) {
+                Some(phase) => registration::ReplacementOriginalLookup::Present(Box::new(
+                    snapshot
+                        .recorded_registration(&phase.event)?
+                        .ok_or_else(|| {
+                            Rejection::new(
+                                RejectionCode::EvidenceUnknown,
+                                "canonical replacement phase original is missing",
+                            )
+                        })?,
+                )),
+                None => registration::ReplacementOriginalLookup::Absent {
+                    intent: request.identity.clone(),
+                    kind: event.kind,
+                    actor: event.actor,
+                },
+            };
+        }
         if state.pane.is_some() {
             let previous: Option<crate::Registration> =
                 snapshot.read(&field("metadata", &state.binding.identity)?)?;
@@ -3220,6 +3357,36 @@ impl Relay {
             }
         }
         let index = snapshot.hydrate_registration(&mut state, event, &mut evidence, policy)?;
+        for deadline in state
+            .deadlines()
+            .filter(|deadline| deadline.ended_by.is_none())
+        {
+            if evidence
+                .producers
+                .iter()
+                .any(|producer| producer.event.identity == deadline.start_event)
+            {
+                continue;
+            }
+            let producer = snapshot
+                .recorded_registration(&deadline.start_event)?
+                .ok_or_else(|| {
+                    Rejection::new(
+                        RejectionCode::EvidenceUnknown,
+                        "canonical original clock producer is missing",
+                    )
+                })?;
+            if producer.event.subject != event.subject
+                || producer.event.native != state.binding.native
+            {
+                return Err(Rejection::new(
+                    RejectionCode::EvidenceUnknown,
+                    "canonical clock producer belongs to another subject or generation",
+                )
+                .into());
+            }
+            evidence.producers.push(producer);
+        }
         let mut result = registration::transition(&state, event, &evidence, policy);
         if let Ok(transition) = &result
             && transition.next.binding.revision != state.binding.revision
@@ -3336,6 +3503,22 @@ impl Relay {
                     && transition.next != state
                 {
                     snapshot.write(state_field, &transition.next)?;
+                    let revision_field = field(
+                        "revision-original",
+                        &(&event.subject, transition.next.binding.revision),
+                    )?;
+                    if snapshot
+                        .read::<IdentityRef>(&revision_field)?
+                        .as_ref()
+                        .is_some_and(|original| original != &event.identity)
+                    {
+                        return Err(Rejection::new(
+                            RejectionCode::IdentityConflict,
+                            "owning revision already has another canonical original",
+                        )
+                        .into());
+                    }
+                    snapshot.write(revision_field, &event.identity)?;
                 }
                 if transition
                     .effects
@@ -3347,8 +3530,11 @@ impl Relay {
                         &transition.next.binding.identity,
                     )?;
                 }
-                if let Some(request) = &transition.next.request
-                    && changed
+                if let Some(request) = &transition.original
+                    && transition
+                        .effects
+                        .iter()
+                        .any(|effect| effect.kind == registration::EffectKind::PersistRequest)
                 {
                     snapshot.write(
                         business_field,
@@ -3361,8 +3547,7 @@ impl Relay {
                 }
                 if let Some(deadline) = event.deadline.as_ref().and_then(|identity| {
                     state
-                        .deadlines
-                        .iter()
+                        .deadlines()
                         .find(|deadline| deadline.identity == *identity)
                 }) {
                     snapshot.not_before(deadline.ends_at_ms);
@@ -3399,19 +3584,31 @@ impl Relay {
             }),
             result,
         };
-        if let Some(original_field) = replacement_original
-            && snapshot.raw(&original_field)?.is_none()
-            && let Some(request) = &event.replacement
-        {
-            snapshot.write(
-                original_field,
-                &ReplacementOriginal {
+        if let Some(request) = &event.replacement {
+            let original_field = field("replacement-business", &request.identity)?;
+            let previous: Option<ReplacementOriginal> = snapshot.read(&original_field)?;
+            if previous.is_some() || replacement_original.is_some() {
+                let mut original = previous.unwrap_or_else(|| ReplacementOriginal {
                     request: request.clone(),
                     rejection: committed.result.as_ref().err().cloned(),
-                },
-            )?;
+                    phases: Vec::new(),
+                });
+                if committed.result.is_ok()
+                    && !original
+                        .phases
+                        .iter()
+                        .any(|phase| phase.kind == event.kind && phase.actor == event.actor)
+                {
+                    original.phases.push(ReplacementPhaseOriginal {
+                        kind: event.kind,
+                        actor: event.actor,
+                        event: event.identity.clone(),
+                    });
+                }
+                snapshot.write(original_field, &original)?;
+            }
         }
-        snapshot.finish(envelope, &committed)?;
+        snapshot.finish_registration(envelope, event, &committed)?;
         snapshot.commit(&event.identity)?;
         Ok(committed)
     }
