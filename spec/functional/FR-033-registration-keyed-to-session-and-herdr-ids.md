@@ -17,13 +17,20 @@ most one registration per harness session id.
 
 ## Behavior
 
+[FR-1576](../machines/FR-1576.md) owns the sole registration lifecycle.
+Queue identity is canonical for the native session, never a nickname or alias.
+M26-issued generation and current M16 revision distinguish new generations
+and historical custody; retained old records grant no Live authority. Moves
+and replacements require qualified owning events, original clocks and current
+CAS. Native challenge schema1 retains its existing registration-epoch meaning;
+that epoch cannot supply M26 generation.
+
 - When the watcher sees a registered session id in a pane other than the
   registered one (a pane moved to another tab or workspace), the watcher shall
   update that registration's herdr ids and place within one place-refresh
   period, keeping its bus name.
-- If a new registration carries a session id already held by a registration
-  under another bus name, then the store shall replace the older registration,
-  keeping the older bus name as an alias of the newer one.
+- A session observation under a noncanonical queue is refused; it cannot create
+  an alias, replace another generation or transfer original custody.
 - The store shall never re-link a registration by labels alone.
 
 ## Acceptance Criteria

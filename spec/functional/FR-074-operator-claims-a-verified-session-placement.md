@@ -19,11 +19,21 @@ relationships:
 An operator may repair a session placement after a harness hands a conversation to a
 background job that Herdr does not associate with the pane. The operator names the exact
 three-part relay address and pane. ix-relay verifies the caller from its own live session
-socket record and verifies the pane exists in the local Herdr topology. This explicit claim
-is an operator assertion that the two belong together; ix-relay does not infer or discover a
-window-to-job attachment.
+socket record and verifies the pane exists in the local Herdr topology. The explicit
+claim requests the owning M16 operator/native authority; it does not itself prove
+native generation or authorize attachment. ix-relay infers no window-to-job link.
 
 ## Behavior
+
+[FR-1576](../machines/FR-1576.md) owns claim, displacement, cancellation,
+successor admission and finality. An observation identifies the exact old
+binding and proposed successor separately. Qualified operator, M26 generation,
+topology and role/home evidence alone select T14. Its committed result is a
+held replacement intent; the command reports the hold without announcing
+a new Live registration or completed replacement. The actual successor must
+independently reach T05 Live under that hold before T15/T18 emits success.
+M22 retains original mail disposition and final acknowledgement. Empty lists
+and kind strings grant no claim, forwarding, fence-clear or prune authority.
 
 - `agent-msg register --claim <server:workspace:tab> --pane <pane-id>` shall be available only
   to an interactive command and shall require both options together.
