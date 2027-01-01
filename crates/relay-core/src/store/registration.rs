@@ -2763,9 +2763,7 @@ impl Relay {
         } else {
             directory::transition(&record, event, &evidence, policy)
         };
-        if let Ok(transition) = &result
-            && transition.next.binding.revision != state.binding.revision
-        {
+        if let Ok(transition) = &result {
             snapshot.persist_directory(event, transition, policy)?;
             let deadline = match &event.input {
                 directory::Input::PublicationDeadlineElapsed(identity) => record
@@ -2976,7 +2974,9 @@ impl Relay {
         }
         let index = snapshot.hydrate_registration(&mut state, event, &mut evidence, policy)?;
         let mut result = registration::transition(&state, event, &evidence, policy);
-        if let Ok(transition) = &result {
+        if let Ok(transition) = &result
+            && transition.next.binding.revision != state.binding.revision
+        {
             let location_refusal = if metadata.is_none() && transition.next.pane != state.pane {
                 Some("pane update requires exact metadata projection")
             } else if let Some(metadata) = metadata
