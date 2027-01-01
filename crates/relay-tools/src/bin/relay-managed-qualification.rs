@@ -1574,7 +1574,7 @@ impl Lab {
         let uid = nix::unistd::geteuid().as_raw();
         let gid = nix::unistd::getegid().as_raw();
         let dockerfile = format!(
-            "FROM {}\nUSER 0\nRUN [\"apt-get\", \"update\"]\nRUN [\"apt-get\", \"install\", \"--yes\", \"--no-install-recommends\", \"bash\", \"ca-certificates\", \"git\", \"openssl\", \"python3\", \"libgcc-s1\", \"libstdc++6\", \"libssl3t64\"]\nCOPY --chmod=0755 relay-managed-qualification /opt/relay-fixture/runner\nCOPY codex-package/ /usr/local/\nCOPY --chmod=0755 agent-msg relay-watcher herdr codex-herdr-launcher /usr/local/bin/\nCOPY --chmod=0755 codex-herdr-launcher /opt/relay-launcher/codex\nCOPY --chown={uid}:{gid} sandbox /sandbox\nUSER {uid}:{gid}\nWORKDIR /sandbox/work\nENTRYPOINT [\"/opt/relay-fixture/runner\"]\n",
+            "FROM {}\nUSER 0\nRUN [\"apt-get\", \"update\"]\nRUN [\"apt-get\", \"install\", \"--yes\", \"--no-install-recommends\", \"bash\", \"ca-certificates\", \"git\", \"openssl\", \"python3\", \"libgcc-s1\", \"libstdc++6\", \"libssl3t64\"]\nCOPY --chmod=0755 relay-managed-qualification /opt/relay-fixture/runner\nCOPY --chown={uid}:{gid} codex-package/ /usr/local/\nCOPY --chmod=0755 agent-msg relay-watcher herdr codex-herdr-launcher /usr/local/bin/\nCOPY --chmod=0755 codex-herdr-launcher /opt/relay-launcher/codex\nCOPY --chown={uid}:{gid} sandbox /sandbox\nUSER {uid}:{gid}\nWORKDIR /sandbox/work\nENTRYPOINT [\"/opt/relay-fixture/runner\"]\n",
             self.config.base_image
         );
         private_write(&context.join("Dockerfile"), dockerfile.as_bytes())?;
