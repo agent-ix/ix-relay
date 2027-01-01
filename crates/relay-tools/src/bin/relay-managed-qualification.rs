@@ -44,6 +44,8 @@ const WAIT: Duration = Duration::from_secs(90);
 const FIXTURE_ROOT: &str = "/opt/relay-fixture";
 const FIXTURE_CA: &str = "/sandbox/fixture-tls/ca.crt";
 const NATIVE_NAMESPACE_LABEL: &str = "openshell.ai/sandbox-namespace";
+const NATIVE_CODEX_HOME: &str = "/sandbox/.aidlc/codex";
+const NATIVE_LOG_FILES: [&str; 3] = ["codex-logs.log", "codex-logs-legacy.log", "codex-tui.log"];
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
@@ -119,6 +121,7 @@ struct Lab {
     watcher_process: Option<Child>,
     sandbox_created: bool,
     sandbox_id: Option<String>,
+    native_recipient: Option<OpenShellRecipient>,
     image_created: bool,
     extraction_created: bool,
     control_created: bool,
@@ -177,6 +180,635 @@ fn pinned_image(value: &str) -> bool {
 
 fn native_namespace_filter(gateway: &str) -> String {
     format!("label={NATIVE_NAMESPACE_LABEL}={gateway}")
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct NativeCaptureBinding {
+    run_id: String,
+    workload_id: String,
+    recipient: OpenShellRecipient,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum NativeCaptureStatus {
+    Captured,
+    Absent,
+    Excluded,
+    Refused,
+    Incomplete,
+    Malformed,
+    Error,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct NativeCapturedArtifact {
+    source: PathBuf,
+    status: NativeCaptureStatus,
+    bound_thread: bool,
+    artifact: Option<String>,
+    original_bytes: Option<u64>,
+    retained_bytes: u64,
+    redacted: bool,
+    withheld_records: u64,
+    detail: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct NativeCaptureLimits {
+    file_bytes: u64,
+    total_bytes: u64,
+    entries: usize,
+    depth: usize,
+}
+
+const NATIVE_CAPTURE_LIMITS: NativeCaptureLimits = NativeCaptureLimits {
+    file_bytes: 16 * 1024 * 1024,
+    total_bytes: 64 * 1024 * 1024,
+    entries: 256,
+    depth: 8,
+};
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct NativeCaptureManifest {
+    schema: u8,
+    binding: NativeCaptureBinding,
+    diagnostics_only: bool,
+    capture_complete: bool,
+    limits: NativeCaptureLimits,
+    artifacts: Vec<NativeCapturedArtifact>,
+}
+
+#[implements("FR-19430-AC-2", "FR-19430-AC-4")]
+fn classify_native_transcript(
+    bytes: &[u8],
+    thread: &str,
+    truncated: bool,
+) -> (NativeCaptureStatus, bool, Option<String>) {
+    let Some(end) = bytes.iter().position(|byte| *byte == b'\n') else {
+        return (
+            NativeCaptureStatus::Incomplete,
+            false,
+            Some("session metadata is incomplete; content withheld".into()),
+        );
+    };
+    let meta: Value = match serde_json::from_slice(&bytes[..end]) {
+        Ok(meta) => meta,
+        Err(error) => {
+            return (
+                NativeCaptureStatus::Malformed,
+                false,
+                Some(format!(
+                    "session metadata unreadable; content withheld: {error}"
+                )),
+            );
+        }
+    };
+    if meta["type"] != "session_meta"
+        || meta["payload"]["id"] != thread
+        || meta["payload"]["session_id"] != thread
+    {
+        return (
+            NativeCaptureStatus::Excluded,
+            false,
+            Some(format!(
+                "content withheld: session_meta={}, id_present={}, session_id_present={}, id_matches={}, session_id_matches={}",
+                meta["type"] == "session_meta",
+                meta["payload"]["id"].is_string(),
+                meta["payload"]["session_id"].is_string(),
+                meta["payload"]["id"] == thread,
+                meta["payload"]["session_id"] == thread
+            )),
+        );
+    }
+    let mut malformed = None;
+    for line in bytes[end + 1..]
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        match serde_json::from_slice::<Value>(line) {
+            Ok(record) if record["type"] == "session_meta" => {
+                return (
+                    NativeCaptureStatus::Refused,
+                    false,
+                    Some("repeated/conflicting session metadata; content withheld".into()),
+                );
+            }
+            Ok(_) => {}
+            Err(error) => malformed = Some(error.to_string()),
+        }
+    }
+    if truncated || !bytes.ends_with(b"\n") {
+        return (
+            NativeCaptureStatus::Incomplete,
+            true,
+            Some("bounded or still-partial original-thread artifact".into()),
+        );
+    }
+    if let Some(error) = malformed {
+        return (
+            NativeCaptureStatus::Malformed,
+            true,
+            Some(format!("malformed original-thread record: {error}")),
+        );
+    }
+    (NativeCaptureStatus::Captured, true, None)
+}
+
+fn native_evidence_home_is_unlinked(home: &Path) -> Result<()> {
+    let mut current = PathBuf::new();
+    for component in home.components() {
+        current.push(component.as_os_str());
+        if fs::symlink_metadata(&current)?.file_type().is_symlink() {
+            return Err(Error::Input("linked native evidence home; not followed"));
+        }
+    }
+    Ok(())
+}
+
+fn native_record_is_sensitive(text: &str) -> bool {
+    fn sensitive_text(text: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        if [
+            "synthetic-",
+            "auth",
+            "bearer",
+            "password",
+            "credential",
+            "login",
+            "cookie",
+            "api_key",
+            "api-key",
+            "api key",
+            "apikey",
+            "token",
+            "secret",
+            "private key",
+            "environment",
+            "env dump",
+            "env_dump",
+            "env:",
+            "sk-",
+            "ghp_",
+            "xoxb-",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+        {
+            return true;
+        }
+        if text.split_ascii_whitespace().any(|word| {
+            word.trim_matches(&['\'', '"', '[', ']', '{', '}', '(', ')'][..])
+                .split_once('=')
+                .is_some_and(|(key, _)| {
+                    !key.is_empty()
+                        && key
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                        && key.bytes().any(|byte| byte.is_ascii_alphabetic())
+                })
+        }) {
+            return true;
+        }
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '_'))
+            .any(|part| part.starts_with("eyj"))
+    }
+    fn sensitive_value(value: &Value) -> bool {
+        match value {
+            Value::Object(fields) => fields.iter().any(|(key, value)| {
+                let key: String = key
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                key.contains("auth")
+                    || key.contains("credential")
+                    || key.contains("password")
+                    || key.contains("secret")
+                    || key.contains("environ")
+                    || key.ends_with("token")
+                    || key.ends_with("apikey")
+                    || matches!(
+                        key.as_str(),
+                        "env"
+                            | "envvars"
+                            | "envdump"
+                            | "processenv"
+                            | "cookie"
+                            | "login"
+                            | "home"
+                            | "path"
+                            | "user"
+                            | "shell"
+                            | "codexhome"
+                    )
+                    || sensitive_value(value)
+            }),
+            Value::Array(values) => values.iter().any(sensitive_value),
+            Value::String(text) => sensitive_text(text),
+            _ => false,
+        }
+    }
+    match serde_json::from_str::<Value>(text) {
+        Ok(value) => sensitive_value(&value),
+        Err(_) if text.trim_start().starts_with(&['{', '['][..]) => true,
+        Err(_) => sensitive_text(text),
+    }
+}
+
+fn redact_native_records(bytes: &[u8]) -> (Vec<u8>, u64) {
+    let mut output = Vec::new();
+    let mut withheld = 0u64;
+    for record in bytes.split_inclusive(|byte| *byte == b'\n') {
+        if !record.ends_with(b"\n") {
+            withheld += 1;
+            output.extend_from_slice(b"{\"diagnostic_record_withheld\":\"partial_tail\"}\n");
+        } else if std::str::from_utf8(record).is_ok_and(|text| !native_record_is_sensitive(text)) {
+            output.extend_from_slice(record);
+        } else {
+            withheld += 1;
+            output.extend_from_slice(
+                b"{\"diagnostic_record_withheld\":\"credential_auth_environment_or_unreadable\"}\n",
+            );
+        }
+    }
+    (output, withheld)
+}
+
+#[implements("FR-19430-AC-2", "FR-19430-AC-4")]
+fn capture_native_artifacts(
+    home: &Path,
+    output: &Path,
+    binding: NativeCaptureBinding,
+    limits: NativeCaptureLimits,
+) -> Result<NativeCaptureManifest> {
+    fs::create_dir(output)?;
+    let mut observations = Vec::new();
+    if let Err(error) = native_evidence_home_is_unlinked(home) {
+        let status = if matches!(&error, Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
+        {
+            NativeCaptureStatus::Absent
+        } else {
+            NativeCaptureStatus::Refused
+        };
+        let manifest = NativeCaptureManifest {
+            schema: 1,
+            binding,
+            diagnostics_only: true,
+            capture_complete: false,
+            limits,
+            artifacts: vec![NativeCapturedArtifact {
+                source: home.into(),
+                status,
+                bound_thread: false,
+                artifact: None,
+                original_bytes: None,
+                retained_bytes: 0,
+                redacted: false,
+                withheld_records: 0,
+                detail: Some(error.to_string()),
+            }],
+        };
+        save_json(&output.join("manifest.json"), &manifest)?;
+        return Ok(manifest);
+    }
+    let mut candidates = Vec::new();
+    let mut entries = 0usize;
+    fn walk(
+        path: &Path,
+        files: &mut Vec<(PathBuf, bool)>,
+        observations: &mut Vec<NativeCapturedArtifact>,
+        entries: &mut usize,
+        depth: usize,
+        limits: NativeCaptureLimits,
+    ) {
+        let refusal = |source: &Path, status, detail: String| NativeCapturedArtifact {
+            source: source.into(),
+            status,
+            bound_thread: false,
+            artifact: None,
+            original_bytes: None,
+            retained_bytes: 0,
+            redacted: false,
+            withheld_records: 0,
+            detail: Some(detail),
+        };
+        if depth > limits.depth || *entries >= limits.entries {
+            observations.push(refusal(
+                path,
+                NativeCaptureStatus::Refused,
+                "transcript selection entry/depth bound exceeded".into(),
+            ));
+            return;
+        }
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                observations.push(refusal(
+                    path,
+                    NativeCaptureStatus::Refused,
+                    "linked native evidence path; not followed".into(),
+                ));
+            }
+            Ok(metadata) if metadata.is_dir() => match fs::read_dir(path) {
+                Ok(directory) => {
+                    for entry in directory {
+                        if *entries >= limits.entries {
+                            observations.push(refusal(
+                                path,
+                                NativeCaptureStatus::Refused,
+                                "transcript selection entry bound exceeded".into(),
+                            ));
+                            break;
+                        }
+                        *entries += 1;
+                        match entry {
+                            Ok(entry) => walk(
+                                &entry.path(),
+                                files,
+                                observations,
+                                entries,
+                                depth + 1,
+                                limits,
+                            ),
+                            Err(error) => observations.push(refusal(
+                                path,
+                                NativeCaptureStatus::Error,
+                                error.to_string(),
+                            )),
+                        }
+                    }
+                }
+                Err(error) => {
+                    observations.push(refusal(path, NativeCaptureStatus::Error, error.to_string()))
+                }
+            },
+            Ok(metadata)
+                if metadata.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|extension| extension == "jsonl") =>
+            {
+                if files.len() >= 128 {
+                    observations.push(refusal(
+                        path,
+                        NativeCaptureStatus::Refused,
+                        "native transcript file bound exceeded".into(),
+                    ));
+                } else {
+                    files.push((path.into(), true));
+                }
+            }
+            Ok(_) => observations.push(refusal(
+                path,
+                NativeCaptureStatus::Excluded,
+                "not a native JSONL transcript".into(),
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                observations.push(refusal(
+                    path,
+                    NativeCaptureStatus::Absent,
+                    "native transcript location absent".into(),
+                ))
+            }
+            Err(error) => {
+                observations.push(refusal(path, NativeCaptureStatus::Error, error.to_string()))
+            }
+        }
+    }
+    let walk_limits = NativeCaptureLimits {
+        entries: limits.entries.saturating_sub(NATIVE_LOG_FILES.len()),
+        ..limits
+    };
+    walk(
+        &home.join("sessions"),
+        &mut candidates,
+        &mut observations,
+        &mut entries,
+        0,
+        walk_limits,
+    );
+    let log_root = home.join("log");
+    if fs::symlink_metadata(&log_root).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        observations.push(NativeCapturedArtifact {
+            source: log_root,
+            status: NativeCaptureStatus::Refused,
+            bound_thread: false,
+            artifact: None,
+            original_bytes: None,
+            retained_bytes: 0,
+            redacted: false,
+            withheld_records: 0,
+            detail: Some("linked log directory; not followed".into()),
+        });
+    } else {
+        for name in NATIVE_LOG_FILES {
+            candidates.push((log_root.join(name), false));
+        }
+    }
+    candidates.sort_by(|(left, left_transcript), (right, right_transcript)| {
+        right_transcript
+            .cmp(left_transcript)
+            .then_with(|| left.cmp(right))
+    });
+    let mut loaded = Vec::new();
+    let mut total = 0u64;
+    for (path, transcript) in candidates {
+        let mut observation = NativeCapturedArtifact {
+            source: path.clone(),
+            status: NativeCaptureStatus::Error,
+            bound_thread: false,
+            artifact: None,
+            original_bytes: None,
+            retained_bytes: 0,
+            redacted: false,
+            withheld_records: 0,
+            detail: None,
+        };
+        let read = (|| {
+            let metadata = fs::symlink_metadata(&path)?;
+            observation.original_bytes = Some(metadata.len());
+            if !metadata.is_file() {
+                observation.status = NativeCaptureStatus::Refused;
+                return Err(Error::Input(
+                    "non-file or linked native artifact; not followed",
+                ));
+            }
+            let remaining = limits.total_bytes.saturating_sub(total);
+            let bound = limits.file_bytes.min(remaining);
+            if bound == 0 {
+                observation.status = NativeCaptureStatus::Refused;
+                return Err(Error::Input(
+                    "native evidence aggregate byte bound exceeded",
+                ));
+            }
+            let mut bytes = Vec::new();
+            File::open(&path)?.take(bound + 1).read_to_end(&mut bytes)?;
+            let bound = usize::try_from(bound)
+                .map_err(|_| Error::Input("native evidence bound conversion"))?;
+            let truncated = bytes.len() > bound
+                || metadata.len()
+                    > u64::try_from(bytes.len())
+                        .map_err(|_| Error::Input("native evidence length conversion"))?;
+            total += u64::try_from(bytes.len().min(bound))
+                .map_err(|_| Error::Input("native evidence length conversion"))?;
+            if transcript {
+                (
+                    observation.status,
+                    observation.bound_thread,
+                    observation.detail,
+                ) = classify_native_transcript(&bytes, &binding.recipient.thread_id, truncated);
+            } else {
+                observation.status = if truncated {
+                    NativeCaptureStatus::Incomplete
+                } else {
+                    NativeCaptureStatus::Captured
+                };
+                observation.detail =
+                    Some("workload log only; no native execution outcome inferred".into());
+            }
+            let (redacted, withheld) = redact_native_records(&bytes);
+            observation.redacted = withheld > 0;
+            observation.withheld_records = withheld;
+            Ok::<_, Error>(redacted)
+        })();
+        match read {
+            Ok(bytes) => loaded.push((observation, transcript, bytes)),
+            Err(error) => {
+                if observation.status != NativeCaptureStatus::Refused {
+                    observation.status = NativeCaptureStatus::Error;
+                }
+                if let Error::Io(io) = &error
+                    && io.kind() == std::io::ErrorKind::NotFound
+                {
+                    observation.status = NativeCaptureStatus::Absent;
+                }
+                observation.detail = Some(error.to_string());
+                observations.push(observation);
+            }
+        }
+    }
+    let matching = loaded
+        .iter()
+        .filter(|(observation, transcript, _)| *transcript && observation.bound_thread)
+        .count();
+    let mut exported = 0u64;
+    for (mut observation, transcript, bytes) in loaded {
+        if transcript && observation.bound_thread && matching > 1 {
+            observation.status = NativeCaptureStatus::Refused;
+            observation.bound_thread = false;
+            observation.detail =
+                Some("multiple artifacts claim the original thread; content withheld".into());
+        }
+        if (!transcript || observation.bound_thread)
+            && matches!(
+                observation.status,
+                NativeCaptureStatus::Captured
+                    | NativeCaptureStatus::Malformed
+                    | NativeCaptureStatus::Incomplete
+            )
+        {
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| Error::Input("redacted native artifact is not UTF8"))?;
+            let bound = usize::try_from(
+                limits
+                    .file_bytes
+                    .min(limits.total_bytes.saturating_sub(exported)),
+            )
+            .map_err(|_| Error::Input("native export bound overflow"))?;
+            let mut retained = bytes.len().min(bound);
+            while !text.is_char_boundary(retained) {
+                retained -= 1;
+            }
+            if retained < bytes.len() {
+                observation.status = NativeCaptureStatus::Incomplete;
+                observation.detail =
+                    Some("redacted native evidence reached export byte bound".into());
+            }
+            let artifact = format!(
+                "artifact-{}.{}",
+                observations.len(),
+                if transcript { "jsonl" } else { "log" }
+            );
+            private_write(&output.join(&artifact), &bytes[..retained])?;
+            observation.retained_bytes = u64::try_from(retained)
+                .map_err(|_| Error::Input("retained native bytes overflow"))?;
+            exported += observation.retained_bytes;
+            observation.artifact = Some(artifact);
+        }
+        observations.push(observation);
+    }
+    if matching == 0 {
+        observations.push(NativeCapturedArtifact {
+            source: home.join("sessions"),
+            status: NativeCaptureStatus::Absent,
+            bound_thread: false,
+            artifact: None,
+            original_bytes: None,
+            retained_bytes: 0,
+            redacted: false,
+            withheld_records: 0,
+            detail: Some("no artifact bound to the original registered thread".into()),
+        });
+    }
+    let capture_complete = observations
+        .iter()
+        .filter(|item| item.bound_thread && item.status == NativeCaptureStatus::Captured)
+        .count()
+        == 1
+        && !observations.iter().any(|item| {
+            matches!(
+                item.status,
+                NativeCaptureStatus::Error
+                    | NativeCaptureStatus::Refused
+                    | NativeCaptureStatus::Incomplete
+                    | NativeCaptureStatus::Malformed
+            )
+        });
+    let manifest = NativeCaptureManifest {
+        schema: 1,
+        binding,
+        diagnostics_only: true,
+        capture_complete,
+        limits,
+        artifacts: observations,
+    };
+    save_json(&output.join("manifest.json"), &manifest)?;
+    Ok(manifest)
+}
+
+#[implements("FR-19430-AC-2", "FR-19430-AC-4")]
+fn collect_owned_native_artifacts(binding_json: &str, stage: &str) -> Result<()> {
+    if binding_json.len() > 16 * 1024 || !matches!(stage, "before-stop" | "cleanup") {
+        return Err(Error::Input("invalid native capture binding or stage"));
+    }
+    let binding: NativeCaptureBinding = serde_json::from_str(binding_json)?;
+    binding.recipient.validate()?;
+    if !safe_name(&binding.run_id, 12)
+        || binding.workload_id.len() != 64
+        || !binding
+            .workload_id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+        || binding.recipient.gateway != format!("factory-relay-{}", binding.run_id)
+        || binding.recipient.sandbox_name != format!("relay-{}", binding.run_id)
+        || read_bounded(Path::new("/sandbox/fixture-ready"), 64)? != binding.run_id.as_bytes()
+    {
+        return Err(Error::Assertion(
+            "native capture is not the exact run-owned fixture",
+        ));
+    }
+    capture_native_artifacts(
+        Path::new(NATIVE_CODEX_HOME),
+        &PathBuf::from(format!("/sandbox/native-artifacts-{stage}")),
+        binding,
+        NATIVE_CAPTURE_LIMITS,
+    )?;
+    Ok(())
 }
 
 #[implements("FR-19430-AC-2", "FR-19430-AC-7")]
@@ -454,6 +1086,7 @@ impl Lab {
             watcher_process: None,
             sandbox_created: false,
             sandbox_id: None,
+            native_recipient: None,
             image_created: false,
             extraction_created: false,
             control_created: false,
@@ -1115,6 +1748,7 @@ impl Lab {
                 "CLI registration did not retain the exact native handle",
             ));
         }
+        self.native_recipient = Some(recipient.clone());
         Ok((recipient, name))
     }
 
@@ -1494,6 +2128,7 @@ impl Lab {
                 "native Responses producer trace does not contain exactly initial and original input",
             ));
         }
+        self.retain_fixture_diagnostics("before-stop")?;
         self.shell(
             "sandbox-stop",
             &["sandbox".into(), "stop".into(), self.sandbox()],
@@ -1623,7 +2258,12 @@ impl Lab {
         Ok(())
     }
 
-    fn retain_fixture_diagnostics(&mut self) -> Result<()> {
+    fn retain_fixture_diagnostics(&mut self, stage: &str) -> Result<()> {
+        let prefix = if stage == "cleanup" {
+            String::new()
+        } else {
+            format!("{stage}-")
+        };
         let mut selectors = vec![
             "ps".into(),
             "--all".into(),
@@ -1647,7 +2287,17 @@ impl Lab {
             .map_err(|_| Error::Assertion("Docker workload identity is not UTF-8"))?;
         let ids: Vec<_> = text.split_whitespace().collect();
         let id = match ids.as_slice() {
-            [] => return Ok(()),
+            [] => {
+                save_json(
+                    &self
+                        .config
+                        .evidence_dir
+                        .join(format!("native-capture-{stage}-selection.json")),
+                    &json!({"status":NativeCaptureStatus::Absent,"run_id":self.config.run_id,"recipient":self.native_recipient,
+                        "detail":"exact owned workload absent; no native files read"}),
+                )?;
+                return Ok(());
+            }
             [id] if id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
                 (*id).to_owned()
             }
@@ -1682,7 +2332,7 @@ impl Lab {
             &self
                 .config
                 .evidence_dir
-                .join("fixture-workload-identity.json"),
+                .join(format!("{prefix}fixture-workload-identity.json")),
             &labels,
         )?;
         self.docker(
@@ -1697,11 +2347,103 @@ impl Lab {
                     format!("{id}:/sandbox/{name}"),
                     self.config
                         .evidence_dir
-                        .join(name)
+                        .join(format!("{prefix}{name}"))
                         .to_string_lossy()
                         .into_owned(),
                 ],
             )?;
+        }
+        self.retain_target_native_files(&id, stage)?;
+        Ok(())
+    }
+
+    #[implements("FR-19430-AC-2", "FR-19430-AC-4")]
+    fn retain_target_native_files(&mut self, id: &str, stage: &str) -> Result<()> {
+        let selection = self
+            .config
+            .evidence_dir
+            .join(format!("native-capture-{stage}-selection.json"));
+        let Some(recipient) = self.native_recipient.clone() else {
+            save_json(
+                &selection,
+                &json!({"status":NativeCaptureStatus::Absent,"run_id":self.config.run_id,
+                "workload_id":id,"detail":"no registered original thread; native home not read"}),
+            )?;
+            return Ok(());
+        };
+        let binding = NativeCaptureBinding {
+            run_id: self.config.run_id.clone(),
+            workload_id: id.into(),
+            recipient,
+        };
+        if self.sandbox_id.as_deref() != Some(binding.recipient.sandbox_id.as_str()) {
+            return Err(Error::Assertion(
+                "native capture does not match original registered sandbox",
+            ));
+        }
+        let running = self.docker(
+            "native-capture-running",
+            &[
+                "inspect".into(),
+                "--format".into(),
+                "{{.State.Running}}".into(),
+                id.into(),
+            ],
+        )?;
+        if running != b"true\n" {
+            save_json(
+                &selection,
+                &json!({"status":NativeCaptureStatus::Absent,"binding":binding,
+                "detail":"owned workload is not running; no full-home fallback or native execution attempted"}),
+            )?;
+            return Ok(());
+        }
+        let executed = self.docker(
+            "native-capture-read-only",
+            &[
+                "exec".into(),
+                id.into(),
+                format!("{FIXTURE_ROOT}/runner"),
+                "capture-native-artifacts".into(),
+                serde_json::to_string(&binding)?,
+                stage.into(),
+            ],
+        );
+        if let Err(error) = executed {
+            save_json(
+                &selection,
+                &json!({"status":NativeCaptureStatus::Error,"binding":binding,"detail":error.to_string()}),
+            )?;
+            return Err(error);
+        }
+        let output = self
+            .config
+            .evidence_dir
+            .join(format!("native-artifacts-{stage}"));
+        self.docker(
+            "native-capture-export",
+            &[
+                "cp".into(),
+                format!("{id}:/sandbox/native-artifacts-{stage}"),
+                output.to_string_lossy().into_owned(),
+            ],
+        )?;
+        let manifest: NativeCaptureManifest =
+            serde_json::from_slice(&read_bounded(&output.join("manifest.json"), MAX_BODY)?)?;
+        if manifest.binding != binding || !manifest.diagnostics_only {
+            return Err(Error::Assertion(
+                "native capture manifest does not match immutable original binding",
+            ));
+        }
+        save_json(
+            &selection,
+            &json!({"binding":binding,"diagnostics_only":true,"capture_complete":manifest.capture_complete,
+            "manifest":output.join("manifest.json")}),
+        )?;
+        if !manifest.capture_complete {
+            return Err(Error::Assertion(
+                "native diagnostic capture incomplete; inspect typed manifest",
+            ));
         }
         Ok(())
     }
@@ -1779,7 +2521,7 @@ impl Lab {
             }
         }
         if self.sandbox_created {
-            if let Err(error) = self.retain_fixture_diagnostics() {
+            if let Err(error) = self.retain_fixture_diagnostics("cleanup") {
                 errors.push(format!("native diagnostic retention failed: {error}"));
             }
             let cleaned = (|| {
@@ -3987,6 +4729,13 @@ fn main() -> ExitCode {
             .to_str()
             .ok_or(Error::Input("fixture run ID is not UTF-8"))
             .and_then(|run_id| fixture(run_id).map(|()| true)),
+        [mode, binding, stage] if mode == "capture-native-artifacts" => binding
+            .to_str()
+            .zip(stage.to_str())
+            .ok_or(Error::Input("native capture arguments are not UTF8"))
+            .and_then(|(binding, stage)| {
+                collect_owned_native_artifacts(binding, stage).map(|()| true)
+            }),
         [mode, run_id] if mode == "control" => run_id
             .to_str()
             .ok_or(Error::Input("control run ID is not UTF-8"))
@@ -4104,6 +4853,385 @@ mod tests {
         json!({"id":"cli:api:snapshot","result":{"type":"session_snapshot","snapshot":{
             "version":"0.9.1","protocol":22,"agents":[],"workspaces":[],"tabs":[],"panes":[],"layouts":[],
             "focused_pane_id":null,"focused_tab_id":null,"focused_workspace_id":null}}})
+    }
+
+    fn native_capture_binding() -> NativeCaptureBinding {
+        NativeCaptureBinding {
+            run_id: "q1".into(),
+            workload_id: "1".repeat(64),
+            recipient: OpenShellRecipient {
+                gateway: "factory-relay-q1".into(),
+                workspace: "default".into(),
+                sandbox_name: "relay-q1".into(),
+                sandbox_id: "immutable".into(),
+                thread_id: "original".into(),
+                lane: "relay-q1:qualification:recipient".into(),
+            },
+        }
+    }
+
+    fn native_capture_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let root = tempfile::tempdir().expect("private capture fixture");
+        let canonical = root.path().canonicalize().expect("unlinked private root");
+        let home = canonical.join("home");
+        fs::create_dir_all(home.join("sessions/day")).expect("native transcript root");
+        fs::create_dir(home.join("log")).expect("native log root");
+        (root, home, canonical.join("export"))
+    }
+
+    fn native_capture_transcript(thread: &str) -> Vec<u8> {
+        format!(
+            "{}\n{}\n",
+            json!({"type":"session_meta","ordinal":0,"payload":{"id":thread,"session_id":thread}}),
+            json!({"type":"event_msg","ordinal":1,"payload":{"type":"task_started"}})
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-2", "FR-19430-AC-4")]
+    fn native_capture_selects_original_metadata_and_exact_log_allowlist_only() {
+        let (_root, home, output) = native_capture_home();
+        private_write(
+            &home.join("sessions/day/original.jsonl"),
+            &native_capture_transcript("original"),
+        )
+        .expect("original history");
+        private_write(
+            &home.join("sessions/day/other.jsonl"),
+            &native_capture_transcript("unrelated"),
+        )
+        .expect("unrelated history");
+        for name in ["auth.json", "config.toml", "logs_2.sqlite", "run-token"] {
+            private_write(&home.join(name), b"must never be exported")
+                .expect("excluded home artifact");
+        }
+        private_write(
+            &home.join("log/codex-login.log"),
+            b"login material must not be exported",
+        )
+        .expect("excluded login log");
+        private_write(&home.join("log/codex-logs.log"), b"native diagnostic\n")
+            .expect("allowlisted log");
+        let binding = native_capture_binding();
+        let manifest =
+            capture_native_artifacts(&home, &output, binding.clone(), NATIVE_CAPTURE_LIMITS)
+                .expect("bounded capture");
+        assert!(manifest.diagnostics_only && manifest.capture_complete);
+        assert_eq!(manifest.binding, binding);
+        assert_eq!(
+            manifest
+                .artifacts
+                .iter()
+                .filter(|item| item.bound_thread)
+                .count(),
+            1
+        );
+        assert!(
+            manifest
+                .artifacts
+                .iter()
+                .any(|item| item.status == NativeCaptureStatus::Excluded
+                    && item.source.ends_with("other.jsonl")
+                    && item.artifact.is_none())
+        );
+        for name in [
+            "auth.json",
+            "config.toml",
+            "logs_2.sqlite",
+            "run-token",
+            "codex-login.log",
+        ] {
+            assert!(
+                !manifest
+                    .artifacts
+                    .iter()
+                    .any(|item| item.source.ends_with(name))
+            );
+        }
+        assert_eq!(fs::read_dir(output).expect("export directory").count(), 3);
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn native_capture_keeps_malformed_and_partial_observations_without_claiming_credit() {
+        let mut malformed = native_capture_transcript("original");
+        malformed.extend_from_slice(b"{broken}\n");
+        assert_eq!(
+            classify_native_transcript(&malformed, "original", false).0,
+            NativeCaptureStatus::Malformed
+        );
+        assert!(classify_native_transcript(&malformed, "original", false).1);
+        assert_eq!(
+            classify_native_transcript(b"{unfinished", "original", false).0,
+            NativeCaptureStatus::Incomplete
+        );
+        assert!(!classify_native_transcript(b"{unfinished", "original", false).1);
+        let mut partial = native_capture_transcript("original");
+        partial.extend_from_slice(b"{unfinished");
+        assert_eq!(
+            classify_native_transcript(&partial, "original", false).0,
+            NativeCaptureStatus::Incomplete
+        );
+        assert_eq!(
+            classify_native_transcript(&native_capture_transcript("other"), "original", false).0,
+            NativeCaptureStatus::Excluded
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-2", "FR-19430-AC-4")]
+    fn native_capture_refuses_duplicate_original_identity_before_export() {
+        let (_root, home, output) = native_capture_home();
+        for name in ["one.jsonl", "two.jsonl"] {
+            private_write(
+                &home.join("sessions/day").join(name),
+                &native_capture_transcript("original"),
+            )
+            .expect("duplicate metadata fixture");
+        }
+        let manifest = capture_native_artifacts(
+            &home,
+            &output,
+            native_capture_binding(),
+            NATIVE_CAPTURE_LIMITS,
+        )
+        .expect("refusal manifest");
+        assert!(!manifest.capture_complete);
+        assert_eq!(
+            manifest
+                .artifacts
+                .iter()
+                .filter(|item| item.status == NativeCaptureStatus::Refused)
+                .count(),
+            2
+        );
+        assert!(
+            manifest
+                .artifacts
+                .iter()
+                .all(|item| item.artifact.is_none())
+        );
+        assert_eq!(fs::read_dir(output).expect("manifest only").count(), 1);
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-2", "FR-19430-AC-4")]
+    fn native_capture_does_not_follow_links_into_other_homes_or_logs() {
+        let (root, home, output) = native_capture_home();
+        let outside = root
+            .path()
+            .canonicalize()
+            .expect("private root")
+            .join("outside");
+        fs::create_dir(&outside).expect("outside test directory");
+        private_write(
+            &outside.join("private.jsonl"),
+            &native_capture_transcript("original"),
+        )
+        .expect("outside artifact");
+        std::os::unix::fs::symlink(
+            outside.join("private.jsonl"),
+            home.join("sessions/day/link.jsonl"),
+        )
+        .expect("linked transcript");
+        fs::remove_dir(home.join("log")).expect("replace log root");
+        std::os::unix::fs::symlink(&outside, home.join("log")).expect("linked log root");
+        let manifest = capture_native_artifacts(
+            &home,
+            &output,
+            native_capture_binding(),
+            NATIVE_CAPTURE_LIMITS,
+        )
+        .expect("explicit refusal");
+        assert!(!manifest.capture_complete);
+        assert!(
+            manifest
+                .artifacts
+                .iter()
+                .any(|item| item.status == NativeCaptureStatus::Refused)
+        );
+        assert!(
+            manifest
+                .artifacts
+                .iter()
+                .all(|item| item.artifact.is_none())
+        );
+        let linked_home = root
+            .path()
+            .canonicalize()
+            .expect("root")
+            .join("linked-home");
+        std::os::unix::fs::symlink(&home, &linked_home).expect("linked home");
+        let second = capture_native_artifacts(
+            &linked_home,
+            &output.with_file_name("second-export"),
+            native_capture_binding(),
+            NATIVE_CAPTURE_LIMITS,
+        )
+        .expect("home refusal manifest");
+        assert_eq!(second.artifacts[0].status, NativeCaptureStatus::Refused);
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn native_capture_bounds_and_redacts_before_artifacts_leave_the_actor() {
+        let (_root, home, output) = native_capture_home();
+        let mut bytes = native_capture_transcript("original");
+        bytes.extend(std::iter::repeat_n(b'x', 2048));
+        private_write(&home.join("sessions/day/original.jsonl"), &bytes).expect("bounded original");
+        private_write(
+            &home.join("log/codex-logs.log"),
+            "synthetic-relay-q1 ".repeat(128).as_bytes(),
+        )
+        .expect("redaction fixture bytes");
+        let limits = NativeCaptureLimits {
+            file_bytes: 256,
+            total_bytes: 512,
+            entries: 256,
+            depth: 8,
+        };
+        let manifest = capture_native_artifacts(&home, &output, native_capture_binding(), limits)
+            .expect("bounded partial capture");
+        assert!(!manifest.capture_complete);
+        assert!(
+            manifest
+                .artifacts
+                .iter()
+                .any(|item| item.status == NativeCaptureStatus::Incomplete)
+        );
+        assert!(manifest.artifacts.iter().any(|item| item.redacted));
+        assert!(
+            manifest
+                .artifacts
+                .iter()
+                .map(|item| item.retained_bytes)
+                .sum::<u64>()
+                <= limits.total_bytes
+        );
+        for item in &manifest.artifacts {
+            assert!(item.retained_bytes <= limits.file_bytes);
+            if let Some(artifact) = &item.artifact {
+                let bytes = fs::read(output.join(artifact)).expect("retained artifact");
+                assert!(
+                    !String::from_utf8(bytes)
+                        .expect("redacted UTF8")
+                        .contains("synthetic-relay-q1")
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn native_capture_withholds_every_partial_token_prefix_crossing_the_read_bound() {
+        let safe = "safe diagnostic\n";
+        for crossing in 0.."synthetic-relay-q1-hidden".len() {
+            let (_root, home, output) = native_capture_home();
+            let body = format!("{safe}boundary synthetic-relay-q1-hidden\n");
+            private_write(&home.join("log/codex-logs.log"), body.as_bytes())
+                .expect("crossing-bound fixture");
+            let limit = u64::try_from(safe.len() + "boundary ".len() + crossing)
+                .expect("bounded read limit");
+            let manifest = capture_native_artifacts(
+                &home,
+                &output,
+                native_capture_binding(),
+                NativeCaptureLimits {
+                    file_bytes: limit,
+                    ..NATIVE_CAPTURE_LIMITS
+                },
+            )
+            .expect("partial record withheld");
+            assert!(
+                manifest
+                    .artifacts
+                    .iter()
+                    .any(|item| item.withheld_records > 0)
+            );
+            for entry in fs::read_dir(&output).expect("bounded export") {
+                let text =
+                    fs::read_to_string(entry.expect("export entry").path()).expect("redacted text");
+                assert!(!text.contains("synthetic-"));
+                assert!(!text.contains("boundary s"));
+                assert!(!text.contains("hidden"));
+            }
+        }
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn native_capture_withholds_auth_credentials_and_environment_records_without_known_token_values()
+     {
+        let (_root, home, output) = native_capture_home();
+        let mut transcript = native_capture_transcript("original");
+        transcript.extend_from_slice(
+            b"{\"type\":\"response_item\",\"payload\":{\"api_key\":\"OPAQUE_A\"}}\n",
+        );
+        transcript.extend_from_slice(b"{\"type\":\"response_item\",\"payload\":{\"text\":\"Authorization: Bearer OPAQUE_B\"}}\n");
+        transcript.extend_from_slice(
+            b"{\"type\":\"response_item\",\"payload\":{\"environment\":{\"NAME\":\"OPAQUE_C\"}}}\n",
+        );
+        private_write(&home.join("sessions/day/original.jsonl"), &transcript)
+            .expect("credential-bearing records");
+        private_write(&home.join("log/codex-logs.log"), b"safe native error\nauth: OPAQUE_D\nACCESS_KEY=OPAQUE_E OTHER=value\nCookie: OPAQUE_F\n{\"env\":{\"NAME\":\"OPAQUE_G\"}}\n").expect("auth and environment dump fixture");
+        let manifest = capture_native_artifacts(
+            &home,
+            &output,
+            native_capture_binding(),
+            NATIVE_CAPTURE_LIMITS,
+        )
+        .expect("record withholding");
+        assert!(
+            manifest
+                .artifacts
+                .iter()
+                .map(|item| item.withheld_records)
+                .sum::<u64>()
+                >= 7
+        );
+        for entry in fs::read_dir(&output).expect("redacted exports") {
+            let text =
+                fs::read_to_string(entry.expect("export entry").path()).expect("redacted text");
+            assert!(!text.contains("OPAQUE_"));
+            assert!(!text.contains("ACCESS_KEY="));
+            assert!(!text.contains("Bearer"));
+        }
+        let retained = manifest
+            .artifacts
+            .iter()
+            .filter_map(|item| item.artifact.as_ref())
+            .map(|name| fs::read_to_string(output.join(name)).expect("retained diagnostic text"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(retained.contains("safe native error"));
+        assert!(retained.contains("diagnostic_record_withheld"));
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4")]
+    fn native_capture_records_absence_as_diagnostics_only_not_completion() {
+        let (_root, home, output) = native_capture_home();
+        let manifest = capture_native_artifacts(
+            &home,
+            &output,
+            native_capture_binding(),
+            NATIVE_CAPTURE_LIMITS,
+        )
+        .expect("absence manifest");
+        assert!(manifest.diagnostics_only && !manifest.capture_complete);
+        assert!(
+            manifest
+                .artifacts
+                .iter()
+                .all(|item| item.status == NativeCaptureStatus::Absent)
+        );
+        assert!(
+            manifest
+                .artifacts
+                .iter()
+                .all(|item| item.artifact.is_none())
+        );
     }
 
     fn native_prompt_records() -> Vec<Value> {

@@ -29,6 +29,7 @@ use relay_ops::{
     herdr_check::HerdrCheck,
     work::WorkObservation,
 };
+use serde::Serialize;
 
 use crate::deliver::{DeliverError, Deliverer};
 
@@ -491,7 +492,172 @@ pub(super) fn deliver_openshell_prepared_with_runner(
         prepare,
         &mut |_| Ok(()),
         &mut |_| Ok(()),
+        &mut |_| {},
     )
+}
+
+/// The actual process or output failure observed at the native exec boundary.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NativeFailureCategory {
+    Spawn,
+    Timeout,
+    Reported,
+    UnexpectedExit,
+    BadOutput,
+    NonzeroExit,
+    IncompleteOutput,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct NativeDiagnosticOutput {
+    bytes: usize,
+    text: String,
+    truncated: bool,
+}
+
+/// Observed native failure only; it carries no settlement or retry authority.
+#[derive(Debug, Serialize)]
+pub(super) struct NativeFailureDiagnostic {
+    category: NativeFailureCategory,
+    status: Option<i32>,
+    timeout_secs: Option<u64>,
+    detail: NativeDiagnosticOutput,
+    // The shared runner does not return partial streams on process errors.
+    stdout: Option<NativeDiagnosticOutput>,
+    stderr: Option<NativeDiagnosticOutput>,
+}
+
+#[implements("FR-19430-AC-4")]
+fn native_diagnostic_output(
+    bytes: &[u8],
+    text: &str,
+    env: &[relay_core::OpenShellExecEnv],
+    limit: usize,
+) -> NativeDiagnosticOutput {
+    let mut redactions: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
+    redactions.extend(
+        env.iter()
+            .map(|value| value.value.as_str())
+            .filter(|value| !value.is_empty()),
+    );
+    let mut safe = String::new();
+    let mut truncated = false;
+    for line in String::from_utf8_lossy(bytes).lines() {
+        let mut line = line.to_owned();
+        for value in &redactions {
+            line = line.replace(value, "[redacted]");
+            if let Ok(encoded) = serde_json::to_string(value) {
+                let escaped = &encoded[1..encoded.len() - 1];
+                if !escaped.is_empty() {
+                    line = line.replace(escaped, "[redacted]");
+                }
+            }
+        }
+        let lower = line.to_ascii_lowercase();
+        let assignment = line.split_once('=').is_some_and(|(key, _)| {
+            !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+        });
+        if assignment
+            || [
+                "authorization",
+                "auth",
+                "token",
+                "login",
+                "synthetic-",
+                "bearer ",
+                "api_key",
+                "apikey",
+                "access_token",
+                "refresh_token",
+                "password",
+                "credential",
+                "secret",
+                "cookie:",
+                "set-cookie",
+                "private key",
+                "environment:",
+                "process.env",
+                "\"env\"",
+                "\"environment\"",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+        {
+            line = "[sensitive output line omitted]".into();
+        }
+        if !safe.is_empty() {
+            safe.push('\n');
+        }
+        safe.push_str(&line);
+        if safe.len() > limit {
+            let mut end = limit;
+            while !safe.is_char_boundary(end) {
+                end -= 1;
+            }
+            safe.truncate(end);
+            truncated = true;
+            break;
+        }
+    }
+    NativeDiagnosticOutput {
+        bytes: bytes.len(),
+        text: safe,
+        truncated,
+    }
+}
+
+impl NativeFailureDiagnostic {
+    #[implements("FR-19430-AC-4")]
+    pub(super) fn process(
+        error: &ProcessError,
+        text: &str,
+        env: &[relay_core::OpenShellExecEnv],
+    ) -> Self {
+        let (category, status, timeout_secs) = match error {
+            ProcessError::Spawn { .. } => (NativeFailureCategory::Spawn, None, None),
+            ProcessError::Timeout { secs, .. } => {
+                (NativeFailureCategory::Timeout, None, Some(*secs))
+            }
+            ProcessError::Reported { .. } => (NativeFailureCategory::Reported, None, None),
+            ProcessError::UnexpectedExit { status, .. } => {
+                (NativeFailureCategory::UnexpectedExit, Some(*status), None)
+            }
+            ProcessError::BadOutput { .. } => (NativeFailureCategory::BadOutput, None, None),
+        };
+        Self {
+            category,
+            status,
+            timeout_secs,
+            detail: native_diagnostic_output(error.to_string().as_bytes(), text, env, 512),
+            stdout: None,
+            stderr: None,
+        }
+    }
+
+    #[implements("FR-19430-AC-4")]
+    fn output(
+        output: &herdr_cli::Output,
+        detail: &DeliverError,
+        text: &str,
+        env: &[relay_core::OpenShellExecEnv],
+    ) -> Self {
+        Self {
+            category: if output.success {
+                NativeFailureCategory::IncompleteOutput
+            } else {
+                NativeFailureCategory::NonzeroExit
+            },
+            status: Some(output.status_code),
+            timeout_secs: None,
+            detail: native_diagnostic_output(detail.to_string().as_bytes(), text, env, 512),
+            stdout: Some(native_diagnostic_output(&output.stdout, text, env, 4096)),
+            stderr: Some(native_diagnostic_output(&output.stderr, text, env, 4096)),
+        }
+    }
 }
 
 /// Record attributable completed output before querying recipient availability.
@@ -503,6 +669,7 @@ pub(super) fn deliver_openshell_recorded_with_runner(
     prepare: &mut crate::deliver::Preparation<'_>,
     record: &mut dyn FnMut(&crate::deliver::OpenShellDelivery) -> Result<(), DeliverError>,
     availability: &mut dyn FnMut(&str) -> Result<(), DeliverError>,
+    diagnostic: &mut dyn FnMut(&NativeFailureDiagnostic),
 ) -> Result<crate::deliver::OpenShellDelivery, DeliverError> {
     recipient
         .validate()
@@ -614,7 +781,7 @@ pub(super) fn deliver_openshell_recorded_with_runner(
         "resume".to_owned(),
         "--json".to_owned(),
         recipient.thread_id.clone(),
-        text,
+        text.clone(),
     ];
     let env_insert_at = exec
         .iter()
@@ -635,6 +802,7 @@ pub(super) fn deliver_openshell_recorded_with_runner(
     let output = runner
         .run("openshell", &exec_args, Duration::from_secs(30))
         .map_err(|error| {
+            diagnostic(&NativeFailureDiagnostic::process(&error, &text, exec_env));
             if matches!(error, ProcessError::Spawn { .. }) {
                 DeliverError::NotSent(error.to_string())
             } else {
@@ -645,6 +813,11 @@ pub(super) fn deliver_openshell_recorded_with_runner(
     // between completion and this separate availability read.
     let completed = parse_completed_codex_turn(&output.stdout, &recipient.thread_id);
     if !output.success && completed.is_err() {
+        if let Err(error) = &completed {
+            diagnostic(&NativeFailureDiagnostic::output(
+                &output, error, &text, exec_env,
+            ));
+        }
         if let Err(error) = require_identity(true) {
             availability(&error.to_string())?;
         }
@@ -657,6 +830,9 @@ pub(super) fn deliver_openshell_recorded_with_runner(
     let reply = match completed {
         Ok(reply) => reply,
         Err(error) => {
+            diagnostic(&NativeFailureDiagnostic::output(
+                &output, &error, &text, exec_env,
+            ));
             if let Err(identity) = require_identity(true) {
                 availability(&identity.to_string())?;
             }
@@ -943,6 +1119,7 @@ mod tests {
             &mut || Ok(Some("original message".to_owned().into())),
             &mut record,
             &mut |_| Ok(()),
+            &mut |_| {},
         )
         .unwrap();
         let recorded = recorded.unwrap();
@@ -972,6 +1149,134 @@ mod tests {
             "post-exec identity replacement cannot prove no execution: {result:?}"
         );
         assert_eq!(runner.calls.borrow().len(), 3);
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4", "FR-19430-AC-5")]
+    fn openshell_failure_diagnostic_preserves_status_and_redacts_before_output_bounds() {
+        let recipient = openshell_recipient();
+        let prompt = "private prompt first line\nprivate prompt second line";
+        let env = [relay_core::OpenShellExecEnv {
+            name: "SWM1465_FIXTURE_TOKEN".into(),
+            value: "synthetic-private-value".into(),
+        }];
+        for success in [false, true] {
+            let runner = runner(
+                r#"{"id":"sandbox-123","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#,
+            );
+            {
+                let mut outputs = runner.outputs.borrow_mut();
+                outputs[1].status_code = if success { 0 } else { 23 };
+                outputs[1].success = success;
+                outputs[1].stdout = format!(
+                    "not JSON {prompt} synthetic-private-value\n{}",
+                    "x".repeat(5000)
+                )
+                .into_bytes();
+                outputs[1].stderr = b"Authorization: Bearer undisclosed\nPATH=/private/environment\nactual native failure".to_vec();
+            }
+            let mut observations = Vec::new();
+            let result = deliver_openshell_recorded_with_runner(
+                &runner,
+                &recipient,
+                &env,
+                &mut || Ok(Some(prompt.to_owned().into())),
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+                &mut |diagnostic| observations.push(serde_json::to_value(diagnostic).unwrap()),
+            );
+            assert!(
+                matches!(result, Err(DeliverError::Ambiguous(_))),
+                "diagnostics cannot change possible-exec custody"
+            );
+            assert_eq!(observations.len(), 1);
+            let observed = &observations[0];
+            assert_eq!(
+                observed["category"],
+                if success {
+                    "incomplete_output"
+                } else {
+                    "nonzero_exit"
+                }
+            );
+            assert_eq!(observed["status"], if success { 0 } else { 23 });
+            assert_eq!(observed["stdout"]["truncated"], true);
+            assert!(observed["stdout"]["text"].as_str().unwrap().len() <= 4096);
+            assert!(
+                observed["stderr"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("actual native failure")
+            );
+            let encoded = serde_json::to_string(observed).unwrap();
+            for withheld in [
+                "private prompt",
+                "synthetic-private-value",
+                "undisclosed",
+                "/private/environment",
+            ] {
+                assert!(
+                    !encoded.contains(withheld),
+                    "sensitive input leaked: {withheld}"
+                );
+            }
+        }
+        let crossing = native_diagnostic_output(
+            format!("{}synthetic-private-value", "x".repeat(4090)).as_bytes(),
+            prompt,
+            &env,
+            4096,
+        );
+        assert!(crossing.truncated);
+        assert_eq!(crossing.text.len(), 4096);
+        assert!(
+            !crossing.text.contains("synthe"),
+            "a secret crossing the byte limit must be redacted before truncation"
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4", "FR-19430-AC-5")]
+    fn openshell_timeout_diagnostic_reports_observed_category_without_invented_streams() {
+        struct TimeoutRunner(std::cell::Cell<usize>);
+        impl herdr_cli::ProcessRunner for TimeoutRunner {
+            fn run(
+                &self,
+                _: &str,
+                _: &[&str],
+                _: Duration,
+            ) -> Result<herdr_cli::Output, ProcessError> {
+                let call = self.0.get();
+                self.0.set(call + 1);
+                if call == 0 {
+                    Ok(herdr_cli::Output { status_code: 0, success: true,
+                        stdout: br#"{"id":"sandbox-123","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#.to_vec(), stderr: Vec::new() })
+                } else {
+                    Err(ProcessError::Timeout {
+                        program: "openshell".into(),
+                        secs: 30,
+                    })
+                }
+            }
+        }
+        let runner = TimeoutRunner(std::cell::Cell::new(0));
+        let mut observations = Vec::new();
+        let result = deliver_openshell_recorded_with_runner(
+            &runner,
+            &openshell_recipient(),
+            &[],
+            &mut || Ok(Some("original prompt".to_owned().into())),
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+            &mut |diagnostic| observations.push(serde_json::to_value(diagnostic).unwrap()),
+        );
+        assert!(matches!(result, Err(DeliverError::Ambiguous(_))));
+        assert_eq!(runner.0.get(), 2);
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0]["category"], "timeout");
+        assert_eq!(observations[0]["timeout_secs"], 30);
+        assert!(observations[0]["status"].is_null());
+        assert!(observations[0]["stdout"].is_null() && observations[0]["stderr"].is_null());
     }
 
     #[test]

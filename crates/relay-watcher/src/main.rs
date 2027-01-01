@@ -306,6 +306,35 @@ struct NativeResult {
     result: Result<deliver::OpenShellDelivery, deliver::DeliverError>,
 }
 
+#[implements("FR-19430-AC-4")]
+fn native_diagnostic_line(
+    task: &NativeTask,
+    diagnostic: &herdr::NativeFailureDiagnostic,
+) -> String {
+    #[derive(serde::Serialize)]
+    struct Observation<'a> {
+        operation: String,
+        attempt_id: u64,
+        diagnostic: &'a herdr::NativeFailureDiagnostic,
+    }
+    let observation = Observation {
+        operation: relay_core::native_operation::NativeOperation::binding_key(
+            &task.lead,
+            task.batch.get(),
+            task.attempt_id,
+        ),
+        attempt_id: task.attempt_id,
+        diagnostic,
+    };
+    match serde_json::to_string(&observation) {
+        Ok(line) => format!("native delivery diagnostic {line}"),
+        Err(_) => format!(
+            "native delivery diagnostic encoding failed for {} attempt {}",
+            observation.operation, task.attempt_id
+        ),
+    }
+}
+
 #[implements("FR-081-AC-5")]
 fn prepare_native_task(
     relay: &mut Relay,
@@ -789,6 +818,9 @@ impl WatcherState {
                                 relay
                                     .observe_native_recipient_unavailable(&key, detail)
                                     .map_err(|error| DeliverError::Ambiguous(error.to_string()))
+                            },
+                            &mut |diagnostic| {
+                                eprintln!("{}", native_diagnostic_line(&task, diagnostic))
                             },
                         );
                         if let Some((url, prefix)) = &connection {
@@ -5675,6 +5707,94 @@ mod tests {
             };
         settle_native_pending(&mut relay, &mut state, &mut |_| {});
         assert_eq!(relay.inflight_len(&registration.name).unwrap(), 1);
+        assert_eq!(relay.inbox_len(&registration.name).unwrap(), 0);
+        let now = now_ms();
+        let events = relay
+            .receipt_export(&relay_core::receipts::ReceiptRequest {
+                since_ms: now.saturating_sub(60_000),
+                until_ms: now,
+                now_ms: now,
+                page_size: 100,
+                after: None,
+            })
+            .unwrap();
+        assert!(!events.events.iter().any(|receipt| matches!(
+            receipt.event.outcome,
+            relay_core::receipts::ReceiptOutcome::Delivered
+                | relay_core::receipts::ReceiptOutcome::Acknowledged
+        )));
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4", "FR-19430-AC-5")]
+    fn native_failure_diagnostic_keeps_original_ambiguous_without_receipts_or_settlement() {
+        let Some(mut relay) = test_relay("native-failure-diagnostic") else {
+            return;
+        };
+        let (registration, recipient) = native_registration(
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "diagnostic-native",
+            "diagnostic-immutable",
+        );
+        relay
+            .register_openshell(&registration, &recipient, &[])
+            .unwrap();
+        relay
+            .send(&Message {
+                from: "sender".parse().unwrap(),
+                to: Target::Agent(registration.name.clone()),
+                text: "private original body".into(),
+                sent_at_ms: now_ms(),
+                forwarded: false,
+                assignment: None,
+            })
+            .unwrap();
+        let popped = relay
+            .pop_inbox_budget(
+                &registration.name,
+                NATIVE_BATCH,
+                MAX_PROMPT_BYTES,
+                Claim::new(Popper::Watcher),
+            )
+            .unwrap();
+        let task = NativeTask {
+            recipient,
+            exec_env: Vec::new(),
+            lead: registration.name.clone(),
+            batch: popped.batch.unwrap(),
+            attempt_id: 17,
+            book: AddressBook::default(),
+        };
+        assert!(prepare_native_task(&mut relay, &task).unwrap().is_some());
+        let original = relay.native_operations().unwrap().remove(0);
+        let error = herdr_cli::ProcessError::Timeout {
+            program: "openshell".into(),
+            secs: 30,
+        };
+        let diagnostic =
+            herdr::NativeFailureDiagnostic::process(&error, "private original body", &[]);
+        let line = native_diagnostic_line(&task, &diagnostic);
+        let observed: serde_json::Value =
+            serde_json::from_str(line.strip_prefix("native delivery diagnostic ").unwrap())
+                .unwrap();
+        assert_eq!(observed["operation"], original.key());
+        assert_eq!(observed["attempt_id"], 17);
+        assert_eq!(observed["diagnostic"]["category"], "timeout");
+        assert!(!line.contains("private original body"));
+        persist_native_result(
+            &mut relay,
+            &task,
+            &Err(DeliverError::Ambiguous(error.to_string())),
+        )
+        .unwrap();
+        let retained = relay.native_operations().unwrap().remove(0);
+        assert_eq!(retained.key(), original.key());
+        assert_eq!(retained.originals, original.originals);
+        assert_eq!(
+            retained.outcome,
+            relay_core::native_operation::NativeOutcome::Ambiguous
+        );
+        assert!(!retained.settled && !retained.receipts_committed);
         assert_eq!(relay.inbox_len(&registration.name).unwrap(), 0);
         let now = now_ms();
         let events = relay
