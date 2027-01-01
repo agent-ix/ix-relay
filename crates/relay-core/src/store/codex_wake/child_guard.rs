@@ -249,7 +249,9 @@ mod tests {
 
     use super::*;
 
-    fn fixture() -> (Value, WorkBinding, AssignmentEpochs) {
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    fn fixture() -> TestResult<(Value, WorkBinding, AssignmentEpochs)> {
         let binding = Binding {
             machine: "titan".into(),
             pane: "w1:p1".into(),
@@ -258,7 +260,7 @@ mod tests {
             kind: "codex".into(),
             address: "titan:factory:fixture".into(),
         };
-        let recipient = serde_json::from_value(serde_json::to_value(&binding).unwrap()).unwrap();
+        let recipient = serde_json::from_value(serde_json::to_value(&binding)?)?;
         let scope = AssignmentEpochs {
             revision: "1".into(),
             set_at_ms: 1,
@@ -267,7 +269,15 @@ mod tests {
         let journal = json!({"schema":2,"revision":1,
             "coverage":{"program":"FACTORY","binding":binding,"hook_digest":"a".repeat(64),"established_at_ms":1},
             "calls":[],"repairs":[],"conflicting":false});
-        (journal, recipient, scope)
+        Ok((journal, recipient, scope))
+    }
+
+    fn remove(journal: &mut Value, field: &str) -> TestResult {
+        let object = journal
+            .as_object_mut()
+            .ok_or("fixture journal is not an object")?;
+        assert!(object.remove(field).is_some(), "fixture omitted {field}");
+        Ok(())
     }
 
     fn accepts(journal: &Value, recipient: &WorkBinding, scope: &AssignmentEpochs) -> bool {
@@ -283,11 +293,11 @@ mod tests {
 
     #[test]
     #[trace("FR-078-AC-14")]
-    fn paired_frame_accepts_shared_binding_and_producer_defaults() {
-        let (mut journal, recipient, scope) = fixture();
+    fn paired_frame_accepts_shared_binding_and_producer_defaults() -> TestResult {
+        let (mut journal, recipient, scope) = fixture()?;
         assert!(accepts(&journal, &recipient, &scope));
-        journal.as_object_mut().unwrap().remove("repairs");
-        journal.as_object_mut().unwrap().remove("conflicting");
+        remove(&mut journal, "repairs")?;
+        remove(&mut journal, "conflicting")?;
         assert!(accepts(&journal, &recipient, &scope));
         journal["revision"] = json!(2);
         journal["repairs"] = json!([{"schema":1,
@@ -295,12 +305,13 @@ mod tests {
             "child_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","kind":"delivery","tickets":["SWM-1389"],
             "source":"declared_repair","call":null,"envelope_sha256":"b".repeat(64),"committed_at_ms":2}]);
         assert!(accepts(&journal, &recipient, &scope));
+        Ok(())
     }
 
     #[test]
     #[trace("FR-078-AC-14")]
-    fn pending_and_recovered_receipts_are_opaque_wire_evidence() {
-        let (mut journal, recipient, scope) = fixture();
+    fn pending_and_recovered_receipts_are_opaque_wire_evidence() -> TestResult {
+        let (mut journal, recipient, scope) = fixture()?;
         let observation = json!({"outcome":{"outcome":"spawned","child":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},"observed_at_ms":3});
         let parent = json!({"program":"FACTORY","binding":journal["coverage"]["binding"],"assignment":scope});
         for recovered in [false, true] {
@@ -313,12 +324,13 @@ mod tests {
             // Frame acceptance supplies neither a Board occupancy result nor an effect.
             assert!(accepts(&journal, &recipient, &scope));
         }
+        Ok(())
     }
 
     #[test]
     #[trace("FR-078-AC-14")]
-    fn paired_frame_refuses_legacy_malformed_and_wrong_parent_headers() {
-        let (journal, recipient, scope) = fixture();
+    fn paired_frame_refuses_legacy_malformed_and_wrong_parent_headers() -> TestResult {
+        let (journal, recipient, scope) = fixture()?;
         let mut invalid = Vec::new();
         for (field, value) in [
             ("schema", json!(3)),
@@ -351,11 +363,11 @@ mod tests {
         }
         for field in ["calls", "coverage"] {
             let mut changed = journal.clone();
-            changed.as_object_mut().unwrap().remove(field);
+            remove(&mut changed, field)?;
             invalid.push(changed);
         }
         let mut legacy = journal.clone();
-        legacy.as_object_mut().unwrap().remove("calls");
+        remove(&mut legacy, "calls")?;
         legacy["attempts"] = json!([]);
         legacy["children"] = json!([]);
         invalid.push(legacy);
@@ -388,15 +400,17 @@ mod tests {
                 &recipient
             ));
         }
+        Ok(())
     }
 
     #[test]
     #[trace("FR-078-AC-8", "FR-078-AC-14")]
-    fn original_coverage_pid_does_not_replace_successor_identity_guards() {
-        let (journal, mut successor, scope) = fixture();
+    fn original_coverage_pid_does_not_replace_successor_identity_guards() -> TestResult {
+        let (journal, mut successor, scope) = fixture()?;
         successor.process_id += 1;
         assert!(accepts(&journal, &successor, &scope));
-        successor.session = "another-thread".parse().unwrap();
+        successor.session = "another-thread".parse()?;
         assert!(!accepts(&journal, &successor, &scope));
+        Ok(())
     }
 }
