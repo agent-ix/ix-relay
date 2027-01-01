@@ -1232,6 +1232,132 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-1576-AC-4", "FR-043-AC-3", "FR-043-AC-4")]
+    fn unchanged_physical_location_dispatches_only_independent_native_presence() {
+        let mut world = QualifiedBus::new("relink-unchanged-physical-location");
+        let layout = one_session("start", "sess-A3");
+        let metadata = relay_ops::enrollment::registrations(layout.view.as_ref().unwrap())
+            .unwrap()
+            .remove(0);
+        let record = NativeRecord::new(metadata);
+        let live = world.live(&record);
+        let calls = world.owner.calls().len();
+        let mut later = record.clone();
+        later.metadata.last_seen_ms += 1000;
+        later
+            .metadata
+            .place
+            .as_mut()
+            .unwrap()
+            .herdr_ids
+            .as_mut()
+            .unwrap()
+            .verified_at_ms += 1000;
+        world.set_source(&later);
+        let mut regs = vec![later.metadata.clone()];
+        let mut state = WatcherState::default();
+        refresh(&mut world, &FakeHerdr(Ok(layout)), &mut state, &mut regs)
+            .0
+            .unwrap();
+        let current = world.state(&record);
+        assert_eq!(current.pane, live.pane);
+        assert_eq!(current.binding.native, live.binding.native);
+        assert_eq!(
+            current.processed.last().unwrap().disposition.source,
+            "M16-T06"
+        );
+        assert_eq!(
+            &world.owner.calls()[calls..],
+            &[relay_core::native_start::RegistrationObservationKind::NativePresence]
+        );
+        assert!(
+            world
+                .bus
+                .relay
+                .recent_moves(100)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        assert!(
+            world
+                .hash()
+                .keys()
+                .all(|field| !field.starts_with("scope-follow/"))
+        );
+    }
+
+    #[test]
+    #[trace("FR-1576-AC-4", "FR-043-AC-4")]
+    fn unchanged_location_and_new_timestamp_cannot_replace_native_presence_or_policy() {
+        for missing_policy in [false, true] {
+            let mut world = QualifiedBus::new("relink-no-presence-authority");
+            let layout = one_session("start", "sess-A3");
+            let metadata = relay_ops::enrollment::registrations(layout.view.as_ref().unwrap())
+                .unwrap()
+                .remove(0);
+            let record = NativeRecord::new(metadata);
+            let live = world.live(&record);
+            if missing_policy {
+                let mut unapproved = policies();
+                unapproved.registration.as_mut().unwrap().heartbeat = None;
+                world.bus.relay = Relay::connect(&world.bus.url, Duration::from_secs(3))
+                    .unwrap()
+                    .with_prefix(world.bus.prefix.clone())
+                    .with_machine_policies(unapproved)
+                    .with_registration_owner(world.owner.clone());
+            } else {
+                world.native_v1();
+            }
+            let mut later = record.clone();
+            later.metadata.last_seen_ms += 1000;
+            later
+                .metadata
+                .place
+                .as_mut()
+                .unwrap()
+                .herdr_ids
+                .as_mut()
+                .unwrap()
+                .verified_at_ms += 1000;
+            world.set_source(&later);
+            let mut regs = vec![later.metadata];
+            let (result, lines) = refresh(
+                &mut world,
+                &FakeHerdr(Ok(layout)),
+                &mut WatcherState::default(),
+                &mut regs,
+            );
+            if let Err(error) = result {
+                assert!(
+                    matches!(error, relay_core::Error::Machine(ref refusal) if refusal.code == RejectionCode::EvidenceUnknown)
+                );
+            }
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("owning registration observation refused"))
+            );
+            assert_eq!(world.state(&record), live);
+            assert!(
+                world
+                    .bus
+                    .relay
+                    .recent_moves(100)
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
+            assert!(
+                world
+                    .hash()
+                    .keys()
+                    .all(|field| !field.starts_with("scope-follow/"))
+            );
+        }
+    }
+
+    #[test]
     #[trace("FR-043-AC-2", "FR-043-AC-6", "FR-1576-AC-4")]
     fn unqualified_relink_and_replacement_observations_log_once_and_preserve_the_committed_generation()
      {

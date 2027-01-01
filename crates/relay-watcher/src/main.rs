@@ -1353,7 +1353,24 @@ fn refresh_places(
                         {
                             relay.observe_registration_topology(registration)?;
                         }
-                        relay_ops::enrollment::enroll(relay, registration)?;
+                        let after = relay.registration_for_queue(&registration.name)?;
+                        if after.as_ref().is_some_and(|current| {
+                            current.binding.status
+                                == relay_core::machine::RegistrationStatus::Verified
+                        }) {
+                            relay_ops::enrollment::enroll(relay, registration)?;
+                        } else if !changed_place
+                            && current.as_ref().is_some_and(|current| {
+                                current.binding.status
+                                    == relay_core::machine::RegistrationStatus::Live
+                            })
+                        {
+                            relay.touch_last_seen(
+                                &registration.name,
+                                registration.last_seen_ms,
+                                now_ms(),
+                            )?;
+                        }
                         relay_core::Result::Ok(())
                     })();
                     if let Err(error) = observation {
