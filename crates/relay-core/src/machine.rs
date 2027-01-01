@@ -333,13 +333,13 @@ pub struct Committed<T> {
 )]
 pub enum Output {
     /// Exact selected M15 effect.
-    DirectoryEffect(crate::directory::AuthorizedEffect),
+    DirectoryEffect(Box<crate::directory::AuthorizedEffect>),
     /// Exact committed E132/E133/E134 fact.
-    DirectoryEvent(crate::directory::Emission),
+    DirectoryEvent(Box<crate::directory::Emission>),
     /// Exact selected M16 effect or original custody request.
-    RegistrationEffect(crate::registration::Effect),
+    RegistrationEffect(Box<crate::registration::Effect>),
     /// Exact committed M16 catalogue fact.
-    RegistrationEvent(crate::registration::Emission),
+    RegistrationEvent(Box<crate::registration::Emission>),
 }
 
 /// One original outbox item. Transport and effect receipts do not replace it.

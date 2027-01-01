@@ -354,7 +354,7 @@ pub enum RetirementReason {
         /// Native owner's end observation.
         end: IdentityRef,
         /// M09's current lane retirement receipt.
-        lane_retirement: EvidenceRef,
+        lane_retirement: Box<EvidenceRef>,
     },
 }
 
@@ -2344,13 +2344,12 @@ fn cancel_deadlines(state: &mut State, event: &Event, purpose: Option<ClockPurpo
             deadline.ended_by = Some(event.identity.clone());
         }
     }
-    if let Some(lease) = &mut state.binding.lease {
-        if purpose.is_none_or(|purpose| purpose == ClockPurpose::Registration)
+    if let Some(lease) = &mut state.binding.lease
+        && purpose.is_none_or(|purpose| purpose == ClockPurpose::Registration)
             && lease.ended_by.is_none()
         {
             lease.ended_by = Some(event.identity.clone());
         }
-    }
 }
 
 /// Select every potentially applicable row from the pinned table, derive guards
@@ -2398,24 +2397,22 @@ pub fn transition(
         evidence,
         policy,
     };
-    if event.kind == Kind::ReplacementObserved
-        && let (Some(original), Some(request)) = (&state.replacement, &event.replacement)
+    if let (Some(original), Some(request)) = (&state.replacement, &event.replacement)
         && original.request.identity == request.identity
     {
         reject_truth(context.authority(), "replacement actor is unverified")?;
-        if original.request != *request {
+        if original.request != *request || event.native != original.request.old.native {
             return Err(Rejection::new(
                 RejectionCode::IdentityConflict,
                 "replacement business identity changed its original payload",
             ));
         }
-        let disposition = original.disposition.clone().ok_or_else(|| {
-            Rejection::new(
-                RejectionCode::EvidenceUnknown,
-                "original replacement disposition unavailable",
-            )
-        })?;
-        return Ok(Transition {
+        let disposition = state.processed.iter().find(|recorded|
+            recorded.event.kind == event.kind && recorded.event.actor == event.actor
+                && recorded.event.replacement.as_ref() == Some(request))
+            .map(|recorded| recorded.disposition.clone());
+        if let Some(disposition) = disposition {
+            return Ok(Transition {
             next: state.clone(),
             source: disposition.source.clone(),
             variant: disposition.variant.clone(),
@@ -2425,7 +2422,8 @@ pub fn transition(
             original: state.request.clone(),
             disposition,
             replay: true,
-        });
+            });
+        }
     }
     if let (Some(original), Some(request)) = (&state.request, &event.request) {
         reject_truth(context.authority(), "request actor is unverified")?;
@@ -2554,11 +2552,10 @@ pub fn transition(
                 };
                 cancel_deadlines(&mut next, event, Some(purpose));
                 let mut created = create_deadline(&context, purpose, next.binding.revision)?;
-                if purpose == ClockPurpose::Verification {
-                    if let Some(request) = &next.request {
+                if purpose == ClockPurpose::Verification
+                    && let Some(request) = &next.request {
                         created.start_event = request.original_event.identity.clone();
                     }
-                }
                 if purpose == ClockPurpose::Registration {
                     next.binding.lease = Some(created.clone());
                 }
@@ -2797,11 +2794,10 @@ pub fn transition(
             .map(|emission| emission.identity.clone())
             .collect(),
     };
-    if row.effects.contains(&EffectKind::PersistRequest) {
-        if let Some(request) = &mut next.request {
+    if row.effects.contains(&EffectKind::PersistRequest)
+        && let Some(request) = &mut next.request {
             request.disposition = Some(disposition.clone());
         }
-    }
     if row
         .effects
         .contains(&EffectKind::ReserveReplacementAdmission)

@@ -574,7 +574,7 @@ impl Snapshot<'_> {
                 identity,
                 causation: event.identity.clone(),
                 subject: event.subject.clone(),
-                output: Output::DirectoryEffect(effect.clone()),
+                output: Output::DirectoryEffect(Box::new(effect.clone())),
                 consumer,
                 acknowledgement,
             })?;
@@ -584,7 +584,7 @@ impl Snapshot<'_> {
                 identity: emission.identity.clone(),
                 causation: event.identity.clone(),
                 subject: event.subject.clone(),
-                output: Output::DirectoryEvent(emission.clone()),
+                output: Output::DirectoryEvent(Box::new(emission.clone())),
                 consumer: None,
                 acknowledgement: None,
             })?;
@@ -764,8 +764,8 @@ impl Snapshot<'_> {
             evidence.replacement = None;
             evidence.fence = None;
         }
-        if let Some(request) = &event.replacement {
-            if matches!(
+        if let Some(request) = &event.replacement
+            && matches!(
                 event.kind,
                 registration::Kind::ReplacementObserved | registration::Kind::RegistrationClaimed
             ) {
@@ -776,7 +776,6 @@ impl Snapshot<'_> {
                 {
                     evidence.replacement_observation = None;
                 }
-            }
         }
         if let Some(owner) = &policy.registration_owner {
             evidence.successor = evidence
@@ -960,17 +959,16 @@ impl Snapshot<'_> {
                 identity: effect.identity.clone(),
                 causation: event.identity.clone(),
                 subject: event.subject.clone(),
-                output: Output::RegistrationEffect(effect.clone()),
+                output: Output::RegistrationEffect(Box::new(effect.clone())),
                 consumer,
                 acknowledgement,
             })?;
-            if let Some(deadline) = &effect.deadline {
-                if deadline.ended_by.is_none()
+            if let Some(deadline) = &effect.deadline
+                && deadline.ended_by.is_none()
                     && deadline.start_revision == transition.next.binding.revision
                 {
                     self.before(deadline.ends_at_ms);
                 }
-            }
         }
         if index.live.len() > 1 {
             return Err(Rejection::new(
@@ -1013,7 +1011,7 @@ impl Snapshot<'_> {
                 identity: emission.identity.clone(),
                 causation: event.identity.clone(),
                 subject: event.subject.clone(),
-                output: Output::RegistrationEvent(emission.clone()),
+                output: Output::RegistrationEvent(Box::new(emission.clone())),
                 consumer: None,
                 acknowledgement: None,
             })?;
