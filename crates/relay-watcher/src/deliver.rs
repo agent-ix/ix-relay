@@ -360,6 +360,7 @@ pub trait Deliverer {
 
     /// Delivers one batch by resuming the exact registered OpenShell Codex thread.
     /// Implementations must verify the saved sandbox ID before invoking the thread.
+    #[cfg(test)]
     #[implements("FR-081-AC-5")]
     fn deliver_openshell_prepared(
         &self,
@@ -371,6 +372,7 @@ pub trait Deliverer {
     }
 
     /// Delivers already prepared text to the exact native thread.
+    #[cfg(test)]
     fn deliver_openshell(
         &self,
         _recipient: &OpenShellRecipient,

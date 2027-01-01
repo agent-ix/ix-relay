@@ -436,6 +436,7 @@ impl Deliverer for RealHerdr {
         }))
     }
 
+    #[cfg(test)]
     fn deliver_openshell(
         &self,
         recipient: &relay_core::OpenShellRecipient,
@@ -445,6 +446,7 @@ impl Deliverer for RealHerdr {
         deliver_openshell_with_runner(&herdr_cli::RealProcessRunner, recipient, exec_env, text)
     }
 
+    #[cfg(test)]
     #[implements("FR-081-AC-5")]
     fn deliver_openshell_prepared(
         &self,
@@ -461,6 +463,7 @@ impl Deliverer for RealHerdr {
     }
 }
 
+#[cfg(test)]
 #[implements("FR-19430-AC-2", "FR-19430-AC-5")]
 pub(super) fn deliver_openshell_with_runner(
     runner: &impl herdr_cli::ProcessRunner,
@@ -473,6 +476,7 @@ pub(super) fn deliver_openshell_with_runner(
     })
 }
 
+#[cfg(test)]
 #[implements("FR-081-AC-5", "FR-19430-AC-2", "FR-19430-AC-5")]
 pub(super) fn deliver_openshell_prepared_with_runner(
     runner: &impl herdr_cli::ProcessRunner,

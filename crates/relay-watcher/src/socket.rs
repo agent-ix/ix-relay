@@ -372,6 +372,7 @@ impl<H: Deliverer> Deliverer for Routed<H> {
         Ok(DeliveryEvidence::CodexQueued)
     }
 
+    #[cfg(test)]
     fn deliver_openshell(
         &self,
         recipient: &relay_core::OpenShellRecipient,
