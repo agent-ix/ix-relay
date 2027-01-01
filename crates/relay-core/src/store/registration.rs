@@ -465,10 +465,23 @@ impl<'a> Snapshot<'a> {
     }
 
     fn native_revoked(&mut self, native: &GenerationRef) -> Result<bool> {
-        let Some(intent): Option<ReplacementIntent> = self.read(&revoked_field(native)?)? else { return Ok(false); };
-        if intent.request.successor.native != *native || intent.cancellation.is_none()
-            || !matches!(intent.phase, ReplacementPhase::CancelAuthorized | ReplacementPhase::Cancelled | ReplacementPhase::Finalized) {
-            return Err(Rejection::new(RejectionCode::EvidenceUnknown, "native admission revocation readback is inconsistent").into());
+        let Some(intent): Option<ReplacementIntent> = self.read(&revoked_field(native)?)? else {
+            return Ok(false);
+        };
+        if intent.request.successor.native != *native
+            || intent.cancellation.is_none()
+            || !matches!(
+                intent.phase,
+                ReplacementPhase::CancelAuthorized
+                    | ReplacementPhase::Cancelled
+                    | ReplacementPhase::Finalized
+            )
+        {
+            return Err(Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "native admission revocation readback is inconsistent",
+            )
+            .into());
         }
         Ok(true)
     }
@@ -710,7 +723,8 @@ impl Snapshot<'_> {
         }
         if let Some(request) = &event.replacement
             && self.native_revoked(&request.successor.native)?
-            && !index.revoked.contains(&request.successor.native) {
+            && !index.revoked.contains(&request.successor.native)
+        {
             index.revoked.push(request.successor.native.clone());
         }
         if let Some(intent) = &state.replacement {
@@ -830,7 +844,10 @@ impl Snapshot<'_> {
                 self.read(&registration_field(&request.successor.identity)?)?;
             if !match candidate {
                 Some(candidate) => candidate.binding == request.successor,
-                None => request.successor.status == RegistrationStatus::Absent && request.successor.revision == 0,
+                None => {
+                    request.successor.status == RegistrationStatus::Absent
+                        && request.successor.revision == 0
+                }
             } {
                 evidence.replacement_observation = None;
             }
@@ -1367,17 +1384,32 @@ impl Relay {
         if state.binding.status == RegistrationStatus::Absent {
             state.request = snapshot.read(&admission_field(&event.subject)?)?;
         }
-        let replacement_original = if registration::qualified_replacement_origin(&state, event, source, policy).is_ok() {
-            event.replacement.as_ref().map(|request| field("replacement-business", &request.identity)).transpose()?
-        } else { None };
+        let replacement_original =
+            if registration::qualified_replacement_origin(&state, event, source, policy).is_ok() {
+                event
+                    .replacement
+                    .as_ref()
+                    .map(|request| field("replacement-business", &request.identity))
+                    .transpose()?
+            } else {
+                None
+            };
         if let Some(original_field) = &replacement_original
             && let Some(original) = snapshot.read::<ReplacementOriginal>(original_field)?
         {
             if event.replacement.as_ref() != Some(&original.request) {
-                return Err(Rejection::new(RejectionCode::IdentityConflict, "replacement business identity changed its immutable original payload").into());
+                return Err(Rejection::new(
+                    RejectionCode::IdentityConflict,
+                    "replacement business identity changed its immutable original payload",
+                )
+                .into());
             }
             if let Some(rejection) = original.rejection {
-                let committed = Committed { event: event.identity.clone(), result: Err(rejection), replay: true };
+                let committed = Committed {
+                    event: event.identity.clone(),
+                    result: Err(rejection),
+                    replay: true,
+                };
                 snapshot.finish(envelope, &committed)?;
                 snapshot.commit(&event.identity)?;
                 return Ok(committed);
@@ -1524,8 +1556,15 @@ impl Relay {
         };
         if let Some(original_field) = replacement_original
             && snapshot.raw(&original_field)?.is_none()
-            && let Some(request) = &event.replacement {
-            snapshot.write(original_field, &ReplacementOriginal { request: request.clone(), rejection: committed.result.as_ref().err().cloned() })?;
+            && let Some(request) = &event.replacement
+        {
+            snapshot.write(
+                original_field,
+                &ReplacementOriginal {
+                    request: request.clone(),
+                    rejection: committed.result.as_ref().err().cloned(),
+                },
+            )?;
         }
         snapshot.finish(envelope, &committed)?;
         snapshot.commit(&event.identity)?;

@@ -2058,29 +2058,76 @@ fn redis_replacement_business_retry_preserves_the_original_unknown_and_rejects_c
     let policy = policy();
     let old = enroll(&mut bus, "old", true, &policy);
     let candidate = enroll(&mut bus, "candidate", false, &policy);
-    let (mut event, mut evidence) = inputs(&old, Kind::ReplacementObserved, Actor::Watcher, "original-unqualified-replacement");
-    let request = ReplacementRequest { identity: id("replacement", "relay-owner", "one-original-unknown"), cause: id("native_observation", "native-owner", "one-original-owner-observation"), old: old.binding.clone(), successor: candidate.binding.clone() };
+    let (mut event, mut evidence) = inputs(
+        &old,
+        Kind::ReplacementObserved,
+        Actor::Watcher,
+        "original-unqualified-replacement",
+    );
+    let request = ReplacementRequest {
+        identity: id("replacement", "relay-owner", "one-original-unknown"),
+        cause: id(
+            "native_observation",
+            "native-owner",
+            "one-original-owner-observation",
+        ),
+        old: old.binding.clone(),
+        successor: candidate.binding.clone(),
+    };
     event.replacement = Some(request.clone());
     evidence.replacement_observation = None;
     let index = bus.index();
     let outbox = bus.outbox_count();
-    let first = bus.relay.apply_registration(&event, &evidence, &policy).expect("original unknown is durably diagnosed");
+    let first = bus
+        .relay
+        .apply_registration(&event, &evidence, &policy)
+        .expect("original unknown is durably diagnosed");
     let original = first.result.expect_err("native qualification is missing");
     assert_eq!(original.code, RejectionCode::EvidenceUnknown);
-    let (_, qualified) = inputs(&candidate, Kind::RegistrationVerified, Actor::Watcher, "later-independent-candidate-read");
-    evidence.replacement_observation = Some(ReplacementObservationEvidence { reference: reference(&old, "relay-owner", "later-native-and-topology-read"), request, native: qualified.native.expect("actual qualified native fixture"), topology: qualified.topology.expect("actual qualified topology fixture") });
+    let (_, qualified) = inputs(
+        &candidate,
+        Kind::RegistrationVerified,
+        Actor::Watcher,
+        "later-independent-candidate-read",
+    );
+    evidence.replacement_observation = Some(ReplacementObservationEvidence {
+        reference: reference(&old, "relay-owner", "later-native-and-topology-read"),
+        request,
+        native: qualified.native.expect("actual qualified native fixture"),
+        topology: qualified
+            .topology
+            .expect("actual qualified topology fixture"),
+    });
     event.identity.id = "same-business-new-transport-ID".into();
-    let retry = bus.relay.apply_registration(&event, &evidence, &policy).expect("ordinary business retry reads its original unknown");
+    let retry = bus
+        .relay
+        .apply_registration(&event, &evidence, &policy)
+        .expect("ordinary business retry reads its original unknown");
     assert!(retry.replay);
-    assert_eq!(retry.result.expect_err("new evidence does not rewrite the original disposition"), original);
+    assert_eq!(
+        retry
+            .result
+            .expect_err("new evidence does not rewrite the original disposition"),
+        original
+    );
     assert_eq!(bus.state(&old.binding.identity), old);
     assert_eq!(bus.state(&candidate.binding.identity), candidate);
     assert_eq!(bus.index(), index);
     assert_eq!(bus.outbox_count(), outbox);
     event.identity.id = "changed-payload-same-business".into();
-    event.replacement.as_mut().expect("immutable payload").cause.id = "changed-cause".into();
-    let error = bus.relay.apply_registration(&event, &evidence, &policy).expect_err("changed original payload conflicts");
-    assert!(matches!(error, Error::Machine(refusal) if refusal.code == RejectionCode::IdentityConflict));
+    event
+        .replacement
+        .as_mut()
+        .expect("immutable payload")
+        .cause
+        .id = "changed-cause".into();
+    let error = bus
+        .relay
+        .apply_registration(&event, &evidence, &policy)
+        .expect_err("changed original payload conflicts");
+    assert!(
+        matches!(error, Error::Machine(refusal) if refusal.code == RejectionCode::IdentityConflict)
+    );
     assert_eq!(bus.state(&old.binding.identity), old);
     assert_eq!(bus.index(), index);
     assert_eq!(bus.outbox_count(), outbox);
