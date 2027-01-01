@@ -47,7 +47,13 @@ const FIXTURE_ROOT: &str = "/opt/relay-fixture";
 const FIXTURE_CA: &str = "/sandbox/fixture-tls/ca.crt";
 const NATIVE_NAMESPACE_LABEL: &str = "openshell.ai/sandbox-namespace";
 const NATIVE_CODEX_HOME: &str = "/sandbox/.aidlc/codex";
-const NATIVE_LOG_FILES: [&str; 3] = ["codex-logs.log", "codex-logs-legacy.log", "codex-tui.log"];
+const NATIVE_LOG_FILES: [&str; 5] = [
+    "codex-logs.log",
+    "codex-logs-legacy.log",
+    "codex-tui.log",
+    "warmup-history-native.stderr",
+    "warmup-history-rpc.jsonl",
+];
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
@@ -71,6 +77,14 @@ enum Error {
     Command { name: String, status: Option<i32> },
     #[error("command {0} exceeded its bound; see retained output")]
     Timeout(String),
+    #[error(
+        "native {method} RPC channel closed; child_exited={child_exited}, exit_code={exit_code:?}; see retained native diagnostics"
+    )]
+    NativeRpcClosed {
+        method: String,
+        child_exited: bool,
+        exit_code: Option<i32>,
+    },
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -1743,6 +1757,20 @@ impl Lab {
             .find(|event| event["type"] == "thread.started")
             .and_then(|event| event["thread_id"].as_str().map(str::to_owned))
             .ok_or(Error::Assertion("native Codex emitted no thread.started"))?;
+        let recipient = OpenShellRecipient {
+            gateway: self.config.gateway.clone(),
+            workspace: "default".into(),
+            sandbox_name: self.sandbox(),
+            sandbox_id: state["id"]
+                .as_str()
+                .ok_or(Error::Assertion("sandbox omitted immutable ID"))?
+                .to_owned(),
+            thread_id: thread.clone(),
+            lane: self.lane(),
+        };
+        recipient.validate()?;
+        // Diagnostics bind the observed warmup even when preflight prevents registration.
+        self.native_recipient = Some(recipient.clone());
         let history: FixtureWarmupHistory = serde_json::from_slice(&self.exec_native(
             "warmup-history-preflight",
             &[
@@ -1761,18 +1789,6 @@ impl Lab {
             &self.config.evidence_dir.join("warmup-history.json"),
             &history,
         )?;
-        let recipient = OpenShellRecipient {
-            gateway: self.config.gateway.clone(),
-            workspace: "default".into(),
-            sandbox_name: self.sandbox(),
-            sandbox_id: state["id"]
-                .as_str()
-                .ok_or(Error::Assertion("sandbox omitted immutable ID"))?
-                .to_owned(),
-            thread_id: thread,
-            lane: self.lane(),
-        };
-        recipient.validate()?;
         let handle = self.config.evidence_dir.join("recipient.handle.json");
         save_json(&handle, &recipient)?;
         let manifest = self.config.evidence_dir.join("launch.json");
@@ -1810,7 +1826,6 @@ impl Lab {
                 "CLI registration did not retain the exact native handle",
             ));
         }
-        self.native_recipient = Some(recipient.clone());
         Ok((recipient, name))
     }
 
@@ -2866,12 +2881,18 @@ fn verify_fixture_warmup_history(run_id: &str, thread_id: &str) -> Result<()> {
             "warmup readback requires the exact private fixture",
         ));
     }
+    let log_root = Path::new(NATIVE_CODEX_HOME).join("log");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&log_root)?;
+    native_evidence_home_is_unlinked(&log_root)?;
     let private_output = |name| {
         OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(Path::new("/sandbox").join(name))
+            .open(log_root.join(name))
     };
     let stderr = private_output("warmup-history-native.stderr")?;
     let trace = private_output("warmup-history-rpc.jsonl")?;
@@ -5219,6 +5240,54 @@ mod tests {
             json!({"type":"event_msg","ordinal":1,"payload":{"type":"task_started"}})
         )
         .into_bytes()
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-2", "FR-19430-AC-4")]
+    fn native_capture_keeps_bound_preflight_stderr_and_rpc_with_redaction() {
+        let (_root, home, output) = native_capture_home();
+        private_write(
+            &home.join("sessions/day/warmup.jsonl"),
+            &native_capture_transcript("original"),
+        )
+        .expect("observed warmup thread");
+        private_write(
+            &home.join("log/warmup-history-native.stderr"),
+            b"child startup refused\nTOKEN=DO_NOT_EXPORT\n",
+        )
+        .expect("private child stderr");
+        private_write(
+            &home.join("log/warmup-history-rpc.jsonl"),
+            b"{\"direction\":\"request\",\"value\":{\"id\":1,\"method\":\"initialize\"}}\n{\"env\":{\"NAME\":\"DO_NOT_EXPORT\"}}\n",
+        )
+        .expect("private RPC trace");
+        let binding = native_capture_binding();
+        let manifest =
+            capture_native_artifacts(&home, &output, binding.clone(), NATIVE_CAPTURE_LIMITS)
+                .expect("bounded redacted preflight capture");
+        assert!(manifest.diagnostics_only && manifest.capture_complete);
+        assert_eq!(manifest.binding, binding);
+        for name in ["warmup-history-native.stderr", "warmup-history-rpc.jsonl"] {
+            let record = manifest
+                .artifacts
+                .iter()
+                .find(|record| record.source == home.join("log").join(name))
+                .expect("allowlisted preflight artifact");
+            assert_eq!(record.status, NativeCaptureStatus::Captured);
+            assert!(record.redacted);
+            assert_eq!(record.withheld_records, 1);
+            let bytes = fs::read_to_string(
+                output.join(record.artifact.as_ref().expect("retained safe artifact")),
+            )
+            .expect("retained diagnostic text");
+            assert!(!bytes.contains("DO_NOT_EXPORT"));
+            assert!(bytes.contains("diagnostic_record_withheld"));
+            assert!(bytes.contains(if name.ends_with("stderr") {
+                "child startup refused"
+            } else {
+                "initialize"
+            }));
+        }
     }
 
     #[test]
