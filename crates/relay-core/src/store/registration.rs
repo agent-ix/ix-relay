@@ -163,7 +163,7 @@ fn displaced_wait_field(state: &registration::State) -> Result<String> {
             "displaced wait has no original generation fence",
         )
     })?;
-    field("displaced-wait", &(&state.binding.identity, &fence.fence))
+    field("displaced-wait", &(&state.binding.identity, fence))
 }
 fn revoked_field(native: &GenerationRef) -> Result<String> {
     field("revoked", native)
