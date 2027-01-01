@@ -419,11 +419,7 @@ fn caller_socket_is_private(record: &claude_wire::SessionRecord) -> bool {
     meta.file_type().is_socket() && meta.uid() == uid && meta.mode() & 0o077 == 0
 }
 
-/// Interactive commands heal their own enrollment from live session evidence.
-pub fn derive(relay: &mut Relay, machine: &MachineName) -> Result<Option<Identity>, IdentityError> {
-    derive_with_source(relay, machine, &CallerSource::default())
-}
-
+/// Interactive commands heal their own enrollment from the raw calling source.
 #[implements("FR-074-AC-1")]
 pub(crate) fn derive_with_source<R: herdr_cli::ProcessRunner>(
     relay: &mut Relay,

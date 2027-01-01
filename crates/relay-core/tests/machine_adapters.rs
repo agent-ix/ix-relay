@@ -3875,7 +3875,13 @@ fn default_withdrawal_verifier_refuses_after_actual_qualified_native_admission()
 }
 
 #[test]
-#[trace("FR-1576-AC-1", "FR-1576-AC-2", "FR-1576-AC-3", "FR-1576-AC-4")]
+#[trace(
+    "FR-074-AC-1",
+    "FR-1576-AC-1",
+    "FR-1576-AC-2",
+    "FR-1576-AC-3",
+    "FR-1576-AC-4"
+)]
 fn normal_claim_native_end_and_clock_preserve_the_original_wait_across_restart_and_replay() {
     let mut configured = policies(60_000);
     let policy = duration("normal-displaced-wait", 250);

@@ -395,6 +395,39 @@ impl QualifiedRegistry {
         association: SourceAssociation,
         target: Option<OpenShellRecipient>,
     ) -> NativeRecord {
+        assert!(
+            registration.codex_home.is_none(),
+            "a declared Codex home needs a separate initial home source fact"
+        );
+        self.admit_with_home(
+            registration,
+            association,
+            target,
+            "/controlled/component/home".into(),
+        )
+    }
+
+    /// Issue a native record against an independently supplied initial home fact.
+    /// Metadata alone cannot change or qualify this source after admission.
+    #[must_use]
+    pub fn admit_with_home(
+        &self,
+        registration: Registration,
+        association: SourceAssociation,
+        target: Option<OpenShellRecipient>,
+        declared_home: String,
+    ) -> NativeRecord {
+        assert!(
+            std::path::Path::new(&declared_home).is_absolute(),
+            "controlled canonical home fact is absolute"
+        );
+        if let Some(home) = &registration.codex_home {
+            assert_eq!(
+                home.to_str(),
+                Some(declared_home.as_str()),
+                "candidate must match the independent initial home fact"
+            );
+        }
         assert_eq!(registration.machine, self.host);
         assert_eq!(registration.session_id.as_ref(), Some(&association.session));
         assert_eq!(
@@ -422,7 +455,7 @@ impl QualifiedRegistry {
                 scope: policies().registration.expect("controlled policy").scope,
                 address: association.address.clone(),
                 native,
-                declared_home: "/controlled/component/home".into(),
+                declared_home,
                 correlation: issued("native_start", "native-owner"),
                 topology: issued("topology", "topology-owner"),
             },

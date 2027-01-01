@@ -13,6 +13,8 @@ mod activity;
 mod activity_state;
 mod budget;
 mod claude_inbox;
+#[cfg(test)]
+mod command_contract_tests;
 mod doctor;
 mod find;
 mod hook;
@@ -1548,7 +1550,7 @@ fn require_interactive_claim(
     }
 }
 
-/// [`identity::derive`], with a way out added to the collision error: the
+/// [`identity::derive_with_source`], with a way out added to the collision error: the
 /// derived name is held by another live lead, so this one must be told a name.
 fn derive_or_hint<R: herdr_cli::ProcessRunner>(
     relay: &mut Relay,
