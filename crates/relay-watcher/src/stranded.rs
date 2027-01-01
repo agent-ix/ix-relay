@@ -1328,7 +1328,7 @@ pub(crate) mod tests {
         assert_eq!(left(&old.metadata, &gone), Some(Left::Gone));
         assert_eq!(run(&mut state, &mut bus, &mut regs, &gone).len(), 1);
         assert!(run(&mut state, &mut bus, &mut regs, &gone).is_empty());
-        assert_eq!(regs, [old.metadata.clone()]);
+        assert_eq!(regs.as_slice(), std::slice::from_ref(&old.metadata));
         assert_eq!(bus.state(&old), live);
         assert_eq!(bus.outboxes(), outputs);
         assert_eq!(custody(&mut bus), originals);
@@ -1492,7 +1492,7 @@ pub(crate) mod tests {
         assert_eq!(bus.state(&old), live);
         assert_eq!(custody(&mut bus), originals);
         assert_eq!(bus.owner.calls(), calls);
-        assert_eq!(regs, [old.metadata.clone()]);
+        assert_eq!(regs.as_slice(), std::slice::from_ref(&old.metadata));
     }
 
     #[test]
