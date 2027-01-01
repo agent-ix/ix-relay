@@ -227,7 +227,7 @@ impl<'a> Snapshot<'a> {
 
     fn outbox(&mut self, record: &OutboxRecord) -> Result<()> {
         let field = outbox_field(&record.identity)?;
-        if let Some(original): Option<OutboxRecord> = self.read(&field)? {
+        if let Some(original) = self.read::<OutboxRecord>(&field)? {
             if original != *record { return Err(Rejection::new(RejectionCode::IdentityConflict, "outbox identity changed original payload").into()); }
             return Ok(());
         }

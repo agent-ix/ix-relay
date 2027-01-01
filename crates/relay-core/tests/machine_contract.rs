@@ -269,10 +269,21 @@ fn source(
     }
     Evidence {
         publication_owner: Some(Record {
-            subject: pub_subject(), revision: record.revision,
-            state: if record.refresh.is_some() { State::RefreshRequested } else if record.publication.is_some() { State::Expired } else { State::Unknown },
-            publication: record.publication.clone(), refresh: record.refresh.clone(), lookup: None,
-            dirty: false, resolved: None, retired_deadlines: Vec::new(),
+            subject: pub_subject(),
+            revision: record.revision,
+            state: if record.refresh.is_some() {
+                State::RefreshRequested
+            } else if record.publication.is_some() {
+                State::Expired
+            } else {
+                State::Unknown
+            },
+            publication: record.publication.clone(),
+            refresh: record.refresh.clone(),
+            lookup: None,
+            dirty: false,
+            resolved: None,
+            retired_deadlines: Vec::new(),
         }),
         actor: Some(AuthorityEvidence {
             reference: actor_proof,
