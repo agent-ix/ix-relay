@@ -29,12 +29,11 @@ use std::{
 
 use ix_trace_rs::implements;
 use relay_core::{
-    Address, AgentName, Buried, CLAUDE_OPERATOR_DISPLACED_KIND, MachineName, Registration, Relay,
+    Address, AgentName, Buried, MachineName, Registration, Relay,
 };
 
 use crate::{
     herdr::Layout,
-    old_enough_to_prune,
     relink::{Verdict, judge, pane_has_current_location},
 };
 
@@ -74,9 +73,6 @@ enum Left {
 /// for a session that is home and for everything herdr's answer leaves unknown.
 #[implements("FR-074-AC-1")]
 fn left(reg: &Registration, layout: &Layout) -> Option<Left> {
-    if reg.kind == CLAUDE_OPERATOR_DISPLACED_KIND {
-        return (!layout.sessions.is_empty()).then_some(Left::Replaced);
-    }
     let (session, pane) = (reg.session_id.as_ref()?, reg.herdr_pane.as_ref()?);
     // herdr listed no agent at all (it is restarting): everything is unknown.
     if layout.sessions.is_empty() {
@@ -248,16 +244,6 @@ pub fn pass(
     let lens = relay.inbox_lens(&names)?;
     let mut pruned = Vec::new();
     for ((reg, how), len) in candidates.iter().zip(lens) {
-        // A displaced queue owner is retained only until both queued and in-flight mail
-        // have moved. An unreadable inbox is not empty, so leave it for the next pass.
-        if matches!(len, Ok(0)) && reg.kind == CLAUDE_OPERATOR_DISPLACED_KIND {
-            if relay.inflight_len(&reg.name)? == 0
-                && relay.prune(&reg.name, reg.last_seen_ms)?.is_some()
-            {
-                pruned.push(reg.name.clone());
-            }
-            continue;
-        }
         if !matches!(len, Ok(n) if n > 0) {
             continue;
         }
@@ -267,8 +253,7 @@ pub fn pass(
             Some(Holder::Unresolved) => continue,
             // Nobody has the address, or it is no longer known: the mail waits only
             // as long as the pruning rule makes a registration wait.
-            Some(Holder::None) | None if old_enough_to_prune(reg.last_seen_ms) => Move::Bury,
-            Some(Holder::None) | None => continue,
+            Some(Holder::None) | None => Move::Bury,
         };
         let done = match verdict {
             Move::Forward(to) => forward(relay, reg, to, *how, log),
@@ -358,6 +343,7 @@ fn bury(
 
 #[cfg(test)]
 mod tests {
+    use relay_core::CLAUDE_OPERATOR_DISPLACED_KIND;
     use std::{cell::RefCell, num::NonZeroUsize, time::Duration};
 
     use ix_trace_rs::trace;

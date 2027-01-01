@@ -1065,43 +1065,12 @@ fn alive_leads(
         .collect()
 }
 
-/// The registrations of `alive` that the directory can carry as last verified: a
-/// canonical session queue with a verified address, and a session `listed` does not
-/// already name.
-#[implements("FR-074-AC-1")]
-fn last_verified(
-    regs: &[relay_core::Registration],
-    alive: &HashSet<AgentName>,
-    listed: &[relay_core::Registration],
-    native_current: &HashSet<AgentName>,
-    machine: &MachineName,
-) -> Vec<relay_core::Registration> {
-    regs.iter()
-        .filter(|r| r.kind != relay_core::CLAUDE_OPERATOR_DISPLACED_KIND)
-        .filter(|r| {
-            (alive.contains(&r.name)
-                || (r.kind == relay_core::OPENSHELL_KIND && r.machine == *machine))
-                && r.verified_place().is_some()
-                && (r.kind != relay_core::OPENSHELL_KIND || native_current.contains(&r.name))
-        })
-        .filter(|r| {
-            r.session_id.as_ref().is_some_and(|s| {
-                r.name == AgentName::for_session(&r.machine, s)
-                    && !listed.iter().any(|l| l.session_id.as_ref() == Some(s))
-            }) && !listed.iter().any(|l| l.full_address() == r.full_address())
-                && r.full_address()
-                    .is_some_and(|a| a.to_string().split(':').count() == 3)
-        })
-        .cloned()
-        .collect()
-}
 
-fn retain_declared_resumes(
+fn observe_declared_resumes(
     relay: &mut Relay,
     herdr: &impl Herdr,
     view: &relay_ops::find::MachineView,
     registered: &mut [relay_core::Registration],
-    revision: u64,
 ) -> relay_core::Result<HashSet<AgentName>> {
     let mut retained = HashSet::new();
     for registration in registered {
@@ -1143,16 +1112,10 @@ fn retain_declared_resumes(
         {
             continue;
         }
-        match relay.publish_scoped_codex_resume(
-            binding,
-            &proof.program,
-            revision,
-            registration,
-            &proof.place,
-        ) {
+        match relay.observe_scoped_codex_resume(binding, &proof.place) {
             Ok(Some(published)) => {
-                retained.insert(published.name.clone());
-                *registration = published;
+                retained.insert(published.metadata.name.clone());
+                *registration = published.metadata;
             }
             Ok(None) => {}
             Err(error) => per_lead(
@@ -1237,6 +1200,22 @@ fn refresh_places(
     state: &mut WatcherState,
     log: &mut impl FnMut(String),
 ) -> relay_core::Result<HashSet<AgentName>> {
+    relay.drain_registration_scope_follows(machine)?;
+    let clock_now = relay.relay_now_ms()?;
+    for registration in relay.registration_observations(machine)? {
+        let Some(owning) = relay.registration_for_queue(&registration.name)? else { continue; };
+        let stale_due = owning.deadlines.iter().any(|deadline| deadline.ended_by.is_none()
+            && deadline.purpose == relay_core::machine::ClockPurpose::Stale && deadline.ends_at_ms <= clock_now);
+        let outcome = if stale_due {
+            relay.prune(&registration.name, registration.last_seen_ms).map(|_| ())
+        } else {
+            relay.observe_registration_clock(&registration.name)
+        };
+        if let Err(error) = outcome {
+            if error.is_connection() { return Err(error); }
+            log(format!("{}: owning M16 clock/retention observation refused: {error}", registration.name));
+        }
+    }
     let observes_directory = herdr.directory_observations();
     let requested = observes_directory && relay.take_directory_refresh(machine)?;
     if !requested
@@ -1287,17 +1266,8 @@ fn refresh_places(
                      panes: {e}"
                 ));
             }
-            // Keep a complete last verified snapshot through its lease. If none exists,
-            // publish only canonical registrations with a verified live socket session;
-            // the atomic absent-only publish cannot replace a concurrent full snapshot.
-            if let Some(revision) = directory_revision {
-                let alive = alive_leads(herdr, regs, machine);
-                let native_current = relay.current_openshell_names()?;
-                recover_native_places(relay, regs, &native_current, machine)?;
-                let socket_only = last_verified(regs, &alive, &[], &native_current, machine);
-                if !socket_only.is_empty() {
-                    relay.publish_directory_if_absent(machine, revision, &socket_only)?;
-                }
+            if directory_revision.is_some() {
+                relay.fail_directory_observation(machine)?;
             }
             return Ok(HashSet::new());
         }
@@ -1325,53 +1295,57 @@ fn refresh_places(
     // Reconcile all genuine Herdr sessions, including leads with no startup record.
     // Queue identity follows the session; mutable address labels never rename queues.
     let mut resumed = HashSet::new();
+    let mut publication_candidate = None;
     if let Some(view) = &layout.view {
+        let mut owning_metadata = relay.registration_observations(machine)?;
+        resumed = observe_declared_resumes(relay, herdr, view, &mut owning_metadata)?;
+        let resumed_metadata: Vec<_> = owning_metadata.into_iter().filter(|registration| resumed.contains(&registration.name)).collect();
+        for registration in &resumed_metadata {
+            if let Some(cached) = regs.iter_mut().find(|cached| cached.name == registration.name) { *cached = registration.clone(); }
+            else { regs.push(registration.clone()); }
+        }
         match relay_ops::enrollment::registrations(view) {
             Ok(live) => {
                 for registration in &live {
-                    if view
-                        .agents
-                        .iter()
-                        .filter(|agent| agent.session_id == registration.session_id)
-                        .count()
-                        != 1
-                        || live
-                            .iter()
-                            .filter(|r| {
-                                r.full_address() == registration.full_address()
-                                    || r.name == registration.name
-                            })
-                            .count()
-                            != 1
-                    {
-                        continue;
-                    }
-                    if !regs.iter().any(|r| r.name == registration.name) {
+                    let observation = (|| {
+                        if relay.registration_for_queue(&registration.name)?.is_none() {
+                            relay_ops::enrollment::enroll(relay, registration)?;
+                        }
+                        let current = relay.registration_for_queue(&registration.name)?;
+                        let changed_place = regs.iter().find(|cached| cached.name == registration.name)
+                            .is_none_or(|cached| cached.place != registration.place || cached.herdr_pane != registration.herdr_pane);
+                        if changed_place || current.as_ref().is_some_and(|current| matches!(current.binding.status,
+                            relay_core::machine::RegistrationStatus::Pending | relay_core::machine::RegistrationStatus::Relinking | relay_core::machine::RegistrationStatus::Unverified)) {
+                            relay.observe_registration_topology(registration)?;
+                        }
                         relay_ops::enrollment::enroll(relay, registration)?;
-                        regs.push(registration.clone());
+                        relay_core::Result::Ok(())
+                    })();
+                    if let Err(error) = observation {
+                        if error.is_connection() { return Err(error); }
+                        log(format!("{}: owning registration observation refused: {error}", registration.name));
+                    }
+                    if let Some(current) = relay.current_registration(&registration.name)? {
+                        if let Some(cached) = regs.iter_mut().find(|cached| cached.name == registration.name) {
+                            *cached = current.metadata;
+                        } else { regs.push(current.metadata); }
                     }
                 }
                 if let Some(revision) = directory_revision {
                     let native_current = relay.current_openshell_names()?;
                     recover_native_places(relay, regs, &native_current, machine)?;
-                    let kept = last_verified(regs, &protected, &live, &native_current, machine);
-                    let socket_alive = alive_leads(herdr, regs, machine);
-                    let claims: Vec<_> = regs
-                        .iter()
-                        .filter(|r| r.kind == relay_core::CLAUDE_OPERATOR_CLAIM_KIND)
-                        .filter(|r| socket_alive.contains(&r.name) && r.verified_place().is_some())
-                        .cloned()
-                        .collect();
                     let mut publication = live;
-                    publication.extend(kept);
-                    publication.retain(|r| {
-                        !claims
-                            .iter()
-                            .any(|claim| claim.full_address() == r.full_address())
-                    });
-                    publication.extend(claims);
-                    if relay.publish_directory(machine, revision, &publication)? {
-                        resumed = retain_declared_resumes(relay, herdr, view, regs, revision)?;
+                    publication.extend(resumed_metadata);
+                    publication.extend(regs.iter().filter(|registration| registration.machine == *machine
+                        && native_current.contains(&registration.name)).cloned());
+                    let complete = view.agents.iter().all(|agent| publication.iter().any(|registration|
+                        registration.herdr_pane.as_ref() == Some(&agent.pane_id)
+                            && (agent.session_id.as_ref() == registration.session_id.as_ref() || resumed.contains(&registration.name))));
+                    if complete {
+                        publication_candidate = Some((revision, publication));
+                    } else {
+                        relay.fail_directory_observation(machine)?;
+                        log("local topology has unqualified native associations; complete publication refused".into());
                     }
                 }
             }
@@ -1472,6 +1446,9 @@ fn refresh_places(
     state
         .rename_gap_reported
         .retain(|name| regs.iter().any(|r| r.name == *name));
+    if let Some((revision, publication)) = publication_candidate {
+        relay.publish_directory(machine, revision, &publication)?;
+    }
     // Last, with the places as just refreshed: a new holder of an address has its
     // own by now.
     state.stranded.spare(protected);

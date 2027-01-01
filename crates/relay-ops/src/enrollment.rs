@@ -204,7 +204,7 @@ pub fn claim_socket_placement(
     address: &Address,
     pane: &PaneId,
     timeout: Duration,
-) -> Result<Registration, EnrollmentError> {
+) -> Result<relay_core::registration::ReplacementIntent, EnrollmentError> {
     if address.server() != machine.as_str() || address.tab().is_none() || address.pane().is_some() {
         return Err("claim address must be this machine's server:workspace:tab address".into());
     }
@@ -257,8 +257,7 @@ pub fn claim_socket_placement(
         place: Some(place),
         last_seen_ms: now_ms(),
     };
-    relay.claim_socket_placement(&displaced, &claimed)?;
-    Ok(claimed)
+    Ok(relay.claim_socket_placement(&displaced, &claimed)?)
 }
 
 /// Requests the owning watcher's next local topology observation. The watcher

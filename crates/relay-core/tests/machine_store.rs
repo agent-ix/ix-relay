@@ -1051,6 +1051,7 @@ fn directory_input(
             },
         },
         references: vec![reference],
+        refresh_failure: None,
         publication_owner: None,
     };
     (event, evidence)

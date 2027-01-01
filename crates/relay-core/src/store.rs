@@ -46,7 +46,6 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub(super) enum PublicationFence {
-    StringEquals(String),
     HashFieldEquals { field: String, value: String },
     HashFieldAbsent { field: String },
     ClockBefore(String),
@@ -731,11 +730,14 @@ impl Relay {
         let Some(registration) = self.machine_metadata(name)? else {
             return Ok(None);
         };
-        self.normalize_registration_observation(
-            crate::native_start::RegistrationObservationKind::Prune,
-            &registration,
-        )?;
-        Ok(None)
+        let observation = crate::native_start::RegistrationObservation::without_generation(
+            crate::native_start::RegistrationObservationKind::Prune, &registration);
+        let transition = self.observe_registration_source(observation)?.result?;
+        if transition.effects.iter().any(|effect| effect.kind == crate::registration::EffectKind::RefuseCustody) {
+            return Err(crate::machine::Rejection::new(crate::machine::RejectionCode::Blocked, "M16 retention refused unresolved custody").into());
+        }
+        Ok((transition.next.binding.status == crate::machine::RegistrationStatus::Pruned)
+            .then(|| vec![transition.next.binding.queue]))
     }
 
     /// Read suppression and the session queue in one atomic request/reply.

@@ -34,6 +34,10 @@ pub struct RegistrationObservation {
     pub retirement: Option<crate::OpenShellLifecycleProof>,
     /// Qualified nonsecret withdrawal proof, never a credential or verifier.
     pub withdrawal: Option<crate::machine::EvidenceRef>,
+    /// Exact persisted original clock named by the Clock observation.
+    pub deadline: Option<crate::machine::Deadline>,
+    /// Proposed distinct successor metadata, never generation/claim authority.
+    pub successor: Option<Registration>,
     /// Attributable failure of the actual owning port, never a false guard bit.
     pub unavailable: Option<crate::machine::EvidenceGap>,
 }
@@ -46,6 +50,8 @@ pub enum RegistrationObservationKind {
     NativeStart,
     /// Current native owner heartbeat/presence.
     NativePresence,
+    /// Observe an exact already-persisted M16 clock at its owning authority.
+    Clock,
     /// Exact operator claim or cancellation decision.
     OperatorClaim,
     /// Watcher topology/relocation/replacement observation.
@@ -75,6 +81,8 @@ impl RegistrationObservation {
             native_target: None,
             retirement: None,
             withdrawal: None,
+            deadline: None,
+            successor: None,
             unavailable: None,
         }
     }
@@ -125,6 +133,10 @@ impl RegistrationOwnerPort for NativeV1RegistrationPort {
                 "final_custody_owner_input_unavailable",
                 "M22 final custody and M16 retention owner",
             ),
+            RegistrationObservationKind::Clock => (
+                "qualified_original_clock_and_native_readback_unavailable",
+                "Relay clock and M26 native execution owner",
+            ),
             RegistrationObservationKind::OperatorClaim => (
                 "qualified_operator_decision_unavailable",
                 "M16 operator authority owner",
@@ -154,6 +166,9 @@ impl RegistrationObservationKind {
                 input,
                 Kind::RegistrationRenewed | Kind::NativeSessionStarted
             ),
+            Self::Clock => matches!(input,
+                Kind::VerificationDeadlineElapsed | Kind::RegistrationDeadlineElapsed
+                    | Kind::RelinkDeadlineElapsed | Kind::DisplacedDeadlineElapsed),
             Self::OperatorClaim => matches!(
                 input,
                 Kind::RegistrationClaimed | Kind::ReplacementCancelled

@@ -592,25 +592,30 @@ impl Relay {
             .is_some())
     }
 
-    /// Submit a same-thread topology observation to the M16 owner, then require
-    /// its exact current native binding and an already committed M15 publication.
+    /// Submit owning same-thread metadata to the M16 topology owner, then return
+    /// its exact eligible native binding for the watcher's complete publication.
     /// Wake process evidence grants neither native-generation nor home authority.
-    /// This method never writes a directory or extends its lease.
+    /// This observation grants no scoped wake or custody authority. Only the
+    /// owning watcher publishes M15 before protected consumers can use it.
     ///
     /// # Errors
     /// Invalid identity, missing owner/policy evidence, unavailable current
     /// authority, or an uncertain owning machine commit.
     #[implements("FR-078-AC-9", "FR-1575-AC-4", "FR-1576-AC-1", "FR-1576-AC-4")]
-    pub fn publish_scoped_codex_resume(
+    pub fn observe_scoped_codex_resume(
         &mut self,
         observed: &WorkBinding,
-        program: &str,
-        revision: u64,
-        seen: &Registration,
         place: &Place,
-    ) -> Result<Option<Registration>> {
+    ) -> Result<Option<crate::machine::CurrentRegistration>> {
         let address = crate::assignment::lane_address(&observed.address)?;
         observed.validate()?;
+        let name = AgentName::for_session(&observed.machine, &observed.session);
+        let Some(original) = self.registration_for_queue(&name)? else {
+            return Ok(None);
+        };
+        let Some(seen) = self.machine_metadata(&name)? else {
+            return Ok(None);
+        };
         if seen.name != AgentName::for_session(&observed.machine, &observed.session)
             || seen.machine != observed.machine
             || seen.kind != "codex"
@@ -625,50 +630,30 @@ impl Relay {
         {
             return Ok(None);
         }
-        let original = self.registration_for_queue(&seen.name)?;
         let candidate = Registration {
             place: Some(place.clone()),
-            ..seen.clone()
+            ..seen
         };
         self.normalize_registration_observation(RegistrationObservationKind::Topology, &candidate)?;
-        self.with_codex_resume_registration(observed, program, |relay, metadata| {
-            let Some(original) = &original else {
-                return Ok(None);
-            };
-            let Some(current) = relay.current_registration(&candidate.name)? else {
-                return Ok(None);
-            };
-            if current.binding.identity != original.binding.identity
-                || current.binding.native != original.binding.native
-                || current.binding.queue != original.binding.queue
-                || current.binding.address != address
-                || current.metadata != metadata
-                || metadata.name != candidate.name
-                || metadata.machine != candidate.machine
-                || metadata.kind != candidate.kind
-                || metadata.session_id != candidate.session_id
-                || metadata.herdr_pane != candidate.herdr_pane
-                || metadata.place != candidate.place
-                || metadata.codex_home != candidate.codex_home
-            {
-                return Ok(None);
-            }
-            let DirectoryRead::Unique(publication) = relay.directory_recipient(&address)? else {
-                return Ok(None);
-            };
-            if publication.revision() != revision
-                || publication.proof.binding.as_ref() != Some(&current.binding)
-                || publication.registration != metadata
-            {
-                return Ok(None);
-            }
-            let unchanged: Option<()> = redis::pipe()
-                .atomic()
-                .cmd("PING")
-                .ignore()
-                .query(&mut relay.conn)?;
-            Ok(unchanged.map(|()| metadata))
-        })
+        let Some(current) = self.current_registration(&candidate.name)? else {
+            return Ok(None);
+        };
+        let metadata = &current.metadata;
+        if current.binding.identity != original.binding.identity
+            || current.binding.native != original.binding.native
+            || current.binding.queue != original.binding.queue
+            || current.binding.address != address
+            || metadata.name != candidate.name
+            || metadata.machine != candidate.machine
+            || metadata.kind != candidate.kind
+            || metadata.session_id != candidate.session_id
+            || metadata.herdr_pane != candidate.herdr_pane
+            || metadata.place != candidate.place
+            || metadata.codex_home != candidate.codex_home
+        {
+            return Ok(None);
+        }
+        Ok(Some(current))
     }
 
     #[implements("FR-078-AC-9", "FR-1576-AC-1", "FR-1576-AC-4")]
@@ -1153,7 +1138,392 @@ mod tests {
     use super::*;
     use ix_trace_rs::trace;
     use relay_test_support::Bus;
-    use std::time::Duration;
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use crate::{
+        config::MachinePolicies,
+        machine::{
+            Actor, AuthorityEvidence, DurationPolicy, EvidenceGap, EvidenceRef, GenerationRef,
+            IdentityRef, RegistrationBindingRef, RegistrationStatus, SPEC_REVISION,
+        },
+        native_start::{RegistrationAdmission, RegistrationObservation, RegistrationOwnerPort},
+        registration::{
+            BusinessRequest, Coverage, Event, Evidence, HeartbeatEvidence, Holder, HomeEvidence,
+            Kind, NativeEvidence, Policy, RoleOwner, StartEvidence, State, TopologyEvidence,
+            TopologyLossEvidence,
+        },
+    };
+
+    fn identity(kind: &str, issuer: &str, id: &str) -> IdentityRef {
+        IdentityRef {
+            kind: kind.into(),
+            issuer: issuer.into(),
+            id: id.into(),
+        }
+    }
+
+    fn authority(id: &str) -> IdentityRef {
+        identity("authority", "synthetic-resume-root", id)
+    }
+
+    fn duration(id: &str) -> DurationPolicy {
+        DurationPolicy {
+            identity: identity("duration", "resume-policy", id),
+            approval: identity("approval", "resume-policy", id),
+            model_revision: SPEC_REVISION.into(),
+            duration_ms: 60_000,
+        }
+    }
+
+    fn resume_policies() -> MachinePolicies {
+        MachinePolicies {
+            registration: Some(Policy {
+                model_revision: SPEC_REVISION.into(),
+                scope: identity("scope", "resume-relay", "resume-M16"),
+                roles: [Actor::NativeHook, Actor::Watcher, Actor::NativeOwner]
+                    .into_iter()
+                    .map(|role| RoleOwner {
+                        role,
+                        identity: authority(&format!("{role:?}-resume")),
+                    })
+                    .collect(),
+                native_owner: Some(authority("resume-native")),
+                start_owner: Some(authority("resume-start")),
+                launcher_owner: None,
+                topology_owner: Some(authority("resume-topology")),
+                home_owner: Some(authority("resume-home")),
+                home_qualifications: vec![identity(
+                    "qualification",
+                    "resume-policy",
+                    "synthetic-home",
+                )],
+                registration_owner: Some(authority("resume-relay")),
+                operator_owner: None,
+                custody_owner: None,
+                lane_owner: None,
+                clock_authority: Some(authority("resume-clock")),
+                clock_domain: Some("synthetic-resume-Redis".into()),
+                policy_owner: Some(authority("resume-policy")),
+                verification: Some(duration("P17")),
+                relink: None,
+                heartbeat: Some(duration("P15")),
+                stale: None,
+                displaced: None,
+            }),
+            directory: Some(crate::directory::Policy {
+                model_revision: Some(SPEC_REVISION.into()),
+                watcher: Some(authority("resume-watcher")),
+                resolver: Some(authority("resume-resolver")),
+                clock: Some(authority("resume-clock")),
+                clock_domain: Some("synthetic-resume-Redis".into()),
+                registration_authority: Some(authority("resume-relay")),
+                topology_owner: Some(authority("resume-topology")),
+                policy_owner: Some(authority("resume-policy")),
+                publication_lease: Some(duration("P13")),
+                refresh: Some(duration("P14")),
+            }),
+        }
+    }
+
+    // Independent qualified source records for this component seam, not an
+    // actual M26 provider/platform or approval of a deployment duration.
+    struct ResumeOwner {
+        registration: Registration,
+        subject: IdentityRef,
+        native: GenerationRef,
+        superseded: Vec<GenerationRef>,
+        request: BusinessRequest,
+        process: IdentityRef,
+        thread: IdentityRef,
+        observations: Mutex<Vec<RegistrationObservation>>,
+    }
+
+    impl ResumeOwner {
+        fn new(registration: Registration) -> Self {
+            let native = GenerationRef {
+                subject: identity(
+                    "native_session",
+                    "resume-native",
+                    registration.session_id.as_ref().unwrap().as_str(),
+                ),
+                generation: identity(
+                    "native_generation",
+                    "resume-native",
+                    &uuid::Uuid::new_v4().to_string(),
+                ),
+            };
+            Self {
+                subject: identity(
+                    "registration",
+                    "resume-relay",
+                    &uuid::Uuid::new_v4().to_string(),
+                ),
+                request: BusinessRequest {
+                    original: identity(
+                        "request",
+                        "resume-start",
+                        &uuid::Uuid::new_v4().to_string(),
+                    ),
+                    scope: resume_policies().registration.unwrap().scope,
+                    address: registration.full_address().unwrap(),
+                    native: native.clone(),
+                    declared_home: registration
+                        .codex_home
+                        .as_ref()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into(),
+                    correlation: identity(
+                        "native_start",
+                        "resume-start",
+                        &uuid::Uuid::new_v4().to_string(),
+                    ),
+                    topology: identity(
+                        "topology",
+                        "resume-topology",
+                        &uuid::Uuid::new_v4().to_string(),
+                    ),
+                },
+                native,
+                superseded: Vec::new(),
+                process: identity(
+                    "process",
+                    "resume-native",
+                    &uuid::Uuid::new_v4().to_string(),
+                ),
+                thread: identity("thread", "resume-native", &uuid::Uuid::new_v4().to_string()),
+                registration,
+                observations: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn absent(&self) -> State {
+            State {
+                binding: RegistrationBindingRef {
+                    identity: self.subject.clone(),
+                    revision: 0,
+                    address: self.request.address.clone(),
+                    native: self.native.clone(),
+                    queue: self.registration.name.clone(),
+                    status: RegistrationStatus::Absent,
+                    lease: None,
+                },
+                request: None,
+                deadlines: Vec::new(),
+                fence: None,
+                processed: Vec::new(),
+                home: None,
+                replacement: None,
+            }
+        }
+
+        fn reference(&self, state: &State, issuer: &str, event: &IdentityRef) -> EvidenceRef {
+            EvidenceRef {
+                identity: identity("evidence", issuer, &event.id),
+                subject: self.subject.clone(),
+                revision: state.binding.revision,
+                generation: Some(self.native.clone()),
+            }
+        }
+
+        fn live(&self, relay: &mut Relay) -> State {
+            relay.register(&self.registration).unwrap();
+            let pending = relay.registration_state(&self.subject).unwrap().unwrap();
+            assert_eq!(pending.binding.status, RegistrationStatus::Pending);
+            relay
+                .normalize_registration_observation(
+                    RegistrationObservationKind::Topology,
+                    &self.registration,
+                )
+                .unwrap();
+            let verified = relay.registration_state(&self.subject).unwrap().unwrap();
+            assert_eq!(verified.binding.status, RegistrationStatus::Verified);
+            relay
+                .commit_identity(&crate::IdentityCommit {
+                    registration: Some(self.registration.clone()),
+                    ..crate::IdentityCommit::default()
+                })
+                .unwrap();
+            let live = relay.registration_state(&self.subject).unwrap().unwrap();
+            assert_eq!(live.binding.status, RegistrationStatus::Live);
+            assert_eq!(live.binding.native, self.native);
+            assert_eq!(live.deadlines[0].identity, pending.deadlines[0].identity);
+            assert_eq!(live.deadlines[0], verified.deadlines[0]);
+            live
+        }
+    }
+
+    impl RegistrationOwnerPort for ResumeOwner {
+        fn qualify(
+            &self,
+            observation: &RegistrationObservation,
+            current: Option<&State>,
+        ) -> std::result::Result<RegistrationAdmission, EvidenceGap> {
+            let unknown = || EvidenceGap {
+                cause: "independent_resume_native_record_does_not_match".into(),
+                owner: "synthetic resume native/topology owner".into(),
+                subject: Some(self.subject.clone()),
+            };
+            self.observations.lock().unwrap().push(observation.clone());
+            if observation.registration != self.registration {
+                return Err(unknown());
+            }
+            let absent = self.absent();
+            let state = match current {
+                Some(current)
+                    if current.binding.identity == self.subject
+                        && current.binding.native == self.native =>
+                {
+                    current
+                }
+                Some(current)
+                    if observation.purpose == RegistrationObservationKind::NativeStart
+                        && self.superseded.contains(&current.binding.native) =>
+                {
+                    &absent
+                }
+                None => &absent,
+                Some(_) => return Err(unknown()),
+            };
+            let (kind, actor) = match (observation.purpose, state.binding.status) {
+                (RegistrationObservationKind::NativeStart, RegistrationStatus::Absent) => {
+                    (Kind::RegistrationRequested, Actor::NativeHook)
+                }
+                (
+                    RegistrationObservationKind::Topology,
+                    RegistrationStatus::Pending | RegistrationStatus::Unverified,
+                ) => (Kind::RegistrationVerified, Actor::Watcher),
+                (RegistrationObservationKind::NativeStart, RegistrationStatus::Verified) => {
+                    (Kind::NativeSessionStarted, Actor::NativeOwner)
+                }
+                (RegistrationObservationKind::Topology, RegistrationStatus::Live) => {
+                    (Kind::DirectoryRefreshFailed, Actor::Watcher)
+                }
+                _ => return Err(unknown()),
+            };
+            let actor_identity = identity(
+                "actor",
+                "synthetic-authentication",
+                &observation.identity.issuer,
+            );
+            let role = format!("{actor:?}-resume");
+            let event = Event {
+                identity: observation.identity.clone(),
+                subject: self.subject.clone(),
+                expected_revision: state.binding.revision,
+                model_revision: SPEC_REVISION.into(),
+                kind,
+                actor,
+                actor_identity: actor_identity.clone(),
+                native: self.native.clone(),
+                request: (kind == Kind::RegistrationRequested).then(|| self.request.clone()),
+                deadline: None,
+                resolution: None,
+                replacement: None,
+            };
+            let reference = |issuer| self.reference(state, issuer, &event.identity);
+            let evidence = Evidence {
+                authority: Some(AuthorityEvidence {
+                    reference: reference(&role),
+                    actor: actor_identity,
+                    role: actor,
+                    scope: self.request.scope.clone(),
+                }),
+                start: (kind == Kind::RegistrationRequested).then(|| StartEvidence {
+                    reference: reference("resume-start"),
+                    request: self.request.clone(),
+                    process: self.process.clone(),
+                    thread: self.thread.clone(),
+                }),
+                native: Some(NativeEvidence {
+                    reference: reference("resume-native"),
+                    current: self.native.clone(),
+                    superseded: self.superseded.clone(),
+                    process: self.process.clone(),
+                    thread: self.thread.clone(),
+                    ended: None,
+                }),
+                topology: (kind == Kind::RegistrationVerified).then(|| TopologyEvidence {
+                    reference: reference("resume-topology"),
+                    coverage: Coverage::Complete,
+                    holders: vec![Holder {
+                        native: self.native.clone(),
+                        process: self.process.clone(),
+                        thread: self.thread.clone(),
+                        address: self.request.address.clone(),
+                    }],
+                }),
+                home: (kind == Kind::RegistrationVerified).then(|| HomeEvidence {
+                    reference: reference("resume-home"),
+                    qualification: identity("qualification", "resume-policy", "synthetic-home"),
+                    process: self.process.clone(),
+                    thread: self.thread.clone(),
+                    declared: self.request.declared_home.clone(),
+                    canonical: self.request.declared_home.clone(),
+                }),
+                heartbeat: (kind == Kind::NativeSessionStarted
+                    || (kind == Kind::RegistrationVerified
+                        && state.binding.status == RegistrationStatus::Unverified))
+                    .then(|| HeartbeatEvidence {
+                        reference: reference(&role),
+                        event: event.identity.clone(),
+                    }),
+                topology_loss: (kind == Kind::DirectoryRefreshFailed).then(|| {
+                    TopologyLossEvidence {
+                        reference: reference("resume-topology"),
+                        event: event.identity.clone(),
+                    }
+                }),
+                ..Evidence::default()
+            };
+            Ok(RegistrationAdmission { event, evidence })
+        }
+    }
+
+    struct ReissuedResumeOwner {
+        original: Arc<ResumeOwner>,
+        replacement: Arc<ResumeOwner>,
+        url: String,
+        prefix: String,
+        pending: Mutex<bool>,
+    }
+
+    impl RegistrationOwnerPort for ReissuedResumeOwner {
+        fn qualify(
+            &self,
+            observation: &RegistrationObservation,
+            current: Option<&State>,
+        ) -> std::result::Result<RegistrationAdmission, EvidenceGap> {
+            assert_eq!(current.unwrap().binding.native, self.original.native);
+            let mut pending = self.pending.lock().unwrap();
+            assert!(*pending, "the fixture interposes exactly once");
+            *pending = false;
+            drop(pending);
+            // A second real client admits an independently issued native
+            // generation between the producer's read and its owner response.
+            let mut concurrent = Relay::connect(&self.url, Duration::from_secs(2))
+                .unwrap()
+                .with_prefix(self.prefix.clone())
+                .with_machine_policies(resume_policies())
+                .with_registration_owner(self.replacement.clone());
+            self.replacement.live(&mut concurrent);
+            concurrent
+                .normalize_registration_observation(
+                    RegistrationObservationKind::Topology,
+                    &self.replacement.registration,
+                )
+                .unwrap();
+            let current = concurrent
+                .registration_state(&self.replacement.subject)
+                .unwrap()
+                .unwrap();
+            assert_eq!(current.binding.status, RegistrationStatus::Unverified);
+            self.replacement.qualify(observation, Some(&current))
+        }
+    }
 
     fn request() -> CodexWakeRequest {
         CodexWakeRequest {
@@ -1209,9 +1579,289 @@ mod tests {
         (observed, seen, place)
     }
 
+    fn resume_outbox(relay: &mut Relay, cause: &IdentityRef) -> Vec<crate::machine::OutboxRecord> {
+        let fields: std::collections::BTreeMap<String, String> = relay
+            .conn
+            .hgetall(relay.keys.machine_authority_key())
+            .unwrap();
+        fields
+            .into_iter()
+            .filter(|(field, _)| field.starts_with("outbox/"))
+            .map(|(_, raw)| {
+                let stored: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                serde_json::from_value::<crate::machine::OutboxRecord>(stored["value"].clone())
+                    .unwrap()
+            })
+            .filter(|entry| &entry.causation == cause)
+            .collect()
+    }
+
+    #[test]
+    #[trace("FR-078-AC-9", "FR-1575-AC-4", "FR-1576-AC-1", "FR-1576-AC-4")]
+    fn qualified_resume_produces_current_m16_before_m15_without_wake_authority() {
+        let bus = Bus::connect(&format!("resume-qualified-{}", uuid::Uuid::new_v4())).unwrap();
+        let mut relay = bus
+            .another_connection()
+            .with_machine_policies(resume_policies());
+        let (observed, mut registration, place) = resume_observation(relay.relay_now_ms().unwrap());
+        registration.place = Some(place.clone());
+        let owner = Arc::new(ResumeOwner::new(registration.clone()));
+        relay = relay.with_registration_owner(owner.clone());
+        let live = owner.live(&mut relay);
+        relay
+            .normalize_registration_observation(
+                RegistrationObservationKind::Topology,
+                &registration,
+            )
+            .unwrap();
+        let held = relay.registration_state(&owner.subject).unwrap().unwrap();
+        assert_eq!(held.binding.status, RegistrationStatus::Unverified);
+        assert_eq!(held.binding.native, live.binding.native);
+        assert_eq!(held.deadlines, live.deadlines);
+        assert!(
+            relay
+                .current_registration(&registration.name)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!relay.codex_wake_session_current(&observed).unwrap());
+        assert!(
+            !relay
+                .retains_codex_resume_registration(&observed, "SWM")
+                .unwrap()
+        );
+        assert!(!matches!(
+            relay.directory_recipient(&owner.request.address).unwrap(),
+            DirectoryRead::Unique(_)
+        ));
+
+        let candidate = relay
+            .observe_scoped_codex_resume(&observed, &place)
+            .unwrap()
+            .unwrap();
+        let committed = relay.registration_state(&owner.subject).unwrap().unwrap();
+        assert_eq!(committed.binding.status, RegistrationStatus::Live);
+        assert_eq!(committed.binding.revision, held.binding.revision + 1);
+        assert_eq!(candidate.binding, committed.binding);
+        assert_eq!(candidate.binding.identity, live.binding.identity);
+        assert_eq!(candidate.binding.native, live.binding.native);
+        assert_eq!(candidate.binding.queue, live.binding.queue);
+        assert_eq!(candidate.metadata, registration);
+        assert_eq!(committed.request, held.request);
+        assert_eq!(committed.deadlines.len(), held.deadlines.len() + 1);
+        assert_eq!(committed.deadlines[0], held.deadlines[0]);
+        assert_eq!(committed.deadlines[1].identity, held.deadlines[1].identity);
+        assert_eq!(
+            committed.home.as_ref().unwrap().canonical,
+            held.home.as_ref().unwrap().canonical
+        );
+        assert_eq!(
+            committed.home.as_ref().unwrap().qualification,
+            held.home.as_ref().unwrap().qualification
+        );
+        assert!(committed.fence.is_none());
+        let lease = candidate.binding.lease.as_ref().unwrap();
+        assert_eq!(lease.generation.as_ref(), Some(&owner.native));
+        assert_eq!(lease.ends_at_ms - lease.started.now_ms, 60_000);
+        let observation = owner.observations.lock().unwrap().last().unwrap().clone();
+        assert_eq!(observation.purpose, RegistrationObservationKind::Topology);
+        assert_eq!(observation.registration, registration);
+        assert_eq!(lease.start_event, observation.identity);
+        assert_eq!(
+            committed.deadlines[1].ended_by.as_ref(),
+            Some(&observation.identity)
+        );
+        assert_eq!(committed.deadlines.last(), Some(lease));
+        let outbox = resume_outbox(&mut relay, &observation.identity);
+        let effects: Vec<_> = outbox
+            .iter()
+            .filter_map(|entry| match &entry.output {
+                crate::machine::Output::RegistrationEffect(effect) => Some(effect.kind),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(effects.len(), 2);
+        assert!(effects.contains(&crate::registration::EffectKind::AdmitLive));
+        assert!(effects.contains(&crate::registration::EffectKind::RenewRegistrationLease));
+        assert_eq!(outbox.len(), 3);
+        let emissions: Vec<_> = outbox
+            .iter()
+            .filter_map(|entry| match &entry.output {
+                crate::machine::Output::RegistrationEvent(event) => Some(event.kind),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            emissions,
+            [crate::registration::EmissionKind::RegistrationVerified]
+        );
+        // The observation has returned a publication candidate, but cannot
+        // itself satisfy either directory or scoped wake consumption authority.
+        assert!(!relay.codex_wake_session_current(&observed).unwrap());
+        assert!(
+            !relay
+                .retains_codex_resume_registration(&observed, "SWM")
+                .unwrap()
+        );
+        let revision = relay
+            .begin_directory_observation(&registration.machine)
+            .unwrap();
+        assert!(
+            relay
+                .publish_directory(
+                    &registration.machine,
+                    revision,
+                    std::slice::from_ref(&candidate.metadata)
+                )
+                .unwrap()
+        );
+        let DirectoryRead::Unique(published) =
+            relay.directory_recipient(&owner.request.address).unwrap()
+        else {
+            panic!("owning watcher publication must provide exact Unique proof");
+        };
+        assert_eq!(published.proof.binding.as_ref(), Some(&candidate.binding));
+        assert_eq!(published.registration, candidate.metadata);
+        assert_eq!(published.revision(), revision);
+        assert!(relay.codex_wake_session_current(&observed).unwrap());
+        // M15 alone still cannot manufacture an original scoped lease/scope.
+        assert!(
+            !relay
+                .retains_codex_resume_registration(&observed, "SWM")
+                .unwrap()
+        );
+        assert_eq!(
+            relay.registration_state(&owner.subject).unwrap().unwrap(),
+            committed
+        );
+    }
+
+    #[test]
+    #[trace("FR-078-AC-9", "FR-1576-AC-4")]
+    fn owning_resume_metadata_still_requires_independent_native_owner() {
+        let bus = Bus::connect(&format!("resume-owner-unknown-{}", uuid::Uuid::new_v4())).unwrap();
+        let mut relay = bus
+            .another_connection()
+            .with_machine_policies(resume_policies());
+        let (observed, mut registration, place) = resume_observation(relay.relay_now_ms().unwrap());
+        registration.place = Some(place.clone());
+        let owner = Arc::new(ResumeOwner::new(registration.clone()));
+        relay = relay.with_registration_owner(owner.clone());
+        owner.live(&mut relay);
+        relay
+            .normalize_registration_observation(
+                RegistrationObservationKind::Topology,
+                &registration,
+            )
+            .unwrap();
+        let original = relay.registration_state(&owner.subject).unwrap().unwrap();
+        relay =
+            relay.with_registration_owner(Arc::new(crate::native_start::NativeV1RegistrationPort));
+        let error = relay
+            .observe_scoped_codex_resume(&observed, &place)
+            .unwrap_err();
+        let crate::Error::Machine(rejection) = error else {
+            panic!("expected owner unknown");
+        };
+        assert_eq!(
+            rejection.code,
+            crate::machine::RejectionCode::EvidenceUnknown
+        );
+        assert!(
+            rejection
+                .gaps
+                .iter()
+                .any(|gap| gap.cause == "qualified_native_owner_observation_unavailable")
+        );
+        assert_eq!(
+            relay.registration_state(&owner.subject).unwrap().unwrap(),
+            original
+        );
+        assert!(
+            relay
+                .current_registration(&registration.name)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!relay.codex_wake_session_current(&observed).unwrap());
+    }
+
+    #[test]
+    #[trace("FR-078-AC-9", "FR-1576-AC-1", "FR-1576-AC-4")]
+    fn resume_fences_a_new_native_generation_committed_during_qualification() {
+        let bus =
+            Bus::connect(&format!("resume-generation-race-{}", uuid::Uuid::new_v4())).unwrap();
+        let mut relay = bus
+            .another_connection()
+            .with_machine_policies(resume_policies());
+        let (observed, mut registration, place) = resume_observation(relay.relay_now_ms().unwrap());
+        registration.place = Some(place.clone());
+        let original = Arc::new(ResumeOwner::new(registration.clone()));
+        relay = relay.with_registration_owner(original.clone());
+        original.live(&mut relay);
+        relay
+            .normalize_registration_observation(
+                RegistrationObservationKind::Topology,
+                &registration,
+            )
+            .unwrap();
+        let held = relay
+            .registration_state(&original.subject)
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.binding.status, RegistrationStatus::Unverified);
+        let mut replacement = ResumeOwner::new(registration.clone());
+        replacement.superseded.push(original.native.clone());
+        assert_ne!(replacement.subject, original.subject);
+        assert_eq!(replacement.native.subject, original.native.subject);
+        assert_ne!(replacement.native.generation, original.native.generation);
+        let replacement = Arc::new(replacement);
+        relay = relay.with_registration_owner(Arc::new(ReissuedResumeOwner {
+            original: original.clone(),
+            replacement: replacement.clone(),
+            url: bus.url.clone(),
+            prefix: bus.prefix.clone(),
+            pending: Mutex::new(true),
+        }));
+        assert!(
+            relay
+                .observe_scoped_codex_resume(&observed, &place)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            relay
+                .registration_state(&original.subject)
+                .unwrap()
+                .unwrap(),
+            held
+        );
+        let actual = relay
+            .current_registration(&registration.name)
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual.binding.identity, replacement.subject);
+        assert_eq!(actual.binding.native, replacement.native);
+        assert_eq!(actual.metadata, registration);
+        assert_eq!(
+            relay
+                .registration_for_queue(&registration.name)
+                .unwrap()
+                .unwrap()
+                .binding,
+            actual.binding
+        );
+        assert!(!relay.codex_wake_session_current(&observed).unwrap());
+        assert!(
+            !relay
+                .retains_codex_resume_registration(&observed, "SWM")
+                .unwrap()
+        );
+    }
+
     #[test]
     #[trace("FR-078-AC-9", "FR-1575-AC-4", "FR-1576-AC-4")]
-    fn native_v1_resume_refuses_and_preserves_original_wake_and_mail_custody() {
+    fn legacy_resume_is_not_owning_metadata_and_preserves_original_wake_and_mail_custody() {
         let mut bus = Bus::connect("codex-resume-m16-native-v1-refusal").unwrap();
         let mut relay = Relay::connect(&bus.url, Duration::from_secs(2))
             .unwrap()
@@ -1283,20 +1933,12 @@ mod tests {
         // A legacy row is untrusted boundary data, never a positive writer fixture.
         let original_registry = encode(&seen);
         bus.plant(seen.name.as_str(), original_registry.as_bytes());
-        let error = relay
-            .publish_scoped_codex_resume(&observed, "SWM", 7, &seen, &place)
-            .unwrap_err();
-        let crate::Error::Machine(rejection) = error else {
-            panic!("expected exact native-owner refusal, got {error:?}");
-        };
-        assert_eq!(
-            rejection.code,
-            crate::machine::RejectionCode::EvidenceUnknown
+        assert!(
+            relay
+                .observe_scoped_codex_resume(&observed, &place)
+                .unwrap()
+                .is_none()
         );
-        assert!(rejection.gaps.iter().any(|gap| {
-            gap.cause == "qualified_native_owner_observation_unavailable"
-                && gap.owner == "M26 native execution and local topology/provider owner"
-        }));
         let after_wake: Vec<u8> = relay.conn.get(&key).unwrap();
         let after_queue: Vec<Vec<u8>> = relay
             .conn
@@ -1345,25 +1987,31 @@ mod tests {
     #[test]
     #[trace("FR-078-AC-9", "FR-1576-AC-4")]
     fn resume_identity_mismatches_create_no_observation_or_publication() {
-        let mut bus = Bus::connect("codex-resume-m16-identity-refusal").unwrap();
-        let mut relay = Relay::connect(&bus.url, Duration::from_secs(2))
-            .unwrap()
-            .with_prefix(bus.prefix.clone());
-        let (observed, seen, place) = resume_observation(relay.relay_now_ms().unwrap());
+        let mut bus =
+            Bus::connect(&format!("resume-identity-refusal-{}", uuid::Uuid::new_v4())).unwrap();
+        let mut relay = bus
+            .another_connection()
+            .with_machine_policies(resume_policies());
+        let (observed, mut seen, place) = resume_observation(relay.relay_now_ms().unwrap());
+        seen.place = Some(place.clone());
+        let owner = Arc::new(ResumeOwner::new(seen));
+        relay = relay.with_registration_owner(owner.clone());
+        let original = owner.live(&mut relay);
+        let observations = owner.observations.lock().unwrap().len();
         let before = bus.keys();
-        let mut foreign = seen.clone();
-        foreign.session_id = Some("foreign-session".parse().unwrap());
+        let mut foreign = observed.clone();
+        foreign.session = "foreign-session".parse().unwrap();
         assert!(
             relay
-                .publish_scoped_codex_resume(&observed, "SWM", 7, &foreign, &place)
+                .observe_scoped_codex_resume(&foreign, &place)
                 .unwrap()
                 .is_none()
         );
-        foreign = seen.clone();
-        foreign.name = "mutable-display-name".parse().unwrap();
+        foreign = observed.clone();
+        foreign.pane = "w1:p3".parse().unwrap();
         assert!(
             relay
-                .publish_scoped_codex_resume(&observed, "SWM", 7, &foreign, &place)
+                .observe_scoped_codex_resume(&foreign, &place)
                 .unwrap()
                 .is_none()
         );
@@ -1371,7 +2019,7 @@ mod tests {
         unverified.herdr_ids = None;
         assert!(
             relay
-                .publish_scoped_codex_resume(&observed, "SWM", 7, &seen, &unverified)
+                .observe_scoped_codex_resume(&observed, &unverified)
                 .unwrap()
                 .is_none()
         );
@@ -1381,6 +2029,11 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(bus.keys(), before);
+        assert_eq!(owner.observations.lock().unwrap().len(), observations);
+        assert_eq!(
+            relay.registration_state(&owner.subject).unwrap().unwrap(),
+            original
+        );
     }
 
     #[trace("FR-078-AC-1", "FR-078-AC-4")]

@@ -61,7 +61,7 @@ impl Relay {
         &mut self,
         name: &AgentName,
         place: &Place,
-        at_ms: i64,
+        _at_ms: i64,
         record: bool,
     ) -> Result<PlaceRefresh> {
         let Some(seen) = self.machine_metadata(name)? else {
@@ -81,16 +81,11 @@ impl Relay {
             .place
             .as_ref()
             .is_some_and(|old| old.workspace != place.workspace || old.tab != place.tab);
-        Ok(if record && relabelled {
-            PlaceRefresh::Renamed(Box::new(move_diagnostic(
-                &seen,
-                &observed,
-                MoveKind::Rename,
-                at_ms,
-            )))
-        } else {
-            PlaceRefresh::Refreshed
-        })
+        if record && relabelled
+            && let Some(diagnostic) = self.committed_move(&observed, MoveKind::Rename)? {
+            return Ok(PlaceRefresh::Renamed(Box::new(diagnostic)));
+        }
+        Ok(PlaceRefresh::Refreshed)
     }
 
     /// Submit exact native placement recovery to the owner. A stored provider
@@ -160,7 +155,7 @@ impl Relay {
         seen: &Registration,
         to: &PaneId,
         place: &Place,
-        at_ms: i64,
+        _at_ms: i64,
     ) -> Result<Option<MoveEvent>> {
         if seen.session_id.is_none() || seen.herdr_pane.as_ref() == Some(to) {
             return Ok(None);
@@ -175,9 +170,14 @@ impl Relay {
         observed.herdr_pane = Some(to.clone());
         observed.place = Some(place.clone());
         self.normalize_registration_observation(RegistrationObservationKind::Topology, &observed)?;
-        Ok(self
-            .committed_place(&before, &observed)?
-            .then(|| move_diagnostic(seen, &observed, MoveKind::Relink, at_ms)))
+        if !self.committed_place(&before, &observed)? { return Ok(None); }
+        self.committed_move(&observed, MoveKind::Relink)
+    }
+
+    fn committed_move(&mut self, observed: &Registration, kind: MoveKind) -> Result<Option<MoveEvent>> {
+        Ok(self.registration_move_diagnostics(0, 1000)?.0.into_iter().find(|diagnostic|
+            diagnostic.lead == observed.name && diagnostic.kind == kind
+                && diagnostic.pane == observed.herdr_pane && diagnostic.new_place == observed.place))
     }
 
     /// Check the owning record and metadata without turning an accepted
@@ -212,7 +212,12 @@ impl Relay {
         let reply: StreamRangeReply =
             self.conn
                 .xrevrange_count(self.keys.health_moves_key(), "+", "-", max)?;
-        Ok(moves_of(&reply))
+        let mut moves = moves_of(&reply);
+        moves.entries.extend(self.registration_move_diagnostics(0, max)?.0);
+        moves.entries.sort_by_key(|entry| std::cmp::Reverse(entry.at_ms));
+        moves.entries.dedup();
+        moves.entries.truncate(max);
+        Ok(moves)
     }
 
     /// Historical events at or after `since_ms`, newest first, and whether
@@ -226,7 +231,11 @@ impl Relay {
             max.saturating_add(1),
         )?;
         let mut moves = moves_of(&reply);
-        let more = reply.ids.len() > max;
+        let (committed, more_committed) = self.registration_move_diagnostics(since_ms, max.saturating_add(1))?;
+        moves.entries.extend(committed);
+        moves.entries.sort_by_key(|entry| std::cmp::Reverse(entry.at_ms));
+        moves.entries.dedup();
+        let more = reply.ids.len() > max || more_committed || moves.entries.len() > max;
         if more {
             moves.entries.truncate(max.saturating_sub(moves.unreadable));
         }
@@ -246,9 +255,8 @@ impl Relay {
             return Ok(false);
         }
         self.normalize_registration_observation(RegistrationObservationKind::Topology, &seen)?;
-        // The owning outbox has no historical PaneReplaced projection yet.
-        // Do not claim that this diagnostic marker was produced.
-        Ok(false)
+        Ok(self.registration_replaced_marker(name)?.flatten().is_some_and(|marker|
+            marker.pane == found.pane && marker.seen_last_seen_ms == found.seen_last_seen_ms))
     }
 
     /// Submit current topology for owner-qualified revalidation/cancellation.
@@ -260,7 +268,7 @@ impl Relay {
             return Err(missing_observation());
         };
         self.normalize_registration_observation(RegistrationObservationKind::Topology, &seen)?;
-        Ok(false)
+        Ok(self.registration_replaced_marker(name)? == Some(None))
     }
 
     /// Read historical replaced-pane markers. No marker grants lifecycle or
@@ -276,6 +284,10 @@ impl Relay {
             .collect();
         let raws: Vec<Option<Vec<u8>>> = redis::cmd("MGET").arg(&keys).query(&mut self.conn)?;
         for (name, raw) in names.iter().zip(raws) {
+            if let Some(marker) = self.registration_replaced_marker(name)? {
+                if let Some(marker) = marker { out.found.insert((*name).clone(), marker); }
+                continue;
+            }
             let Some(raw) = raw else {
                 continue;
             };
@@ -315,6 +327,7 @@ fn missing_observation() -> crate::Error {
     rejection.into()
 }
 
+#[cfg(test)]
 fn move_diagnostic(
     before: &Registration,
     after: &Registration,

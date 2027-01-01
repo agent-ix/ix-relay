@@ -86,14 +86,6 @@ impl Keys {
         format!("{}directory-sequence:{machine}", self.prefix)
     }
 
-    pub(super) fn directory_committed_key(&self, machine: &MachineName) -> String {
-        format!("{}directory-committed:{machine}", self.prefix)
-    }
-
-    pub(super) fn directory_refresh_key(&self, machine: &MachineName) -> String {
-        format!("{}directory-refresh:{machine}", self.prefix)
-    }
-
     pub(super) fn work_key(
         &self,
         machine: &MachineName,
@@ -387,18 +379,10 @@ mod tests {
         let lane = Address::new("node-a", "EA", Some("code"));
         vec![
             ("machine_authority_key", relay.machine_authority_key()),
-            (
-                "directory_committed_key",
-                relay.directory_committed_key(&machine),
-            ),
             ("directory_key", relay.directory_key(&machine)),
             (
                 "directory_sequence_key",
                 relay.directory_sequence_key(&machine),
-            ),
-            (
-                "directory_refresh_key",
-                relay.directory_refresh_key(&machine),
             ),
             ("work_key", relay.work_key(&machine, &sid, 42)),
             (
@@ -474,10 +458,8 @@ mod tests {
     fn the_keys_are_the_documented_ones() {
         let want = [
             ("machine_authority_key", "p:machine-authority:v2"),
-            ("directory_committed_key", "p:directory-committed:node-a"),
             ("directory_key", "p:directory:node-a"),
             ("directory_sequence_key", "p:directory-sequence:node-a"),
-            ("directory_refresh_key", "p:directory-refresh:node-a"),
             ("work_key", "p:work:node-a:sid-1:42"),
             ("work_activity_key", "p:work-activity:node-a:sid-1:42"),
             ("activity_key", "p:activity"),
@@ -573,10 +555,8 @@ mod tests {
         let lane = Address::new("node-a", "EA", Some("code"));
         let moved = [
             other.machine_authority_key(),
-            other.directory_committed_key(&machine),
             other.directory_key(&machine),
             other.directory_sequence_key(&machine),
-            other.directory_refresh_key(&machine),
             other.work_key(&machine, &sid, 42),
             other.work_activity_key(&machine, &sid, 42),
             other.activity_key(),

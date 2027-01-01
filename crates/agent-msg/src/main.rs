@@ -1307,14 +1307,14 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                     .ok_or("--pane is required with --claim")?
                     .parse::<PaneId>()?;
                 let address = relay_ops::enrollment::validate_address(&address)?;
-                let registration = identity::claim_socket_placement(
+                let intent = identity::claim_socket_placement(
                     &mut relay,
                     &settings.machine.value,
                     &address,
                     &pane,
                 )?;
-                let address = display_book(&mut relay, &redial).label(&registration.name);
-                writeln!(out, "claimed {address}")?;
+                writeln!(out, "claim admitted for {} ({:?}); successor verification and replacement completion remain separate",
+                    intent.request.old.address, intent.phase)?;
                 return Ok(());
             }
             let _ = kind;

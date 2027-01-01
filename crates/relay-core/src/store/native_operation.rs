@@ -53,18 +53,26 @@ impl Relay {
         attempt_id: u64,
         recipient: &OpenShellRecipient,
     ) -> Result<bool> {
-        recipient.validate()?;
+        let address = recipient.validate()?;
         let journal = self.keys.native_operations_key();
         let inflight = self.keys.inflight_key(lead);
         let key = NativeOperation::binding_key(lead, batch.get(), attempt_id);
+        if let Some(raw) = self.conn.hget::<_, _, Option<String>>(&journal, &key)? {
+            let original: NativeOperation = decode(&journal, &raw)?;
+            if original.schema != 1 || original.lead != *lead || original.recipient != *recipient { return Err(INVALID); }
+            return Ok(false);
+        }
+        let crate::DirectoryRead::Unique(directory) = self.directory_recipient(&address)? else { return Err(INVALID); };
+        if directory.registration.name != *lead { return Err(INVALID); }
         let keys = [
             journal.clone(),
             inflight.clone(),
-            self.keys.agents_key(),
+            self.keys.machine_authority_key(),
             self.keys.openshell_recipients_key(),
             self.keys.openshell_lanes_key(),
         ];
         self.watched_handoff(&keys, |relay| {
+            relay.require_delivery_session(&directory)?;
             if relay.openshell_recipient(lead)?.as_ref() != Some(recipient) {
                 return Err(INVALID);
             }
@@ -110,6 +118,9 @@ impl Relay {
                         .then(|| message.from.clone())
                 });
                 let metadata = metadata.ok_or(INVALID)?;
+                let binding = metadata.binding()?.ok_or(INVALID)?;
+                if directory.proof.binding.as_ref().is_none_or(|current|
+                    current.identity != binding.identity || current.native != binding.native || current.queue != binding.queue) { return Err(INVALID); }
                 let receipt_attempt = metadata.attempt.ok_or(INVALID)?;
                 if metadata.original.is_empty() || receipt_attempt.is_empty() {
                     return Err(INVALID);
@@ -152,7 +163,7 @@ impl Relay {
             for original in &operation.originals {
                 txn.lrem(&inflight, 1, &original.row).ignore();
             }
-            relay.execute_handoff(&txn)?;
+            relay.execute_machine_handoff(&txn, &directory.fences)?;
             Ok(true)
         })
     }

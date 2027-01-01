@@ -161,7 +161,7 @@ pub fn claim_socket_placement(
     machine: &MachineName,
     address: &relay_core::Address,
     pane: &relay_core::PaneId,
-) -> Result<relay_core::Registration, Box<dyn std::error::Error>> {
+) -> Result<relay_core::registration::ReplacementIntent, Box<dyn std::error::Error>> {
     let record = caller_claude_record().ok_or("caller has no verified Claude process record")?;
     #[cfg(unix)]
     let socket_ok = caller_socket_is_private(&record);

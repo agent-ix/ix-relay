@@ -100,14 +100,10 @@ pub fn pane_has_current_location(reg: &Registration, layout: &Layout) -> bool {
         .get(pane)
         .and_then(|place| place.herdr_ids.as_ref())
         .is_some_and(|ids| {
-            &ids.pane == pane
-                && (&ids.session_id == session
-                    || (reg.kind == relay_core::CLAUDE_OPERATOR_CLAIM_KIND
-                        && reg.name == relay_core::AgentName::for_session(&reg.machine, session)))
+            &ids.pane == pane && &ids.session_id == session
         });
     pane_ids_match
-        && (reg.kind == relay_core::CLAUDE_OPERATOR_CLAIM_KIND
-            || matches!(layout.sessions.get(pane), Some(Some(live)) if live == session))
+        && matches!(layout.sessions.get(pane), Some(Some(live)) if live == session)
 }
 
 /// What was already reported, so a condition that lasts is logged once per

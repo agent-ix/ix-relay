@@ -27,10 +27,17 @@ impl Relay {
     #[implements("FR-1576-AC-1", "FR-1576-AC-3")]
     pub fn claim_socket_placement(
         &mut self,
-        _displaced: &Registration,
+        displaced: &Registration,
         claimed: &Registration,
-    ) -> Result<()> {
-        self.normalize_registration_observation(RegistrationObservationKind::OperatorClaim, claimed)
+    ) -> Result<crate::registration::ReplacementIntent> {
+        if displaced.name == claimed.name || displaced.full_address() != claimed.full_address() {
+            return Err(Rejection::new(RejectionCode::InvalidIdentity, "claim must identify the exact old lane and a distinct proposed successor").into());
+        }
+        let mut observation = crate::native_start::RegistrationObservation::without_generation(
+            RegistrationObservationKind::OperatorClaim, displaced);
+        observation.successor = Some(claimed.clone());
+        let transition = self.observe_registration_source(observation)?.result?;
+        transition.next.replacement.ok_or_else(|| Rejection::new(RejectionCode::Blocked, "claim did not admit a replacement hold").into())
     }
 
     /// Admit the genuine native observation first. Cache writes carry hints only;

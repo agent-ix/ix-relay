@@ -328,6 +328,9 @@ pub enum RegistrationCut {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
+    /// Actual T07 original read from the owning commit, not a caller assertion.
+    #[serde(default)]
+    pub refresh_failure: Option<Box<CommittedFailure>>,
     /// Current owning host projection, read with this lookup at the same authority.
     pub publication_owner: Option<Record>,
     /// Attributable producer/subject authority observation.
@@ -435,14 +438,17 @@ pub struct Resolved {
     /// Explicit outcome; count alone supplies no authority.
     pub status: ResolutionStatus,
     /// Named unavailable/conflict reason, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Candidate count at the attributable cut.
     pub cardinality: usize,
     /// Complete relevant coverage or its exact gap.
     pub coverage: Coverage,
-    /// Selected publication generation, if one is known.
-    pub publication: Option<u64>,
+    /// Exact selected publication and its original lease, if one is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication: Option<PublicationSnapshot>,
     /// Present if and only if Unique.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub binding: Option<RegistrationBindingRef>,
     /// Exact candidates, never resolved by first-match selection.
     pub candidates: Vec<RegistrationBindingRef>,
@@ -500,6 +506,16 @@ pub struct Transition {
     pub emitted_events: Vec<Emission>,
     /// Attributable immutable evidence used by this selection.
     pub evidence: Vec<EvidenceRef>,
+}
+
+/// Exact committed Watcher failure consumed by a separate Resolver input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommittedFailure {
+    /// Authenticated original Watcher input and expected owning revision.
+    pub event: Event,
+    /// Actual original committed transition, including E133 and ended refresh.
+    pub transition: Transition,
 }
 
 /// Strict compiled M15 operating table; a malformed definition grants no effect.
@@ -770,6 +786,30 @@ fn deadline_for<'a>(record: &'a Record, event: &Event) -> Option<&'a Deadline> {
     }
 }
 
+fn committed_watcher_failure(record: &Record, event: &Event, failure: &RefreshFailure, evidence: &Evidence, policy: &Policy) -> Truth {
+    let (Some(original), Some(watcher)) = (&evidence.refresh_failure, &policy.watcher) else {
+        return Truth::unknown("committed_watcher_failure_unavailable", "M15 owning T07/E133 commit");
+    };
+    let source = &original.event;
+    let result = &original.transition;
+    let matching = result.emitted_events.iter().any(|emission|
+        emission.kind == EmissionKind::DirectoryRefreshFailed
+            && emission.causation == source.identity && emission.identity.issuer == watcher.id
+            && emission.input == event.input && emission.input == source.input);
+    let ended = result.effects.iter().find(|effect| effect.kind == EffectKind::FinishRefresh)
+        .and_then(|effect| effect.refresh.as_ref()).is_some_and(|refresh|
+            failure.refresh.as_ref() == Some(&refresh.identity) && failure.host == refresh.host
+                && failure.publication_generation == refresh.publication_generation
+                && result.next_state.retired_deadlines.iter().any(|deadline|
+                    deadline.identity == refresh.deadline.identity && deadline.ended_by.as_ref() == Some(&source.identity)));
+    Truth::known(event.actor == Actor::Resolver && record.state == State::AwaitingRefresh
+        && source.actor == Actor::Watcher && source.actor_identity == *watcher && source.identity.issuer == watcher.id
+        && source.subject == publication_subject(&failure.host, watcher)
+        && result.next_state.subject == source.subject
+        && source.expected_revision.checked_add(1) == Some(result.next_state.revision)
+        && result.source == "M15-T07" && result.next_state.refresh.is_none() && matching && ended)
+}
+
 fn refresh_current(record: &Record, event: &Event, evidence: &Evidence, policy: &Policy) -> Truth {
     let scope = record
         .publication
@@ -810,7 +850,9 @@ fn refresh_current(record: &Record, event: &Event, evidence: &Evidence, policy: 
                     _ => Truth::unknown("refresh_timeout_clock_unverified", "Relay clock"),
                 }
             } else {
-                Truth::known(event.actor == Actor::Watcher)
+                if event.actor == Actor::Resolver {
+                    committed_watcher_failure(record, event, failure, evidence, policy)
+                } else { Truth::known(event.actor == Actor::Watcher) }
             };
             conjunction([scope_current, timeout])
         }
@@ -951,11 +993,8 @@ fn evaluate(
             let Some(watcher) = policy.watcher.as_ref() else {
                 return Truth::unknown("publication_watcher_unverified", "M15");
             };
-            let Some(fence) = evidence.observation_fence else {
-                return Truth::unknown("publication_fence_unavailable", "Relay store");
-            };
             conjunction([
-                Truth::known(publication.watcher == *watcher && publication.generation == fence),
+                Truth::known(publication.watcher == *watcher),
                 lease_live(&publication.deadline, evidence, policy),
             ])
         }),
@@ -1053,7 +1092,7 @@ fn resolved(
                     subject: Some(record.subject.clone()),
                 },
             }),
-        publication: publication.map(|publication| publication.generation),
+        publication: publication.cloned(),
         binding,
         candidates,
         evidence: evidence.references.clone(),

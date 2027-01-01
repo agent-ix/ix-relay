@@ -51,6 +51,83 @@ fn unknown(reason: &'static str) -> Error {
 }
 
 impl Relay {
+    /// Retain an attributable local watcher failure without manufacturing
+    /// partial coverage or extending an earlier publication lease.
+    #[implements("FR-1575-AC-1", "FR-1575-AC-2", "FR-1575-AC-4")]
+    pub fn fail_directory_observation(&mut self, host: &MachineName) -> Result<()> {
+        let policy = self.directory_policy()?;
+        let (_, record) = self.directory_subject_record(host, &policy)?;
+        let Some(record) = record else { return Ok(()); };
+        if !matches!(record.state, directory::State::Fresh | directory::State::RefreshRequested) { return Ok(()); }
+        let original = record.refresh.as_ref().map(|refresh| &refresh.identity)
+            .or_else(|| record.publication.as_ref().map(|publication| &publication.deadline.start_event))
+            .ok_or_else(|| unknown("failed observation lacks original publication scope"))?.clone();
+        let input = directory::Input::DirectoryRefreshFailed(directory::RefreshFailure {
+            host: host.clone(), refresh: record.refresh.as_ref().map(|refresh| refresh.identity.clone()),
+            publication_generation: record.publication.as_ref().map(|publication| publication.generation),
+            deadline: None, gap: machine::EvidenceGap { cause: "local_topology_observation_unavailable".into(),
+                owner: "local Herdr topology owner".into(), subject: Some(record.subject.clone()) },
+        });
+        self.directory_observed_input(&record, input, Actor::Watcher, &original, &policy)?;
+        self.maintain_directory(host)
+    }
+
+    fn directory_observed_input(&mut self, record: &directory::Record, input: directory::Input, actor: Actor,
+        original: &IdentityRef, policy: &directory::Policy) -> Result<()> {
+        let owner = match actor { Actor::Clock => policy.clock.as_ref(), Actor::Resolver => policy.resolver.as_ref(),
+            Actor::Watcher => policy.watcher.as_ref(), _ => None }.ok_or_else(|| unknown("M15 producer authority unavailable"))?;
+        let mut identity = machine::derived_identity(original, &format!("M15/{:?}/{}/{}", input.kind(), record.subject.id, record.revision));
+        identity.issuer = owner.id.clone();
+        let event = directory::Event { identity, actor, actor_identity: owner.clone(), subject: record.subject.clone(),
+            expected_revision: record.revision, model_revision: machine::SPEC_REVISION.into(), input };
+        self.apply_directory(&event, &evidence(&event), policy)?.result?;
+        Ok(())
+    }
+
+    /// Consume original publication/refresh/caller clocks and wake admitted
+    /// lookup originals from an actual committed watcher publication.
+    #[implements("FR-1575-AC-1", "FR-1575-AC-2", "FR-1575-AC-4")]
+    pub fn maintain_directory(&mut self, host: &MachineName) -> Result<()> {
+        let policy = self.directory_policy()?;
+        let (_, record) = self.directory_subject_record(host, &policy)?;
+        if let Some(record) = record {
+            let clock = self.machine_clock(&policy)?;
+            if record.state == directory::State::Fresh
+                && let Some(publication) = &record.publication
+                && publication.deadline.ended_by.is_none() && publication.deadline.elapsed(&clock) == machine::Truth::True {
+                self.directory_observed_input(&record, directory::Input::PublicationDeadlineElapsed(publication.deadline.identity.clone()),
+                    Actor::Clock, &publication.deadline.identity, &policy)?;
+            } else if record.state == directory::State::RefreshRequested
+                && let Some(refresh) = &record.refresh
+                && refresh.deadline.elapsed(&clock) == machine::Truth::True {
+                self.directory_observed_input(&record, directory::Input::DirectoryRefreshFailed(directory::RefreshFailure {
+                    host: host.clone(), refresh: Some(refresh.identity.clone()), publication_generation: refresh.publication_generation,
+                    deadline: Some(refresh.deadline.identity.clone()), gap: machine::EvidenceGap {
+                        cause: "original_refresh_deadline_elapsed".into(), owner: "Relay resolver".into(), subject: Some(record.subject.clone()),
+                    } }), Actor::Resolver, &refresh.deadline.identity, &policy)?;
+            }
+        }
+        let (_, host_record) = self.directory_subject_record(host, &policy)?;
+        for subject in self.active_directory_lookups(host)? {
+            let Some(record) = self.directory_state(&subject)? else { return Err(unknown("active M15 lookup original unavailable")); };
+            if record.state != directory::State::AwaitingRefresh { continue; }
+            let clock = self.machine_clock(&policy)?;
+            if let Some(deadline) = record.lookup.as_ref().and_then(|lookup| lookup.deadline.as_ref())
+                && deadline.elapsed(&clock) == machine::Truth::True {
+                self.directory_observed_input(&record, directory::Input::LookupDeadlineElapsed(deadline.identity.clone()),
+                    Actor::Resolver, &deadline.identity, &policy)?;
+            } else if let Some(refresh) = record.lookup.as_ref().and_then(|lookup| lookup.refresh.as_ref())
+                && let Some(original) = self.committed_directory_failure(refresh)? {
+                self.directory_observed_input(&record, original.event.input.clone(), Actor::Resolver, &original.event.identity, &policy)?;
+            } else if let Some(publication) = host_record.as_ref().and_then(|record| record.publication.as_ref())
+                && publication.deadline.ended_by.is_none() && publication.deadline.elapsed(&clock) == machine::Truth::False {
+                self.directory_observed_input(&record, directory::Input::DirectoryPublished(Box::new(publication.clone())),
+                    Actor::Resolver, &publication.deadline.start_event, &policy)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Normalize complete local topology through M15 with exact M16 references.
     #[implements("FR-036-AC-9", "FR-1575-AC-1", "FR-1575-AC-4")]
     pub fn publish_directory(
@@ -75,6 +152,15 @@ impl Relay {
             format!("{machine}/{revision}"),
         );
         let original = self.directory_original_event(&event_identity)?;
+        if original.is_none() {
+            if self.machine_policies.registration.is_none() { return Err(unknown("current M16 policy/readback binding unavailable")); }
+            for queue in self.machine_host_queues(machine)? {
+                if let Some(current) = self.current_registration(&queue)?
+                    && !registrations.iter().any(|observed| observed.name == queue && observed.full_address().as_ref() == Some(&current.binding.address)) {
+                    return Err(unknown("complete topology omits a current Live M16 generation"));
+                }
+            }
+        }
         let mut bindings = Vec::new();
         for observed in registrations {
             let session = observed
@@ -186,10 +272,12 @@ impl Relay {
         let result = self
             .apply_directory(&event, &evidence(&event), &policy)?
             .result?;
-        Ok(result
+        let written = result
             .effects
             .iter()
-            .any(|effect| effect.kind == directory::EffectKind::WritePublication))
+            .any(|effect| effect.kind == directory::EffectKind::WritePublication);
+        if written { self.maintain_directory(machine)?; }
+        Ok(written)
     }
     /// Incomplete socket topology cannot authorize an M15 publication.
     #[implements("FR-1575-AC-1", "FR-1575-AC-2")]
@@ -308,8 +396,7 @@ impl Relay {
         let Some(publication) = record.publication else {
             return Ok(false);
         };
-        Ok(!record.dirty
-            && publication.deadline.ended_by.is_none()
+        Ok(publication.deadline.ended_by.is_none()
             && publication.deadline.elapsed(&self.machine_clock(&policy)?) == machine::Truth::False)
     }
     /// Resolve one genuine session through M15, preserving ambiguity.
@@ -342,6 +429,7 @@ fn evidence(event: &directory::Event) -> directory::Evidence {
         generation: None,
     };
     directory::Evidence {
+        refresh_failure: None,
         publication_owner: None,
         actor: Some(AuthorityEvidence {
             reference: reference.clone(),
@@ -416,6 +504,7 @@ impl Relay {
     }
     /// Read pending original refresh without clearing it before watcher success.
     pub fn take_directory_refresh(&mut self, machine: &MachineName) -> Result<bool> {
+        self.maintain_directory(machine)?;
         let policy = self.directory_policy()?;
         let (_, record) = self.directory_subject_record(machine, &policy)?;
         Ok(record.and_then(|record| record.refresh).is_some())

@@ -445,8 +445,8 @@ impl Relay {
         old: Option<&crate::Place>,
         new: &crate::Place,
         machine: &crate::MachineName,
-    ) {
-        let Some(old) = old else { return };
+    ) -> Result<()> {
+        let Some(old) = old else { return Ok(()) };
         let (from, to) = (
             old.address(machine).to_string(),
             new.address(machine).to_string(),
@@ -461,8 +461,10 @@ impl Relay {
                 eprintln!(
                     "ix-relay: lane scope of {from} did not follow its lane to {to}: {error}"
                 );
+                return Err(error);
             }
             Ok(_) => {}
         }
+        Ok(())
     }
 }

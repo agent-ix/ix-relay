@@ -48,9 +48,13 @@ impl Relay {
         let holding = self.keys.codex_fleet_key(agent);
         let unresolved = self.keys.codex_fleet_unresolved_key(agent, session);
         let owner = fleet_owner(batch, claims);
+        let current = self.current_registration(agent)?.ok_or(INVALID_CLAIM)?;
+        let crate::DirectoryRead::Unique(directory) = self.directory_recipient(&current.binding.address)? else { return Err(INVALID_CLAIM); };
+        if directory.registration.name != *agent || directory.registration.session_id.as_ref() != Some(session) { return Err(INVALID_CLAIM); }
         let mut keys = self.fleet_receipt_keys(agent, claims);
-        keys.extend([inflight.clone(), holding.clone(), unresolved.clone()]);
+        keys.extend([inflight.clone(), holding.clone(), unresolved.clone(), self.keys.machine_authority_key()]);
         self.watched_handoff(&keys, |relay| {
+            relay.require_delivery_session(&directory)?;
             let prior: Option<String> = relay.conn.get(&unresolved)?;
             if prior.as_ref().is_some_and(|prior| prior != &owner) {
                 return Err(INVALID_CLAIM);
@@ -100,6 +104,10 @@ impl Relay {
                     return Err(INVALID_CLAIM);
                 }
                 let row_managed = relay.check_fleet_body(agent, session, body)?;
+                let (_, metadata) = super::receipts::decode_delivery_entry(body).map_err(|_| INVALID_CLAIM)?;
+                let binding = metadata.ok_or(INVALID_CLAIM)?.binding()?.ok_or(INVALID_CLAIM)?;
+                if directory.proof.binding.as_ref().is_none_or(|current|
+                    binding.identity != current.identity || binding.native != current.native || binding.queue != current.queue) { return Err(INVALID_CLAIM); }
                 managed |= row_managed;
                 let held = HeldFleetRow {
                     binding: binding(batch, session, claim),
@@ -133,7 +141,7 @@ impl Relay {
                 return Err(INVALID_CLAIM);
             }
             txn.set(&unresolved, &owner).ignore();
-            relay.execute_handoff(&txn)
+            relay.execute_machine_handoff(&txn, &directory.fences)
         })
     }
 

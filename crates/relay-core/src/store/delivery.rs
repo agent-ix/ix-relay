@@ -9,7 +9,7 @@ use redis::Commands;
 
 use super::{Relay, lane::revision_key, receipts::decode_delivery_entry};
 use crate::{
-    AgentName, BatchId, Error, Popper, Result,
+    AgentName, BatchId, DirectoryRead, Error, Popper, Result,
     delivery::{
         AssignmentState, DeliveryClaim, DeliverySnapshot, ManagedAssignmentStamp, assignment_state,
     },
@@ -126,6 +126,13 @@ impl Relay {
         deadline: Instant,
         native: Option<&crate::OpenShellRecipient>,
     ) -> Result<DeliverySnapshot> {
+        let current = self.current_registration(agent)?.ok_or(Error::DeliveryPreparation("current M16 recipient unavailable"))?;
+        let DirectoryRead::Unique(directory) = self.directory_recipient(&current.binding.address)? else {
+            return Err(Error::DeliveryPreparation("current M15 recipient proof unavailable"));
+        };
+        if directory.registration.name != *agent || directory.proof.binding.as_ref() != Some(&current.binding) {
+            return Err(Error::DeliveryPreparation("M15 and current M16 recipient disagree"));
+        }
         let inflight = self.keys.inflight_key(agent);
         let inbox = self.keys.inbox_key(agent);
         let fleet = self.keys.codex_fleet_key(agent);
@@ -146,11 +153,13 @@ impl Relay {
         }
         self.preparation_timeout(deadline, 1)?;
         self.watched_handoff(&keys, |relay| {
-            let Some((current, fences)) = relay.current_registration_cut(agent)? else {
+            relay.require_delivery_session(&directory)?;
+            let Some((current, mut fences)) = relay.current_registration_cut(agent)? else {
                 return Err(Error::DeliveryPreparation(
                     "current M16 generation or original registration lease unavailable",
                 ));
             };
+            fences.extend(directory.fences.clone());
             if let Some(expected) = native {
                 relay.preparation_timeout(deadline, 4)?;
                 if !relay.current_native_recipient(agent, expected)? {
