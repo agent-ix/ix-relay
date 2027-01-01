@@ -1560,7 +1560,13 @@ fn different_event_ids_for_one_business_request_preserve_all_seven_current_nonte
         assert_eq!(result.next.deadlines, state.deadlines);
         assert_eq!(result.next.fence, state.fence);
         assert_eq!(result.original, Some(original.clone()));
-        assert_eq!(result.disposition, original.disposition.clone().expect("original admission disposition"));
+        assert_eq!(
+            result.disposition,
+            original
+                .disposition
+                .clone()
+                .expect("original admission disposition")
+        );
         assert_eq!(
             result
                 .effects

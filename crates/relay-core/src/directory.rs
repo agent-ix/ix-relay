@@ -1309,4 +1309,3 @@ pub fn publication_subject(host: &MachineName, watcher: &IdentityRef) -> Identit
         id: host.as_str().to_owned(),
     }
 }
-

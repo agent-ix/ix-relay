@@ -2,7 +2,10 @@
 // Copyright (C) 2026 Agent-IX
 //! Independent M15 row and recovery contracts. All approval records are
 //! synthetic; these tests do not qualify a production owner or platform.
-#![expect(clippy::expect_used, reason = "fixture assertions fail the contract test")]
+#![expect(
+    clippy::expect_used,
+    reason = "fixture assertions fail the contract test"
+)]
 
 use ix_trace_rs::trace;
 use relay_core::{

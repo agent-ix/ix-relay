@@ -881,10 +881,20 @@ impl Snapshot<'_> {
     ) -> Result<()> {
         if transition.next.binding.revision == old.binding.revision {
             for effect in &transition.effects {
-                if effect.kind == registration::EffectKind::ReturnOriginalDisposition { continue; }
-                self.outbox(&OutboxRecord { identity: effect.identity.clone(), causation: event.identity.clone(), subject: event.subject.clone(),
-                    output: Output::RegistrationEffect(Box::new(effect.clone())), consumer: None,
-                    acknowledgement: policy.registration_owner.as_ref().map(|owner| reference(owner, &old.binding, "committed-diagnostic")) })?;
+                if effect.kind == registration::EffectKind::ReturnOriginalDisposition {
+                    continue;
+                }
+                self.outbox(&OutboxRecord {
+                    identity: effect.identity.clone(),
+                    causation: event.identity.clone(),
+                    subject: event.subject.clone(),
+                    output: Output::RegistrationEffect(Box::new(effect.clone())),
+                    consumer: None,
+                    acknowledgement: policy
+                        .registration_owner
+                        .as_ref()
+                        .map(|owner| reference(owner, &old.binding, "committed-diagnostic")),
+                })?;
             }
             return Ok(());
         }
@@ -1274,14 +1284,19 @@ impl Relay {
         match &result {
             Ok(transition) if !transition.replay => {
                 let changed = transition.next.binding.revision != state.binding.revision;
-                if let Some(metadata) = metadata && changed {
+                if let Some(metadata) = metadata
+                    && changed
+                {
                     let binding = &transition.next.binding;
                     if metadata.name != binding.queue
                         || metadata.machine.as_str() != binding.address.server()
                         || metadata.session_id.as_ref().map(SessionId::as_str)
                             != Some(binding.native.subject.id.as_str())
                         || metadata.full_address().as_ref() != Some(&binding.address)
-                        || (matches!(binding.status, RegistrationStatus::Verified | RegistrationStatus::Live) && metadata.verified_place().is_none())
+                        || (matches!(
+                            binding.status,
+                            RegistrationStatus::Verified | RegistrationStatus::Live
+                        ) && metadata.verified_place().is_none())
                         || metadata.codex_home.as_ref().is_some_and(|home| {
                             transition.next.home.as_ref().is_some_and(|proof| {
                                 home.to_str() != Some(proof.canonical.as_str())
@@ -1335,7 +1350,9 @@ impl Relay {
                         &transition.next.binding.identity,
                     )?;
                 }
-                if let Some(request) = &transition.next.request && changed {
+                if let Some(request) = &transition.next.request
+                    && changed
+                {
                     snapshot.write(
                         business_field,
                         &BusinessBinding {
@@ -1377,7 +1394,12 @@ impl Relay {
         }
         let committed = Committed {
             event: event.identity.clone(),
-            replay: result.as_ref().is_ok_and(|result| result.replay || result.effects.iter().any(|effect| effect.kind == registration::EffectKind::ReturnOriginalDisposition)),
+            replay: result.as_ref().is_ok_and(|result| {
+                result.replay
+                    || result.effects.iter().any(|effect| {
+                        effect.kind == registration::EffectKind::ReturnOriginalDisposition
+                    })
+            }),
             result,
         };
         snapshot.finish(envelope, &committed)?;
