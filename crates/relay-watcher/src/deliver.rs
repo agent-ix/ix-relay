@@ -14,7 +14,9 @@ use std::fmt;
 
 use herdr_cli::ProcessError;
 use ix_trace_rs::implements;
-use relay_core::{BatchId, OpenShellRecipient, PaneId, SessionId, delivery::DeliveryClaim};
+#[cfg(test)]
+use relay_core::OpenShellRecipient;
+use relay_core::{BatchId, PaneId, SessionId, delivery::DeliveryClaim};
 
 /// Last-boundary callback; None means suppression/withholding, never acceptance.
 pub type Preparation<'a> = dyn FnMut() -> Result<Option<PreparedDelivery>, DeliverError> + 'a;
