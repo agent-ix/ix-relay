@@ -80,6 +80,23 @@ Relay leaves the lease, claim and queue unchanged when the evidence is missing,
 malformed, mismatched or changed before commit. Board interprets the child
 journal. The existing wake path for other callers keeps its own guards.
 
+The supported version-2 frame is Board's paired journal: revision, coverage,
+calls, repairs and conflicting. Repairs and conflicting use Board's empty/false
+defaults when absent. Coverage uses the shared native binding, hook digest and
+establishment time. Relay SHALL treat call and repair contents as opaque Board
+evidence, including process_generation, provider_outcome and recovered. A
+retained provider outcome with a null result does not grant occupancy,
+quiescence or settlement authority. Board qualifies the cut before requesting
+the guarded effect; Relay SHALL NOT infer those decisions from receipt fields
+or accept the obsolete attempts/children frame as a paired journal.
+
+Relay compares the original coverage address and parent thread without requiring
+the coverage process ID to equal a verified same-thread replacement's new PID.
+The existing lease, native identity and readiness guards still govern that
+replacement. The protected journal is compared as raw bytes, without
+normalization; a competing write remains a conflict even if it restores those
+bytes before the effect commits.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -97,7 +114,7 @@ journal. The existing wake path for other callers keeps its own guards.
 | FR-078-AC-11 | Register v2 from an accepted nonterminal provider record for the exact case, raw request ID, provider host and store, ticket, native thread and assignment epoch. Repeated observations retain one registration in the lane slot. While a v1 wait is live, retain its original registration and claim and refuse v2 registration. Release the exact settled scoped registration only after its claim is spent and the scoped mailbox for its recipient drains. | Test |
 | FR-078-AC-12 | Bind both job and attempt handles atomically after Board proves admission for the exact request. Preserve the first compatible evidence, lease ID, expiry and delivery claim. Refuse partial or conflicting handles, changed authority and stale expected records. | Test |
 | FR-078-AC-13 | Enqueue at most one scoped wake for the exact v2 request with Board's proof of the original accepted Stop and the terminal event's ordering in the same provider log. Require the bound pair after admission or explicit proof of pre-admission cancellation or refusal and an empty pair. Compare expiry, current recipient, scope and readiness at enqueue. A result correction grants no additional claim. Keep the route scoped for a verified same-thread successor awaiting PID rebind, and include the exact lease selector in the wake. | Test |
-| FR-078-AC-14 | A guarded scoped Codex wake leaves the lease, claim and queue unchanged if the child journal or assignment differs at commit. | Test |
+| FR-078-AC-14 | A guarded scoped Codex wake accepts the bounded Board paired version-2 frame with opaque calls and repairs, without interpreting pending or recovered outcomes. Unsupported, malformed or wrong-parent frames and a child-journal or current-assignment change before commit leave the lease, claim and queue unchanged. The effect compares the exact qualified journal bytes; a write-and-restore conflict cannot authorize it. | Test |
 
 ## Dependencies
 
