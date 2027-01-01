@@ -481,7 +481,10 @@ impl Bus {
                 .expect("actual original scheduling host set"),
         ))
         .expect("shared host names");
-        assert_eq!(hosts, [record.metadata.machine.clone()]);
+        assert_eq!(
+            hosts.as_slice(),
+            std::slice::from_ref(&record.metadata.machine)
+        );
         dirty[0].clone()
     }
     fn publish(&mut self, host: &MachineName, registrations: &[Registration]) -> u64 {

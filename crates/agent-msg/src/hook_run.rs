@@ -229,9 +229,7 @@ pub(crate) trait Bus {
     /// Every identity write of this hook call, as one atomic step.
     fn commit_identity(&mut self, commit: &IdentityCommit) -> relay_core::Result<CommitOutcome>;
     /// Qualify the exact native SessionEnd at its owning registration boundary.
-    fn observe_session_end(&mut self, _session: &SessionId) -> relay_core::Result<()> {
-        Ok(())
-    }
+    fn observe_session_end(&mut self, session: &SessionId) -> relay_core::Result<()>;
     /// Takes `name`'s next batch of messages into flight, in one round trip.
     fn pop_inbox(&mut self, name: &AgentName) -> relay_core::Result<BudgetPopResult>;
     /// Acknowledges `batch`: its messages were delivered.

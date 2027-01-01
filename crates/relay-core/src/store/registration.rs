@@ -848,6 +848,7 @@ impl Snapshot<'_> {
         event: &directory::Event,
         source: &directory::Evidence,
         policy: &directory::Policy,
+        signal_host: Option<&MachineName>,
     ) -> Result<directory::Evidence> {
         let mut evidence = source.clone();
         evidence.refresh_failure = None;
@@ -894,7 +895,7 @@ impl Snapshot<'_> {
             evidence.refresh_failure = Some(Box::new(original));
         }
         evidence.clock = self.clock(policy.clock.as_ref(), policy.clock_domain.as_deref())?;
-        let host = match &event.input {
+        let host = signal_host.cloned().or_else(|| match &event.input {
             directory::Input::DirectoryPublished(publication) => Some(publication.host.clone()),
             directory::Input::DirectoryRefreshRequested(refresh) => Some(refresh.host.clone()),
             directory::Input::DirectoryRefreshFailed(failure) => Some(failure.host.clone()),
@@ -904,7 +905,7 @@ impl Snapshot<'_> {
                 .as_ref()
                 .map(|publication| publication.host.clone())
                 .or_else(|| record.lookup.as_ref().map(|lookup| lookup.host.clone())),
-        };
+        });
         if let Some(host) = host {
             let sequence = self.relay.keys.directory_sequence_key(&host);
             self.observe(sequence.clone())?;
@@ -2666,9 +2667,21 @@ impl Relay {
         } else {
             None
         };
-        let mut evidence = snapshot.directory_cut(&record, event, source, policy)?;
+        let mut evidence =
+            snapshot.directory_cut(&record, event, source, policy, signal.map(|(host, _)| host))?;
         evidence.publication_owner = host;
-        let result = directory::transition(&record, event, &evidence, policy);
+        let result = if signal.is_some()
+            && let directory::RegistrationCut::Unavailable { gap } = &evidence.registrations
+        {
+            let mut refusal = Rejection::new(
+                RejectionCode::EvidenceUnknown,
+                "M16 signal requires its exact attributable current registration cut",
+            );
+            refusal.gaps.push(gap.clone());
+            Err(refusal)
+        } else {
+            directory::transition(&record, event, &evidence, policy)
+        };
         if let Ok(transition) = &result {
             snapshot.persist_directory(event, transition, policy)?;
             let deadline = match &event.input {

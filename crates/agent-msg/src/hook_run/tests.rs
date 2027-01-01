@@ -2266,6 +2266,9 @@ fn a_suppressed_session_is_committed_alone() {
     // `derive` answers `Suppress` for this session via a dedicated bus.
     struct SuppressBus(FakeBus);
     impl Bus for SuppressBus {
+        fn observe_session_end(&mut self, session: &SessionId) -> relay_core::Result<()> {
+            self.0.observe_session_end(session)
+        }
         fn set_timeout(&mut self, t: Duration) -> relay_core::Result<()> {
             self.0.set_timeout(t)
         }
