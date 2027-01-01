@@ -1289,6 +1289,12 @@ mod tests {
     use super::*;
     use ix_trace_rs::trace;
     use relay_test_support::Bus;
+
+    fn local_connection(bus: &Bus) -> Relay {
+        Relay::connect(&bus.url, Duration::from_secs(2))
+            .expect("unit-test owning relay connection")
+            .with_prefix(bus.prefix.clone())
+    }
     use std::{
         sync::{Arc, Mutex},
         time::Duration,
@@ -1751,9 +1757,7 @@ mod tests {
     #[trace("FR-078-AC-9", "FR-1575-AC-4", "FR-1576-AC-1", "FR-1576-AC-4")]
     fn qualified_resume_produces_current_m16_before_m15_without_wake_authority() {
         let bus = Bus::connect(&format!("resume-qualified-{}", uuid::Uuid::new_v4())).unwrap();
-        let mut relay = bus
-            .another_connection()
-            .with_machine_policies(resume_policies());
+        let mut relay = local_connection(&bus).with_machine_policies(resume_policies());
         let (observed, mut registration, place) = resume_observation(relay.relay_now_ms().unwrap());
         registration.place = Some(place.clone());
         let owner = Arc::new(ResumeOwner::new(registration.clone()));
@@ -1891,9 +1895,7 @@ mod tests {
     #[trace("FR-078-AC-9", "FR-1576-AC-4")]
     fn owning_resume_metadata_still_requires_independent_native_owner() {
         let bus = Bus::connect(&format!("resume-owner-unknown-{}", uuid::Uuid::new_v4())).unwrap();
-        let mut relay = bus
-            .another_connection()
-            .with_machine_policies(resume_policies());
+        let mut relay = local_connection(&bus).with_machine_policies(resume_policies());
         let (observed, mut registration, place) = resume_observation(relay.relay_now_ms().unwrap());
         registration.place = Some(place.clone());
         let owner = Arc::new(ResumeOwner::new(registration.clone()));
@@ -1942,9 +1944,7 @@ mod tests {
     fn resume_fences_a_new_native_generation_committed_during_qualification() {
         let bus =
             Bus::connect(&format!("resume-generation-race-{}", uuid::Uuid::new_v4())).unwrap();
-        let mut relay = bus
-            .another_connection()
-            .with_machine_policies(resume_policies());
+        let mut relay = local_connection(&bus).with_machine_policies(resume_policies());
         let (observed, mut registration, place) = resume_observation(relay.relay_now_ms().unwrap());
         registration.place = Some(place.clone());
         let original = Arc::new(ResumeOwner::new(registration.clone()));
@@ -2144,9 +2144,7 @@ mod tests {
     fn resume_identity_mismatches_create_no_observation_or_publication() {
         let mut bus =
             Bus::connect(&format!("resume-identity-refusal-{}", uuid::Uuid::new_v4())).unwrap();
-        let mut relay = bus
-            .another_connection()
-            .with_machine_policies(resume_policies());
+        let mut relay = local_connection(&bus).with_machine_policies(resume_policies());
         let (observed, mut seen, place) = resume_observation(relay.relay_now_ms().unwrap());
         seen.place = Some(place.clone());
         let owner = Arc::new(ResumeOwner::new(seen));
@@ -2217,9 +2215,7 @@ mod tests {
     #[test]
     fn redis_commit_refuses_to_create_or_renew_a_lease_from_an_expired_observation() {
         let bus = Bus::connect(&format!("codex-wake-commit-age-{}", uuid::Uuid::new_v4())).unwrap();
-        let mut relay = bus
-            .another_connection()
-            .with_machine_policies(resume_policies());
+        let mut relay = local_connection(&bus).with_machine_policies(resume_policies());
         let (observed, mut metadata, place) = resume_observation(relay.relay_now_ms().unwrap());
         metadata.place = Some(place);
         let owner = Arc::new(ResumeOwner::new(metadata.clone()));
@@ -2302,7 +2298,7 @@ mod tests {
         heartbeat.identity.id = "P15-short-cut-fixture".into();
         heartbeat.approval.id = "P15-short-cut-fixture".into();
         heartbeat.duration_ms = 2_000;
-        let mut relay = bus.another_connection().with_machine_policies(policies);
+        let mut relay = local_connection(&bus).with_machine_policies(policies);
         let (observed, mut metadata, place) = resume_observation(relay.relay_now_ms().unwrap());
         metadata.place = Some(place);
         let owner = Arc::new(ResumeOwner::new(metadata.clone()));

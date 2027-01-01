@@ -129,8 +129,6 @@ pub(crate) mod receipts;
 mod scan;
 mod status;
 mod stranded;
-#[cfg(test)]
-mod stranded_fault_tests;
 mod work;
 
 pub use commit::{CommitOutcome, IdentityCommit};

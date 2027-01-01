@@ -293,9 +293,7 @@ impl Relay {
         let mut bindings = BTreeMap::new();
         for recipient in recipients {
             let Some((current, fences)) = self.current_registration_cut(recipient)? else {
-                return Err(Error::DeliveryPreparation(
-                    "enqueue lacks current M16 recipient authority",
-                ));
+                return Ok(false);
             };
             publications.extend(fences);
             bindings.insert(recipient.as_str(), encode(&current.binding));

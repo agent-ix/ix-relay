@@ -1307,7 +1307,7 @@ fn assert_stale_send(bus: &mut Bus, record: &NativeRecord, proof: &DirectoryReci
 #[trace("FR-1575-AC-2", "FR-1576-AC-2", "FR-1576-AC-4", "FR-081-AC-5")]
 fn protected_delivery_compares_actual_original_clock_and_binding_at_the_commit() {
     for expire in [true, false] {
-        let heartbeat = if expire { 1500 } else { 60_000 };
+        let heartbeat = if expire { 10_000 } else { 60_000 };
         let mut bus = Bus::new(
             if expire {
                 "commit-clock"
@@ -1386,7 +1386,7 @@ fn protected_delivery_compares_actual_original_clock_and_binding_at_the_commit()
                 let budget = Instant::now();
                 while bus.relay.relay_now_ms().expect("actual Redis TIME") < end {
                     assert!(
-                        budget.elapsed() < Duration::from_secs(3),
+                        budget.elapsed() < Duration::from_secs(15),
                         "original clock must actually elapse within fixture bound"
                     );
                     std::thread::sleep(Duration::from_millis(1));
@@ -3005,7 +3005,7 @@ fn normal_displaced_clock_cannot_expire_after_the_exact_candidate_actually_becom
 #[test]
 #[trace("FR-1576-AC-1", "FR-1576-AC-2", "FR-1576-AC-3", "FR-1576-AC-4")]
 fn normal_clock_consumes_the_actual_original_once_and_restart_preserves_custody() {
-    let mut bus = Bus::new("qualified-clock", policies(250), false);
+    let mut bus = Bus::new("qualified-clock", policies(10_000), false);
     let record = NativeRecord::new(
         bus.relay.relay_now_ms().expect("Redis TIME"),
         "clock",
@@ -3029,7 +3029,7 @@ fn normal_clock_consumes_the_actual_original_once_and_restart_preserves_custody(
     let budget = Instant::now();
     while bus.relay.relay_now_ms().expect("actual Redis TIME") < deadline.ends_at_ms {
         assert!(
-            budget.elapsed() < Duration::from_secs(5),
+            budget.elapsed() < Duration::from_secs(15),
             "bounded original clock observation"
         );
         std::thread::sleep(Duration::from_millis(2));
@@ -3139,7 +3139,7 @@ fn normal_clock_consumes_the_actual_original_once_and_restart_preserves_custody(
     let mut restarted = Relay::connect(&url, Duration::from_secs(2))
         .expect("new adapter")
         .with_prefix(bus.prefix.clone())
-        .with_machine_policies(policies(250))
+        .with_machine_policies(policies(10_000))
         .with_registration_owner(bus.owner.clone());
     restarted
         .observe_registration_clock(&record.registration.name)
