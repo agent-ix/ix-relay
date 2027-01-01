@@ -136,9 +136,15 @@ impl Relay {
         let crate::DirectoryRead::Unique(recipient) = self.directory_recipient(&lane)? else {
             return Err(AssignError::SessionChanged(lane.to_string()).into());
         };
-        if recipient.registration.name != *target { return Err(AssignError::SessionChanged(lane.to_string()).into()); }
+        if recipient.registration.name != *target {
+            return Err(AssignError::SessionChanged(lane.to_string()).into());
+        }
         let proof = encode(&recipient.fences);
-        let binding = recipient.proof.binding.as_ref().ok_or(AssignError::SessionChanged(lane.to_string()))?;
+        let binding = recipient
+            .proof
+            .binding
+            .as_ref()
+            .ok_or(AssignError::SessionChanged(lane.to_string()))?;
         let bindings = encode(&BTreeMap::from([(target.as_str(), encode(binding))]));
         let registration = recipient.registration;
         if registration.full_address().as_ref() != Some(&lane)

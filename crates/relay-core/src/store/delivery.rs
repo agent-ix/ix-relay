@@ -147,7 +147,9 @@ impl Relay {
         self.preparation_timeout(deadline, 1)?;
         self.watched_handoff(&keys, |relay| {
             let Some((current, fences)) = relay.current_registration_cut(agent)? else {
-                return Err(Error::DeliveryPreparation("current M16 generation or original registration lease unavailable"));
+                return Err(Error::DeliveryPreparation(
+                    "current M16 generation or original registration lease unavailable",
+                ));
             };
             if let Some(expected) = native {
                 relay.preparation_timeout(deadline, 4)?;
@@ -267,10 +269,20 @@ impl Relay {
                 } else {
                     false
                 };
-                let original_binding = metadata.as_ref().map(|metadata| metadata.binding()).transpose()?.flatten();
+                let original_binding = metadata
+                    .as_ref()
+                    .map(|metadata| metadata.binding())
+                    .transpose()?
+                    .flatten();
                 let mut state = match &message.assignment {
-                    _ if original_binding.as_ref().is_none_or(|binding|
-                        binding.identity != current.binding.identity || binding.native != current.binding.native || binding.queue != current.binding.queue) => AssignmentState::RecipientUncertain,
+                    _ if original_binding.as_ref().is_none_or(|binding| {
+                        binding.identity != current.binding.identity
+                            || binding.native != current.binding.native
+                            || binding.queue != current.binding.queue
+                    }) =>
+                    {
+                        AssignmentState::RecipientUncertain
+                    }
                     _ if fleet_pending => AssignmentState::RecipientUncertain,
                     None => AssignmentState::Unmanaged,
                     Some(stamp) => {
@@ -427,9 +439,11 @@ impl Relay {
         agent: &AgentName,
         stamp: &ManagedAssignmentStamp,
     ) -> Result<AssignmentState> {
-        let verified = self.current_registration(agent)?.is_some_and(|current|
-            stamp.recipient == *agent && current.binding.address == stamp.lane
-                && current.metadata.session_id.as_ref() == Some(&stamp.session));
+        let verified = self.current_registration(agent)?.is_some_and(|current| {
+            stamp.recipient == *agent
+                && current.binding.address == stamp.lane
+                && current.metadata.session_id.as_ref() == Some(&stamp.session)
+        });
         let key = revision_key(&stamp.lane.to_string());
         let versions = self.keys.scope_versions_key();
         let current_revision: Option<u64> = self.conn.hget(&versions, &key)?;

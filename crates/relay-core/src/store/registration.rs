@@ -1502,9 +1502,14 @@ impl Relay {
         Snapshot::new(self).eligible(queue)
     }
 
-    pub(super) fn current_registration_cut(&mut self, queue: &AgentName) -> Result<Option<super::machine_commit::RegistrationCut>> {
+    pub(super) fn current_registration_cut(
+        &mut self,
+        queue: &AgentName,
+    ) -> Result<Option<super::machine_commit::RegistrationCut>> {
         let mut snapshot = Snapshot::new(self);
-        Ok(snapshot.eligible(queue)?.map(|current| (current, snapshot.enqueue_fences())))
+        Ok(snapshot
+            .eligible(queue)?
+            .map(|current| (current, snapshot.enqueue_fences())))
     }
 
     pub(super) fn machine_binding_for_queue(

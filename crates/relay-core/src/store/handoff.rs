@@ -764,10 +764,12 @@ impl Relay {
             if let Some(grant) = grant {
                 grant.record(&mut transaction, &delivery.event_id, now)?;
             }
-            relay.execute_machine_handoff(&transaction, &recipient.fences).map_err(|error| match grant {
-                Some(grant) if error.is_connection() => grant.outcome_unknown(error),
-                _ => error,
-            })?;
+            relay
+                .execute_machine_handoff(&transaction, &recipient.fences)
+                .map_err(|error| match grant {
+                    Some(grant) if error.is_connection() => grant.outcome_unknown(error),
+                    _ => error,
+                })?;
             Ok(delivery)
         })
     }

@@ -125,8 +125,14 @@ pub(super) fn entry_sender_queue(bytes: &[u8]) -> Result<Option<AgentName>> {
 
 impl StoredMetadata {
     pub(super) fn binding(&self) -> Result<Option<crate::machine::RegistrationBindingRef>> {
-        self.registration_binding.as_ref().map(|raw| serde_json::from_str(raw)
-            .map_err(|_| Error::DeliveryPreparation("original M16 recipient binding is malformed"))).transpose()
+        self.registration_binding
+            .as_ref()
+            .map(|raw| {
+                serde_json::from_str(raw).map_err(|_| {
+                    Error::DeliveryPreparation("original M16 recipient binding is malformed")
+                })
+            })
+            .transpose()
     }
     pub(super) fn was_delivered(&self) -> bool {
         self.delivered.is_some()
@@ -287,7 +293,9 @@ impl Relay {
         let mut bindings = BTreeMap::new();
         for recipient in recipients {
             let Some((current, fences)) = self.current_registration_cut(recipient)? else {
-                return Err(Error::DeliveryPreparation("enqueue lacks current M16 recipient authority"));
+                return Err(Error::DeliveryPreparation(
+                    "enqueue lacks current M16 recipient authority",
+                ));
             };
             publications.extend(fences);
             bindings.insert(recipient.as_str(), encode(&current.binding));

@@ -3,12 +3,12 @@
 //! Stranded observations request owning lifecycle/custody decisions.
 //! M22 alone confirms an original's delivery settlement.
 use super::{Relay, Result};
-use ix_trace_rs::implements;
 use crate::{
     Registration,
     machine::{Rejection, RejectionCode},
     native_start::RegistrationObservationKind,
 };
+use ix_trace_rs::implements;
 /// Readback of original custody handling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Buried {

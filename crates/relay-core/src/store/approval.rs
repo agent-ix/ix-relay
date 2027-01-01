@@ -162,7 +162,9 @@ impl Relay {
         let crate::DirectoryRead::Unique(recipient) = self.directory_recipient(&lane)? else {
             return Err(AssignError::SessionChanged(lane.to_string()).into());
         };
-        if recipient.registration.name != *target { return Err(AssignError::SessionChanged(lane.to_string()).into()); }
+        if recipient.registration.name != *target {
+            return Err(AssignError::SessionChanged(lane.to_string()).into());
+        }
         let proof = encode(&recipient.fences);
         let reg = recipient.registration;
         let ids = reg
