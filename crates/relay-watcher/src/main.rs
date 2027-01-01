@@ -2843,6 +2843,12 @@ fn prune_unbound(
     Ok(())
 }
 
+/// Two known, distinct native sessions prove a topology mismatch; absence does
+/// not supply replacement or retention authority.
+fn positively_replaced(registered: Option<&SessionId>, live: Option<&SessionId>) -> bool {
+    matches!((registered, live), (Some(registered), Some(live)) if registered != live)
+}
+
 /// Submit the exact observed queue to M16's retention owner. Herdr absence and
 /// diagnostic last_seen do not establish a Stale clock or final custody.
 fn maybe_prune(
