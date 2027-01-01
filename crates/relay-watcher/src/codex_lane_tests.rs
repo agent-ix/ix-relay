@@ -129,6 +129,10 @@ struct Daemon {
     home: Option<PathBuf>,
     /// The running turn ends just before an item is removed from the queue.
     turn_ends_first: bool,
+    /// Another remover wins after listing, without consuming the input.
+    remove_before_delete: bool,
+    /// A partial queue row is not a complete absence observation.
+    partial_queue: bool,
     /// Requests of these methods are carried out, but nobody hears the answer.
     #[serde(skip)]
     unanswered: BTreeSet<&'static str>,
@@ -156,6 +160,8 @@ impl Daemon {
         }
         let without_steer = self.without_steer;
         let turn_ends_first = self.turn_ends_first;
+        let remove_before_delete = self.remove_before_delete;
+        let partial_queue = self.partial_queue;
         let thread = self
             .threads
             .get_mut(params["threadId"].as_str().unwrap())
@@ -203,10 +209,16 @@ impl Daemon {
                 let more = (next < turn.2.len()).then(|| next.to_string());
                 Ok(json!({"data": rows, "nextCursor": more}))
             }
+            "thread/queue/list" if partial_queue => {
+                Ok(json!({"data": [{"id": "partial-row"}], "nextCursor": null}))
+            }
             "thread/queue/list" => Ok(json!({"data": thread.queue, "nextCursor": null})),
             "thread/queue/delete" => {
                 if turn_ends_first {
                     thread.end_turn();
+                }
+                if remove_before_delete {
+                    thread.queue.clear();
                 }
                 let before = thread.queue.len();
                 thread

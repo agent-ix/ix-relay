@@ -1881,7 +1881,8 @@ fn flush_activity_spool(
     "FR-19430-AC-4",
     "FR-19430-AC-5",
     "FR-19430-AC-6",
-    "FR-19430-AC-7"
+    "FR-19430-AC-7",
+    "FR-19430-AC-9"
 )]
 fn tick<H: Herdr + Deliverer>(
     relay: &mut Relay,
@@ -1891,20 +1892,51 @@ fn tick<H: Herdr + Deliverer>(
     log: &mut impl FnMut(String),
 ) -> relay_core::Result<()> {
     let started = Instant::now();
-    // Read durable original custody before any native admission. Missing worker
-    // output is a reconciliation hold, never a new resume on restart.
+    // Unreadable original custody holds native admission without starving other
+    // transports. A disconnected shared store still ends the tick.
+    let mut native_admission_held = false;
     if state.native_pending.is_none() {
-        let operations = relay.native_operations()?;
+        let operations = match relay.native_operations() {
+            Ok(operations) => operations,
+            Err(error) if error.is_connection() => return Err(error),
+            Err(error) => {
+                native_admission_held = true;
+                log(format!(
+                    "native original journal unreadable; native admission held: {error}"
+                ));
+                Vec::new()
+            }
+        };
         for operation in operations
             .into_iter()
             .filter(|operation| !operation.settled)
         {
-            let address = operation.recipient.validate()?;
+            let address = match operation.recipient.validate() {
+                Ok(address) => address,
+                Err(error) => {
+                    native_admission_held = true;
+                    log(format!(
+                        "{}: original native recipient unverifiable; native admission held: {error}",
+                        operation.lead
+                    ));
+                    continue;
+                }
+            };
             if address.server() != machine.as_str() {
                 continue;
             }
-            if relay.settle_native_operation(&operation.key())? {
-                continue;
+            match relay.settle_native_operation(&operation.key()) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) if error.is_connection() => return Err(error),
+                Err(error) => {
+                    native_admission_held = true;
+                    log(format!(
+                        "{}: original native settlement retained; native admission held: {error}",
+                        operation.lead
+                    ));
+                    continue;
+                }
             }
             state.native_pending = Some(NativePending {
                 lead: operation.lead.clone(),
@@ -2311,11 +2343,11 @@ fn tick<H: Herdr + Deliverer>(
         ));
     }
     for reg in native {
-        if state.native_pending.is_some() {
-            break;
-        }
         let name = &reg.name;
         seen.insert(name.clone());
+        if native_admission_held || state.native_pending.is_some() {
+            continue;
+        }
         if relay.inflight_len(name)? > 0 {
             let why = "legacy native in-flight original lacks durable operation correlation; quarantined without reap or replacement execution";
             state.waits.undelivered(name, why, now);
@@ -4957,6 +4989,179 @@ mod tests {
         );
         assert!(state.native_pending.is_some());
         raw_command(&url, &["DEL", &inflight_key]);
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-4", "FR-19430-AC-6", "FR-19430-AC-9")]
+    fn native_recovery_faults_hold_native_admission_without_blocking_ordinary_or_heartbeat() {
+        use relay_core::native_operation::NativeOutcome;
+
+        for fault in [
+            "malformed-foreign",
+            "unsupported-foreign",
+            "missing-reply-sender",
+        ] {
+            let test = format!("native-recovery-isolation-{fault}");
+            let Some(mut relay) = test_relay(&test) else {
+                eprintln!("skipping: IX_RELAY_TEST_URL unset");
+                return;
+            };
+            let machine: MachineName = "here".parse().unwrap();
+            let (mut native_reg, recipient) = native_registration(
+                "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "held-native",
+                "sandbox-held",
+            );
+            native_reg.last_seen_ms = now_ms();
+            relay
+                .register_openshell(&native_reg, &recipient, &[])
+                .unwrap();
+            let ordinary_session: SessionId =
+                "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".parse().unwrap();
+            let ordinary = relay_core::Registration {
+                name: AgentName::for_session(&machine, &ordinary_session),
+                machine: machine.clone(),
+                kind: "codex".into(),
+                session_id: Some(ordinary_session),
+                cwd: None,
+                codex_home: None,
+                herdr_pane: Some("w1:p1".parse().unwrap()),
+                place: Some(place("w1", "w1:t1", 1)),
+                last_seen_ms: now_ms(),
+            };
+            relay.register(&ordinary).unwrap();
+            let original = Message {
+                from: "missing-original-sender".parse().unwrap(),
+                to: Target::Agent(native_reg.name.clone()),
+                text: "retained original".into(),
+                sent_at_ms: now_ms(),
+                forwarded: false,
+                assignment: None,
+            };
+            relay.send(&original).unwrap();
+            let popped = relay
+                .pop_inbox_budget(
+                    &native_reg.name,
+                    NATIVE_BATCH,
+                    MAX_PROMPT_BYTES,
+                    Claim::new(Popper::Watcher),
+                )
+                .unwrap();
+            relay
+                .reserve_native_operation(&native_reg.name, popped.batch.unwrap(), 7, &recipient)
+                .unwrap();
+            let operation = relay.native_operations().unwrap().remove(0);
+            let url = std::env::var("IX_RELAY_TEST_URL").unwrap();
+            let mut store = redis::Client::open(url).unwrap().get_connection().unwrap();
+            let journal = format!("{}native-operations", test_prefix(&test));
+            let foreign_key = "foreign-unreadable";
+            let foreign_raw = if fault == "malformed-foreign" {
+                Some("{unreadable".to_owned())
+            } else if fault == "unsupported-foreign" {
+                let mut foreign = operation.clone();
+                foreign.schema = 2;
+                foreign.recipient.lane = "elsewhere:dev:native".into();
+                Some(serde_json::to_string(&foreign).unwrap())
+            } else {
+                relay
+                    .complete_native_operation(
+                        &operation.key(),
+                        &NativeOutcome::Completed {
+                            output: "attributable completed output".into(),
+                            reply: "original reply".into(),
+                        },
+                        None,
+                    )
+                    .unwrap();
+                None
+            };
+            if let Some(raw) = &foreign_raw {
+                redis::cmd("HSET")
+                    .arg(&journal)
+                    .arg(foreign_key)
+                    .arg(raw)
+                    .exec(&mut store)
+                    .unwrap();
+            }
+            relay
+                .send(&Message {
+                    text: "new native work waits".into(),
+                    ..original
+                })
+                .unwrap();
+            relay
+                .send(&Message {
+                    from: "sender".parse().unwrap(),
+                    to: Target::Agent(ordinary.name.clone()),
+                    text: "ordinary recovery-isolation control".into(),
+                    sent_at_ms: now_ms(),
+                    forwarded: false,
+                    assignment: None,
+                })
+                .unwrap();
+            let herdr = StubHerdr {
+                session_id: Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+                prompts: std::cell::RefCell::new(Vec::new()),
+            };
+            let mut state = WatcherState {
+                live: Liveness::publishing(HeartbeatConfig {
+                    machine: machine.clone(),
+                    pid: 4242,
+                    version: "test".into(),
+                    started_at_ms: now_ms(),
+                    sweep: Duration::from_secs(15),
+                    ttl: Duration::from_secs(60),
+                    otlp: otlp::export::StatusHandle::disabled(),
+                    fleet: fleet::StatusHandle::default(),
+                }),
+                ..Default::default()
+            };
+            let mut logs = Vec::new();
+            tick(&mut relay, &herdr, &machine, &mut state, &mut |line| {
+                logs.push(line)
+            })
+            .unwrap();
+            state
+                .live
+                .finish_tick(&mut relay, Wake::Sweep, Ok(()))
+                .unwrap();
+            assert!(
+                herdr
+                    .prompts
+                    .borrow()
+                    .iter()
+                    .any(|(_, text)| text.contains("ordinary recovery-isolation control")),
+                "{fault}: {logs:?}"
+            );
+            assert!(relay.heartbeat(&machine).unwrap().is_some(), "{fault}");
+            assert!(
+                logs.iter()
+                    .any(|line| line.contains("native admission held")),
+                "{fault}: {logs:?}"
+            );
+            assert_eq!(
+                state.native_attempt_seq, 0,
+                "{fault}: no new native execution admitted"
+            );
+            assert_eq!(relay.inbox_len(&native_reg.name).unwrap(), 1, "{fault}");
+            let retained: String = redis::cmd("HGET")
+                .arg(&journal)
+                .arg(operation.key())
+                .query(&mut store)
+                .unwrap();
+            let retained: relay_core::native_operation::NativeOperation =
+                serde_json::from_str(&retained).unwrap();
+            assert!(!retained.settled, "{fault}: original custody remains held");
+            assert_eq!(retained.originals, operation.originals, "{fault}");
+            if let Some(raw) = foreign_raw {
+                let after: String = redis::cmd("HGET")
+                    .arg(&journal)
+                    .arg(foreign_key)
+                    .query(&mut store)
+                    .unwrap();
+                assert_eq!(after, raw, "unreadable evidence is never deleted");
+            }
+        }
     }
 
     #[test]

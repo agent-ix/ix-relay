@@ -173,14 +173,10 @@ mod tests {
     use super::*;
 
     #[test]
-    #[trace("FR-075-AC-16")]
-    fn only_assignment_orders_enter_a_running_turn() {
+    #[trace("FR-075-AC-16", "FR-075-AC-17")]
+    fn every_event_kind_holds_without_qualified_running_turn_authority() {
         for kind in EventKind::ALL {
-            assert_eq!(
-                INTO_RUNNING_TURN.contains(&kind),
-                kind == EventKind::AssignmentOrder,
-                "{kind:?}"
-            );
+            assert!(!INTO_RUNNING_TURN.contains(&kind), "{kind:?}");
         }
     }
 }

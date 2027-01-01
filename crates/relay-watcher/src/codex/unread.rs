@@ -2,9 +2,8 @@
 // Copyright (c) 2026 Agent-IX
 //! What became of a batch the watcher put into a Codex queue or turn.
 //!
-//! The batch stays in flight in the relay until Codex takes the item out of its queue for
-//! a turn. An item that would be read late is taken back instead, so that its age and its
-//! authority are judged again when the thread can read it.
+//! A queue item leaving the queue does not prove consumption. Original custody stays
+//! in flight until attributable input or affirmative no-longer-executable take-back.
 
 use std::{
     fs,
@@ -253,7 +252,7 @@ impl CodexDeliverer {
         settlement
     }
 
-    #[implements("FR-075-AC-3", "FR-075-AC-14")]
+    #[implements("FR-075-AC-3", "FR-075-AC-14", "FR-082-AC-4")]
     fn check(
         &self,
         path: &Path,
@@ -309,13 +308,28 @@ impl CodexDeliverer {
                     }
                     return Err(CodexReason::NotFound);
                 }
-                // It left for a turn after the listing.
+                // Another remover or dequeue may win the race. Only history can
+                // attribute consumption; a false delete response proves neither.
                 note.queued = true;
                 note.withdrawing = false;
                 note.write(path).map_err(|_| CodexReason::AttemptRecord)?;
-                Ok(Fate::Read)
+                match self
+                    .history(
+                        socket,
+                        session,
+                        client_id,
+                        recorded_ms(path),
+                        false,
+                        deadline,
+                        &|item| has_client_message_id(item, client_id),
+                    )
+                    .map_err(failed)?
+                {
+                    Search::Found(_) => Ok(Fate::Read),
+                    Search::Absent => note.missing(path),
+                    Search::Unfinished(_) => Err(CodexReason::SearchUnfinished),
+                }
             }
-            Scan::Absent if note.queued && !note.withdrawing => Ok(Fate::Read),
             Scan::Absent | Scan::Cut => {
                 let found = self.history(
                     socket,

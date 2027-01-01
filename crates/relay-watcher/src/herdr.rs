@@ -592,7 +592,7 @@ pub(super) fn deliver_openshell_recorded_with_runner(
         "sandbox".to_owned(),
         "exec".to_owned(),
         recipient.sandbox_name.clone(),
-        "--no-tty".to_owned(),
+        "--tty".to_owned(),
         "--no-login-shell".to_owned(),
         "--workdir".to_owned(),
         "/sandbox/work".to_owned(),
@@ -609,6 +609,8 @@ pub(super) fn deliver_openshell_recorded_with_runner(
         "--".to_owned(),
         "codex".to_owned(),
         "exec".to_owned(),
+        "--color".to_owned(),
+        "never".to_owned(),
         "resume".to_owned(),
         "--json".to_owned(),
         recipient.thread_id.clone(),
@@ -890,6 +892,13 @@ mod tests {
             .unwrap();
         let gateway_scope = calls[1].iter().position(|arg| arg == "--gateway").unwrap();
         assert!(thread_env < gateway_scope);
+        assert!(calls[1].iter().any(|arg| arg == "--tty"));
+        assert!(!calls[1].iter().any(|arg| arg == "--no-tty"));
+        assert!(
+            calls[1]
+                .windows(4)
+                .any(|args| args == ["exec", "--color", "never", "resume"])
+        );
         assert!(
             calls[1]
                 .windows(2)

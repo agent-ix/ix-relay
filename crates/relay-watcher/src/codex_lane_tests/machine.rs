@@ -1349,3 +1349,192 @@ fn production_definite_refusal_trace_restores_only_the_unsent_attempt() {
                 ))
     );
 }
+
+#[derive(Debug, Clone, Copy)]
+enum TakebackCase {
+    ExternalRemoval,
+    ConcurrentRemoval,
+    LostDeleteAnswer,
+    PartialQueue,
+    RejectedHistory,
+    DequeueRace,
+    VerifiedRemoval,
+}
+
+fn takeback_observation_case(kind: Kind, case: TakebackCase) -> Option<()> {
+    use relay_core::receipts::{ManagedDisposition, ReceiptOutcome, ReceiptRequest};
+
+    let mut fleet = overtaken(&format!("takeback-{case:?}"), kind)?;
+    fleet.tick();
+    assert_eq!(fleet.thread(0).queue.len(), 1, "{kind:?}/{case:?}");
+    let claim = fleet.observations.lock().unwrap()[0].claims[0].clone();
+    match case {
+        TakebackCase::ExternalRemoval => fleet.thread(0).queue.clear(),
+        TakebackCase::ConcurrentRemoval => fleet.daemon.lock().unwrap().remove_before_delete = true,
+        TakebackCase::LostDeleteAnswer => {
+            fleet
+                .daemon
+                .lock()
+                .unwrap()
+                .unanswered
+                .insert("thread/queue/delete");
+        }
+        TakebackCase::PartialQueue => fleet.daemon.lock().unwrap().partial_queue = true,
+        TakebackCase::RejectedHistory => {
+            fleet.thread(0).queue.clear();
+            fleet
+                .daemon
+                .lock()
+                .unwrap()
+                .refused
+                .insert("thread/turns/list");
+        }
+        TakebackCase::DequeueRace => fleet.daemon.lock().unwrap().turn_ends_first = true,
+        TakebackCase::VerifiedRemoval => {}
+    }
+    // Probe eligibility changes; the store's original managed deadline does not.
+    fleet.files_back("codex", Duration::from_secs(11));
+    for _ in 0..8 {
+        fleet.tick();
+        thread::sleep(Duration::from_millis(20));
+    }
+    let now = fleet.relay.relay_now_ms().unwrap();
+    let receipts = fleet
+        .relay
+        .receipt_export(&ReceiptRequest {
+            since_ms: now - 60_000,
+            until_ms: now,
+            now_ms: now,
+            page_size: 100,
+            after: None,
+        })
+        .unwrap();
+    let outcomes: Vec<_> = receipts
+        .events
+        .iter()
+        .filter(|receipt| receipt.event.original_id == claim.original_id)
+        .map(|receipt| receipt.event.outcome)
+        .collect();
+    let acknowledgments = outcomes
+        .iter()
+        .filter(|outcome| **outcome == ReceiptOutcome::Acknowledged)
+        .count();
+    let restores = outcomes
+        .iter()
+        .filter(|outcome| **outcome == ReceiptOutcome::Requeued)
+        .count();
+    let managed = if kind == Kind::Order {
+        Some(
+            fleet
+                .relay
+                .codex_fleet_receipt(&fleet.lanes[0].name, &claim)
+                .unwrap()
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    match case {
+        TakebackCase::DequeueRace => {
+            assert_eq!(acknowledgments, 1, "{kind:?}: {:#?}", fleet.log);
+            assert_eq!(restores, 0);
+            assert_eq!(fleet.thread(0).reads.len(), 1);
+            if let Some(receipt) = managed {
+                assert!(receipt.consumed.is_some());
+                assert_eq!(
+                    receipt.managed.unwrap().disposition,
+                    ManagedDisposition::Consumed
+                );
+            }
+        }
+        TakebackCase::VerifiedRemoval => {
+            assert_eq!(acknowledgments, 0, "{kind:?}");
+            assert!(fleet.thread(0).reads.is_empty());
+            if let Some(receipt) = managed {
+                let disposition = receipt.managed.unwrap();
+                assert_eq!(disposition.disposition, ManagedDisposition::Failed);
+                assert_eq!(
+                    disposition.reason,
+                    Some(relay_core::receipts::ManagedFailure::VerifiedTakeBack)
+                );
+                assert!(!disposition.may_still_execute);
+                assert!(receipt.consumed.is_none());
+                assert!(receipt.takeback.is_some());
+                assert_eq!(restores, 0);
+                assert!(fleet.stored("inbox").is_empty());
+            } else {
+                assert_eq!(restores, 1);
+                assert_eq!(fleet.stored("inbox").len(), 1);
+            }
+        }
+        _ => {
+            assert_eq!(acknowledgments, 0, "{kind:?}/{case:?}: {:#?}", fleet.log);
+            assert_eq!(restores, 0, "{kind:?}/{case:?}");
+            assert!(fleet.stored("inbox").is_empty());
+            assert!(fleet.thread(0).reads.is_empty());
+            if let Some(receipt) = managed {
+                assert!(receipt.consumed.is_none());
+                assert!(receipt.takeback.is_none());
+                let disposition = receipt.managed.unwrap();
+                assert_eq!(
+                    disposition.disposition,
+                    ManagedDisposition::ConsumptionPending
+                );
+                assert!(disposition.may_still_execute);
+            } else {
+                assert_eq!(fleet.stored("inflight").len(), 1);
+            }
+        }
+    }
+    let methods = &fleet.daemon.lock().unwrap().methods;
+    assert!(methods.contains("thread/queue/list"));
+    if !matches!(case, TakebackCase::PartialQueue) {
+        assert!(methods.contains("thread/turns/list"), "{kind:?}/{case:?}");
+    }
+    if matches!(
+        case,
+        TakebackCase::ConcurrentRemoval
+            | TakebackCase::LostDeleteAnswer
+            | TakebackCase::DequeueRace
+            | TakebackCase::VerifiedRemoval
+    ) {
+        assert!(methods.contains("thread/queue/delete"), "{kind:?}/{case:?}");
+    }
+    Some(())
+}
+
+#[test]
+#[trace("FR-082-AC-4", "FR-075-AC-3", "FR-075-AC-14")]
+fn production_takeback_ordinary_requires_native_input_or_verified_removal() {
+    for case in [
+        TakebackCase::ExternalRemoval,
+        TakebackCase::ConcurrentRemoval,
+        TakebackCase::LostDeleteAnswer,
+        TakebackCase::PartialQueue,
+        TakebackCase::RejectedHistory,
+        TakebackCase::DequeueRace,
+        TakebackCase::VerifiedRemoval,
+    ] {
+        if takeback_observation_case(Kind::Notice, case).is_none() {
+            return;
+        }
+    }
+}
+
+#[test]
+#[trace("FR-082-AC-4", "FR-1581-AC-4", "FR-1583-AC-4")]
+fn production_takeback_managed_keeps_unknown_custody_and_fails_verified_removal() {
+    for case in [
+        TakebackCase::ExternalRemoval,
+        TakebackCase::ConcurrentRemoval,
+        TakebackCase::LostDeleteAnswer,
+        TakebackCase::PartialQueue,
+        TakebackCase::RejectedHistory,
+        TakebackCase::DequeueRace,
+        TakebackCase::VerifiedRemoval,
+    ] {
+        if takeback_observation_case(Kind::Order, case).is_none() {
+            return;
+        }
+    }
+}
