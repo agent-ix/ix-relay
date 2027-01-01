@@ -1017,8 +1017,8 @@ fn normal_owner_hook_publication_lookup_and_enqueue_share_exact_authority() {
     assert_eq!(
         bus.relay
             .send_directory(&sent, &proof)
-            .expect("protected actual enqueue"),
-        [record.registration.name.clone()]
+            .expect("protected actual enqueue").as_slice(),
+        std::slice::from_ref(&record.registration.name)
     );
     assert_eq!(
         bus.relay
