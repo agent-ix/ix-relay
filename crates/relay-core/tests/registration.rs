@@ -2765,3 +2765,33 @@ fn independently_current_unique_candidate_owner_is_required_for_the_fence_produc
         assert!(world.hold.is_none());
     }
 }
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-3", "FR-1576-AC-4")]
+fn admitted_candidate_must_leave_live_before_qualified_cancellation_and_cannot_receive_a_new_token() {
+    for operator in [false, true] {
+        let mut world = ReplacementWorld::new(at(Status::Live));
+        world.observe(operator);
+        world.admit();
+        let original = world.intent.clone().expect("admitted original");
+        let (cancel, proof, policy) = world.cancel_input();
+        assert_eq!(registration::transition(&world.old, &cancel, &proof, &policy).expect_err("a Live candidate cannot be cancelled").code, RejectionCode::Blocked);
+        let lease = world.candidate.binding.lease.clone().expect("produced candidate P15");
+        world.now = lease.ends_at_ms;
+        let (mut expiry, evidence, policy) = world.inputs(true, Kind::RegistrationDeadlineElapsed, Actor::Clock, "admitted-candidate-original-P15-expiry");
+        expiry.deadline = Some(lease.identity.clone());
+        let expired = registration::transition(&world.candidate, &expiry, &evidence, &policy).expect("actual T09 removes candidate Live authority");
+        assert_eq!(expired.next.binding.status, Status::Stale);
+        world.apply(true, expired);
+        world.cancel();
+        assert_eq!(world.intent.as_ref().expect("produced cancellation").token, original.token);
+        let (reclaim, evidence, policy) = world.inputs(false, if operator { Kind::RegistrationClaimed } else { Kind::RegistrationVerified }, if operator { Actor::Operator } else { Actor::Watcher }, "old-original-qualified-reclaim-after-admitted-failure");
+        let reclaimed = registration::transition(&world.old, &reclaim, &evidence, &policy).expect("only qualified old revalidation clears its fence");
+        assert_eq!(reclaimed.next.binding.status, Status::Live);
+        world.apply(false, reclaimed);
+        let (mut replacement, mut evidence, policy) = world.observation(false);
+        replacement.replacement.as_mut().expect("fresh original").identity.id = "new-intent-cannot-regrant-revoked-generation".into();
+        evidence.replacement_observation.as_mut().expect("qualified observation").request = replacement.replacement.clone().expect("same immutable proposal");
+        assert_eq!(registration::transition(&world.old, &replacement, &evidence, &policy).expect_err("a new intent cannot reserve a revoked native generation").code, RejectionCode::Blocked);
+        assert_eq!(world.old.binding.status, Status::Live);
+    }
+}

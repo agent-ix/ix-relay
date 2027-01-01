@@ -1557,6 +1557,7 @@ impl Context<'_> {
                     Truth::known(
                         index.address == self.state.binding.address
                             && index.hold.is_none()
+                        && self.event.replacement.as_ref().is_none_or(|request| !index.revoked.contains(&request.successor.native))
                             && index.live.len() <= 1
                             && index
                                 .live
@@ -1627,12 +1628,13 @@ impl Context<'_> {
                     Truth::known(
                         self.event.replacement.as_ref() == Some(&intent.request)
                             && hold.intent.request == intent.request
-                            && hold.intent.phase == ReplacementPhase::Held
+                    && matches!(hold.intent.phase, ReplacementPhase::Held | ReplacementPhase::Admitted)
                             && decision.intent == intent.request.identity
                             && decision.token == intent.token
                             && index.live.is_empty()
                             && self.evidence.replacement.as_ref().is_some_and(|cut| {
-                                cut.candidate.as_ref().is_none_or(|candidate| {
+                        (hold.intent.phase == ReplacementPhase::Held || cut.candidate.is_some())
+                        && cut.candidate.as_ref().is_none_or(|candidate| {
                                     same_subject(candidate, &intent.request.successor)
                                         && candidate.status != RegistrationStatus::Live
                                 })
@@ -2200,6 +2202,20 @@ pub fn unresolved_admission(
         unresolved: Some(rejection.clone()),
         admission_revision: None,
     })
+}
+
+/// Qualify the origin of replacement business metadata without authorizing a
+/// fence, admission, clock or lifecycle move. Rejected authenticated originals
+/// remain immutable even when a later delivery supplies different evidence.
+#[implements("FR-1576-AC-2", "FR-1576-AC-4")]
+pub(crate) fn qualified_replacement_origin(state: &State, event: &Event, evidence: &Evidence, policy: &Policy) -> Result<(), Rejection> {
+    validate(state, event, policy)?;
+    let allowed = matches!((event.kind, event.actor), (Kind::ReplacementObserved, Actor::Watcher) | (Kind::RegistrationClaimed, Actor::Operator));
+    let Some(request) = &event.replacement else { return Err(Rejection::new(RejectionCode::InvalidInput, "replacement business payload is missing")); };
+    if !allowed || request.old.identity != state.binding.identity || request.old.native != state.binding.native || event.native != state.binding.native {
+        return Err(Rejection::new(RejectionCode::InvalidIdentity, "replacement original is outside this exact registration generation"));
+    }
+    reject_truth(Context { state, event, evidence, policy }.authority(), "replacement origin is unauthenticated")
 }
 
 /// Qualify the original native-end observation's separate displaced wait. The

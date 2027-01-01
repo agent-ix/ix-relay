@@ -143,7 +143,9 @@ fn bulk(reader: &mut impl BufRead, length: i64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn command(reader: &mut impl BufRead) -> io::Result<Option<(Vec<u8>, Vec<Vec<u8>>)>> {
+type CommandFrame = (Vec<u8>, Vec<Vec<u8>>);
+
+fn command(reader: &mut impl BufRead) -> io::Result<Option<CommandFrame>> {
     let Some(header) = line(reader)? else {
         return Ok(None);
     };
