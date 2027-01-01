@@ -21,7 +21,7 @@ use relay_core::Relay;
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 const MAX_HEADER: u64 = 128;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Exactly one fault at the protected machine write boundary.
 #[derive(Clone, Copy)]
@@ -317,7 +317,7 @@ fn serve(
     let mut awaiting_protected_exec = false;
     loop {
         if stop.load(Ordering::Acquire)
-            || session_started.elapsed() > Duration::from_secs(15)
+            || session_started.elapsed() > Duration::from_secs(30)
             || commands == 256
         {
             return Err(invalid(

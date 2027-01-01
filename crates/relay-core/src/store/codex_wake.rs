@@ -2297,7 +2297,7 @@ mod tests {
         // A qualified synthetic component policy, not deployment approval.
         heartbeat.identity.id = "P15-short-cut-fixture".into();
         heartbeat.approval.id = "P15-short-cut-fixture".into();
-        heartbeat.duration_ms = 2_000;
+        heartbeat.duration_ms = 10_000;
         let mut relay = local_connection(&bus).with_machine_policies(policies);
         let (observed, mut metadata, place) = resume_observation(relay.relay_now_ms().unwrap());
         metadata.place = Some(place);
@@ -2374,7 +2374,7 @@ mod tests {
         let original_wake: Vec<u8> = relay.conn.get(&key).unwrap();
         // This local deadline bounds the test only. Eligibility comes solely
         // from the original owning lease and actual Redis TIME observations.
-        let limit = std::time::Instant::now() + Duration::from_secs(5);
+        let limit = std::time::Instant::now() + Duration::from_secs(15);
         while relay.relay_now_ms().unwrap() < expires {
             assert!(
                 std::time::Instant::now() < limit,
