@@ -2003,12 +2003,7 @@ impl Relay {
     pub(super) fn native_credential_cut(
         &mut self,
         queue: &AgentName,
-    ) -> Result<
-        Option<(
-            RegistrationBindingRef,
-            Vec<(String, super::PublicationFence)>,
-        )>,
-    > {
+    ) -> Result<Option<super::native_credentials::NativeCredentialCut>> {
         let mut snapshot = Snapshot::new(self);
         let Some(subject): Option<IdentityRef> = snapshot.read(&field("queue", queue)?)? else {
             return Ok(None);

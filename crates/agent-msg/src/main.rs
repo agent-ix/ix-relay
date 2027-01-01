@@ -1352,20 +1352,24 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 .collect::<Vec<_>>();
             candidates.dedup();
             let mut result = None;
+            let mut unavailable = None;
             for token in candidates {
                 match relay.unregister_openshell_with_run_token(&recipient, &proof, Some(token)) {
                     Ok(value) => {
                         result = Some(value);
                         break;
                     }
-                    Err(relay_core::Error::UnverifiedEnrollment { ref reason })
-                        if reason.contains("requires this run's exact token") => {}
+                    Err(error @ relay_core::Error::Machine(_))
+                        if matches!(&error, relay_core::Error::Machine(rejection) if rejection.code == relay_core::machine::RejectionCode::EvidenceUnknown) => { unavailable = Some(error); }
                     Err(error) => return Err(error.into()),
                 }
             }
-            let (removed, dead_lettered, in_flight) = match result {
+            let (removed, _, _) = match result {
                 Some(value) => value,
-                None => relay.unregister_openshell_with_run_token(&recipient, &proof, None)?,
+                None => {
+                    if let Some(error) = unavailable { return Err(error.into()); }
+                    relay.unregister_openshell_with_run_token(&recipient, &proof, None)?
+                }
             };
             if removed {
                 remove_openshell_run_token(&openshell_handle)?;
@@ -1373,13 +1377,13 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             if removed {
                 writeln!(
                     out,
-                    "unregistered {}; marked {dead_lettered} queued message(s) undeliverable; settled {in_flight} in-flight message(s)",
+                    "retired registration {}; custody recovery remains pending",
                     recipient.lane,
                 )?;
             } else {
                 writeln!(
                     out,
-                    "already unregistered {}; marked {dead_lettered} queued message(s) undeliverable; {in_flight} in-flight message(s) remain",
+                    "registration {} was not retired; no custody settled",
                     recipient.lane,
                 )?;
             }

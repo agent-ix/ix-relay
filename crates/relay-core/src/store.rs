@@ -293,9 +293,8 @@ impl Relay {
         )
     }
 
-    /// Registers a sandboxed Codex lead from the exact handle emitted by SPAWN.
-    /// The ordinary agent hash remains the public directory record; the target
-    /// hash holds the immutable OpenShell execution coordinates for the watcher.
+    /// Admit the exact SPAWN handle through M16 and retain its qualified private
+    /// credential record. The owning watcher separately publishes M15.
     #[implements("FR-19430-AC-1", "FR-19430-AC-7")]
     pub fn register_openshell(
         &mut self,
@@ -389,11 +388,8 @@ impl Relay {
         self.commit_native_credentials(&reg.name, &registration, prior_run_token)
     }
 
-    /// Retires only the exact native registration named by its immutable handle
-    /// and matching provider readback. Queued mail is dead-lettered; in-flight
-    /// mail is settled only after the provider proves the sandbox stopped or absent.
-    /// The recipient record stays as a tombstone so the run-unique lane cannot be
-    /// rebound to different sandbox coordinates.
+    /// Submit exact native/provider retirement evidence to M16. A selected
+    /// retirement retains originals and requests M22 recovery without settlement.
     #[implements("FR-19430-AC-1", "FR-19430-AC-7", "FR-19430-AC-8")]
     pub fn unregister_openshell(
         &mut self,
@@ -403,9 +399,8 @@ impl Relay {
         self.unregister_openshell_with_run_token(recipient, proof, None)
     }
 
-    /// Retires a native run after gateway loss only when the run presents the
-    /// exact token minted during registration. Reachable provider readbacks keep
-    /// their existing lifecycle-proof path.
+    /// Verify withdrawal consent transiently, then separately qualify the exact
+    /// provider/native retirement evidence. A token or outage alone cannot retire.
     #[implements("FR-19430-AC-7", "FR-19430-AC-8")]
     pub fn unregister_openshell_with_run_token(
         &mut self,
