@@ -1150,6 +1150,14 @@ mod tests {
                 name: "no_proxy".into(),
                 value: "127.0.0.1,localhost".into(),
             },
+            relay_core::OpenShellExecEnv {
+                name: "SQLITE_TMPDIR".into(),
+                value: relay_core::OpenShellFixtureLaunch::TEMP_DIR.into(),
+            },
+            relay_core::OpenShellExecEnv {
+                name: "TMPDIR".into(),
+                value: relay_core::OpenShellFixtureLaunch::TEMP_DIR.into(),
+            },
         ];
         let runner = runner(
             r#"{"id":"sandbox-123","name":"swm1458-assigned","workspace":"default","phase":"Ready"}"#,

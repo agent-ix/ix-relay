@@ -29,7 +29,7 @@ use std::{
 
 use ix_trace_rs::implements;
 use relay_core::{
-    AgentName, Message, OpenShellRecipient, Registration, Relay, Target,
+    AgentName, Message, OpenShellFixtureLaunch, OpenShellRecipient, Registration, Relay, Target,
     native_operation::{NativeOperation, NativeOutcome},
     receipts::{DeliveryEvidence, OrderedReceipt, ReceiptOutcome, ReceiptRequest},
 };
@@ -1629,16 +1629,8 @@ impl Lab {
             "--workdir".into(),
             "/sandbox/work".into(),
         ];
-        for (key, value) in [
-            ("CODEX_HOME", "/sandbox/.aidlc/codex".to_owned()),
-            ("SSL_CERT_FILE", FIXTURE_CA.to_owned()),
-            (
-                "SWM1465_RELAY_FIXTURE_TOKEN",
-                format!("synthetic-relay-{}", self.config.run_id),
-            ),
-            ("NO_PROXY", "127.0.0.1,localhost".to_owned()),
-            ("no_proxy", "127.0.0.1,localhost".to_owned()),
-        ] {
+        command.extend(["--env".into(), format!("CODEX_HOME={NATIVE_CODEX_HOME}")]);
+        for (key, value) in fixture_launch(&self.config.run_id).environment()? {
             command.extend(["--env".into(), format!("{key}={value}")]);
         }
         command.push("--".into());
@@ -1792,19 +1784,19 @@ impl Lab {
         let handle = self.config.evidence_dir.join("recipient.handle.json");
         save_json(&handle, &recipient)?;
         let manifest = self.config.evidence_dir.join("launch.json");
+        let fixture = fixture_launch(&self.config.run_id);
         save_json(
             &manifest,
             &json!({"gateway":recipient.gateway,"workspace":recipient.workspace,"sandbox_name":recipient.sandbox_name,"lane":recipient.lane,
             "handle_file":handle,"model_endpoint":format!("https://127.0.0.1:{MODEL_PORT}/v1"),"providers":[],
-            "fixture":{"ca_file":FIXTURE_CA,"token_env":"SWM1465_RELAY_FIXTURE_TOKEN","synthetic_token":format!("synthetic-relay-{}", self.config.run_id)}}),
+            "fixture":fixture}),
         )?;
         save_json(
             &self
                 .config
                 .evidence_dir
                 .join("native-exec-fixture-env.json"),
-            &json!({"SSL_CERT_FILE":FIXTURE_CA,
-            "SWM1465_RELAY_FIXTURE_TOKEN":format!("synthetic-relay-{}", self.config.run_id),"NO_PROXY":"127.0.0.1,localhost","no_proxy":"127.0.0.1,localhost"}),
+            &fixture.environment()?,
         )?;
         self.agent(
             "recipient-register",
@@ -1896,55 +1888,47 @@ impl Lab {
     #[implements("FR-19430-AC-7")]
     fn provision_control(&mut self, relay: &mut Relay) -> Result<Registration> {
         self.control_created = true;
-        self.docker(
-            "control-create",
-            &[
-                "run".into(),
-                "--detach".into(),
-                "--name".into(),
-                self.control(),
-                "--network".into(),
-                self.config.network.clone(),
-                "--label".into(),
-                "aidlc.owner=FACTORY-RELAY".into(),
-                "--label".into(),
-                format!("aidlc.run={}", self.config.run_id),
-                "--env".into(),
-                "HOME=/sandbox/home".into(),
-                "--env".into(),
-                "IX_RELAY_CONTROL_FIXTURE=1".into(),
-                "--env".into(),
-                "PATH=/opt/relay-launcher:/usr/local/bin:/usr/bin:/bin".into(),
-                "--env".into(),
-                "SHELL=/bin/bash".into(),
-                "--env".into(),
-                "TERM=xterm-256color".into(),
-                "--env".into(),
-                "CODEX_HOME=/sandbox/.aidlc/codex".into(),
-                "--env".into(),
-                format!("SSL_CERT_FILE={FIXTURE_CA}"),
-                "--env".into(),
-                format!(
-                    "SWM1465_RELAY_FIXTURE_TOKEN=synthetic-relay-{}",
-                    self.config.run_id
-                ),
-                "--env".into(),
-                "NO_PROXY=127.0.0.1,localhost".into(),
-                "--env".into(),
-                "no_proxy=127.0.0.1,localhost".into(),
-                "--env".into(),
-                format!("IX_RELAY_URL={}", self.config.redis_url),
-                "--env".into(),
-                format!("IX_RELAY_PREFIX={}", self.config.prefix),
-                "--env".into(),
-                format!("IX_RELAY_MACHINE=relay-control-{}", self.config.run_id),
-                "--env".into(),
-                "IX_RELAY_CONFIG=/sandbox/relay.toml".into(),
-                self.image(),
-                "control".into(),
-                self.config.run_id.clone(),
-            ],
-        )?;
+        let mut args = vec![
+            "run".into(),
+            "--detach".into(),
+            "--name".into(),
+            self.control(),
+            "--network".into(),
+            self.config.network.clone(),
+            "--label".into(),
+            "aidlc.owner=FACTORY-RELAY".into(),
+            "--label".into(),
+            format!("aidlc.run={}", self.config.run_id),
+            "--env".into(),
+            "HOME=/sandbox/home".into(),
+            "--env".into(),
+            "IX_RELAY_CONTROL_FIXTURE=1".into(),
+            "--env".into(),
+            "PATH=/opt/relay-launcher:/usr/local/bin:/usr/bin:/bin".into(),
+            "--env".into(),
+            "SHELL=/bin/bash".into(),
+            "--env".into(),
+            "TERM=xterm-256color".into(),
+            "--env".into(),
+            "CODEX_HOME=/sandbox/.aidlc/codex".into(),
+        ];
+        for (key, value) in fixture_launch(&self.config.run_id).environment()? {
+            args.extend(["--env".into(), format!("{key}={value}")]);
+        }
+        args.extend([
+            "--env".into(),
+            format!("IX_RELAY_URL={}", self.config.redis_url),
+            "--env".into(),
+            format!("IX_RELAY_PREFIX={}", self.config.prefix),
+            "--env".into(),
+            format!("IX_RELAY_MACHINE=relay-control-{}", self.config.run_id),
+            "--env".into(),
+            "IX_RELAY_CONFIG=/sandbox/relay.toml".into(),
+            self.image(),
+            "control".into(),
+            self.config.run_id.clone(),
+        ]);
+        self.docker("control-create", &args)?;
         let deadline = Instant::now() + WAIT;
         loop {
             let registrations = relay.agents()?;
@@ -2806,9 +2790,36 @@ fn codex_config() -> String {
     )
 }
 
+fn fixture_launch(run_id: &str) -> OpenShellFixtureLaunch {
+    OpenShellFixtureLaunch {
+        ca_file: FIXTURE_CA.into(),
+        token_env: "SWM1465_RELAY_FIXTURE_TOKEN".into(),
+        synthetic_token: format!("synthetic-relay-{run_id}"),
+        temp_dir: Some(OpenShellFixtureLaunch::TEMP_DIR.into()),
+    }
+}
+
+fn create_fixture_home(home: &Path) -> Result<()> {
+    let mut current = PathBuf::new();
+    for component in home.components() {
+        current.push(component.as_os_str());
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(Error::Input("linked fixture home; not followed"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    fs::create_dir_all(home)?;
+    native_evidence_home_is_unlinked(home)
+}
+
 #[implements("FR-19430-AC-3", "FR-19430-AC-4")]
 fn configure_fixture_history(home: &Path) -> Result<()> {
-    fs::create_dir_all(home)?;
+    create_fixture_home(home)?;
+    fs::DirBuilder::new().mode(0o700).create(home.join("tmp"))?;
     let sqlite_home = home.join("history-state");
     fs::DirBuilder::new().mode(0o700).create(&sqlite_home)?;
     let sqlite_home = sqlite_home
@@ -4992,6 +5003,18 @@ mod tests {
         let root = tempfile::tempdir().expect("fresh fixture root");
         let home = root.path().join("codex");
         configure_fixture_history(&home).expect("configure the fresh fixture");
+        let temporary = home.join("tmp");
+        let metadata = fs::symlink_metadata(&temporary).expect("fixture temporary directory");
+        assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        assert_eq!(metadata.uid(), nix::unistd::geteuid().as_raw());
+        assert_eq!(metadata.gid(), nix::unistd::getegid().as_raw());
+        private_write(&temporary.join("write-check"), b"private temp")
+            .expect("temporary directory writable");
+        assert_eq!(
+            fs::read(temporary.join("write-check")).unwrap(),
+            b"private temp"
+        );
         let sqlite_home = home.join("history-state");
         assert_eq!(
             fs::symlink_metadata(&sqlite_home)
@@ -5054,6 +5077,50 @@ mod tests {
                 .expect("other state unchanged")
                 .count(),
             0
+        );
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-3")]
+    fn fixture_history_home_refuses_temp_reuse_links_and_linked_ancestors() {
+        let root = tempfile::tempdir().unwrap();
+        let external = root.path().join("external");
+        fs::create_dir(&external).unwrap();
+        let home = root.path().join("codex");
+        fs::create_dir(&home).unwrap();
+        std::os::unix::fs::symlink(&external, home.join("tmp")).unwrap();
+        assert!(configure_fixture_history(&home).is_err());
+        assert_eq!(fs::read_dir(&external).unwrap().count(), 0);
+        assert!(!home.join("config.toml").exists());
+        fs::remove_file(home.join("tmp")).unwrap();
+        fs::create_dir(home.join("tmp")).unwrap();
+        assert!(configure_fixture_history(&home).is_err());
+        assert!(!home.join("history-state").exists());
+        let linked = root.path().join("linked");
+        std::os::unix::fs::symlink(&external, &linked).unwrap();
+        assert!(configure_fixture_history(&linked.join("codex")).is_err());
+        assert_eq!(fs::read_dir(external).unwrap().count(), 0);
+    }
+
+    #[test]
+    #[trace("FR-19430-AC-3")]
+    fn fixture_environment_reaches_a_real_child_without_host_temp_inheritance() {
+        let declaration = fixture_launch("fixture-test");
+        let environment = declaration.environment().unwrap();
+        let sidecar = serde_json::to_vec(&environment).unwrap();
+        let approved = declaration.approved_exec_env(&sidecar).unwrap();
+        let output = Command::new("/usr/bin/printenv")
+            .args(["TMPDIR", "SQLITE_TMPDIR"])
+            .env_clear()
+            .env("TMPDIR", "/host-temp-must-not-survive")
+            .env("SQLITE_TMPDIR", "/host-sqlite-temp-must-not-survive")
+            .envs(approved.iter().map(|value| (&value.name, &value.value)))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{0}\n{0}\n", OpenShellFixtureLaunch::TEMP_DIR)
         );
     }
 

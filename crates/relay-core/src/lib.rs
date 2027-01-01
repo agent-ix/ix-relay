@@ -68,8 +68,8 @@ pub use message::{
 };
 pub use name::{AgentName, Target};
 pub use openshell::{
-    OpenShellClientProfile, OpenShellExecEnv, OpenShellLifecycleProof, OpenShellLifecycleState,
-    OpenShellRecipient, OpenShellRegistration,
+    OpenShellClientProfile, OpenShellExecEnv, OpenShellFixtureLaunch, OpenShellLifecycleProof,
+    OpenShellLifecycleState, OpenShellRecipient, OpenShellRegistration,
 };
 pub use program::{ProgramDoc, ProgramDocError, ProgramDocReadError};
 pub use resolve::{resolve_target, resolve_target_scoped};
