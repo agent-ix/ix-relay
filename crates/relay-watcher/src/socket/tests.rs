@@ -5012,6 +5012,9 @@ fn tc_044_11_a_settlement_failed_note_is_cleared_only_by_its_own_batch() {
         why: "x".into(),
         notice: None,
         dead_letter_reason: None,
+        route_claims: Vec::new(),
+        route_state: None,
+        late_proof_observed: false,
     };
     rig.deliverer.applied(&other, &Ok(1));
     let _ = rig.deliverer.settle();

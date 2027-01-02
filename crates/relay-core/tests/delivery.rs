@@ -215,6 +215,207 @@ fn setup_session_with_authority(
     authority.publish(&mut bus.relay, &[receiver.clone(), sender.clone()]);
     Some((bus, receiver, sender, authority))
 }
+
+#[test]
+#[trace("FR-1582-AC-1", "FR-1582-AC-4")]
+fn m19_attempt_binds_route_and_current_recipient_before_submission() {
+    let Some((mut bus, receiver, _sender, _authority)) =
+        setup_session_with_authority("m19-attempt-owner", "recipient")
+    else {
+        return;
+    };
+    bus.relay
+        .send(&message(&receiver.name, "route attempt"))
+        .unwrap();
+    let popped = claim(&mut bus, &receiver);
+    let batch = popped.batch.unwrap();
+    let snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, batch, Popper::Watcher)
+        .unwrap();
+    let exact_claim = snapshot.claims[0].clone().unwrap();
+    let current = bus
+        .relay
+        .current_registration(&receiver.name)
+        .unwrap()
+        .unwrap();
+    let attempt = bus
+        .relay
+        .prepare_route_attempt(
+            &receiver.name,
+            batch,
+            &exact_claim,
+            relay_core::route::RouteId::R03,
+            None,
+        )
+        .unwrap();
+    assert_eq!(attempt.claim, exact_claim);
+    assert_eq!(attempt.batch, batch.get());
+    assert_eq!(attempt.route, relay_core::route::RouteId::R03);
+    assert_eq!(attempt.destination, current.binding);
+    assert_eq!(
+        attempt.state,
+        relay_core::route::RouteAttemptState::Prepared
+    );
+    assert_eq!(
+        bus.relay
+            .transition_route_attempt(
+                &exact_claim,
+                relay_core::route::RouteAttemptState::Submitting
+            )
+            .unwrap()
+            .state,
+        relay_core::route::RouteAttemptState::Submitting
+    );
+    assert_eq!(
+        bus.relay
+            .transition_route_attempt(&exact_claim, relay_core::route::RouteAttemptState::Accepted)
+            .unwrap()
+            .state,
+        relay_core::route::RouteAttemptState::Accepted
+    );
+    let waiting = bus
+        .relay
+        .transition_route_attempt(
+            &exact_claim,
+            relay_core::route::RouteAttemptState::AwaitingProof,
+        )
+        .unwrap();
+    assert_eq!(
+        waiting.state,
+        relay_core::route::RouteAttemptState::AwaitingProof
+    );
+    assert!(
+        bus.relay
+            .transition_route_attempt(&exact_claim, relay_core::route::RouteAttemptState::NotSent,)
+            .is_err()
+    );
+    assert_eq!(
+        bus.relay.route_attempt(&exact_claim).unwrap(),
+        Some(waiting)
+    );
+    assert!(
+        bus.relay
+            .ack_delivered_with_route_attempts(
+                &receiver.name,
+                batch,
+                Popper::Watcher,
+                relay_core::receipts::DeliveryEvidence::CodexQueued,
+                &[relay_core::route::RouteAttemptSettlement {
+                    claim: exact_claim.clone(),
+                    state: relay_core::route::RouteAttemptState::Consumed,
+                }],
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        bus.relay
+            .route_attempt(&exact_claim)
+            .unwrap()
+            .unwrap()
+            .state,
+        relay_core::route::RouteAttemptState::Consumed
+    );
+    assert_eq!(
+        bus.relay
+            .latest_receipt_outcome(&exact_claim.original_id)
+            .unwrap(),
+        Some(relay_core::receipts::ReceiptOutcome::Acknowledged)
+    );
+    assert_eq!(bus.relay.inflight_len(&receiver.name).unwrap(), 0);
+}
+
+#[test]
+#[trace("FR-1582-AC-4", "FR-075-AC-14")]
+fn m19_route_expiry_requeue_and_late_observation_preserve_custody() {
+    let Some((mut bus, receiver, _sender, _authority)) =
+        setup_session_with_authority("m19-expiry-owner", "recipient")
+    else {
+        return;
+    };
+    bus.relay
+        .send(&message(&receiver.name, "route expiry"))
+        .unwrap();
+    let popped = claim(&mut bus, &receiver);
+    let batch = popped.batch.unwrap();
+    let snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, batch, Popper::Watcher)
+        .unwrap();
+    let exact_claim = snapshot.claims[0].clone().unwrap();
+    bus.relay
+        .prepare_route_attempt(
+            &receiver.name,
+            batch,
+            &exact_claim,
+            relay_core::route::RouteId::R03,
+            None,
+        )
+        .unwrap();
+    bus.relay
+        .transition_route_attempt(
+            &exact_claim,
+            relay_core::route::RouteAttemptState::Submitting,
+        )
+        .unwrap();
+    bus.relay
+        .transition_route_attempt(&exact_claim, relay_core::route::RouteAttemptState::Accepted)
+        .unwrap();
+    bus.relay
+        .transition_route_attempt(
+            &exact_claim,
+            relay_core::route::RouteAttemptState::AwaitingProof,
+        )
+        .unwrap();
+    assert_eq!(
+        bus.relay
+            .requeue_batch_with_route_attempts(
+                &receiver.name,
+                batch,
+                Popper::Watcher,
+                &[relay_core::route::RouteAttemptSettlement {
+                    claim: exact_claim.clone(),
+                    state: relay_core::route::RouteAttemptState::Expired,
+                }],
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(bus.relay.inflight_len(&receiver.name).unwrap(), 0);
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+    assert_eq!(
+        bus.relay
+            .route_attempt(&exact_claim)
+            .unwrap()
+            .unwrap()
+            .state,
+        relay_core::route::RouteAttemptState::Expired
+    );
+    assert_eq!(
+        bus.relay
+            .latest_receipt_outcome(&exact_claim.original_id)
+            .unwrap(),
+        Some(relay_core::receipts::ReceiptOutcome::Requeued)
+    );
+    let observed = bus
+        .relay
+        .observe_late_route_proof(batch, &exact_claim)
+        .unwrap();
+    assert_eq!(
+        observed.state,
+        relay_core::route::RouteAttemptState::Expired
+    );
+    assert!(observed.late_proof_observed_at_ms.is_some());
+    assert_eq!(bus.relay.inflight_len(&receiver.name).unwrap(), 0);
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+    assert_eq!(
+        bus.relay
+            .latest_receipt_outcome(&exact_claim.original_id)
+            .unwrap(),
+        Some(relay_core::receipts::ReceiptOutcome::Requeued)
+    );
+}
+
 fn association(session: &str, tab: &str, pane: Option<&str>) -> SourceAssociation {
     SourceAssociation {
         domain: if pane.is_some() {

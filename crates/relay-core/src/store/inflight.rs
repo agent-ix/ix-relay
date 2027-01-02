@@ -596,7 +596,7 @@ impl Relay {
     /// [`Error::InflightUnreadable`] when the in-flight key holds a value of
     /// the wrong type.
     pub fn ack(&mut self, agent: &AgentName, batch: BatchId, popper: Popper) -> Result<bool> {
-        self.settle_batch(agent, batch, popper, None)
+        self.settle_batch(agent, batch, popper, None, &[])
     }
 
     /// Records successful transport delivery and acknowledges its matching batch in one request.
@@ -617,7 +617,19 @@ impl Relay {
         popper: Popper,
         evidence: crate::receipts::DeliveryEvidence,
     ) -> Result<bool> {
-        self.settle_batch(agent, batch, popper, Some(evidence))
+        self.settle_batch(agent, batch, popper, Some(evidence), &[])
+    }
+
+    /// Atomically records route terminal states with the matching M18 delivered receipt and ack.
+    pub fn ack_delivered_with_route_attempts(
+        &mut self,
+        agent: &AgentName,
+        batch: BatchId,
+        popper: Popper,
+        evidence: crate::receipts::DeliveryEvidence,
+        settlements: &[crate::route::RouteAttemptSettlement],
+    ) -> Result<bool> {
+        self.settle_batch(agent, batch, popper, Some(evidence), settlements)
     }
 
     fn settle_batch(
@@ -626,22 +638,36 @@ impl Relay {
         batch: BatchId,
         popper: Popper,
         evidence: Option<crate::receipts::DeliveryEvidence>,
+        settlements: &[crate::route::RouteAttemptSettlement],
     ) -> Result<bool> {
         if self.handoff_route(agent, batch, popper)? {
+            if !settlements.is_empty() {
+                return Err(Error::DeliveryPreparation(
+                    "M19 route settlement cannot bypass the native handoff owner",
+                ));
+            }
             let removed = self.observe_handoff_delivery(agent, batch, popper, evidence, true)?;
             self.handoff_batches.remove(&batch);
             return Ok(removed > 0);
         }
-        let removed: i64 = redis::cmd("EVAL")
+        let route_values = self.route_settlement_values(batch, settlements)?;
+        let mut command = redis::cmd("EVAL");
+        command
             .arg(ACK_SCRIPT.as_str())
-            .arg(1)
+            .arg(2)
             .arg(self.keys.inflight_key(agent))
+            .arg(self.keys.route_attempts_key())
             .arg(batch.0)
             .arg(popper.letter().to_string())
             .arg(evidence.map_or("", crate::receipts::DeliveryEvidence::code))
+            .arg(route_values.len());
+        for (field, expected, next) in &route_values {
+            command.arg(field).arg(expected).arg(next);
+        }
+        command
             .arg(self.keys.receipt_stream_key())
-            .arg(self.keys.receipt_meta_key())
-            .query(&mut self.conn)?;
+            .arg(self.keys.receipt_meta_key());
+        let removed: i64 = command.query(&mut self.conn)?;
         if removed < 0 {
             return Err(Error::InflightUnreadable {
                 lead: agent.clone(),
@@ -673,6 +699,17 @@ impl Relay {
         self.requeue_batch_with_marker(agent, batch, popper, false)
     }
 
+    /// Requeues the exact M18 claim while committing its M19 terminal transition in the same Lua turn.
+    pub fn requeue_batch_with_route_attempts(
+        &mut self,
+        agent: &AgentName,
+        batch: BatchId,
+        popper: Popper,
+        settlements: &[crate::route::RouteAttemptSettlement],
+    ) -> Result<usize> {
+        self.requeue_batch_with_marker_and_routes(agent, batch, popper, false, settlements)
+    }
+
     /// Requeues a batch after its receiver disappeared, marking every entry as
     /// redelivered because transcript confirmation may have been unavailable.
     #[implements("FR-044-AC-22")]
@@ -692,12 +729,26 @@ impl Relay {
         popper: Popper,
         redelivered: bool,
     ) -> Result<usize> {
-        let moved: i64 = redis::cmd("EVAL")
+        self.requeue_batch_with_marker_and_routes(agent, batch, popper, redelivered, &[])
+    }
+
+    fn requeue_batch_with_marker_and_routes(
+        &mut self,
+        agent: &AgentName,
+        batch: BatchId,
+        popper: Popper,
+        redelivered: bool,
+        settlements: &[crate::route::RouteAttemptSettlement],
+    ) -> Result<usize> {
+        let route_values = self.route_settlement_values(batch, settlements)?;
+        let mut command = redis::cmd("EVAL");
+        command
             .arg(REQUEUE_SCRIPT.as_str())
-            .arg(3)
+            .arg(4)
             .arg(self.keys.inflight_key(agent))
             .arg(self.keys.inbox_key(agent))
             .arg(self.keys.log_key())
+            .arg(self.keys.route_attempts_key())
             .arg(batch.0)
             .arg(agent.as_str())
             .arg(LOG_CAP)
@@ -707,9 +758,14 @@ impl Relay {
             } else {
                 "definitely_not_sent"
             })
+            .arg(route_values.len());
+        for (field, expected, next) in &route_values {
+            command.arg(field).arg(expected).arg(next);
+        }
+        command
             .arg(self.keys.receipt_stream_key())
-            .arg(self.keys.receipt_meta_key())
-            .query(&mut self.conn)?;
+            .arg(self.keys.receipt_meta_key());
+        let moved: i64 = command.query(&mut self.conn)?;
         usize::try_from(moved).map_err(|_| Error::InflightUnreadable {
             lead: agent.clone(),
         })
@@ -732,18 +788,38 @@ impl Relay {
         popper: Popper,
         reason: crate::receipts::DeadLetterReason,
     ) -> Result<usize> {
-        let moved: i64 = redis::cmd("EVAL")
+        self.dead_letter_batch_with_route_attempts(agent, batch, popper, reason, &[])
+    }
+
+    /// Dead-letters the exact M18 claim while committing its M19 terminal transition in one Lua turn.
+    pub fn dead_letter_batch_with_route_attempts(
+        &mut self,
+        agent: &AgentName,
+        batch: BatchId,
+        popper: Popper,
+        reason: crate::receipts::DeadLetterReason,
+        settlements: &[crate::route::RouteAttemptSettlement],
+    ) -> Result<usize> {
+        let route_values = self.route_settlement_values(batch, settlements)?;
+        let mut command = redis::cmd("EVAL");
+        command
             .arg(DEAD_LETTER_SCRIPT.as_str())
-            .arg(2)
+            .arg(3)
             .arg(self.keys.inflight_key(agent))
             .arg(self.keys.dead_letter_key(agent))
+            .arg(self.keys.route_attempts_key())
             .arg(batch.0)
             .arg(DEAD_LETTER_CAP)
             .arg(popper.letter().to_string())
             .arg(reason.code())
+            .arg(route_values.len());
+        for (field, expected, next) in &route_values {
+            command.arg(field).arg(expected).arg(next);
+        }
+        command
             .arg(self.keys.receipt_stream_key())
-            .arg(self.keys.receipt_meta_key())
-            .query(&mut self.conn)?;
+            .arg(self.keys.receipt_meta_key());
+        let moved: i64 = command.query(&mut self.conn)?;
         usize::try_from(moved).map_err(|_| Error::InflightUnreadable {
             lead: agent.clone(),
         })

@@ -159,6 +159,7 @@ mod recovery;
 mod registration;
 mod replay;
 mod retention;
+mod route_attempts;
 mod validity;
 pub use recovery::{RecoveryMode, RecoveryOutcome, RecoveryRequest};
 pub use replay::ReplayRequest;

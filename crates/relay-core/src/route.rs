@@ -5,7 +5,8 @@
 
 use ix_trace_rs::implements;
 
-use crate::{Message, delivery::AssignmentState};
+use crate::{Message, delivery::AssignmentState, machine::RegistrationBindingRef};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// The prepared message class used by the M19 route table.
@@ -119,7 +120,8 @@ pub struct RouteFacts {
     pub managed_authority: ManagedAuthority,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 /// Stable identifier of an accepted M19 route row.
 pub enum RouteId {
     /// Claude socket.
@@ -154,6 +156,72 @@ pub enum RouteId {
     R15,
     /// Deferred generic route.
     R16,
+}
+
+/// Persisted lifecycle state for one exact M19 delivery attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteAttemptState {
+    /// No eligible route is ready; the original remains queued for readiness.
+    WaitingForRoute,
+    /// Exact message, route and recipient binding are pinned before submit.
+    Prepared,
+    /// The adapter crossed its possible-submission boundary.
+    Submitting,
+    /// The route returned an attributable acceptance result.
+    Accepted,
+    /// Submission may have happened; original custody remains unresolved.
+    Ambiguous,
+    /// Accepted route requires separate consumption proof.
+    AwaitingProof,
+    /// Exact current consumption evidence was committed.
+    Consumed,
+    /// Route proved no submission occurred.
+    NotSent,
+    /// Receiver explicitly denied the attempt.
+    Denied,
+    /// The exact route deadline elapsed.
+    Expired,
+    /// Authoritative provider or recipient evidence proved the destination unusable.
+    Undeliverable,
+    /// This route's declared contract ends at acceptance.
+    AcceptedTerminal,
+}
+
+/// Durable E135 binding plus the latest accepted M19 lifecycle projection.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteAttempt {
+    /// Record schema version.
+    pub schema: u8,
+    /// Exact original enqueue and in-flight claim.
+    pub claim: crate::delivery::DeliveryClaim,
+    /// Exact M18 batch that owns this claim.
+    pub batch: u64,
+    /// Owning M19 route; R15 may name its selected native delegate separately.
+    pub route: RouteId,
+    /// Native route selected by a delegating route, if present.
+    pub delegate: Option<RouteId>,
+    /// Exact current M16 recipient generation pinned by E135.
+    pub destination: RegistrationBindingRef,
+    /// Latest accepted lifecycle status.
+    pub state: RouteAttemptState,
+    /// Time an exact late consumption proof was observed after expiry; observation only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_proof_observed_at_ms: Option<i64>,
+    /// Relay time at exact route selection.
+    pub selected_at_ms: i64,
+    /// Relay time of the latest lifecycle transition.
+    pub updated_at_ms: i64,
+}
+
+/// An M19 terminal transition that must commit with its M18 custody action.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouteAttemptSettlement {
+    /// Exact original enqueue and delivery claim.
+    pub claim: crate::delivery::DeliveryClaim,
+    /// Exact terminal M19 state proved by the adapter.
+    pub state: RouteAttemptState,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

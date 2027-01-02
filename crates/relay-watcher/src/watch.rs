@@ -55,6 +55,31 @@ pub enum PopOutcome {
 /// `&mut Relay` can't coexist, since the borrow checker can't see that
 /// `try_deliver` only ever calls one of them.
 pub trait Inbox {
+    /// Persist E135's route, exact current recipient binding and claim identity.
+    fn prepare_route_attempt(
+        &mut self,
+        _batch: relay_core::BatchId,
+        _claim: &relay_core::delivery::DeliveryClaim,
+        _route: relay_core::route::RouteId,
+        _delegate: Option<relay_core::route::RouteId>,
+    ) -> Result<(), DeliverError> {
+        Ok(())
+    }
+    /// Persist the adapter's possible-submission boundary for one exact attempt.
+    fn submitting_route_attempt(
+        &mut self,
+        _claim: &relay_core::delivery::DeliveryClaim,
+    ) -> Result<(), DeliverError> {
+        Ok(())
+    }
+    /// Persist the adapter result while preserving the original M18/M20 writer.
+    fn settle_route_attempt(
+        &mut self,
+        _claim: &relay_core::delivery::DeliveryClaim,
+        _state: relay_core::route::RouteAttemptState,
+    ) -> Result<(), DeliverError> {
+        Ok(())
+    }
     /// Recheck a persisted recovery fence and exact claim before an R15 submit.
     fn validate_recovery(
         &mut self,
@@ -104,12 +129,38 @@ pub trait Inbox {
         batch: &PoppedBatch,
         _evidence: relay_core::receipts::DeliveryEvidence,
     ) -> bool;
+    /// Commits M19 terminal rows with the M18 acknowledgement in one store operation.
+    fn ack_with_route_settlements(
+        &mut self,
+        batch: &PoppedBatch,
+        evidence: relay_core::receipts::DeliveryEvidence,
+        _settlements: &[relay_core::route::RouteAttemptSettlement],
+    ) -> bool {
+        self.ack(batch, evidence)
+    }
     /// Puts `batch` back at the front of the inbox. Called only when the
     /// transport is certain no input was sent for it.
     fn requeue(&mut self, batch: &PoppedBatch);
+    /// Commits M19 terminal rows with the M18 requeue in one store operation.
+    fn requeue_with_route_settlements(
+        &mut self,
+        batch: &PoppedBatch,
+        _settlements: &[relay_core::route::RouteAttemptSettlement],
+    ) {
+        self.requeue(batch)
+    }
     /// Moves `batch` to the lead's dead letters. Called only when the transport
     /// knows it will never be delivered (the receiver's user denied it).
     fn dead_letter(&mut self, batch: &PoppedBatch, reason: relay_core::receipts::DeadLetterReason);
+    /// Commits M19 terminal rows with the M18 dead-letter move in one store operation.
+    fn dead_letter_with_route_settlements(
+        &mut self,
+        batch: &PoppedBatch,
+        reason: relay_core::receipts::DeadLetterReason,
+        _settlements: &[relay_core::route::RouteAttemptSettlement],
+    ) {
+        self.dead_letter(batch, reason)
+    }
     /// Sends a completed native turn's final answer to the original senders.
     /// The correlation includes both the popped batch and the exact Codex thread.
     #[cfg(test)]
@@ -541,6 +592,7 @@ pub fn try_deliver<H: Herdr + Deliverer>(
     };
     let mut prepared = None;
     let mut preparation_failed = None;
+    let mut route_attempts = Vec::new();
     let inbox = RefCell::new(inbox);
     let mut reserve = |claims: &[relay_core::delivery::DeliveryClaim],
                        submission: &relay_core::receipts::CodexSubmission| {
@@ -652,6 +704,40 @@ pub fn try_deliver<H: Herdr + Deliverer>(
                     &snapshot_ref.states[index],
                 )),
             });
+            let (attempt_route, delegate) = match decision {
+                relay_core::route::RouteDecision::Select(route) => (route, None),
+                relay_core::route::RouteDecision::SelectDelegate { route, delegate } => {
+                    (route, Some(delegate))
+                }
+                relay_core::route::RouteDecision::Hold(_)
+                | relay_core::route::RouteDecision::Refuse(_) => {
+                    (relay_core::route::RouteId::R16, None)
+                }
+            };
+            if matches!(
+                decision,
+                relay_core::route::RouteDecision::Select(_)
+                    | relay_core::route::RouteDecision::SelectDelegate { .. }
+            ) {
+                let claim = snapshot_ref
+                    .claims
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| {
+                        DeliverError::NotSent(
+                            "selected M19 route has no exact original claim".into(),
+                        )
+                    })?;
+                inbox.borrow_mut().prepare_route_attempt(
+                    batch.batch,
+                    claim,
+                    attempt_route,
+                    delegate,
+                )?;
+                if attempt_route != relay_core::route::RouteId::R16 {
+                    route_attempts.push((claim.clone(), attempt_route));
+                }
+            }
             let selected_via = match decision {
                 relay_core::route::RouteDecision::Select(relay_core::route::RouteId::R01) => {
                     Some(Via::Socket)
@@ -745,11 +831,18 @@ pub fn try_deliver<H: Herdr + Deliverer>(
                 |value| inbox.borrow().render_prepared(value),
             ),
             fleet_claims,
+            route_claims: route_attempts
+                .iter()
+                .map(|(claim, _)| claim.clone())
+                .collect(),
         });
+        for (claim, _) in &route_attempts {
+            inbox.borrow_mut().submitting_route_attempt(claim)?;
+        }
         prepared = snapshot;
         Ok(delivery)
     };
-    let result = match via {
+    let mut result = match via {
         Via::Socket => herdr.post_prepared(&target, &mut prepare),
         Via::Codex if batch.messages.iter().any(|msg| msg.assignment.is_some()) => {
             exact_process(herdr, pane, registered_session_id, &home).and_then(|()| {
@@ -766,6 +859,87 @@ pub fn try_deliver<H: Herdr + Deliverer>(
         Via::Terminal => herdr.deliver_to_prepared(&target, pane, &mut prepare),
         Via::OpenShell => unreachable!("OpenShell delivery has its own entry point"),
     };
+    let mut route_settlements = Vec::new();
+    for (claim, route) in &route_attempts {
+        let transition = if prepared.is_none() {
+            vec![relay_core::route::RouteAttemptState::NotSent]
+        } else {
+            match &result {
+                Err(DeliverError::NotSent(_)) => {
+                    vec![relay_core::route::RouteAttemptState::NotSent]
+                }
+                Err(DeliverError::Denied(_)) => {
+                    vec![relay_core::route::RouteAttemptState::Denied]
+                }
+                Err(DeliverError::Undeliverable(_)) => {
+                    vec![relay_core::route::RouteAttemptState::Undeliverable]
+                }
+                Err(DeliverError::Postponed(_) | DeliverError::Deferred(_)) => {
+                    vec![relay_core::route::RouteAttemptState::NotSent]
+                }
+                Err(_) => vec![relay_core::route::RouteAttemptState::Ambiguous],
+                Ok(relay_core::receipts::DeliveryEvidence::SocketConfirmed) => vec![
+                    relay_core::route::RouteAttemptState::Accepted,
+                    relay_core::route::RouteAttemptState::AwaitingProof,
+                    relay_core::route::RouteAttemptState::Consumed,
+                ],
+                Ok(relay_core::receipts::DeliveryEvidence::HerdrPrompt) => vec![
+                    relay_core::route::RouteAttemptState::Accepted,
+                    if *route == relay_core::route::RouteId::R06 {
+                        relay_core::route::RouteAttemptState::AcceptedTerminal
+                    } else {
+                        relay_core::route::RouteAttemptState::AwaitingProof
+                    },
+                ],
+                Ok(relay_core::receipts::DeliveryEvidence::HookStdout)
+                | Ok(relay_core::receipts::DeliveryEvidence::CodexQueued)
+                | Ok(relay_core::receipts::DeliveryEvidence::SocketUnconfirmed) => vec![
+                    relay_core::route::RouteAttemptState::Accepted,
+                    relay_core::route::RouteAttemptState::AwaitingProof,
+                ],
+                Ok(relay_core::receipts::DeliveryEvidence::InboxRead) => vec![
+                    relay_core::route::RouteAttemptState::Accepted,
+                    relay_core::route::RouteAttemptState::AcceptedTerminal,
+                ],
+            }
+        };
+        for state in transition {
+            if matches!(
+                state,
+                relay_core::route::RouteAttemptState::Consumed
+                    | relay_core::route::RouteAttemptState::NotSent
+                    | relay_core::route::RouteAttemptState::Denied
+                    | relay_core::route::RouteAttemptState::Expired
+                    | relay_core::route::RouteAttemptState::Undeliverable
+                    | relay_core::route::RouteAttemptState::AcceptedTerminal
+            ) {
+                route_settlements.push(relay_core::route::RouteAttemptSettlement {
+                    claim: claim.clone(),
+                    state,
+                });
+                continue;
+            }
+            if let Err(error) = inbox.borrow_mut().settle_route_attempt(claim, state) {
+                result = Err(DeliverError::Ambiguous(format!(
+                    "route result could not be durably recorded after provider call: {error}"
+                )));
+                break;
+            }
+        }
+    }
+    if prepared
+        .as_ref()
+        .is_some_and(|snapshot| !relay_core::route::requires_managed_custody(&snapshot.messages))
+        && matches!(
+            &result,
+            Ok(relay_core::receipts::DeliveryEvidence::CodexQueued
+                | relay_core::receipts::DeliveryEvidence::SocketUnconfirmed)
+        )
+    {
+        result = Err(DeliverError::Pending(
+            "route acceptance is retained while exact consumption proof is pending".into(),
+        ));
+    }
     let inbox = inbox.into_inner();
     if let Some(why) = preparation_failed {
         return Outcome::PreparationFailed { why };
@@ -789,9 +963,19 @@ pub fn try_deliver<H: Herdr + Deliverer>(
             &target,
             &surviving,
             result,
+            &route_settlements,
         )
     } else {
-        conclude(herdr, lead, (via, notice), inbox, &target, &batch, result)
+        conclude(
+            herdr,
+            lead,
+            (via, notice),
+            inbox,
+            &target,
+            &batch,
+            result,
+            &route_settlements,
+        )
     }
 }
 
@@ -865,6 +1049,7 @@ pub fn try_deliver_openshell<H: Herdr + Deliverer>(
         &target,
         &batch,
         result,
+        &[],
     )
 }
 
@@ -1016,11 +1201,12 @@ fn conclude<H: Herdr + Deliverer>(
     target: &BatchTarget<'_>,
     batch: &PoppedBatch,
     result: Result<relay_core::receipts::DeliveryEvidence, DeliverError>,
+    route_settlements: &[relay_core::route::RouteAttemptSettlement],
 ) -> Outcome {
     let messages = batch.messages.len();
     let error = match result {
         Ok(evidence) => {
-            let confirmed = inbox.ack(batch, evidence);
+            let confirmed = inbox.ack_with_route_settlements(batch, evidence, route_settlements);
             herdr.acknowledged(target, confirmed);
             return Outcome::Delivered { messages };
         }
@@ -1028,7 +1214,7 @@ fn conclude<H: Herdr + Deliverer>(
     };
     match error {
         DeliverError::NotSent(_) => {
-            inbox.requeue(batch);
+            inbox.requeue_with_route_settlements(batch, route_settlements);
             match via {
                 Via::Socket | Via::Codex | Via::OpenShell => Outcome::SocketNotSent {
                     requeued: messages,
@@ -1041,22 +1227,27 @@ fn conclude<H: Herdr + Deliverer>(
             }
         }
         DeliverError::Denied(_) => {
-            inbox.dead_letter(
+            inbox.dead_letter_with_route_settlements(
                 batch,
                 relay_core::receipts::DeadLetterReason::ReceiverDenied,
+                route_settlements,
             );
             Outcome::SocketDenied { dead: messages }
         }
         DeliverError::Undeliverable(_) => {
-            inbox.dead_letter(batch, relay_core::receipts::DeadLetterReason::Undeliverable);
+            inbox.dead_letter_with_route_settlements(
+                batch,
+                relay_core::receipts::DeadLetterReason::Undeliverable,
+                route_settlements,
+            );
             Outcome::SocketDenied { dead: messages }
         }
         DeliverError::Postponed(_) => {
-            inbox.requeue(batch);
+            inbox.requeue_with_route_settlements(batch, route_settlements);
             Outcome::SocketPostponed { requeued: messages }
         }
         DeliverError::Deferred(why) => {
-            inbox.requeue(batch);
+            inbox.requeue_with_route_settlements(batch, route_settlements);
             Outcome::SocketDeferred {
                 requeued: messages,
                 why,
@@ -1705,6 +1896,8 @@ mod tests {
         dead: Vec<relay_core::BatchId>,
         replies: Vec<(relay_core::BatchId, String, String)>,
         reservations: Vec<(relay_core::BatchId, String, usize)>,
+        route_events: Vec<(String, relay_core::route::RouteAttemptState)>,
+        route_settlements: Vec<Vec<relay_core::route::RouteAttemptSettlement>>,
     }
 
     impl FakeInbox {
@@ -1717,6 +1910,8 @@ mod tests {
                 dead: Vec::new(),
                 replies: Vec::new(),
                 reservations: Vec::new(),
+                route_events: Vec::new(),
+                route_settlements: Vec::new(),
             }
         }
 
@@ -1726,6 +1921,41 @@ mod tests {
     }
 
     impl Inbox for FakeInbox {
+        fn prepare_route_attempt(
+            &mut self,
+            _batch: relay_core::BatchId,
+            _claim: &relay_core::delivery::DeliveryClaim,
+            route: relay_core::route::RouteId,
+            _delegate: Option<relay_core::route::RouteId>,
+        ) -> Result<(), DeliverError> {
+            self.route_events.push((
+                format!("selected:{route:?}"),
+                relay_core::route::RouteAttemptState::Prepared,
+            ));
+            Ok(())
+        }
+
+        fn submitting_route_attempt(
+            &mut self,
+            _claim: &relay_core::delivery::DeliveryClaim,
+        ) -> Result<(), DeliverError> {
+            self.route_events.push((
+                "submitting".into(),
+                relay_core::route::RouteAttemptState::Submitting,
+            ));
+            Ok(())
+        }
+
+        fn settle_route_attempt(
+            &mut self,
+            _claim: &relay_core::delivery::DeliveryClaim,
+            state: relay_core::route::RouteAttemptState,
+        ) -> Result<(), DeliverError> {
+            self.route_events
+                .push((format!("settled:{state:?}"), state));
+            Ok(())
+        }
+
         fn reserve_fleet(
             &mut self,
             batch: relay_core::BatchId,
@@ -1757,6 +1987,16 @@ mod tests {
         ) -> bool {
             self.acked.push(batch.batch);
             true
+        }
+
+        fn ack_with_route_settlements(
+            &mut self,
+            batch: &PoppedBatch,
+            evidence: relay_core::receipts::DeliveryEvidence,
+            settlements: &[relay_core::route::RouteAttemptSettlement],
+        ) -> bool {
+            self.route_settlements.push(settlements.to_vec());
+            self.ack(batch, evidence)
         }
 
         fn requeue(&mut self, batch: &PoppedBatch) {
@@ -1792,6 +2032,65 @@ mod tests {
             false,
             inbox,
         )
+    }
+
+    #[test]
+    #[trace("FR-1582-AC-1", "FR-1582-AC-4")]
+    fn selected_route_attempt_is_persisted_before_submission_and_terminal_receipt() {
+        let mut herdr = FakeHerdr::with_gets(vec![
+            ready(AgentStatus::Idle, 10),
+            ready(AgentStatus::Idle, 10),
+        ]);
+        herdr.route = Route::Socket;
+        let mut inbox = FakeInbox::once(PopOutcome::Popped(batch("hello")));
+        inbox.prepared = Some(Ok(relay_core::delivery::DeliverySnapshot {
+            messages: vec![batch("hello").messages.remove(0)],
+            redelivered: vec![false],
+            states: vec![relay_core::delivery::AssignmentState::Unmanaged],
+            recovery_orders: vec![false],
+            claims: vec![Some(relay_core::delivery::DeliveryClaim {
+                original_id: "original-1".into(),
+                attempt_id: "attempt-1".into(),
+            })],
+            checked_at_ms: Some(1_800_000_000_000),
+            ..Default::default()
+        }));
+        assert_eq!(
+            deliver(&herdr, Notice::Needed, &mut inbox),
+            Outcome::Delivered { messages: 1 }
+        );
+        assert_eq!(
+            inbox.route_events,
+            vec![
+                (
+                    "selected:R01".into(),
+                    relay_core::route::RouteAttemptState::Prepared
+                ),
+                (
+                    "submitting".into(),
+                    relay_core::route::RouteAttemptState::Submitting
+                ),
+                (
+                    "settled:Accepted".into(),
+                    relay_core::route::RouteAttemptState::Accepted
+                ),
+                (
+                    "settled:AwaitingProof".into(),
+                    relay_core::route::RouteAttemptState::AwaitingProof
+                ),
+            ]
+        );
+        assert_eq!(inbox.acked, vec![relay_core::BatchId::new(7)]);
+        assert_eq!(
+            inbox.route_settlements,
+            vec![vec![relay_core::route::RouteAttemptSettlement {
+                claim: relay_core::delivery::DeliveryClaim {
+                    original_id: "original-1".into(),
+                    attempt_id: "attempt-1".into(),
+                },
+                state: relay_core::route::RouteAttemptState::Consumed,
+            }]]
+        );
     }
 
     #[test]

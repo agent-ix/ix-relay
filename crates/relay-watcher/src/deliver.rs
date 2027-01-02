@@ -25,6 +25,8 @@ pub type Preparation<'a> = dyn FnMut() -> Result<Option<PreparedDelivery>, Deliv
 pub struct PreparedDelivery {
     pub text: String,
     pub fleet_claims: Option<Vec<DeliveryClaim>>,
+    /// Exact M19 claims submitted through this prepared route, including ordinary R03 mail.
+    pub route_claims: Vec<DeliveryClaim>,
 }
 
 impl From<String> for PreparedDelivery {
@@ -32,6 +34,7 @@ impl From<String> for PreparedDelivery {
         Self {
             text,
             fleet_claims: None,
+            route_claims: Vec::new(),
         }
     }
 }
@@ -207,6 +210,12 @@ pub struct Settlement {
     pub notice: Option<(String, String)>,
     /// Typed source cause for a dead-letter decision, when it is known.
     pub dead_letter_reason: Option<relay_core::receipts::DeadLetterReason>,
+    /// Exact route claims retained by the owning adapter attempt journal.
+    pub route_claims: Vec<DeliveryClaim>,
+    /// M19 terminal transition proved by this adapter settlement, if any.
+    pub route_state: Option<relay_core::route::RouteAttemptState>,
+    /// The adapter proved this is a historical observation after M19 expiry.
+    pub late_proof_observed: bool,
 }
 
 /// What a [`Settlement`] does to its batch.
@@ -224,6 +233,8 @@ pub enum SettleAction {
     AckCodexTurn(relay_core::receipts::CodexTurn),
     /// Record queue acceptance for the original Fleet attempt, independently of consumption.
     RecordFleetAcceptance(relay_core::receipts::CodexQueueAcceptance),
+    /// Record a matching late history proof without changing expired custody.
+    ObserveLateProof,
     /// The Fleet assignment will not be read where it was sent: return its originals.
     ReleaseFleet(relay_core::receipts::FleetRelease),
     /// It was certainly not delivered: put it back, unmarked.

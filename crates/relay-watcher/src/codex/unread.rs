@@ -177,6 +177,37 @@ impl CodexDeliverer {
     }
 
     fn settle_one(&self, path: PathBuf, attempt: CodexAttempt, panes: Panes<'_>) -> Settlement {
+        if attempt.late_only {
+            let mut settlement = attempt.settlement(
+                SettleAction::ObserveLateProof,
+                "checking retained expired Codex attempt for late history proof",
+            );
+            settlement.route_claims = attempt.route_claims.clone();
+            let Ok(session) = attempt.session.parse::<SessionId>() else {
+                return settlement;
+            };
+            let Ok(mut opened) = self.attempt_link(&attempt) else {
+                return settlement;
+            };
+            let started_at = attempt.started_at_ms.or_else(|| recorded_ms(&path));
+            let client_id = attempt.client_message_id.clone();
+            if matches!(
+                self.history(
+                    &mut opened.socket,
+                    &session,
+                    &client_id,
+                    started_at,
+                    false,
+                    Instant::now() + self.search_budget,
+                    &|value| has_client_message_id(value, &client_id),
+                ),
+                Ok(Search::Found(_))
+            ) {
+                settlement.late_proof_observed = true;
+                settlement.why = "late Codex history proof observed against expired attempt".into();
+            }
+            return settlement;
+        }
         let mut settlement = attempt.settlement(
             SettleAction::Renew(PENDING_RENEW_LEASE),
             "Codex has not read the batch yet; retaining it",
@@ -230,11 +261,13 @@ impl CodexDeliverer {
                 } else {
                     SettleAction::AckQueued
                 };
+                settlement.route_state = Some(relay_core::route::RouteAttemptState::Consumed);
                 settlement.why = "Codex took the batch for a turn".into();
                 (CodexCode::Queued, None)
             }
             Some(Fate::Withdrawn) => {
                 settlement.action = SettleAction::Requeue;
+                settlement.route_state = Some(relay_core::route::RouteAttemptState::Expired);
                 settlement.why =
                     "Codex had not read the batch; took it back until the thread can read it"
                         .into();

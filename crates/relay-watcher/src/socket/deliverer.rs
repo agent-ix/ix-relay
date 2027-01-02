@@ -1871,6 +1871,9 @@ impl SocketDeliverer {
                     why: "socket delivery awaits consumption or approval".to_owned(),
                     notice: None,
                     dead_letter_reason: None,
+                    route_claims: Vec::new(),
+                    route_state: None,
+                    late_proof_observed: false,
                 });
             }
             let due = p.next_try.is_none_or(|t| Instant::now() >= t);
@@ -1890,6 +1893,9 @@ impl SocketDeliverer {
                         }
                         _ => None,
                     },
+                    route_claims: Vec::new(),
+                    route_state: None,
+                    late_proof_observed: false,
                 });
             }
         }
@@ -2095,7 +2101,8 @@ impl SocketDeliverer {
                             SettleAction::AckPrompt
                             | SettleAction::AckCodexTurn(_)
                             | SettleAction::RecordFleetAcceptance(_)
-                            | SettleAction::ReleaseFleet(_) => return None,
+                            | SettleAction::ReleaseFleet(_)
+                            | SettleAction::ObserveLateProof => return None,
                             SettleAction::Requeue => "requeue",
                             SettleAction::Redeliver => "redeliver",
                             SettleAction::DeadLetter => "dead_letter",

@@ -228,6 +228,11 @@ impl Keys {
         format!("{}native-operations", self.prefix)
     }
 
+    /// Durable M19 route attempts, keyed by the exact original and claim IDs.
+    pub(super) fn route_attempts_key(&self) -> String {
+        format!("{}route-attempts:v1", self.prefix)
+    }
+
     pub(super) fn validity_notices_key(&self) -> String {
         format!("{}validity-notices", self.prefix)
     }
@@ -420,6 +425,7 @@ mod tests {
             ("receipt_stream_key", relay.receipt_stream_key()),
             ("receipt_meta_key", relay.receipt_meta_key()),
             ("native_operations_key", relay.native_operations_key()),
+            ("route_attempts_key", relay.route_attempts_key()),
             ("validity_notices_key", relay.validity_notices_key()),
             (
                 "handoff_operation_key",
@@ -493,6 +499,7 @@ mod tests {
             ("receipt_stream_key", "p:receipts"),
             ("receipt_meta_key", "p:receipt-meta"),
             ("native_operations_key", "p:native-operations"),
+            ("route_attempts_key", "p:route-attempts:v1"),
             ("validity_notices_key", "p:validity-notices"),
             (
                 "handoff_operation_key",

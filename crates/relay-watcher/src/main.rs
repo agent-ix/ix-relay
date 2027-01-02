@@ -444,6 +444,30 @@ fn prepare_native_task(
             )));
         }
     }
+    for (index, claim) in snapshot.claims.iter().enumerate() {
+        let claim = claim.as_ref().ok_or_else(|| {
+            DeliverError::NotSent("native M19 route has no exact original claim".into())
+        })?;
+        let (route, delegate) = if snapshot.recovery_orders[index] {
+            (
+                relay_core::route::RouteId::R15,
+                Some(relay_core::route::RouteId::R11),
+            )
+        } else {
+            (relay_core::route::RouteId::R11, None)
+        };
+        relay
+            .prepare_route_attempt(&task.lead, task.batch, claim, route, delegate)
+            .and_then(|_| {
+                relay.transition_route_attempt(
+                    claim,
+                    relay_core::route::RouteAttemptState::Submitting,
+                )
+            })
+            .map_err(|error| {
+                DeliverError::Deferred(format!("native M19 attempt could not be fenced: {error}"))
+            })?;
+    }
     if !relay
         .reserve_native_operation(&task.lead, task.batch, task.attempt_id, &task.recipient)
         .map_err(|error| DeliverError::Deferred(error.to_string()))?
@@ -498,7 +522,33 @@ fn persist_native_result(
         ),
         Err(_) => (NativeOutcome::Ambiguous, None),
     };
-    relay.complete_native_operation(&key, &outcome, unavailable)
+    relay.complete_native_operation(&key, &outcome, unavailable)?;
+    let attempts = relay.native_operations()?;
+    let Some(operation) = attempts.iter().find(|operation| operation.key() == key) else {
+        return Err(relay_core::Error::DeliveryPreparation(
+            "native attempt vanished before M19 settlement",
+        ));
+    };
+    for original in &operation.originals {
+        let claim = relay_core::delivery::DeliveryClaim {
+            original_id: original.original_id.clone(),
+            attempt_id: original.receipt_attempt.clone(),
+        };
+        let statuses = match &outcome {
+            NativeOutcome::Completed { .. } => vec![
+                relay_core::route::RouteAttemptState::Accepted,
+                relay_core::route::RouteAttemptState::AwaitingProof,
+            ],
+            NativeOutcome::NotSent { .. } => Vec::new(),
+            NativeOutcome::PossibleExec | NativeOutcome::Ambiguous => {
+                vec![relay_core::route::RouteAttemptState::Ambiguous]
+            }
+        };
+        for status in statuses {
+            relay.transition_route_attempt(&claim, status)?;
+        }
+    }
+    Ok(())
 }
 
 struct NativePending {
@@ -2769,6 +2819,13 @@ fn apply_settlements<H: Herdr + Deliverer>(
         let Ok(lead) = s.lead.parse::<AgentName>() else {
             continue;
         };
+        let route_settlements = s.route_state.map_or_else(Vec::new, |state| {
+            s.route_claims
+                .iter()
+                .cloned()
+                .map(|claim| relay_core::route::RouteAttemptSettlement { claim, state })
+                .collect()
+        });
         let result = match s.action {
             SettleAction::Ack
             | SettleAction::AckUnconfirmed
@@ -2784,7 +2841,13 @@ fn apply_settlements<H: Herdr + Deliverer>(
                     relay_core::receipts::DeliveryEvidence::SocketUnconfirmed
                 };
                 relay
-                    .ack_delivered(&lead, s.batch, Popper::Watcher, evidence)
+                    .ack_delivered_with_route_attempts(
+                        &lead,
+                        s.batch,
+                        Popper::Watcher,
+                        evidence,
+                        &route_settlements,
+                    )
                     .map(usize::from)
             }
             SettleAction::AckCodexTurn(turn) => {
@@ -2815,6 +2878,20 @@ fn apply_settlements<H: Herdr + Deliverer>(
                     )
                 })
             }
+            SettleAction::ObserveLateProof => {
+                if s.late_proof_observed && !s.route_claims.is_empty() {
+                    for claim in &s.route_claims {
+                        relay.observe_late_route_proof(s.batch, claim)?;
+                    }
+                    Ok(s.route_claims.len())
+                } else if s.late_proof_observed {
+                    Err(relay_core::Error::DeliveryPreparation(
+                        "late M19 proof has no retained route claim",
+                    ))
+                } else {
+                    Ok(0)
+                }
+            }
             SettleAction::ReleaseFleet(why) => {
                 let proof =
                     herdr
@@ -2837,7 +2914,12 @@ fn apply_settlements<H: Herdr + Deliverer>(
                     }
                 })
             }
-            SettleAction::Requeue => relay.requeue_batch(&lead, s.batch, Popper::Watcher),
+            SettleAction::Requeue => relay.requeue_batch_with_route_attempts(
+                &lead,
+                s.batch,
+                Popper::Watcher,
+                &route_settlements,
+            ),
             SettleAction::Redeliver => relay.redeliver_batch(&lead, s.batch, Popper::Watcher),
             SettleAction::DeadLetter => relay.dead_letter_batch(
                 &lead,
@@ -2860,7 +2942,7 @@ fn apply_settlements<H: Herdr + Deliverer>(
                 }
             }
         };
-        // The transport forgets a decision only on a confirmed write, and returns it again
+        // The transport forgets a decision only on a confirmed M18 + M19 write, and returns it again
         // on the next tick otherwise; so a failure here loses nothing, and a connection
         // error can end the tick with the rest still owed.
         herdr.applied(
@@ -2883,7 +2965,8 @@ fn apply_settlements<H: Herdr + Deliverer>(
                         | SettleAction::AckCodexTurn(_)
                         | SettleAction::DeadLetter
                         | SettleAction::Renew(_)
-                        | SettleAction::RecordFleetAcceptance(_) => {}
+                        | SettleAction::RecordFleetAcceptance(_)
+                        | SettleAction::ObserveLateProof => {}
                     }
                 }
                 if moved > 0
@@ -3118,6 +3201,44 @@ impl RelayInbox<'_> {
 }
 
 impl Inbox for RelayInbox<'_> {
+    fn prepare_route_attempt(
+        &mut self,
+        batch: relay_core::BatchId,
+        claim: &relay_core::delivery::DeliveryClaim,
+        route: relay_core::route::RouteId,
+        delegate: Option<relay_core::route::RouteId>,
+    ) -> Result<(), DeliverError> {
+        self.relay
+            .prepare_route_attempt(self.lead, batch, claim, route, delegate)
+            .map(|_| ())
+            .map_err(|error| {
+                DeliverError::Deferred(format!("M19 route binding unavailable: {error}"))
+            })
+    }
+
+    fn submitting_route_attempt(
+        &mut self,
+        claim: &relay_core::delivery::DeliveryClaim,
+    ) -> Result<(), DeliverError> {
+        self.relay
+            .transition_route_attempt(claim, relay_core::route::RouteAttemptState::Submitting)
+            .map(|_| ())
+            .map_err(|error| {
+                DeliverError::Deferred(format!("M19 submit boundary unavailable: {error}"))
+            })
+    }
+
+    fn settle_route_attempt(
+        &mut self,
+        claim: &relay_core::delivery::DeliveryClaim,
+        state: relay_core::route::RouteAttemptState,
+    ) -> Result<(), DeliverError> {
+        self.relay
+            .transition_route_attempt(claim, state)
+            .map(|_| ())
+            .map_err(|error| DeliverError::Deferred(format!("M19 settlement unavailable: {error}")))
+    }
+
     fn validate_recovery(
         &mut self,
         claims: &[relay_core::delivery::DeliveryClaim],
@@ -3290,6 +3411,22 @@ impl Inbox for RelayInbox<'_> {
         self.report_ack(batch.batch, result)
     }
 
+    fn ack_with_route_settlements(
+        &mut self,
+        batch: &PoppedBatch,
+        evidence: relay_core::receipts::DeliveryEvidence,
+        settlements: &[relay_core::route::RouteAttemptSettlement],
+    ) -> bool {
+        let result = self.relay.ack_delivered_with_route_attempts(
+            self.lead,
+            batch.batch,
+            relay_core::Popper::Watcher,
+            evidence,
+            settlements,
+        );
+        self.report_ack(batch.batch, result)
+    }
+
     fn requeue(&mut self, batch: &PoppedBatch) {
         if let Err(e) =
             self.relay
@@ -3299,6 +3436,25 @@ impl Inbox for RelayInbox<'_> {
             let text = self.record(e);
             eprintln!(
                 "relay-watcher: {}: failed to requeue batch {}: {text}; left in flight",
+                self.lead, batch.batch
+            );
+        }
+    }
+
+    fn requeue_with_route_settlements(
+        &mut self,
+        batch: &PoppedBatch,
+        settlements: &[relay_core::route::RouteAttemptSettlement],
+    ) {
+        if let Err(error) = self.relay.requeue_batch_with_route_attempts(
+            self.lead,
+            batch.batch,
+            relay_core::Popper::Watcher,
+            settlements,
+        ) {
+            let text = self.record(error);
+            eprintln!(
+                "relay-watcher: {}: failed to atomically requeue M19 batch {}: {text}; left in flight",
                 self.lead, batch.batch
             );
         }
@@ -3315,6 +3471,27 @@ impl Inbox for RelayInbox<'_> {
             let text = self.record(e);
             eprintln!(
                 "relay-watcher: {}: failed to dead-letter batch {}: {text}; left in flight",
+                self.lead, batch.batch
+            );
+        }
+    }
+
+    fn dead_letter_with_route_settlements(
+        &mut self,
+        batch: &PoppedBatch,
+        reason: relay_core::receipts::DeadLetterReason,
+        settlements: &[relay_core::route::RouteAttemptSettlement],
+    ) {
+        if let Err(error) = self.relay.dead_letter_batch_with_route_attempts(
+            self.lead,
+            batch.batch,
+            relay_core::Popper::Watcher,
+            reason,
+            settlements,
+        ) {
+            let text = self.record(error);
+            eprintln!(
+                "relay-watcher: {}: failed to atomically dead-letter M19 batch {}: {text}; left in flight",
                 self.lead, batch.batch
             );
         }

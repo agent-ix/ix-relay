@@ -250,10 +250,12 @@ impl Relay {
     #[implements("FR-19430-AC-4", "FR-19430-AC-5", "FR-19430-AC-7")]
     pub fn settle_native_operation(&mut self, key: &str) -> Result<bool> {
         let journal = self.keys.native_operations_key();
+        let route_attempts = self.keys.route_attempts_key();
         let receipt_keys = [
             journal.clone(),
             self.keys.receipt_stream_key(),
             self.keys.receipt_meta_key(),
+            route_attempts.clone(),
         ];
         self.watched_handoff(&receipt_keys, |relay| {
             let raw: String = relay.conn.hget(&journal, key)?;
@@ -332,6 +334,25 @@ impl Relay {
                         events.push(event);
                     }
                     relay.append_handoff_receipts(&mut txn, &events)?;
+                    let mut route_settlements = Vec::new();
+                    for original in &operation.originals {
+                        let claim = crate::delivery::DeliveryClaim {
+                            original_id: original.original_id.clone(),
+                            attempt_id: original.receipt_attempt.clone(),
+                        };
+                        if relay.route_attempt(&claim)?.is_some() {
+                            route_settlements.push(crate::route::RouteAttemptSettlement {
+                                claim,
+                                state: crate::route::RouteAttemptState::Expired,
+                            });
+                        }
+                    }
+                    for (field, _expected, next) in relay.route_settlement_values(
+                        BatchId::new(operation.batch),
+                        &route_settlements,
+                    )? {
+                        txn.hset(&route_attempts, field, next).ignore();
+                    }
                     txn.hset(&journal, key, encode(&operation))
                         .ignore()
                         .hset(
@@ -406,6 +427,34 @@ impl Relay {
                         ));
                     }
                     operation.settled = true;
+                }
+            }
+            let route_state = match &operation.outcome {
+                NativeOutcome::Completed { .. } => Some(crate::route::RouteAttemptState::Consumed),
+                NativeOutcome::NotSent {
+                    undeliverable: true,
+                } => Some(crate::route::RouteAttemptState::Undeliverable),
+                NativeOutcome::NotSent {
+                    undeliverable: false,
+                } => Some(crate::route::RouteAttemptState::NotSent),
+                NativeOutcome::PossibleExec | NativeOutcome::Ambiguous => None,
+            };
+            if let Some(state) = route_state {
+                let mut route_settlements = Vec::new();
+                for original in &operation.originals {
+                    let claim = crate::delivery::DeliveryClaim {
+                        original_id: original.original_id.clone(),
+                        attempt_id: original.receipt_attempt.clone(),
+                    };
+                    if relay.route_attempt(&claim)?.is_some() {
+                        route_settlements
+                            .push(crate::route::RouteAttemptSettlement { claim, state });
+                    }
+                }
+                for (field, _expected, next) in relay
+                    .route_settlement_values(BatchId::new(operation.batch), &route_settlements)?
+                {
+                    txn.hset(&route_attempts, field, next).ignore();
                 }
             }
             operation.receipts_committed = true;
