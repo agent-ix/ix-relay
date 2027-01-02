@@ -596,6 +596,8 @@ fn render_linear_comment(esc: &Escalation, decision: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use ix_trace_rs::trace;
+
     use std::{
         cell::RefCell,
         collections::BTreeMap,
