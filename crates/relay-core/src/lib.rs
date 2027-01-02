@@ -83,8 +83,9 @@ pub use status::{
     StatusError, StatusItem, StatusReply, StatusRequest, StatusRequestId,
 };
 pub use store::{
-    AgentList, AgentSlot, BACKLOG_SCAN_BOUND, Backlog, BatchId, BudgetPopResult, Buried, Claim,
-    ClaimedOrder, CodexWakeAdmission, CodexWakeAdmissionEvidence, CodexWakeChildGuard,
+    AgentList, AgentSlot, AuthenticatedM24ProviderAcceptance, AuthenticatedRuntimeM24Due,
+    AuthenticatedRuntimeM24T15, BACKLOG_SCAN_BOUND, Backlog, BatchId, BudgetPopResult, Buried,
+    Claim, ClaimedOrder, CodexWakeAdmission, CodexWakeAdmissionEvidence, CodexWakeChildGuard,
     CodexWakeCompletion, CodexWakeCompletionV2, CodexWakeLease, CodexWakeLeaseV2,
     CodexWakeProvider, CodexWakeRegistration, CodexWakeRequest, CodexWakeRequestV2,
     CodexWakeTerminalAdmission, CommitOutcome, DEAD_LETTER_CAP, DEFAULT_PREFIX, DIRECTORY_LEASE,

@@ -229,6 +229,7 @@ impl ErrorKind {
             | E::InvalidEscalationId { .. }
             | E::EscalationNotFound(_)
             | E::EscalationAlreadyResolved(_)
+            | E::EscalationStatusChanged { .. }
             | E::EmptyDecision { .. }
             | E::InvalidSessionId { .. }
             | E::InvalidId { .. }

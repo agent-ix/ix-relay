@@ -1661,9 +1661,8 @@ fn resolve_from_investigating_also_works() {
 
 #[test]
 fn resolve_if_status_commits_only_against_the_exact_observed_status() {
-    let Some(mut r) = relay("resolve-if-status") else {
-        return;
-    };
+    let mut r = relay("resolve-if-status")
+        .expect("IX_RELAY_TEST_URL must point to a disposable Redis fixture");
     let esc = r.escalate(new_escalation("AGE-1", "qsl-lead")).unwrap();
     let resolved = r
         .resolve_if_status(&esc.id, EscalationStatus::Waiting, "approved")

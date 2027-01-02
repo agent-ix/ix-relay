@@ -1401,9 +1401,8 @@ mod tests {
 
     #[test]
     fn owner_status_answer_resolves_once_and_keeps_notification_and_linear_effects() {
-        let Some(mut r) = relay("resolve-owner-status") else {
-            return;
-        };
+        let mut r = relay("resolve-owner-status")
+            .expect("IX_RELAY_TEST_URL must point to a disposable Redis fixture");
         let esc = escalate_for_resolve(&mut r);
         let linear = FakeLinear {
             fail: false,

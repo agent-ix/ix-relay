@@ -6,18 +6,14 @@
 use ix_trace_rs::trace;
 use relay_core::{
     AgentName, DirectoryRead, HerdrPlaceIds, M24WakeRequest, Message, Place, Registration,
-    RuntimeM24DueSource, RuntimeM24Resume, Target, machine::IdentityRef,
+    RuntimeM24DueSource, Target, machine::IdentityRef,
 };
 use relay_test_support::{Bus, registration::QualifiedRegistry};
 
 const RUNTIME_M24: &str = "ix://agent-ix/ix-runtime/M24";
-const RELAY_M24: &str = "ix://agent-ix/ix-relay/M24";
 const E121: &str = "ix://agent-ix/ix-runtime/E121";
 const E124: &str = "ix://agent-ix/dev-team/E124";
-const E126: &str = "ix://agent-ix/ix-runtime/E126";
 const E165: &str = "ix://agent-ix/ix-build/E165";
-const E376: &str = "ix://agent-ix/ix-relay/E376";
-const NATIVE_RESUME: &str = "ix://agent-ix/ix-runtime/m24_native_resume_receipt";
 
 fn identity(kind: &str, issuer: &str, id: &str) -> IdentityRef {
     IdentityRef {
@@ -72,40 +68,11 @@ fn registration(session: &str, tab: &str, pane: &str, now: i64) -> Registration 
     }
 }
 
-fn resume_for(
-    request: &M24WakeRequest,
-    claim: IdentityRef,
-    receipt: IdentityRef,
-) -> RuntimeM24Resume {
-    RuntimeM24Resume {
-        event: identity(
-            E126,
-            RUNTIME_M24,
-            &format!(
-                "{}:{}{}:8",
-                request.original_wait.issuer.len(),
-                request.original_wait.issuer,
-                request.original_wait.id
-            ),
-        ),
-        input: identity(NATIVE_RESUME, RUNTIME_M24, "native-resume-01"),
-        wait: request.wait.clone(),
-        evidence: [
-            identity("native-turn", "native-owner", "turn-01"),
-            claim,
-            receipt,
-            identity("runtime-read", RUNTIME_M24, "read-01"),
-        ],
-        target: request.binding.native.clone(),
-    }
-}
-
 #[test]
 #[trace("FR-1587-AC-5", "FR-1587-AC-7")]
-fn m24_t13_delivery_and_t15_resume_keep_one_original_custody() {
-    let Some(mut bus) = Bus::connect("m24-t13-t15-original") else {
-        return;
-    };
+fn m24_refuses_without_authenticated_runtime_owner_result_and_never_enqueues() {
+    let mut bus = Bus::connect("m24-t13-t15-original")
+        .expect("IX_RELAY_TEST_URL must point to a disposable Redis fixture");
     let now = bus.relay.relay_now_ms().unwrap();
     let recipient = registration("recipient", "code", "w1:p1", now);
     let sender = registration("sender", "plan", "w1:p2", now);
@@ -176,44 +143,8 @@ fn m24_t13_delivery_and_t15_resume_keep_one_original_custody() {
     assert!(bus.relay.deliver_m24_wake(&mismatched_due).is_err());
     assert_eq!(bus.relay.inbox_len(&recipient.name).unwrap(), 0);
 
-    let custody = bus.relay.deliver_m24_wake(&request).unwrap();
-    assert_eq!(custody.claim_event.kind, "ix://agent-ix/ix-relay/E125");
-    assert_eq!(custody.claim.kind, "wake_claim");
-    assert_eq!(custody.claim.issuer, RELAY_M24);
-    let receipt = custody.receipt.clone().unwrap();
-    assert_eq!(receipt.kind, E376);
-    assert_eq!(receipt.issuer, RELAY_M24);
-    assert_eq!(receipt.id, custody.message_id.as_deref().unwrap());
-    assert_eq!(bus.relay.inbox_len(&recipient.name).unwrap(), 1);
-    assert_eq!(
-        bus.relay.latest_receipt_outcome(&receipt.id).unwrap(),
-        Some(relay_core::receipts::ReceiptOutcome::Queued)
-    );
+    assert!(bus.relay.deliver_m24_wake(&request).is_err());
+    assert_eq!(bus.relay.inbox_len(&recipient.name).unwrap(), 0);
 
-    let retry = bus.relay.deliver_m24_wake(&request).unwrap();
-    assert_eq!(retry, custody);
-    assert_eq!(bus.relay.inbox_len(&recipient.name).unwrap(), 1);
-
-    let mut wrong_claim = resume_for(&request, custody.claim.clone(), receipt.clone());
-    wrong_claim.evidence[1].id.push_str("-wrong");
-    assert!(bus.relay.consume_m24_resume(&wrong_claim).is_err());
-    assert_eq!(bus.relay.inbox_len(&recipient.name).unwrap(), 1);
-
-    let mut wrong_target = resume_for(&request, custody.claim.clone(), receipt.clone());
-    wrong_target.target.generation.id.push_str("-wrong");
-    assert!(bus.relay.consume_m24_resume(&wrong_target).is_err());
-    assert_eq!(bus.relay.inbox_len(&recipient.name).unwrap(), 1);
-
-    let resume = resume_for(&request, custody.claim.clone(), receipt);
-    let first = bus.relay.consume_m24_resume(&resume).unwrap();
-    assert!(!first.replayed);
-    assert_eq!(first.custody.resumed.as_ref(), Some(&resume));
-    let replay = bus.relay.consume_m24_resume(&resume).unwrap();
-    assert!(replay.replayed);
-    assert_eq!(replay.custody, first.custody);
-    assert_eq!(bus.relay.inbox_len(&recipient.name).unwrap(), 1);
-
-    let mut different_event = resume;
-    different_event.event.id.push_str("-different");
-    assert!(bus.relay.consume_m24_resume(&different_event).is_err());
+    assert_eq!(bus.relay.inbox_len(&recipient.name).unwrap(), 0);
 }

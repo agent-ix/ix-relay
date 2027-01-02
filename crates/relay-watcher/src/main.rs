@@ -58,6 +58,10 @@ mod supervise;
 mod test_support;
 mod waits;
 mod watch;
+// This plan is defined behind M57 admission; no production caller can create
+// a cycle while the authenticated claim source is unavailable.
+#[allow(dead_code)]
+mod watch_cycle;
 
 use std::{
     cell::OnceCell,

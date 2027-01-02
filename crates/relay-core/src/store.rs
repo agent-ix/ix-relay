@@ -149,6 +149,7 @@ mod keys;
 mod lane;
 mod m24_wake;
 pub use m24_wake::{
+    AuthenticatedM24ProviderAcceptance, AuthenticatedRuntimeM24Due, AuthenticatedRuntimeM24T15,
     M24ResumeOutcome, M24WakeCustody, M24WakeRequest, RuntimeM24DueSource, RuntimeM24Resume,
 };
 mod machine_commit;
@@ -1133,9 +1134,9 @@ return added
             }
             return Ok((original_id, false));
         }
-        let current = self
-            .current_registration(name)?
-            .ok_or_else(|| Error::UnknownAgent(name.clone()))?;
+        let Some((current, current_fences)) = self.current_registration_with_fences(name)? else {
+            return Err(Error::UnknownAgent(name.clone()));
+        };
         if expected_binding.is_some_and(|expected| expected != &current.binding) {
             return Err(Error::DeliveryPreparation(
                 "send expected M16 recipient generation is no longer current",
@@ -1146,12 +1147,17 @@ return added
         else {
             return Err(Error::DirectoryChanged);
         };
-        if recipient.registration.name != *name {
+        if recipient.registration.name != *name
+            || recipient.proof.binding.as_ref() != Some(&current.binding)
+            || expected_binding
+                .is_some_and(|expected| recipient.proof.binding.as_ref() != Some(expected))
+        {
             return Err(Error::DirectoryChanged);
         }
         let mut stored = msg.clone();
         stored.to = Target::Agent(recipient.proof.address.to_string().parse()?);
         let mut fences = sender_fences;
+        fences.extend(current_fences);
         fences.extend(recipient.fences.clone());
         let queued = self.enqueue_receipted_with_validity(
             &stored,
@@ -2152,6 +2158,7 @@ return added
         const SCRIPT: &str = r"
             if redis.call('EXISTS', KEYS[1]) == 0 then return 'not_found' end
             local status = redis.call('HGET', KEYS[1], 'status')
+            if status == 'resolved' then return 'already_resolved' end
             local allowed = {}
             for s in string.gmatch(ARGV[1], '[^,]+') do allowed[s] = true end
             if not allowed[status] then return 'blocked:' .. status end
@@ -2176,6 +2183,7 @@ return added
         match outcome.as_str() {
             "ok" => self.get(id),
             "not_found" => Err(Error::EscalationNotFound(id.to_string())),
+            "already_resolved" => Err(Error::EscalationAlreadyResolved(id.to_string())),
             // Only `resolved` is ever excluded from `allowed` today (both
             // callers allow Waiting and Investigating), so this is always a
             // double resolve/investigate; kept as a match on the prefix
