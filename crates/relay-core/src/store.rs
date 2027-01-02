@@ -2201,7 +2201,10 @@ return added
     /// available. M23 answers atomically compare the exact subject revision
     /// and expected status while storing the terminal owner readback.
     #[implements("FR-1586-AC-4")]
-    #[allow(dead_code)] // No authenticated Panel ingress exists in this Relay build.
+    #[allow(
+        dead_code,
+        reason = "positive M65 owner operation stays internal until authenticated Panel ingress exists"
+    )]
     pub(crate) fn apply_m65_owner_command(
         &mut self,
         command: M65OwnerCommand,
@@ -2273,12 +2276,19 @@ return added
             end
             local revision = redis.call('HGET', KEYS[2], 'revision')
             local status = redis.call('HGET', KEYS[2], 'status')
-            if not revision or not tonumber(revision) then
+            local max_revision = '9223372036854775807'
+            local function valid_revision(value)
+                if not value or not string.match(value, '^[1-9][0-9]*$') then return false end
+                if #value > #max_revision then return false end
+                if #value == #max_revision and value > max_revision then return false end
+                return true
+            end
+            if not valid_revision(revision) or not valid_revision(ARGV[2]) then
                 redis.call('HSET', KEYS[1], 'binding', ARGV[1], 'state', 'refused',
                     'reason', '{\"cause\":\"unknown_evidence\",\"owner\":\"m23\",\"retry_at\":null}')
                 return 'refused'
             end
-            if tonumber(revision) ~= tonumber(ARGV[2]) then
+            if revision ~= ARGV[2] then
                 redis.call('HSET', KEYS[1], 'binding', ARGV[1], 'state', 'refused',
                     'reason', '{\"cause\":\"wrong_binding\",\"owner\":\"m23\",\"retry_at\":null}')
                 return 'refused'
@@ -2288,7 +2298,21 @@ return added
                     'reason', '{\"cause\":\"wrong_binding\",\"owner\":\"m23\",\"retry_at\":null}')
                 return 'refused'
             end
-            local next_revision = tonumber(revision) + 1
+            if revision == max_revision then
+                redis.call('HSET', KEYS[1], 'binding', ARGV[1], 'state', 'refused',
+                    'reason', '{\"cause\":\"unknown_evidence\",\"owner\":\"m23\",\"retry_at\":null}')
+                return 'refused'
+            end
+            local index = #revision
+            while index > 0 and string.byte(revision, index) == 57 do index = index - 1 end
+            local next_revision
+            if index == 0 then
+                next_revision = '1' .. string.rep('0', #revision)
+            else
+                next_revision = string.sub(revision, 1, index - 1) ..
+                    string.char(string.byte(revision, index) + 1) ..
+                    string.rep('0', #revision - index)
+            end
             redis.call('HSET', KEYS[2], 'status', 'resolved', 'decision', ARGV[4], 'revision', next_revision)
             redis.call('HSET', KEYS[1], 'binding', ARGV[1], 'state', 'applied',
                 'receipt_revision', next_revision)
@@ -2336,9 +2360,31 @@ return added
             local allowed = {}
             for s in string.gmatch(ARGV[1], '[^,]+') do allowed[s] = true end
             if not allowed[status] then return 'blocked:' .. status end
-            redis.call('HSET', KEYS[1], 'status', ARGV[2])
-            if ARGV[3] ~= '' then redis.call('HSET', KEYS[1], ARGV[3], ARGV[4]) end
-            redis.call('HINCRBY', KEYS[1], 'revision', 1)
+            local revision = redis.call('HGET', KEYS[1], 'revision')
+            local max_revision = '9223372036854775807'
+            if not revision then
+                revision = '0'
+            elseif not string.match(revision, '^[1-9][0-9]*$') or
+                #revision > #max_revision or
+                (#revision == #max_revision and revision > max_revision) then
+                return 'invalid_revision'
+            end
+            if revision == max_revision then return 'revision_exhausted' end
+            local index = #revision
+            while index > 0 and string.byte(revision, index) == 57 do index = index - 1 end
+            local next_revision
+            if index == 0 then
+                next_revision = '1' .. string.rep('0', #revision)
+            else
+                next_revision = string.sub(revision, 1, index - 1) ..
+                    string.char(string.byte(revision, index) + 1) ..
+                    string.rep('0', #revision - index)
+            end
+            if ARGV[3] ~= '' then
+                redis.call('HSET', KEYS[1], 'status', ARGV[2], ARGV[3], ARGV[4], 'revision', next_revision)
+            else
+                redis.call('HSET', KEYS[1], 'status', ARGV[2], 'revision', next_revision)
+            end
             return 'ok'
         ";
         let key = self.keys.esc_key(id);
@@ -2359,6 +2405,11 @@ return added
             "ok" => self.get(id),
             "not_found" => Err(Error::EscalationNotFound(id.to_string())),
             "already_resolved" => Err(Error::EscalationAlreadyResolved(id.to_string())),
+            "invalid_revision" => Err(Error::CorruptEscalation {
+                id: id.to_string(),
+                reason: "missing or malformed M23 revision".to_owned(),
+            }),
+            "revision_exhausted" => Err(Error::EscalationRevisionExhausted(id.to_string())),
             // Only `resolved` is ever excluded from `allowed` today (both
             // callers allow Waiting and Investigating), so this is always a
             // double resolve/investigate; kept as a match on the prefix

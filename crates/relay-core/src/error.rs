@@ -221,6 +221,9 @@ pub enum Error {
         /// The current status returned by the atomic transition.
         actual: String,
     },
+    /// The escalation's revision reached the largest signed Redis hash integer.
+    #[error("M23 revision is exhausted for escalation {0}")]
+    EscalationRevisionExhausted(String),
     /// A stable M65 lookup was replayed with a different original or command.
     #[error("M65 owner lookup {0} is already bound to a different command")]
     M65OwnerLookupConflict(String),
@@ -406,6 +409,7 @@ impl Error {
             | Self::EscalationNotFound(_)
             | Self::EscalationAlreadyResolved(_)
             | Self::EscalationStatusChanged { .. }
+            | Self::EscalationRevisionExhausted(_)
             | Self::M65OwnerLookupConflict(_)
             | Self::EmptyDecision { .. }
             | Self::CorruptEscalation { .. }

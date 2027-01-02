@@ -127,7 +127,7 @@ fn m65_stale_revision_refusal_is_durable_and_does_not_change_m23() {
         Uuid::new_v4(),
         escalation.id.as_str(),
         escalation.revision,
-        EscalationStatus::Waiting,
+        EscalationStatus::Investigating,
     );
 
     let first = relay.apply_m65_owner_command(command.clone()).unwrap();
@@ -149,6 +149,174 @@ fn m65_stale_revision_refusal_is_durable_and_does_not_change_m23() {
     let replay = relay.apply_m65_owner_command(command).unwrap();
     assert!(!replay.committed_now);
     assert_eq!(replay.readback, first.readback);
+}
+
+#[test]
+#[trace("FR-1586-AC-4")]
+fn m65_stale_status_with_current_revision_is_refused_without_mutation() {
+    let Some(mut relay) = relay("stale-status") else {
+        return;
+    };
+    let escalation = relay.escalate(filing()).unwrap();
+    let command = answer(
+        Uuid::new_v4(),
+        escalation.id.as_str(),
+        escalation.revision,
+        EscalationStatus::Investigating,
+    );
+    let result = relay.apply_m65_owner_command(command).unwrap();
+    assert!(matches!(
+        result.readback,
+        M65OwnerReadback::Refused {
+            reason: M65Reason {
+                cause: M65Cause::WrongBinding,
+                owner: M65Owner::M23,
+                ..
+            },
+            ..
+        }
+    ));
+    let stored = relay.get(&escalation.id).unwrap();
+    assert_eq!(stored.status, EscalationStatus::Waiting);
+    assert_eq!(stored.decision, None);
+    assert_eq!(stored.revision, escalation.revision);
+}
+
+#[test]
+#[trace("FR-1586-AC-4")]
+fn m65_revision_strings_distinguish_adjacent_large_values_and_increment_exactly() {
+    let Some(mut relay) = relay("adjacent-large-revisions") else {
+        return;
+    };
+    let exact = relay.escalate(filing()).unwrap();
+    let exact_key = relay.keys.esc_key(&exact.id);
+    let _: () = relay
+        .conn
+        .hset(&exact_key, "revision", "9007199254740992")
+        .unwrap();
+    let exact_command = answer(
+        Uuid::new_v4(),
+        exact.id.as_str(),
+        9_007_199_254_740_992,
+        EscalationStatus::Waiting,
+    );
+    let applied = relay.apply_m65_owner_command(exact_command).unwrap();
+    assert!(applied.committed_now);
+    assert!(matches!(
+        applied.readback,
+        M65OwnerReadback::Command {
+            receipt: M65Reference {
+                revision: 9_007_199_254_740_993,
+                ..
+            },
+            ..
+        }
+    ));
+
+    let adjacent = relay.escalate(filing()).unwrap();
+    let adjacent_key = relay.keys.esc_key(&adjacent.id);
+    let _: () = relay
+        .conn
+        .hset(&adjacent_key, "revision", "9007199254740993")
+        .unwrap();
+    let stale_command = answer(
+        Uuid::new_v4(),
+        adjacent.id.as_str(),
+        9_007_199_254_740_992,
+        EscalationStatus::Waiting,
+    );
+    let refused = relay.apply_m65_owner_command(stale_command).unwrap();
+    assert!(matches!(
+        refused.readback,
+        M65OwnerReadback::Refused {
+            reason: M65Reason {
+                cause: M65Cause::WrongBinding,
+                ..
+            },
+            ..
+        }
+    ));
+    let stored = relay.get(&adjacent.id).unwrap();
+    assert_eq!(stored.revision, 9_007_199_254_740_993);
+    assert_eq!(stored.status, EscalationStatus::Waiting);
+    assert_eq!(stored.decision, None);
+}
+
+#[test]
+#[trace("FR-1586-AC-4")]
+fn m65_zero_malformed_and_i64_max_revisions_never_change_escalation_state() {
+    let Some(mut relay) = relay("revision-boundaries") else {
+        return;
+    };
+    for (stored_revision, request_revision) in [
+        ("0", 0),
+        ("1x", 1),
+        ("9223372036854775807", 9_223_372_036_854_775_807),
+    ] {
+        let escalation = relay.escalate(filing()).unwrap();
+        let key = relay.keys.esc_key(&escalation.id);
+        let _: () = relay.conn.hset(&key, "revision", stored_revision).unwrap();
+        let command = answer(
+            Uuid::new_v4(),
+            escalation.id.as_str(),
+            request_revision,
+            EscalationStatus::Waiting,
+        );
+        let outcome = relay.apply_m65_owner_command(command).unwrap();
+        assert!(matches!(
+            outcome.readback,
+            M65OwnerReadback::Refused {
+                reason: M65Reason {
+                    cause: M65Cause::UnknownEvidence,
+                    owner: M65Owner::M23,
+                    ..
+                },
+                ..
+            }
+        ));
+        let stored = relay.get(&escalation.id).unwrap();
+        assert_eq!(stored.status, EscalationStatus::Waiting);
+        assert_eq!(stored.decision, None);
+        if stored_revision == "1x" {
+            assert_eq!(stored.revision, 0);
+        } else {
+            assert_eq!(stored.revision, request_revision);
+        }
+    }
+}
+
+#[test]
+#[trace("FR-1586-AC-4")]
+fn m65_direct_transition_validates_revision_before_status_or_decision_write() {
+    let Some(mut relay) = relay("transition-revision-boundaries") else {
+        return;
+    };
+    let malformed = relay.escalate(filing()).unwrap();
+    let malformed_key = relay.keys.esc_key(&malformed.id);
+    let _: () = relay.conn.hset(&malformed_key, "revision", "1x").unwrap();
+    assert!(matches!(
+        relay.resolve(&malformed.id, "decision"),
+        Err(crate::Error::CorruptEscalation { .. })
+    ));
+    let stored = relay.get(&malformed.id).unwrap();
+    assert_eq!(stored.status, EscalationStatus::Waiting);
+    assert_eq!(stored.decision, None);
+    assert_eq!(stored.revision, 0);
+
+    let exhausted = relay.escalate(filing()).unwrap();
+    let exhausted_key = relay.keys.esc_key(&exhausted.id);
+    let _: () = relay
+        .conn
+        .hset(&exhausted_key, "revision", "9223372036854775807")
+        .unwrap();
+    assert!(matches!(
+        relay.resolve(&exhausted.id, "decision"),
+        Err(crate::Error::EscalationRevisionExhausted(id)) if id == exhausted.id.as_str()
+    ));
+    let stored = relay.get(&exhausted.id).unwrap();
+    assert_eq!(stored.status, EscalationStatus::Waiting);
+    assert_eq!(stored.decision, None);
+    assert_eq!(stored.revision, 9_223_372_036_854_775_807);
 }
 
 #[test]
