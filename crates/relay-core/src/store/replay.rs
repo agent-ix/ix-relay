@@ -14,6 +14,7 @@ static REPLAY_REQUEST: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
         include_str!("lua/replay_ordinary.lua"),
     )
 });
+const REPLAY_DEAD_LETTER_PAGE: usize = 128;
 
 /// A sender's request for operator review. This record is not E139 and grants no replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +30,8 @@ pub struct ReplayRequest {
     pub requester: Address,
     /// Exact current M15/M16 recipient address.
     pub recipient: Address,
+    /// Original ordinary-message validity duration in milliseconds.
+    pub valid_for_ms: i64,
 }
 
 impl Relay {
@@ -73,48 +76,106 @@ impl Relay {
                 "original replay message unavailable",
             ))?;
         let original_bytes = original_raw.as_bytes();
-        let (original, metadata) = super::receipts::decode_delivery_entry(original_bytes)
+        let validity = super::receipts::entry_validity(original_bytes)?.ok_or(
+            Error::DeliveryPreparation("ordinary replay original has no admitted validity"),
+        )?;
+        let valid_for_ms = validity
+            .expires_at_ms
+            .checked_sub(validity.admitted_at_ms)
+            .filter(|duration| *duration > 0)
+            .ok_or(Error::DeliveryPreparation(
+                "ordinary replay original has invalid admitted validity",
+            ))?;
+        let (original, _) = super::receipts::decode_delivery_entry(original_bytes)
             .map_err(|_| Error::DeliveryPreparation("original replay message is undecodable"))?;
-        let original_recipient = match &original.to {
-            Target::Agent(name) => name.clone(),
+        let original_target = match &original.to {
+            Target::Agent(name) => name.as_str(),
             Target::All => {
                 return Err(Error::DeliveryPreparation(
                     "broadcast messages cannot be replay-requested",
                 ));
             }
         };
+        let queued_recipient =
+            self.queued_receipt_target(original_id)?
+                .ok_or(Error::DeliveryPreparation(
+                    "original queued receipt is unavailable",
+                ))?;
+        let queued_recipient: AgentName = queued_recipient.parse().map_err(|_| {
+            Error::DeliveryPreparation("original queued receipt target is malformed")
+        })?;
         if original.from.as_str() != sender_text.as_str()
             || original.assignment.is_some()
             || super::receipts::entry_replay_of(original_bytes)?.is_some()
-            || metadata.as_ref().is_none_or(|meta| meta.was_delivered())
         {
             return Err(Error::DeliveryPreparation(
                 "managed, replayed, or possibly delivered originals cannot be replay-requested",
             ));
         }
         let receipt_id = format!("{original_id}/1");
-        let raw_dead: Vec<Vec<u8>> = redis::cmd("LRANGE")
-            .arg(self.keys.dead_letter_key(&original_recipient))
-            .arg(0)
-            .arg(-1)
-            .query(&mut self.conn)?;
+        let dead_key = self.keys.dead_letter_key(&queued_recipient);
         let mut retained = false;
-        for entry in &raw_dead {
-            let Ok((message, Some(meta))) = super::receipts::decode_delivery_entry(entry) else {
-                continue;
-            };
-            if meta.original == receipt_id && meta.recipient == original_recipient.as_str() {
-                retained = true;
-                if meta.was_delivered() || message.assignment.is_some() {
-                    return Err(Error::DeliveryPreparation(
-                        "original has managed or possible-effect custody",
-                    ));
+        let mut pinned_binding = None;
+        let mut offset = 0_usize;
+        loop {
+            let page: Vec<Vec<u8>> = redis::cmd("LRANGE")
+                .arg(&dead_key)
+                .arg(offset)
+                .arg(offset + REPLAY_DEAD_LETTER_PAGE - 1)
+                .query(&mut self.conn)?;
+            if page.is_empty() {
+                break;
+            }
+            let page_len = page.len();
+            for entry in &page {
+                let Ok((message, Some(meta))) = super::receipts::decode_delivery_entry(entry)
+                else {
+                    continue;
+                };
+                if meta.original == receipt_id && meta.recipient == queued_recipient.as_str() {
+                    let binding = meta.binding()?.ok_or(Error::DeliveryPreparation(
+                        "retained original has no pinned recipient binding",
+                    ))?;
+                    if binding.queue != queued_recipient {
+                        return Err(Error::DeliveryPreparation(
+                            "retained original binding names another queue",
+                        ));
+                    }
+                    if pinned_binding
+                        .as_ref()
+                        .is_some_and(|existing| existing != &binding)
+                    {
+                        return Err(Error::DeliveryPreparation(
+                            "retained original has conflicting recipient bindings",
+                        ));
+                    }
+                    pinned_binding = Some(binding);
+                    retained = true;
+                    if meta.was_delivered() || message.assignment.is_some() {
+                        return Err(Error::DeliveryPreparation(
+                            "original has managed or possible-effect custody",
+                        ));
+                    }
                 }
+            }
+            offset += page_len;
+            if page_len < REPLAY_DEAD_LETTER_PAGE {
+                break;
             }
         }
         if !retained {
             return Err(Error::DeliveryPreparation(
                 "original is not in retained dead-letter custody",
+            ));
+        }
+        let pinned_binding = pinned_binding.ok_or(Error::DeliveryPreparation(
+            "retained original has no pinned recipient binding",
+        ))?;
+        if original_target != queued_recipient.as_str()
+            && original_target != pinned_binding.address.to_string()
+        {
+            return Err(Error::DeliveryPreparation(
+                "original log target disagrees with its queued and pinned recipient binding",
             ));
         }
         let (_, records) = self.read_receipts()?;
@@ -141,23 +202,22 @@ impl Relay {
             ));
         }
         let (recipient_current, recipient_fences) = self
-            .current_registration_with_fences(&original_recipient)?
+            .current_registration_at_address(&pinned_binding.address)?
             .ok_or(Error::DeliveryPreparation(
                 "original replay recipient has no current M16 binding",
             ))?;
-        let recipient_address =
-            recipient_current
-                .metadata
-                .full_address()
-                .ok_or(Error::DeliveryPreparation(
-                    "replay recipient has no full current address",
-                ))?;
+        if recipient_current.binding != pinned_binding {
+            return Err(Error::DeliveryPreparation(
+                "current replay recipient binding differs from the queued binding",
+            ));
+        }
+        let recipient_address = pinned_binding.address.clone();
         let DirectoryRead::Unique(directory) = self.directory_recipient(&recipient_address)? else {
             return Err(Error::DeliveryPreparation(
                 "original replay recipient lacks a unique M15 proof",
             ));
         };
-        if directory.registration.name != original_recipient
+        if directory.registration.name != queued_recipient
             || directory.proof.binding.as_ref() != Some(&recipient_current.binding)
         {
             return Err(Error::DeliveryPreparation(
@@ -175,10 +235,11 @@ impl Relay {
             original_id: original_id.to_owned(),
             requester: sender_address,
             recipient: recipient_address,
+            valid_for_ms,
         };
         self.replay_request_atomic(
             &request.requester,
-            &original_recipient,
+            &queued_recipient,
             original_id,
             &receipt_id,
             &encode(&request),

@@ -14,7 +14,9 @@ if not marker_ok or type(marker) ~= 'table' or type(marker.retained_at_ms) ~= 'n
 local now, retained = tonumber(ARGV[3]), marker.retained_at_ms
 local due_age = now >= retained + tonumber(ARGV[4])
 local over_count = redis.call('LLEN', KEYS[1]) > tonumber(ARGV[5])
-if not due_age and not over_count then return 0 end
+-- P12 retains both every row younger than 30 days and at least the newest
+-- DEAD_LETTER_CAP rows. Purge only when both boundaries have been crossed.
+if not due_age or not over_count then return 0 end
 local tombstone_ok, tombstone = pcall(cjson.decode, ARGV[6])
 if not tombstone_ok or type(tombstone) ~= 'table' then
     return redis.error_reply('M22 tombstone encoding is invalid')

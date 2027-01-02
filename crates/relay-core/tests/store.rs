@@ -171,6 +171,45 @@ fn eid(s: &str) -> relay_core::EscalationId {
     s.parse().unwrap()
 }
 
+fn m22_purge_script() -> String {
+    [
+        include_str!("../src/store/lua/common.lua"),
+        include_str!("../src/store/lua/receipt_core.lua"),
+        include_str!("../src/store/lua/receipts.lua"),
+        include_str!("../src/store/lua/m22_purge_reported.lua"),
+    ]
+    .join("\n")
+}
+
+fn eval_m22_purge(
+    raw: &mut redis::Connection,
+    script: &str,
+    dead: &str,
+    meta: &str,
+    stream: &str,
+    entry: &str,
+    id: &str,
+    now_ms: i64,
+) -> i64 {
+    redis::cmd("EVAL")
+        .arg(script)
+        .arg(2)
+        .arg(dead)
+        .arg(meta)
+        .arg(entry)
+        .arg(id)
+        .arg(now_ms)
+        .arg(30 * 24 * 60 * 60 * 1_000_i64)
+        .arg(relay_core::DEAD_LETTER_CAP)
+        .arg(serde_json::json!({"event_type":"E140 retention.expired"}).to_string())
+        .arg("sender")
+        .arg("recipient")
+        .arg(stream)
+        .arg(meta)
+        .query(raw)
+        .unwrap()
+}
+
 fn msg(from: &str, to: &str, text: &str, at: i64) -> Message {
     Message {
         from: name(from),
@@ -216,7 +255,12 @@ fn a_sent_message_is_popped_exactly_once_in_order() {
 }
 
 #[test]
-#[trace("FR-1585-M22-T10", "FR-1585-M22-T12", "FR-1585-M22-T13")]
+#[trace(
+    "FR-1585-AC-4",
+    "FR-1585-M22-T10",
+    "FR-1585-M22-T12",
+    "FR-1585-M22-T13"
+)]
 fn ordinary_replay_request_is_durable_but_does_not_mint_authority_or_enqueue() {
     let Some(mut store) = relay("m22-replay-request") else {
         return;
@@ -245,14 +289,17 @@ fn ordinary_replay_request_is_durable_but_does_not_mint_authority_or_enqueue() {
     );
     let sender_address = sender.full_address().unwrap();
     store
-        .send(&Message {
-            from: sender_address.to_string().parse().unwrap(),
-            to: Target::Agent(recipient.name.clone()),
-            text: "retained original".into(),
-            sent_at_ms: 1,
-            forwarded: false,
-            assignment: None,
-        })
+        .send_once(
+            &Message {
+                from: sender_address.to_string().parse().unwrap(),
+                to: Target::Agent(recipient.name.clone()),
+                text: "retained original".into(),
+                sent_at_ms: 1,
+                forwarded: false,
+                assignment: None,
+            },
+            "m22-send-once-original",
+        )
         .unwrap();
     let original_id = store.log_tail_id().unwrap();
     let popped = store
@@ -301,6 +348,10 @@ fn ordinary_replay_request_is_durable_but_does_not_mint_authority_or_enqueue() {
     assert_eq!(request.original_id, original_id);
     assert_eq!(request.requester, sender_address);
     assert_eq!(request.recipient, recipient.full_address().unwrap());
+    assert_eq!(
+        request.valid_for_ms,
+        relay_core::validity::DEFAULT_VALIDITY_MS
+    );
     assert!(
         serde_json::from_str::<serde_json::Value>(&stored)
             .unwrap()
@@ -321,6 +372,15 @@ fn ordinary_replay_request_is_durable_but_does_not_mint_authority_or_enqueue() {
         .unwrap();
     assert_eq!(notices.messages.len(), 1);
     assert!(notices.messages[0].text.contains(&original_id));
+    assert_eq!(
+        store
+            .dead_letters(&recipient.name, NonZeroUsize::new(10).unwrap())
+            .unwrap()
+            .messages
+            .len(),
+        1,
+        "a freshly reported row is younger than P12"
+    );
 
     let report_key = format!("m22:report:{original_id}/1");
     let report_raw: String = raw
@@ -333,6 +393,43 @@ fn ordinary_replay_request_is_durable_but_does_not_mint_authority_or_enqueue() {
             format!("{}receipt-meta", store.prefix),
             &report_key,
             serde_json::to_string(&report).unwrap(),
+        )
+        .unwrap();
+    let mut cursor = 0;
+    for _ in 0..32 {
+        cursor = store.retain_dead_letters(cursor).unwrap();
+        if cursor == 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        store
+            .dead_letters(&recipient.name, NonZeroUsize::new(10).unwrap())
+            .unwrap()
+            .messages
+            .len(),
+        1,
+        "age alone cannot evict one of the newest 10,000 rows"
+    );
+    let retained_entry: Vec<u8> = redis::cmd("LINDEX")
+        .arg(format!("{}deadletter:{}", store.prefix, recipient.name))
+        .arg(0)
+        .query(&mut raw)
+        .unwrap();
+    let (seconds, micros): (i64, i64) = redis::cmd("TIME").query(&mut raw).unwrap();
+    report["retained_at_ms"] = serde_json::json!(seconds * 1_000 + micros / 1_000);
+    let recent_report = serde_json::to_string(&report).unwrap();
+    let _: usize = raw
+        .hset(
+            format!("{}receipt-meta", store.prefix),
+            &report_key,
+            &recent_report,
+        )
+        .unwrap();
+    let _: usize = raw
+        .lpush(
+            format!("{}deadletter:{}", store.prefix, recipient.name),
+            "undecodable retained row",
         )
         .unwrap();
     let mut over_count = redis::pipe();
@@ -354,7 +451,54 @@ fn ordinary_replay_request_is_durable_but_does_not_mint_authority_or_enqueue() {
     let dead_count: usize = raw
         .llen(format!("{}deadletter:{}", store.prefix, recipient.name))
         .unwrap();
-    assert_eq!(dead_count, relay_core::DEAD_LETTER_CAP);
+    assert_eq!(dead_count, relay_core::DEAD_LETTER_CAP + 2);
+    let still_retained: Vec<u8> = redis::cmd("LINDEX")
+        .arg(format!("{}deadletter:{}", store.prefix, recipient.name))
+        .arg(1)
+        .query(&mut raw)
+        .unwrap();
+    assert_eq!(still_retained, retained_entry, "count alone does not purge");
+    let _: usize = raw
+        .hdel(format!("{}receipt-meta", store.prefix), &report_key)
+        .unwrap();
+    let mut cursor = 0;
+    for _ in 0..32 {
+        cursor = store.retain_dead_letters(cursor).unwrap();
+        if cursor == 0 {
+            break;
+        }
+    }
+    let still_unreported: Vec<u8> = redis::cmd("LINDEX")
+        .arg(format!("{}deadletter:{}", store.prefix, recipient.name))
+        .arg(1)
+        .query(&mut raw)
+        .unwrap();
+    assert_eq!(still_unreported, retained_entry, "no report means no purge");
+    report["retained_at_ms"] = serde_json::json!(0);
+    let _: usize = raw
+        .hset(
+            format!("{}receipt-meta", store.prefix),
+            &report_key,
+            serde_json::to_string(&report).unwrap(),
+        )
+        .unwrap();
+    let mut cursor = 0;
+    for _ in 0..32 {
+        cursor = store.retain_dead_letters(cursor).unwrap();
+        if cursor == 0 {
+            break;
+        }
+    }
+    let dead_count: usize = raw
+        .llen(format!("{}deadletter:{}", store.prefix, recipient.name))
+        .unwrap();
+    assert_eq!(dead_count, relay_core::DEAD_LETTER_CAP + 1);
+    let first: Vec<u8> = redis::cmd("LINDEX")
+        .arg(format!("{}deadletter:{}", store.prefix, recipient.name))
+        .arg(0)
+        .query(&mut raw)
+        .unwrap();
+    assert_eq!(first, b"undecodable retained row");
     let tombstone: String = raw
         .hget(
             format!("{}receipt-meta", store.prefix),
@@ -370,6 +514,159 @@ fn ordinary_replay_request_is_durable_but_does_not_mint_authority_or_enqueue() {
         .query(&mut raw)
         .unwrap();
     assert_eq!(original_history.ids.len(), 1, "history is preserved");
+}
+
+#[test]
+#[trace("FR-1585-AC-4", "FR-1585-M22-T12")]
+fn m22_purge_requires_report_age_and_count_with_inclusive_age_boundary() {
+    let Some(store) = relay("m22-purge-boundaries") else {
+        return;
+    };
+    let mut raw = redis::Client::open(store.url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let dead = format!("{}deadletter:recipient", store.prefix);
+    let meta = format!("{}receipt-meta", store.prefix);
+    let stream = format!("{}receipt-stream", store.prefix);
+    let script = m22_purge_script();
+    let age = 30 * 24 * 60 * 60 * 1_000_i64;
+    let old = 1_000_i64;
+    let boundary = old + age;
+    let _: String = redis::cmd("XADD")
+        .arg(&stream)
+        .arg("*")
+        .arg("event")
+        .arg("{}")
+        .query(&mut raw)
+        .unwrap();
+
+    let marker = |id: &str, state: &str, retained_at_ms: i64| {
+        serde_json::json!({
+            "event_type":"M22-T11 sender_reported",
+            "state":state,
+            "original_id":id,
+            "sender":"sender",
+            "recipient":"recipient",
+            "reason":"test",
+            "retained_at_ms":retained_at_ms,
+            "reported_at_ms":1,
+            "notification_id":null
+        })
+        .to_string()
+    };
+    let push_filler = |raw: &mut redis::Connection, count: usize, label: &str| {
+        let mut pipe = redis::pipe();
+        for index in 0..count {
+            pipe.cmd("RPUSH")
+                .arg(&dead)
+                .arg(format!("{label}-{index}"))
+                .ignore();
+        }
+        pipe.query::<()>(raw).unwrap();
+    };
+
+    let equality_id = "m22-boundary/equality";
+    let equality_entry = "equality-original";
+    let _: usize = raw
+        .hset(
+            &meta,
+            format!("m22:report:{equality_id}"),
+            marker(equality_id, "reported", old),
+        )
+        .unwrap();
+    let _: usize = raw.rpush(&dead, equality_entry).unwrap();
+    push_filler(&mut raw, relay_core::DEAD_LETTER_CAP, "equal-filler");
+    assert_eq!(
+        eval_m22_purge(
+            &mut raw,
+            &script,
+            &dead,
+            &meta,
+            &stream,
+            equality_entry,
+            equality_id,
+            boundary - 1
+        ),
+        0,
+        "one millisecond before P12 is retained even above the count threshold"
+    );
+    assert_eq!(
+        eval_m22_purge(
+            &mut raw,
+            &script,
+            &dead,
+            &meta,
+            &stream,
+            equality_entry,
+            equality_id,
+            boundary
+        ),
+        1,
+        "the age boundary is inclusive once the count boundary is also crossed"
+    );
+
+    let count_id = "m22-boundary/count-only";
+    let count_entry = "count-only-original";
+    let _: usize = redis::cmd("DEL").arg(&dead).query(&mut raw).unwrap();
+    let _: usize = raw
+        .hset(
+            &meta,
+            format!("m22:report:{count_id}"),
+            marker(count_id, "reported", old),
+        )
+        .unwrap();
+    let _: usize = raw.rpush(&dead, count_entry).unwrap();
+    push_filler(&mut raw, relay_core::DEAD_LETTER_CAP - 1, "count-filler");
+    assert_eq!(
+        eval_m22_purge(
+            &mut raw,
+            &script,
+            &dead,
+            &meta,
+            &stream,
+            count_entry,
+            count_id,
+            boundary
+        ),
+        0,
+        "age alone cannot purge at exactly the newest-row cap"
+    );
+    let _: usize = raw.rpush(&dead, "count-threshold-crossed").unwrap();
+    assert_eq!(
+        eval_m22_purge(
+            &mut raw,
+            &script,
+            &dead,
+            &meta,
+            &stream,
+            count_entry,
+            count_id,
+            boundary
+        ),
+        1,
+        "both age and count permit purge"
+    );
+
+    let unreported_id = "m22-boundary/not-reported";
+    let unreported_entry = "unreported-original";
+    let _: usize = redis::cmd("DEL").arg(&dead).query(&mut raw).unwrap();
+    let _: usize = raw.rpush(&dead, unreported_entry).unwrap();
+    push_filler(&mut raw, relay_core::DEAD_LETTER_CAP, "unreported-filler");
+    assert_eq!(
+        eval_m22_purge(
+            &mut raw,
+            &script,
+            &dead,
+            &meta,
+            &stream,
+            unreported_entry,
+            unreported_id,
+            boundary
+        ),
+        0,
+        "age and count do not permit purge without the report marker"
+    );
 }
 
 #[test]

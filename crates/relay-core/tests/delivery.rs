@@ -25,7 +25,10 @@ use relay_test_support::{
 
 #[path = "fixtures/redis_fault.rs"]
 mod redis_fault;
-use std::{collections::BTreeMap, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, HashMap},
+    num::NonZeroUsize,
+};
 
 const LANE: &str = "fixture:work:code";
 const AUTHOR: &str = "fixture:work:plan";
@@ -161,6 +164,14 @@ fn setup(test: &str) -> Option<(Bus, Registration, Registration)> {
 }
 
 fn setup_session(test: &str, recipient_session: &str) -> Option<(Bus, Registration, Registration)> {
+    setup_session_with_authority(test, recipient_session)
+        .map(|(bus, receiver, sender, _authority)| (bus, receiver, sender))
+}
+
+fn setup_session_with_authority(
+    test: &str,
+    recipient_session: &str,
+) -> Option<(Bus, Registration, Registration, QualifiedRegistry)> {
     let mut bus = Bus::connect(test)?;
     let now = bus.relay.relay_now_ms().unwrap();
     let registration = |session: &str, tab: &str, pane: &str| {
@@ -202,7 +213,7 @@ fn setup_session(test: &str, recipient_session: &str) -> Option<(Bus, Registrati
         authority.enroll(&mut bus.relay, &record);
     }
     authority.publish(&mut bus.relay, &[receiver.clone(), sender.clone()]);
-    Some((bus, receiver, sender))
+    Some((bus, receiver, sender, authority))
 }
 fn association(session: &str, tab: &str, pane: Option<&str>) -> SourceAssociation {
     SourceAssociation {
@@ -1044,7 +1055,9 @@ fn all_external_message_ingresses_refuse_copied_and_fabricated_stamps_before_any
 #[test]
 #[trace("FR-1580-AC-4", "FR-081-AC-2")]
 fn m17_direct_send_replays_one_atomic_original_and_rejects_key_reuse_for_changed_content() {
-    let Some((mut bus, receiver, _sender)) = setup("m17-send-original") else {
+    let Some((mut bus, receiver, _sender, authority)) =
+        setup_session_with_authority("m17-send-original", "recipient")
+    else {
         return;
     };
     let original = message(&receiver.name, "one direct send");
@@ -1098,13 +1111,141 @@ fn m17_direct_send_replays_one_atomic_original_and_rejects_key_reuse_for_changed
         Err(Error::DeliveryPreparation(_))
     ));
     assert_eq!(namespace(&mut bus), after_first, "conflict writes nothing");
+    assert!(
+        matches!(
+            bus.relay.send_once_with_validity(
+                &retry_request,
+                "m17-operation-001",
+                "1h".parse().unwrap(),
+            ),
+            Err(Error::DeliveryPreparation(_))
+        ),
+        "validity duration is part of the canonical send request"
+    );
+    assert_eq!(
+        namespace(&mut bus),
+        after_first,
+        "validity conflict writes nothing"
+    );
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+
+    let mut changed_queue = retry_request.clone();
+    changed_queue.to = Target::Agent(
+        receiver
+            .full_address()
+            .unwrap()
+            .to_string()
+            .parse()
+            .unwrap(),
+    );
+    assert!(
+        matches!(
+            bus.relay.send_once_with_validity(
+                &changed_queue,
+                "m17-operation-001",
+                relay_core::validity::ValidFor::default(),
+            ),
+            Err(Error::DeliveryPreparation(_))
+        ),
+        "the same address expressed under a different target identity cannot reuse the operation"
+    );
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+
+    let mut raw = redis::Client::open(bus.url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let replies = format!("{}openshell:replies", bus.prefix);
+    let markers: BTreeMap<String, String> = raw.hgetall(&replies).unwrap();
+    let operation_key = markers
+        .iter()
+        .find(|(key, value)| *value == &first.0 && !key.ends_with(":recipient-binding"))
+        .map(|(key, _)| key.clone())
+        .unwrap();
+    let binding_key = format!("{operation_key}:recipient-binding");
+    let original_binding: String = raw.hget(&replies, &binding_key).unwrap();
+
+    let mut moved_address: serde_json::Value = serde_json::from_str(&original_binding).unwrap();
+    moved_address["address"] = serde_json::json!("fixture:work:moved");
+    let _: usize = raw
+        .hset(&replies, &binding_key, moved_address.to_string())
+        .unwrap();
+    assert!(
+        matches!(
+            bus.relay.send_once_with_validity(
+                &retry_request,
+                "m17-operation-001",
+                relay_core::validity::ValidFor::default(),
+            ),
+            Err(Error::DeliveryPreparation(_))
+        ),
+        "same queue with a new pinned address cannot reuse the operation"
+    );
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+    let _: usize = raw.hset(&replies, &binding_key, &original_binding).unwrap();
+
+    let mut new_generation: serde_json::Value = serde_json::from_str(&original_binding).unwrap();
+    new_generation["native"]["generation"]["id"] = serde_json::json!("replacement-generation");
+    let _: usize = raw
+        .hset(&replies, &binding_key, new_generation.to_string())
+        .unwrap();
+    assert!(
+        matches!(
+            bus.relay.send_once_with_validity(
+                &retry_request,
+                "m17-operation-001",
+                relay_core::validity::ValidFor::default(),
+            ),
+            Err(Error::DeliveryPreparation(_))
+        ),
+        "same address with a new native generation cannot reuse the operation"
+    );
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+
+    let _: usize = raw.hset(&replies, &binding_key, &original_binding).unwrap();
+    let mut moved = receiver.clone();
+    moved.place.as_mut().unwrap().tab = "moved".into();
+    moved
+        .place
+        .as_mut()
+        .unwrap()
+        .herdr_ids
+        .as_mut()
+        .unwrap()
+        .tab = "w1:t-moved".parse().unwrap();
+    let moved_record = authority.relocate(
+        &mut bus.relay,
+        moved,
+        association("recipient", "moved", Some("w1:p1")),
+    );
+    assert_eq!(
+        moved_record
+            .registration
+            .full_address()
+            .unwrap()
+            .to_string(),
+        "fixture:work:moved"
+    );
+    assert!(
+        matches!(
+            bus.relay.send_once_with_validity(
+                &retry_request,
+                "m17-operation-001",
+                relay_core::validity::ValidFor::default(),
+            ),
+            Err(Error::DeliveryPreparation(_))
+        ),
+        "same queue after an actual M16 address move cannot reuse the original target"
+    );
     assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
 }
 
 #[test]
 #[trace("FR-1580-AC-4", "FR-081-AC-2")]
 fn m17_broadcast_send_replays_each_recipient_original_independently() {
-    let Some((mut bus, receiver, _sender)) = setup("m17-broadcast-original") else {
+    let Some((mut bus, receiver, sender, authority)) =
+        setup_session_with_authority("m17-broadcast-original", "recipient")
+    else {
         return;
     };
     let mut original = message(&receiver.name, "one broadcast send");
@@ -1122,6 +1263,30 @@ fn m17_broadcast_send_replays_each_recipient_original_independently() {
     let after_first = namespace(&mut bus);
     assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
 
+    let mut late = receiver.clone();
+    let late_session: relay_core::SessionId = "late-recipient".parse().unwrap();
+    late.name = AgentName::for_session(&late.machine, &late_session);
+    late.session_id = Some(late_session);
+    late.herdr_pane = Some("w1:p3".parse().unwrap());
+    late.place = Some(Place {
+        workspace: "work".into(),
+        tab: "late".into(),
+        herdr_ids: Some(HerdrPlaceIds {
+            workspace: "w1".parse().unwrap(),
+            tab: "w1:t-late".parse().unwrap(),
+            pane: "w1:p3".parse().unwrap(),
+            session_id: "late-recipient".parse().unwrap(),
+            verified_at_ms: TIME,
+        }),
+    });
+    let late_record = authority.admit(
+        late.clone(),
+        association("late-recipient", "late", Some("w1:p3")),
+        None,
+    );
+    authority.enroll(&mut bus.relay, &late_record);
+    authority.publish(&mut bus.relay, &[receiver.clone(), sender, late.clone()]);
+
     let replay = bus
         .relay
         .send_broadcast_once_with_validity(
@@ -1133,8 +1298,34 @@ fn m17_broadcast_send_replays_each_recipient_original_independently() {
     assert_eq!(replay.len(), 1);
     assert!(!replay[0].2);
     assert_eq!(replay[0].1, first[0].1);
-    assert_eq!(namespace(&mut bus), after_first);
+    assert_ne!(namespace(&mut bus), after_first, "disposition is persisted");
     assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+    assert_eq!(
+        bus.relay.inbox_len(&late.name).unwrap(),
+        0,
+        "late recipients are excluded"
+    );
+    let mut raw = redis::Client::open(bus.url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let metadata: HashMap<String, String> =
+        raw.hgetall(format!("{}receipt-meta", bus.prefix)).unwrap();
+    let audience = metadata
+        .iter()
+        .find(|(key, _)| key.starts_with("m17:broadcast-audience:"))
+        .map(|(_, value)| serde_json::from_str::<serde_json::Value>(value).unwrap())
+        .unwrap();
+    assert_eq!(audience["recipients"].as_array().unwrap().len(), 1);
+    assert_eq!(audience["recipients"][0]["queue"], receiver.name.as_str());
+    assert_eq!(
+        audience["recipients"][0]["address"],
+        receiver.full_address().unwrap().to_string()
+    );
+    assert_eq!(
+        audience["dispositions"][receiver.name.as_str()]["state"],
+        "queued"
+    );
 }
 
 #[test]

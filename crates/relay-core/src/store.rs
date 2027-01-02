@@ -27,10 +27,16 @@
 //! | `<prefix>program:<name>` | hash, no expiry | one program document (FR-077): `body` (JSON object), `revision`, `updated_by`, `updated_at_ms` |
 //! | `<prefix>programs` | set, no expiry | the names of every program document |
 
-use std::{cell::Cell, collections::HashMap, num::NonZeroUsize, time::Duration};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashMap},
+    num::NonZeroUsize,
+    time::Duration,
+};
 
 use ix_trace_rs::implements;
 use redis::{Commands, IntoConnectionInfo, streams::StreamRangeReply};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -43,6 +49,33 @@ use crate::{
     message::{Message, Registration},
     name::{AgentName, Target},
 };
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct M17BroadcastAudience {
+    version: u8,
+    sender: String,
+    request_fingerprint: String,
+    recipients: Vec<M17BroadcastRecipient>,
+    dispositions: BTreeMap<String, M17BroadcastDisposition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct M17BroadcastRecipient {
+    queue: AgentName,
+    address: crate::Address,
+    binding: crate::machine::RegistrationBindingRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum M17BroadcastDisposition {
+    Pending,
+    Queued { original_id: String },
+    AlreadyQueued { original_id: String },
+    Refused,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -1049,19 +1082,16 @@ return added
             });
         };
         let (sender, sender_fences) = self.current_send_sender(&msg.from)?;
-        let operation_key = Self::scoped_send_key(
-            idempotency_key,
-            sender
-                .metadata
-                .full_address()
-                .as_ref()
-                .ok_or(Error::DeliveryPreparation(
-                    "send sender has no full address binding",
-                ))?,
-            name,
-        );
+        let sender_identity = encode(&sender.binding.identity);
+        let operation_key = Self::scoped_send_key(idempotency_key, &sender_identity);
         if let Some(original_id) = self.send_request_original(&operation_key)? {
-            self.validate_send_request_original(&original_id, msg, name)?;
+            self.validate_send_request_original(
+                &original_id,
+                msg,
+                name,
+                &operation_key,
+                valid_for,
+            )?;
             return Ok((original_id, false));
         }
         let current = self
@@ -1094,20 +1124,20 @@ return added
             return Err(Error::DirectoryChanged);
         };
         if !queued {
-            self.validate_send_request_original(&original_id, msg, name)?;
+            self.validate_send_request_original(
+                &original_id,
+                msg,
+                name,
+                &operation_key,
+                valid_for,
+            )?;
         }
         Ok((original_id, queued))
     }
 
-    fn scoped_send_key(
-        request_key: &str,
-        sender: &crate::Address,
-        recipient: &AgentName,
-    ) -> String {
+    fn scoped_send_key(request_key: &str, sender_identity: &str) -> String {
         let mut digest = Sha256::new();
-        digest.update(sender.to_string().as_bytes());
-        digest.update([0]);
-        digest.update(recipient.as_str().as_bytes());
+        digest.update(sender_identity.as_bytes());
         digest.update([0]);
         digest.update(request_key.as_bytes());
         let suffix = digest
@@ -1131,6 +1161,8 @@ return added
         original_id: &str,
         requested: &Message,
         recipient: &AgentName,
+        operation_key: &str,
+        valid_for: crate::validity::ValidFor,
     ) -> Result<()> {
         let rows: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
             .arg(self.keys.log_key())
@@ -1146,21 +1178,60 @@ return added
             .ok_or(Error::DeliveryPreparation(
                 "send request original is unavailable",
             ))?;
-        let original = receipts::decode_message(original.as_bytes())
+        let original_bytes = original.as_bytes();
+        let validity = receipts::entry_validity(original_bytes)?.ok_or(
+            Error::DeliveryPreparation("send request original has no admitted validity"),
+        )?;
+        let original_duration = validity
+            .expires_at_ms
+            .checked_sub(validity.admitted_at_ms)
+            .ok_or(Error::DeliveryPreparation(
+                "send request original has invalid admitted validity",
+            ))?;
+        let original = receipts::decode_message(original_bytes)
             .map_err(|_| Error::DeliveryPreparation("send request original is unreadable"))?;
+        let binding_raw: Option<String> = self.conn.hget(
+            self.keys.openshell_replies_key(),
+            format!("{operation_key}:recipient-binding"),
+        )?;
+        let binding_raw = binding_raw.ok_or(Error::DeliveryPreparation(
+            "send request original has no persisted recipient binding",
+        ))?;
+        let pinned: crate::machine::RegistrationBindingRef = serde_json::from_str(&binding_raw)
+            .map_err(|_| {
+                Error::DeliveryPreparation("send request recipient binding is unreadable")
+            })?;
         let target = self
             .queued_receipt_target(original_id)?
             .ok_or(Error::DeliveryPreparation(
                 "send request original receipt is unavailable",
             ))?;
+        let stored_target_matches = match &original.to {
+            Target::Agent(target) => {
+                target.as_str() == pinned.address.to_string() || target == recipient
+            }
+            Target::All => false,
+        };
         if original.from != requested.from
             || original.text != requested.text
             || original.forwarded != requested.forwarded
             || original.assignment != requested.assignment
             || target != recipient.as_str()
+            || !stored_target_matches
+            || pinned.queue != *recipient
+            || original_duration != valid_for.duration_ms()
         {
             return Err(Error::DeliveryPreparation(
                 "send idempotency key conflicts with its original request",
+            ));
+        }
+        if let Some(current) = self.current_registration(recipient)?
+            && (pinned.address != current.binding.address
+                || pinned.identity != current.binding.identity
+                || pinned.native != current.binding.native)
+        {
+            return Err(Error::DeliveryPreparation(
+                "send idempotency recipient binding changed since the original enqueue",
             ));
         }
         Ok(())
@@ -1185,9 +1256,8 @@ return added
             ))
     }
 
-    /// Queues a broadcast as independently idempotent direct sends. A retry
-    /// can therefore return already committed recipients and continue recipients
-    /// whose earlier operation did not commit.
+    /// Queues a broadcast against one persisted audience. A retry uses that
+    /// original recipient set and resumes each direct operation independently.
     #[implements("FR-1580-AC-4", "FR-081-AC-2")]
     pub fn send_broadcast_once_with_validity(
         &mut self,
@@ -1217,41 +1287,172 @@ return added
             .ok_or(Error::DeliveryPreparation(
                 "send sender has no full address binding",
             ))?;
-        let mut recipients = std::collections::BTreeMap::new();
-        for host in self.machine_hosts()? {
-            for registration in self
-                .published_directory_registrations(&host)?
-                .unwrap_or_default()
-            {
-                let Some(address) = registration.full_address() else {
-                    continue;
-                };
-                if sender_address == address {
+        let sender_identity = encode(&sender.binding.identity);
+        let mut request_digest = Sha256::new();
+        request_digest.update(msg.from.as_str().as_bytes());
+        request_digest.update([0]);
+        request_digest.update(msg.text.as_bytes());
+        request_digest.update([u8::from(msg.forwarded)]);
+        request_digest.update(encode(&msg.assignment).as_bytes());
+        request_digest.update(valid_for.duration_ms().to_be_bytes());
+        let request_fingerprint = request_digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let mut operation_digest = Sha256::new();
+        operation_digest.update(sender_identity.as_bytes());
+        operation_digest.update([0]);
+        operation_digest.update(idempotency_key.as_bytes());
+        let operation_id = operation_digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let record_key = format!("m17:broadcast-audience:{operation_id}");
+        let audience_raw: Option<String> =
+            self.conn.hget(self.keys.receipt_meta_key(), &record_key)?;
+        let mut audience: Option<M17BroadcastAudience> = audience_raw
+            .map(|raw| decode(&self.keys.receipt_meta_key(), &raw))
+            .transpose()?;
+        if audience.is_none() {
+            let mut recipients = BTreeMap::new();
+            for host in self.machine_hosts()? {
+                for registration in self
+                    .published_directory_registrations(&host)?
+                    .unwrap_or_default()
+                {
+                    let Some(address) = registration.full_address() else {
+                        continue;
+                    };
+                    if sender_address == address {
+                        continue;
+                    }
+                    let Some(current) = self.current_registration(&registration.name)? else {
+                        continue;
+                    };
+                    if current.binding.address != address {
+                        continue;
+                    }
+                    recipients.insert(
+                        registration.name.clone(),
+                        M17BroadcastRecipient {
+                            queue: registration.name.clone(),
+                            address,
+                            binding: current.binding,
+                        },
+                    );
+                }
+            }
+            let candidate = M17BroadcastAudience {
+                version: 1,
+                sender: sender_identity.clone(),
+                request_fingerprint: request_fingerprint.clone(),
+                recipients: recipients.into_values().collect(),
+                dispositions: BTreeMap::new(),
+            };
+            let _: bool = self.conn.hset_nx(
+                self.keys.receipt_meta_key(),
+                &record_key,
+                encode(&candidate),
+            )?;
+            let audience_raw: Option<String> =
+                self.conn.hget(self.keys.receipt_meta_key(), &record_key)?;
+            audience = audience_raw
+                .map(|raw| decode(&self.keys.receipt_meta_key(), &raw))
+                .transpose()?;
+        }
+        let mut audience = audience.ok_or(Error::DeliveryPreparation(
+            "broadcast audience record is unavailable",
+        ))?;
+        if audience.version != 1
+            || audience.sender != sender_identity
+            || audience.request_fingerprint != request_fingerprint
+        {
+            return Err(Error::DeliveryPreparation(
+                "broadcast idempotency key conflicts with its original sender",
+            ));
+        }
+        let mut results = Vec::with_capacity(audience.recipients.len());
+        for retained in audience.recipients.clone() {
+            let name = retained.queue.clone();
+            match audience.dispositions.get(name.as_str()) {
+                Some(M17BroadcastDisposition::Queued { original_id })
+                | Some(M17BroadcastDisposition::AlreadyQueued { original_id }) => {
+                    results.push((name, original_id.clone(), false));
                     continue;
                 }
-                recipients.insert(registration.name.clone(), registration);
+                Some(M17BroadcastDisposition::Refused) => {
+                    return Err(Error::DeliveryPreparation(
+                        "broadcast recipient was refused under the initial audience binding",
+                    ));
+                }
+                Some(M17BroadcastDisposition::Pending) | None => {}
+            }
+            if let Some(current) = self.current_registration(&name)?
+                && (current.binding.address != retained.address
+                    || current.binding.identity != retained.binding.identity
+                    || current.binding.native != retained.binding.native)
+            {
+                audience
+                    .dispositions
+                    .insert(name.to_string(), M17BroadcastDisposition::Refused);
+                let _: usize =
+                    self.conn
+                        .hset(self.keys.receipt_meta_key(), &record_key, encode(&audience))?;
+                return Err(Error::DeliveryPreparation(
+                    "broadcast recipient binding changed since audience capture",
+                ));
+            }
+            if !audience.dispositions.contains_key(name.as_str()) {
+                audience
+                    .dispositions
+                    .insert(name.to_string(), M17BroadcastDisposition::Pending);
+                let _: usize =
+                    self.conn
+                        .hset(self.keys.receipt_meta_key(), &record_key, encode(&audience))?;
+            }
+            let mut direct = msg.clone();
+            direct.to = Target::Agent(name.clone());
+            let mut digest = Sha256::new();
+            digest.update(idempotency_key.as_bytes());
+            digest.update([0]);
+            digest.update(name.as_str().as_bytes());
+            let suffix = digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let key = format!("agent-msg-broadcast:{suffix}");
+            match self.send_once_with_validity(&direct, &key, valid_for) {
+                Ok((original_id, queued)) => {
+                    audience.dispositions.insert(
+                        name.to_string(),
+                        if queued {
+                            M17BroadcastDisposition::Queued {
+                                original_id: original_id.clone(),
+                            }
+                        } else {
+                            M17BroadcastDisposition::AlreadyQueued {
+                                original_id: original_id.clone(),
+                            }
+                        },
+                    );
+                    let _: usize = self.conn.hset(
+                        self.keys.receipt_meta_key(),
+                        &record_key,
+                        encode(&audience),
+                    )?;
+                    results.push((name, original_id, queued));
+                }
+                Err(error) => {
+                    // Keep Pending: the direct operation may have committed while
+                    // its reply was lost. Retry the same operation key to reconcile it.
+                    return Err(error);
+                }
             }
         }
-        recipients
-            .into_iter()
-            .map(|(name, _recipient)| {
-                let mut direct = msg.clone();
-                direct.to = Target::Agent(name.clone());
-                let mut digest = Sha256::new();
-                digest.update(idempotency_key.as_bytes());
-                digest.update([0]);
-                digest.update(name.as_str().as_bytes());
-                let suffix = digest
-                    .finalize()
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>();
-                let key = format!("agent-msg-broadcast:{suffix}");
-                let (original_id, queued) =
-                    self.send_once_with_validity(&direct, &key, valid_for)?;
-                Ok((name, original_id, queued))
-            })
-            .collect()
+        Ok(results)
     }
 
     /// Enqueues one native reply only while its exact source registration is current.
