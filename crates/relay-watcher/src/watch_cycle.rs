@@ -56,6 +56,84 @@ pub const ORDER: [StepKind; 14] = [
     StepKind::PublishMetricsHeartbeat,
 ];
 
+/// Exact M57 admission needed to begin one cycle. The constructor is private
+/// to this crate and is intended only for an authenticated M57 owner adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedRunClaim {
+    cycle_key: String,
+    allotment: Duration,
+    quantum: Duration,
+}
+
+impl AdmittedRunClaim {
+    /// Construct from the original authenticated M57 E246 and live claim.
+    #[allow(
+        dead_code,
+        reason = "the M57 owner source is unavailable in this revision"
+    )]
+    pub(crate) fn from_owner(
+        cycle_key: String,
+        allotment: Duration,
+        quantum: Duration,
+    ) -> Result<Self, &'static str> {
+        if cycle_key.is_empty() {
+            return Err("M57 cycle key is empty");
+        }
+        Budget::new(allotment, quantum)?;
+        Ok(Self {
+            cycle_key,
+            allotment,
+            quantum,
+        })
+    }
+}
+
+/// Immutable step-3 registry/topology handoff. Only the authenticated step-3
+/// owner adapter may construct a usable snapshot, and later steps verify the
+/// cycle key before consuming it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CycleSnapshot {
+    cycle_key: String,
+    registry_revision: String,
+    verified_coverage: Vec<String>,
+}
+
+impl CycleSnapshot {
+    /// Construct from step 3's independently verified owner read.
+    #[allow(
+        dead_code,
+        reason = "the M57 and M16 snapshot owner adapters are unavailable"
+    )]
+    pub(crate) fn from_verified_owner_read(
+        cycle_key: String,
+        registry_revision: String,
+        verified_coverage: Vec<String>,
+    ) -> Result<Self, &'static str> {
+        if cycle_key.is_empty() || registry_revision.is_empty() {
+            return Err("watcher topology snapshot lacks its cycle or registry revision");
+        }
+        Ok(Self {
+            cycle_key,
+            registry_revision,
+            verified_coverage,
+        })
+    }
+
+    /// Coverage keys verified by the step-3 owner read.
+    pub fn verified_coverage(&self) -> &[String] {
+        &self.verified_coverage
+    }
+}
+
+/// Result of one step owner call, including the optional sealed step-3 handoff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepExecution {
+    /// Exact step result to retain and persist.
+    pub result: StepResult,
+    /// Present only for a successful, verified step-3 snapshot.
+    pub snapshot: Option<CycleSnapshot>,
+}
+
 const SHARE_PERCENT: [u32; 13] = [15, 10, 10, 5, 10, 5, 25, 5, 5, 3, 3, 2, 2];
 
 /// A fixed per-step cap derived once from the admitted M57 allotment.
@@ -152,6 +230,169 @@ pub enum Outcome {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Results {
     steps: Vec<StepResult>,
+}
+
+/// Existing owner adapters required by the admitted cycle. An implementation
+/// must re-read the exact M57 claim before each step and must refuse any step
+/// whose machine owner cannot provide its accepted evidence.
+pub trait StepOwners {
+    /// Compare the exact original claim with the current live M57 claim.
+    fn recheck_claim(&mut self, claim: &AdmittedRunClaim) -> Result<(), &'static str>;
+
+    /// Execute one owner step within the supplied cap. No default action is
+    /// provided for unavailable owners.
+    fn execute_step(
+        &mut self,
+        claim: &AdmittedRunClaim,
+        step: StepKind,
+        cap: Duration,
+        snapshot: Option<&CycleSnapshot>,
+    ) -> Result<StepExecution, &'static str>;
+
+    /// Durably record the exact result before another step starts. A result
+    /// must be idempotently reconcilable under the same original cycle/step.
+    fn persist_step_result(
+        &mut self,
+        claim: &AdmittedRunClaim,
+        result: &StepResult,
+    ) -> Result<(), &'static str>;
+
+    /// Commit the exact 14-step E378 only after all per-step results are durable.
+    fn finish_cycle(
+        &mut self,
+        claim: &AdmittedRunClaim,
+        results: &Results,
+    ) -> Result<(), &'static str>;
+}
+
+/// Explicit production adapter while M57 and the owning step readers/writers
+/// are absent. Every operation refuses without performing a side effect.
+pub struct UnavailableOwners;
+
+impl StepOwners for UnavailableOwners {
+    fn recheck_claim(&mut self, _claim: &AdmittedRunClaim) -> Result<(), &'static str> {
+        Err("M57 live claim recheck owner is unavailable")
+    }
+
+    fn execute_step(
+        &mut self,
+        _claim: &AdmittedRunClaim,
+        _step: StepKind,
+        _cap: Duration,
+        _snapshot: Option<&CycleSnapshot>,
+    ) -> Result<StepExecution, &'static str> {
+        Err("watcher step owner adapter is unavailable")
+    }
+
+    fn persist_step_result(
+        &mut self,
+        _claim: &AdmittedRunClaim,
+        _result: &StepResult,
+    ) -> Result<(), &'static str> {
+        Err("durable watcher step-result owner is unavailable")
+    }
+
+    fn finish_cycle(
+        &mut self,
+        _claim: &AdmittedRunClaim,
+        _results: &Results,
+    ) -> Result<(), &'static str> {
+        Err("durable E378 cycle writer is unavailable")
+    }
+}
+
+/// Handoff from M57 admission to the cycle runner. A refused admission never
+/// reaches any claim or step port.
+pub fn run_after_admission(
+    admission: Result<AdmittedRunClaim, &'static str>,
+    owners: &mut impl StepOwners,
+) -> Result<Results, &'static str> {
+    let claim = admission?;
+    run_admitted_cycle(&claim, owners)
+}
+
+/// Run the 14 step owners in the fixed order, with one fixed budget derived
+/// from the admitted claim. The runner does not emit or persist E378/E379;
+/// that remains gated on the unavailable durable owner writer.
+pub fn run_admitted_cycle(
+    claim: &AdmittedRunClaim,
+    owners: &mut impl StepOwners,
+) -> Result<Results, &'static str> {
+    let start = std::time::Instant::now();
+    let budget = Budget::new(claim.allotment, claim.quantum)?;
+    let mut results = Results::default();
+    let mut snapshot = None;
+    let mut connect_verified = false;
+    for (ordinal, step) in ORDER.into_iter().enumerate() {
+        owners.recheck_claim(claim)?;
+        let step_cap = budget
+            .cap(ordinal)
+            .ok_or("watcher cycle step has no admitted budget")?;
+        let remaining = claim.allotment.saturating_sub(start.elapsed());
+        let cap = step_cap.min(remaining);
+        if cap.is_zero() {
+            let result = skipped(step, "original M57 execution allotment elapsed");
+            results.record(result.clone())?;
+            owners.persist_step_result(claim, &result)?;
+            continue;
+        }
+        let needs_snapshot = matches!(
+            step,
+            StepKind::RefreshPlaces | StepKind::DeliverMail | StepKind::SubmitWakes
+        );
+        if needs_snapshot && snapshot.is_none() {
+            let result = skipped(step, "verified step-3 snapshot is unavailable");
+            results.record(result.clone())?;
+            owners.persist_step_result(claim, &result)?;
+            continue;
+        }
+        if ordinal > 0 && !connect_verified {
+            let result = skipped(step, "step-1 Relay connection was not verified");
+            results.record(result.clone())?;
+            owners.persist_step_result(claim, &result)?;
+            continue;
+        }
+        let step_snapshot = matches!(ordinal, 3 | 7 | 8)
+            .then_some(snapshot.as_ref())
+            .flatten();
+        let execution = owners.execute_step(claim, step, cap, step_snapshot)?;
+        let result = execution.result;
+        if result.step != step || result.duration > cap {
+            return Err("watcher step result does not match its admitted step budget");
+        }
+        match (step, execution.snapshot) {
+            (StepKind::SnapshotRegistryTopology, Some(sealed))
+                if sealed.cycle_key == claim.cycle_key && !sealed.registry_revision.is_empty() =>
+            {
+                snapshot = Some(sealed);
+            }
+            (StepKind::SnapshotRegistryTopology, None) if result.outcome != Outcome::Done => {
+                snapshot = None;
+            }
+            (StepKind::SnapshotRegistryTopology, _) => {
+                return Err("step-3 result has no exact verified snapshot handoff");
+            }
+            (_, Some(_)) => return Err("only step 3 may seal a cycle snapshot"),
+            (_, None) => {}
+        }
+        if step == StepKind::Connect {
+            connect_verified = result.outcome == Outcome::Done;
+        }
+        results.record(result.clone())?;
+        owners.persist_step_result(claim, &result)?;
+    }
+    owners.finish_cycle(claim, &results)?;
+    Ok(results)
+}
+
+fn skipped(step: StepKind, cause: &str) -> StepResult {
+    StepResult {
+        step,
+        outcome: Outcome::Skipped,
+        duration: Duration::ZERO,
+        cause: Some(cause.into()),
+        consequence: None,
+    }
 }
 
 impl Results {
@@ -252,5 +493,62 @@ mod tests {
                 })
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn refused_admission_never_calls_claim_or_step_ports() {
+        #[derive(Default)]
+        struct CountingOwners(usize);
+        impl StepOwners for CountingOwners {
+            fn recheck_claim(&mut self, _claim: &AdmittedRunClaim) -> Result<(), &'static str> {
+                self.0 += 1;
+                Ok(())
+            }
+
+            fn execute_step(
+                &mut self,
+                _claim: &AdmittedRunClaim,
+                step: StepKind,
+                _cap: Duration,
+                _snapshot: Option<&CycleSnapshot>,
+            ) -> Result<StepExecution, &'static str> {
+                self.0 += 1;
+                Ok(StepExecution {
+                    result: StepResult {
+                        step,
+                        outcome: Outcome::Done,
+                        duration: Duration::ZERO,
+                        cause: None,
+                        consequence: None,
+                    },
+                    snapshot: None,
+                })
+            }
+
+            fn persist_step_result(
+                &mut self,
+                _claim: &AdmittedRunClaim,
+                _result: &StepResult,
+            ) -> Result<(), &'static str> {
+                self.0 += 1;
+                Ok(())
+            }
+
+            fn finish_cycle(
+                &mut self,
+                _claim: &AdmittedRunClaim,
+                _results: &Results,
+            ) -> Result<(), &'static str> {
+                self.0 += 1;
+                Ok(())
+            }
+        }
+
+        let mut owners = CountingOwners::default();
+        assert_eq!(
+            run_after_admission(Err("M57 claim unavailable"), &mut owners),
+            Err("M57 claim unavailable")
+        );
+        assert_eq!(owners.0, 0);
     }
 }

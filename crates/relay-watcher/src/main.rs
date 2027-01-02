@@ -1736,7 +1736,7 @@ fn refresh_places(
 /// watcher can read an authenticated E246 and the exact live M57 claim, no
 /// watcher tick may start fresh work. This is deliberately a refusal, not a
 /// local claim implementation or a fallback admission policy.
-fn m57_run_claim() -> Result<(), &'static str> {
+fn m57_run_claim() -> Result<watch_cycle::AdmittedRunClaim, &'static str> {
     Err("M57 claim lookup unavailable: no authenticated owner source is configured")
 }
 
@@ -1767,7 +1767,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Err(reason) = m57_run_claim() {
+    let cycle =
+        watch_cycle::run_after_admission(m57_run_claim(), &mut watch_cycle::UnavailableOwners);
+    if let Err(reason) = cycle {
         eprintln!("relay-watcher: refusing watcher-cycle activation: {reason}");
         return ExitCode::FAILURE;
     }
