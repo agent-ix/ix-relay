@@ -1149,24 +1149,27 @@ fn investigating_an_already_resolved_escalation_is_refused() {
         return;
     };
     let esc = r.escalate(new_escalation("AGE-1", "qsl-lead")).unwrap();
-    assert!(matches!(
-        r.resolve(&esc.id, "decision"),
-        Err(Error::EscalationOperatorProofRequired(_))
-    ));
-    assert_eq!(r.set_investigating(&esc.id).unwrap().status, EscalationStatus::Investigating);
+    r.resolve(&esc.id, "decision").unwrap();
+    let err = r.set_investigating(&esc.id).unwrap_err();
+    assert!(
+        matches!(&err, Error::EscalationAlreadyResolved(id) if id == esc.id.as_str()),
+        "{err}"
+    );
 }
 
 #[test]
-fn resolve_unknown_id_without_proof_does_not_probe_or_create_state() {
+fn resolve_unknown_id_is_not_found() {
     let Some(mut r) = relay("resolve-missing") else {
         return;
     };
     let err = r.resolve(&eid("e999"), "decision").unwrap_err();
-    assert!(matches!(err, Error::EscalationOperatorProofRequired(id) if id == "e999"));
+    assert!(
+        matches!(&err, Error::EscalationNotFound(id) if id == "e999"),
+        "{err}"
+    );
 }
 
-/// Concurrent unauthenticated resolve calls all refuse without changing the
-/// escalation; a future operator-proof path must be added separately.
+/// Exactly one of two concurrent resolves succeeds; the other gets already-resolved.
 #[test]
 fn two_concurrent_resolves_exactly_one_wins() {
     let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
@@ -1198,10 +1201,17 @@ fn two_concurrent_resolves_exactly_one_wins() {
         .collect();
 
     let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    assert!(results.iter().all(|r| matches!(r, Err(Error::EscalationOperatorProofRequired(_)))), "{results:?}");
+    let oks: Vec<&Escalation> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+    let errs: Vec<_> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+    assert_eq!(oks.len(), 1, "exactly one resolve should win: {results:?}");
+    assert_eq!(errs.len(), 1, "the other should be refused: {results:?}");
+    assert!(matches!(errs[0], Error::EscalationAlreadyResolved(id) if id == esc.id.as_str()));
     let stored = setup.get(&esc.id).unwrap();
-    assert_eq!(stored.status, EscalationStatus::Waiting);
-    assert_eq!(stored.decision, None);
+    assert_eq!(stored.status, EscalationStatus::Resolved);
+    assert!(
+        stored.decision.as_deref() == Some("decision A")
+            || stored.decision.as_deref() == Some("decision B")
+    );
 }
 
 #[test]

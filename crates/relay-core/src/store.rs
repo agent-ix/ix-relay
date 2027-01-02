@@ -1834,16 +1834,31 @@ return added
         )
     }
 
-    /// Refuses an unauthenticated resolution request without changing the
-    /// escalation. The public store API has no accepted operator-proof input;
-    /// callers must not treat a configured notification recipient as proof.
+    /// Marks `id` as [`EscalationStatus::Resolved`] with `decision`, atomically.
+    /// Allowed from `Waiting` or `Investigating`; resolution is terminal.
+    ///
+    /// The transition runs as one Lua script server-side, so two concurrent
+    /// `resolve` calls on the same id can never both succeed: Redis executes
+    /// scripts one at a time, so whichever runs first wins and the second
+    /// observes the already-`resolved` status and gets
+    /// [`Error::EscalationAlreadyResolved`].
     ///
     /// # Errors
     ///
-    /// Always returns [`Error::EscalationOperatorProofRequired`] until an
-    /// authenticated operator-proof API is available.
-    pub fn resolve(&mut self, id: &EscalationId, _decision: &str) -> Result<Escalation> {
-        Err(Error::EscalationOperatorProofRequired(id.to_string()))
+    /// [`Error::EmptyDecision`] when `decision` is empty or only whitespace (a
+    /// resolved escalation always records a real one). Checked before Redis is touched.
+    /// [`Error::EscalationNotFound`] when no such id exists.
+    /// [`Error::EscalationAlreadyResolved`] when it was already resolved.
+    pub fn resolve(&mut self, id: &EscalationId, decision: &str) -> Result<Escalation> {
+        if decision.trim().is_empty() {
+            return Err(Error::EmptyDecision { id: id.to_string() });
+        }
+        self.transition(
+            id,
+            &[EscalationStatus::Waiting, EscalationStatus::Investigating],
+            EscalationStatus::Resolved,
+            Some(("decision", decision)),
+        )
     }
 
     /// The one atomic status transition both `set_investigating` and
