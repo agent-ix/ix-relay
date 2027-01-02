@@ -230,6 +230,7 @@ impl ErrorKind {
             | E::EscalationNotFound(_)
             | E::EscalationAlreadyResolved(_)
             | E::EscalationStatusChanged { .. }
+            | E::M65OwnerLookupConflict(_)
             | E::EmptyDecision { .. }
             | E::InvalidSessionId { .. }
             | E::InvalidId { .. }

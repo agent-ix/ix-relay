@@ -1629,6 +1629,7 @@ mod tests {
             },
             status: EscalationStatus::Waiting,
             decision: None,
+            revision: 1,
         }
     }
 

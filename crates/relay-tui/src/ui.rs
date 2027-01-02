@@ -253,6 +253,7 @@ mod tests {
             },
             status,
             decision: None,
+            revision: 1,
         }
     }
 

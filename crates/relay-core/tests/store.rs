@@ -1612,6 +1612,7 @@ fn list_reports_a_corrupt_hash_without_losing_the_rest() {
 }
 
 #[test]
+#[trace("FR-1586-AC-1")]
 fn set_investigating_is_allowed_from_waiting_and_again_from_investigating() {
     let Some(mut r) = relay("investigate-twice") else {
         return;
@@ -1619,9 +1620,11 @@ fn set_investigating_is_allowed_from_waiting_and_again_from_investigating() {
     let esc = r.escalate(new_escalation("AGE-1", "qsl-lead")).unwrap();
     let once = r.set_investigating(&esc.id).unwrap();
     assert_eq!(once.status, EscalationStatus::Investigating);
+    assert_eq!(once.revision, esc.revision + 1);
     // A second investigation (the operator opening another look) is fine.
     let twice = r.set_investigating(&esc.id).unwrap();
     assert_eq!(twice.status, EscalationStatus::Investigating);
+    assert_eq!(twice.revision, once.revision + 1);
 }
 
 #[test]
