@@ -283,7 +283,7 @@ fn m22_report_cursor_resumes_after_restart_across_multiple_pages() {
             .filter(|key| key.starts_with("m22:report:undecodable:"))
             .count(),
         130,
-        "the cursor advances past a full page while new rows arrive"
+        "the report pass advances through its captured high-water mark"
     );
     retain_dead_letter_rounds(&mut restarted, 1);
     let report_keys: Vec<String> = raw.hkeys(&meta).unwrap();
@@ -292,8 +292,19 @@ fn m22_report_cursor_resumes_after_restart_across_multiple_pages() {
             .iter()
             .filter(|key| key.starts_with("m22:report:undecodable:"))
             .count(),
+        132,
+        "appends wait until the next report pass"
+    );
+    retain_dead_letter_rounds(&mut restarted, 2);
+    retain_dead_letter_rounds(&mut restarted, 2);
+    let report_keys: Vec<String> = raw.hkeys(&meta).unwrap();
+    assert_eq!(
+        report_keys
+            .iter()
+            .filter(|key| key.starts_with("m22:report:undecodable:"))
+            .count(),
         134,
-        "the final appended rows are reported"
+        "the next high-water pass observes arrivals that followed the prior snapshot"
     );
 }
 

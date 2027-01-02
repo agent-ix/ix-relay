@@ -18,15 +18,30 @@ static READ_M22_PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| 
 local len, rows, bytes = redis.call('LLEN', KEYS[1]), {}, 0
 local first, limit = tonumber(ARGV[1]), tonumber(ARGV[2])
 local byte_limit = tonumber(ARGV[3])
-for index = first, math.min(len - 1, first + limit - 1) do
+local high_water = tonumber(ARGV[4])
+for index = first, math.min(len - 1, high_water - 1, first + limit - 1) do
     local row = redis.call('LINDEX', KEYS[1], index)
     if not row then break end
+    local fingerprint = tostring(#row) .. ':' .. redis.sha1hex(row)
+    if #row > byte_limit then
+        if #rows > 0 then break end
+        rows[#rows + 1] = { 'oversized', tostring(#row), tostring(index), fingerprint }
+        break
+    end
     if #rows > 0 and bytes + #row > byte_limit then break end
-    rows[#rows + 1] = row
+    rows[#rows + 1] = { 'row', row, tostring(index), fingerprint }
     bytes = bytes + #row
     if bytes >= byte_limit then break end
 end
 return rows
+"#
+    .to_owned()
+});
+static M22_ANCHOR: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    r#"
+local row = redis.call('LINDEX', KEYS[1], tonumber(ARGV[1]))
+if not row then return '' end
+return tostring(#row) .. ':' .. redis.sha1hex(row)
 "#
     .to_owned()
 });
@@ -46,10 +61,7 @@ local version = redis.call('HGET', KEYS[2], ARGV[8]) or '0'
 if mode == 'report' then
     if version ~= ARGV[9] then
         selected = ARGV[11]
-    elseif redis.call('LLEN', KEYS[1]) > boundary then
-        -- Appended rows extend this pass; keep the cursor at the page boundary.
-        selected = ARGV[4]
-    else
+    elseif boundary >= tonumber(ARGV[12]) then
         selected = ARGV[7]
     end
 elseif mode == 'purge' then
@@ -132,16 +144,52 @@ struct M22Cursor {
     offset: usize,
     #[serde(default)]
     anchor: Option<String>,
+    #[serde(default)]
+    report_end: usize,
 }
 
-fn row_fingerprint(raw: &[u8]) -> String {
-    let digest = Sha256::digest(raw);
-    let mut value = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut value, "{byte:02x}");
-    }
-    value
+struct M22PageEntry {
+    raw: Option<Vec<u8>>,
+    index: usize,
+    fingerprint: String,
+    oversized_len: Option<usize>,
+}
+
+fn decode_m22_page(rows: Vec<Vec<Vec<u8>>>) -> Result<Vec<M22PageEntry>> {
+    let invalid = || crate::Error::InvalidName {
+        name: "invalid M22 maintenance page row".into(),
+    };
+    rows.into_iter()
+        .map(|mut row| {
+            if row.len() != 4 {
+                return Err(invalid());
+            }
+            let tag = String::from_utf8(std::mem::take(&mut row[0])).map_err(|_| invalid())?;
+            let index = String::from_utf8(std::mem::take(&mut row[2]))
+                .map_err(|_| invalid())?
+                .parse::<usize>()
+                .map_err(|_| invalid())?;
+            let fingerprint =
+                String::from_utf8(std::mem::take(&mut row[3])).map_err(|_| invalid())?;
+            let (raw, oversized_len) = match tag.as_str() {
+                "row" => (Some(std::mem::take(&mut row[1])), None),
+                "oversized" => {
+                    let length = String::from_utf8(std::mem::take(&mut row[1]))
+                        .map_err(|_| invalid())?
+                        .parse::<usize>()
+                        .map_err(|_| invalid())?;
+                    (None, Some(length))
+                }
+                _ => return Err(invalid()),
+            };
+            Ok(M22PageEntry {
+                raw,
+                index,
+                fingerprint,
+                oversized_len,
+            })
+        })
+        .collect()
 }
 
 impl Relay {
@@ -173,32 +221,82 @@ impl Relay {
                 phase: M22CursorPhase::Report,
                 offset: 0,
                 anchor: None,
+                report_end: dead_len,
             });
         let mut offset = cursor.offset;
+        let mut report_end = if cursor.phase == M22CursorPhase::Report {
+            if cursor.report_end == 0 {
+                dead_len
+            } else {
+                cursor.report_end
+            }
+        } else {
+            0
+        };
+        let mut invalid_anchor = offset > dead_len;
         if offset > dead_len {
             offset = 0;
         } else if offset > 0 {
-            let previous: Option<Vec<u8>> = redis::cmd("LINDEX")
+            let previous: String = redis::cmd("EVAL")
+                .arg(M22_ANCHOR.as_str())
+                .arg(1)
                 .arg(&dead_key)
                 .arg(offset - 1)
                 .query(&mut self.conn)?;
-            if previous.as_deref().map(row_fingerprint).as_deref() != cursor.anchor.as_deref() {
+            if cursor.anchor.as_deref() != Some(previous.as_str()) {
+                invalid_anchor = true;
                 offset = 0;
             }
         }
-        let page: Vec<Vec<u8>> = redis::cmd("EVAL")
+        if cursor.phase == M22CursorPhase::Report && offset > report_end {
+            offset = 0;
+            invalid_anchor = true;
+        }
+        if invalid_anchor && cursor.phase == M22CursorPhase::Report {
+            report_end = dead_len;
+        }
+        let page_wire: Vec<Vec<Vec<u8>>> = redis::cmd("EVAL")
             .arg(READ_M22_PAGE.as_str())
             .arg(1)
             .arg(&dead_key)
             .arg(offset)
             .arg(M22_DEAD_LETTER_PAGE)
             .arg(M22_DEAD_LETTER_PAGE_BYTES)
+            .arg(if cursor.phase == M22CursorPhase::Report {
+                report_end
+            } else {
+                dead_len
+            })
             .query(&mut self.conn)?;
+        let page = decode_m22_page(page_wire)?;
         let page_len = page.len();
         let version: Option<String> = self.conn.hget(&meta_key, &version_key)?;
         let version = version.unwrap_or_else(|| "0".to_owned());
         if cursor.phase == M22CursorPhase::Report {
-            for raw in &page {
+            for page_entry in &page {
+                let Some(raw) = page_entry.raw.as_deref() else {
+                    let identity = format!("oversized:{}", page_entry.fingerprint);
+                    let record = M22ReportRecord {
+                        event_type: "M22-T18 oversized sender_unreachable".into(),
+                        state: M22ReportState::SenderUnreachable,
+                        original_id: identity.clone(),
+                        sender: String::new(),
+                        recipient: recipient.to_string(),
+                        reason: format!(
+                            "oversized_corrupt:{}_bytes",
+                            page_entry.oversized_len.unwrap_or_default()
+                        ),
+                        retained_at_ms: now,
+                        reported_at_ms: Some(now),
+                        notification_id: None,
+                    };
+                    let _: bool = self.conn.hset_nx(
+                        self.keys.receipt_meta_key(),
+                        format!("m22:report:{identity}"),
+                        encode(&record),
+                    )?;
+                    continue;
+                };
                 let (message, metadata) = match super::receipts::decode_delivery_entry(raw) {
                     Ok((message, Some(metadata))) => (message, metadata),
                     Ok((_, None)) | Err(_) => {
@@ -292,17 +390,20 @@ impl Relay {
             let more = encode(&M22Cursor {
                 phase: M22CursorPhase::Report,
                 offset: boundary,
-                anchor: page.last().map(|row| row_fingerprint(row)),
+                anchor: page.last().map(|row| row.fingerprint.clone()),
+                report_end,
             });
             let done = encode(&M22Cursor {
                 phase: M22CursorPhase::Purge,
                 offset: 0,
                 anchor: None,
+                report_end: 0,
             });
             let retry = encode(&M22Cursor {
                 phase: M22CursorPhase::Report,
                 offset: 0,
                 anchor: None,
+                report_end: dead_len,
             });
             self.advance_m22_cursor(
                 &dead_key,
@@ -316,9 +417,10 @@ impl Relay {
                 false,
                 &version,
                 retry,
+                report_end,
             )?;
         } else {
-            let removed = self.purge_reported_page(recipient, offset, now, &page)?;
+            let removed = self.purge_reported_page(recipient, now, &page)?;
             let after_len: usize = redis::cmd("LLEN").arg(&dead_key).query(&mut self.conn)?;
             let version_after: Option<String> = self.conn.hget(&meta_key, &version_key)?;
             let version_after = version_after.unwrap_or_else(|| "0".to_owned());
@@ -340,18 +442,21 @@ impl Relay {
                 anchor: if changed {
                     cursor.anchor
                 } else {
-                    page.last().map(|row| row_fingerprint(row))
+                    page.last().map(|row| row.fingerprint.clone())
                 },
+                report_end: 0,
             });
             let done = encode(&M22Cursor {
                 phase: M22CursorPhase::Report,
                 offset: 0,
                 anchor: None,
+                report_end: offset.saturating_add(page_len),
             });
             let retry = encode(&M22Cursor {
                 phase: M22CursorPhase::Purge,
                 offset: 0,
                 anchor: None,
+                report_end: 0,
             });
             self.advance_m22_cursor(
                 &dead_key,
@@ -365,6 +470,7 @@ impl Relay {
                 changed,
                 &version_after,
                 retry,
+                0,
             )?;
         }
         Ok(())
@@ -383,6 +489,7 @@ impl Relay {
         changed: bool,
         version: &str,
         retry: String,
+        report_end: usize,
     ) -> Result<()> {
         let changed = if changed { "1" } else { "0" };
         let _: i64 = redis::cmd("EVAL")
@@ -401,6 +508,7 @@ impl Relay {
             .arg(version)
             .arg(changed)
             .arg(retry)
+            .arg(report_end)
             .query(&mut self.conn)?;
         Ok(())
     }
@@ -435,13 +543,15 @@ impl Relay {
     fn purge_reported_page(
         &mut self,
         recipient: &AgentName,
-        offset: usize,
         now: i64,
-        rows: &[Vec<u8>],
+        rows: &[M22PageEntry],
     ) -> Result<usize> {
         let dead = self.keys.dead_letter_key(recipient);
         let mut removed_count = 0_usize;
-        for (index, raw) in rows.iter().enumerate() {
+        for row in rows {
+            let Some(raw) = row.raw.as_deref() else {
+                continue;
+            };
             let metadata = match super::receipts::decode_delivery_entry(raw) {
                 Ok((_, Some(metadata))) => metadata,
                 // A corrupt original stays retained, but does not block later
@@ -480,7 +590,7 @@ impl Relay {
                 .arg(report.sender)
                 .arg(report.recipient)
                 .arg(recipient.as_str())
-                .arg(offset.saturating_add(index))
+                .arg(row.index)
                 .arg(self.keys.receipt_stream_key())
                 .arg(self.keys.receipt_meta_key())
                 .query(&mut self.conn)?;
