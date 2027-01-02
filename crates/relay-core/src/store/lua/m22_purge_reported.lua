@@ -1,7 +1,7 @@
 -- Purge one exact M22 dead letter only after its durable report marker exists.
 -- KEYS: destination dead-letter list, receipt metadata.
 -- ARGV: exact entry bytes, receipt original ID, now ms, P12 age ms, count threshold,
---       typed tombstone JSON, sender, recipient, receipt keys.
+--       typed tombstone JSON, sender, recipient, receipt keys, exact list index.
 if not (readable(KEYS[1], 'list') and readable(KEYS[2], 'hash')) or not receipt_ready() then
     return redis.error_reply('M22 retention keys are unavailable')
 end
@@ -21,11 +21,16 @@ local tombstone_ok, tombstone = pcall(cjson.decode, ARGV[6])
 if not tombstone_ok or type(tombstone) ~= 'table' then
     return redis.error_reply('M22 tombstone encoding is invalid')
 end
-local removed = redis.call('LREM', KEYS[1], 1, ARGV[1])
+local index = tonumber(ARGV[10])
+if not index or index < 0 or redis.call('LINDEX', KEYS[1], index) ~= ARGV[1] then return 0 end
+local placeholder = '\0M22-purge:' .. ARGV[2] .. ':' .. ARGV[3] .. ':' .. ARGV[10]
+redis.call('LSET', KEYS[1], index, placeholder)
+local removed = redis.call('LREM', KEYS[1], 1, placeholder)
 if removed ~= 1 then return 0 end
 tombstone.retained_at_ms = retained
 tombstone.purged_at_ms = now
 redis.call('HSET', KEYS[2], 'm22:tombstone:' .. ARGV[2], cjson.encode(tombstone))
+redis.call('HINCRBY', KEYS[2], 'm22:dead-version:' .. ARGV[9], 1)
 receipt_emit({ original = ARGV[2], now = now, outcome = 'removed', sender = ARGV[7],
     target = ARGV[8], reason = 'retention_expired', idpart = 'm22-retention' })
 return 1

@@ -118,6 +118,18 @@ fn relay(test: &str) -> Option<Store> {
     ))
 }
 
+fn retain_dead_letter_rounds(store: &mut Store, rounds: usize) {
+    for _ in 0..rounds {
+        let mut cursor = 0;
+        loop {
+            cursor = store.retain_dead_letters(cursor).unwrap();
+            if cursor == 0 {
+                break;
+            }
+        }
+    }
+}
+
 /// A hook's claim: what these pops are for; nothing here waits for a lease.
 fn hook() -> Claim {
     Claim::new(Popper::Hook)
@@ -204,10 +216,156 @@ fn eval_m22_purge(
         .arg(serde_json::json!({"event_type":"E140 retention.expired"}).to_string())
         .arg("sender")
         .arg("recipient")
+        .arg("recipient")
+        .arg(0)
         .arg(stream)
         .arg(meta)
         .query(raw)
         .unwrap()
+}
+
+#[test]
+#[trace("FR-1585-M22-T10", "FR-1585-M22-T11")]
+fn m22_report_cursor_resumes_after_restart_across_multiple_pages() {
+    let Some(mut store) = relay("m22-report-cursor-restart") else {
+        return;
+    };
+    let recipient = name("m22-report-cursor");
+    let dead = format!("{}deadletter:{recipient}", store.prefix);
+    let meta = format!("{}receipt-meta", store.prefix);
+    let mut raw = redis::Client::open(store.url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let _: usize = raw.rpush(&dead, vec![b'x'; 512 * 1024 + 1]).unwrap();
+    let mut rows = redis::pipe();
+    for index in 0..130 {
+        rows.cmd("RPUSH")
+            .arg(&dead)
+            .arg(format!("corrupt-m22-row-{index}"))
+            .ignore();
+    }
+    rows.query::<()>(&mut raw).unwrap();
+
+    retain_dead_letter_rounds(&mut store, 1);
+    let report_keys: Vec<String> = raw.hkeys(&meta).unwrap();
+    assert_eq!(
+        report_keys
+            .iter()
+            .filter(|key| key.starts_with("m22:report:undecodable:"))
+            .count(),
+        1,
+        "one oversized corrupt row is isolated in its own bounded page"
+    );
+
+    let url = store.url.clone();
+    let prefix = store.prefix.clone();
+    drop(store);
+    let mut restarted = Store::connect(&url, prefix);
+    retain_dead_letter_rounds(&mut restarted, 1);
+    let report_keys: Vec<String> = raw.hkeys(&meta).unwrap();
+    assert_eq!(
+        report_keys
+            .iter()
+            .filter(|key| key.starts_with("m22:report:undecodable:"))
+            .count(),
+        129,
+        "restart resumes at the next bounded page"
+    );
+    retain_dead_letter_rounds(&mut restarted, 1);
+    let report_keys: Vec<String> = raw.hkeys(&meta).unwrap();
+    assert_eq!(
+        report_keys
+            .iter()
+            .filter(|key| key.starts_with("m22:report:undecodable:"))
+            .count(),
+        131,
+        "the final page is retained for the next call"
+    );
+}
+
+#[test]
+#[trace("FR-1585-M22-T12")]
+fn m22_purge_cursor_revisits_rows_shifted_by_removal() {
+    let Some(mut store) = relay("m22-purge-cursor-shift") else {
+        return;
+    };
+    let recipient = name("m22-purge-cursor");
+    let sender = name("m22-purge-sender");
+    let dead = format!("{}deadletter:{recipient}", store.prefix);
+    let meta = format!("{}receipt-meta", store.prefix);
+    let cursor_key = format!("m22:cursor:{recipient}");
+    let mut raw = redis::Client::open(store.url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let mut setup = redis::pipe();
+    for id in ["m22-shift-one", "m22-shift-two"] {
+        let entry = serde_json::json!({
+            "from": sender.to_string(),
+            "to": {"Agent": recipient.to_string()},
+            "text": id,
+            "sent_at_ms": 1,
+            "forwarded": false,
+            "_relay": {"original": id, "recipient": recipient.to_string()}
+        })
+        .to_string();
+        setup.cmd("RPUSH").arg(&dead).arg(entry).ignore();
+        setup
+            .cmd("HSET")
+            .arg(&meta)
+            .arg(format!("m22:report:{id}"))
+            .arg(
+                serde_json::json!({
+                    "event_type":"M22-T11 sender_unreachable",
+                    "state":"sender_unreachable",
+                    "original_id":id,
+                    "sender":sender.to_string(),
+                    "recipient":recipient.to_string(),
+                    "reason":"test",
+                    "retained_at_ms":0,
+                    "reported_at_ms":0,
+                    "notification_id":null
+                })
+                .to_string(),
+            )
+            .ignore();
+    }
+    for index in 0..relay_core::DEAD_LETTER_CAP {
+        setup
+            .cmd("RPUSH")
+            .arg(&dead)
+            .arg(format!("corrupt-shift-row-{index}"))
+            .ignore();
+    }
+    setup
+        .cmd("HSET")
+        .arg(&meta)
+        .arg(&cursor_key)
+        .arg(r#"{"phase":"purge","offset":0}"#)
+        .ignore();
+    setup.query::<()>(&mut raw).unwrap();
+
+    retain_dead_letter_rounds(&mut store, 2);
+    for id in ["m22-shift-one", "m22-shift-two"] {
+        assert!(
+            raw.hexists::<_, _, bool>(&meta, format!("m22:tombstone:{id}"))
+                .unwrap()
+        );
+    }
+    let first: Vec<u8> = redis::cmd("LINDEX")
+        .arg(&dead)
+        .arg(0)
+        .query(&mut raw)
+        .unwrap();
+    assert_eq!(first, b"corrupt-shift-row-0");
+    let cursor: String = raw.hget(&meta, &cursor_key).unwrap();
+    let cursor: serde_json::Value = serde_json::from_str(&cursor).unwrap();
+    assert_eq!(cursor["phase"], "purge");
+    assert_eq!(
+        cursor["offset"], 0,
+        "removal keeps the next scan at shifted rows"
+    );
 }
 
 fn msg(from: &str, to: &str, text: &str, at: i64) -> Message {
@@ -359,13 +517,7 @@ fn ordinary_replay_request_is_durable_but_does_not_mint_authority_or_enqueue() {
             .is_none()
     );
 
-    let mut cursor = 0;
-    for _ in 0..32 {
-        cursor = store.retain_dead_letters(cursor).unwrap();
-        if cursor == 0 {
-            break;
-        }
-    }
+    retain_dead_letter_rounds(&mut store, 32);
     assert_eq!(store.publish_validity_notices().unwrap(), 1);
     let notices = store
         .peek_inbox(&sender.name, NonZeroUsize::new(10).unwrap())
@@ -395,13 +547,7 @@ fn ordinary_replay_request_is_durable_but_does_not_mint_authority_or_enqueue() {
             serde_json::to_string(&report).unwrap(),
         )
         .unwrap();
-    let mut cursor = 0;
-    for _ in 0..32 {
-        cursor = store.retain_dead_letters(cursor).unwrap();
-        if cursor == 0 {
-            break;
-        }
-    }
+    retain_dead_letter_rounds(&mut store, 32);
     assert_eq!(
         store
             .dead_letters(&recipient.name, NonZeroUsize::new(10).unwrap())
@@ -441,13 +587,7 @@ fn ordinary_replay_request_is_durable_but_does_not_mint_authority_or_enqueue() {
             .ignore();
     }
     over_count.query::<()>(&mut raw).unwrap();
-    let mut cursor = 0;
-    for _ in 0..32 {
-        cursor = store.retain_dead_letters(cursor).unwrap();
-        if cursor == 0 {
-            break;
-        }
-    }
+    retain_dead_letter_rounds(&mut store, 32);
     let dead_count: usize = raw
         .llen(format!("{}deadletter:{}", store.prefix, recipient.name))
         .unwrap();
@@ -461,13 +601,7 @@ fn ordinary_replay_request_is_durable_but_does_not_mint_authority_or_enqueue() {
     let _: usize = raw
         .hdel(format!("{}receipt-meta", store.prefix), &report_key)
         .unwrap();
-    let mut cursor = 0;
-    for _ in 0..32 {
-        cursor = store.retain_dead_letters(cursor).unwrap();
-        if cursor == 0 {
-            break;
-        }
-    }
+    retain_dead_letter_rounds(&mut store, 32);
     let still_unreported: Vec<u8> = redis::cmd("LINDEX")
         .arg(format!("{}deadletter:{}", store.prefix, recipient.name))
         .arg(1)
@@ -482,13 +616,7 @@ fn ordinary_replay_request_is_durable_but_does_not_mint_authority_or_enqueue() {
             serde_json::to_string(&report).unwrap(),
         )
         .unwrap();
-    let mut cursor = 0;
-    for _ in 0..32 {
-        cursor = store.retain_dead_letters(cursor).unwrap();
-        if cursor == 0 {
-            break;
-        }
-    }
+    retain_dead_letter_rounds(&mut store, 32);
     let dead_count: usize = raw
         .llen(format!("{}deadletter:{}", store.prefix, recipient.name))
         .unwrap();

@@ -12,6 +12,59 @@ use crate::{Address, AgentName, DirectoryRead};
 
 const P12_AGE_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 const M22_DEAD_LETTER_PAGE: usize = 128;
+const M22_DEAD_LETTER_PAGE_BYTES: usize = 512 * 1024;
+static READ_M22_PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    r#"
+local len, rows, bytes = redis.call('LLEN', KEYS[1]), {}, 0
+local first, limit = tonumber(ARGV[1]), tonumber(ARGV[2])
+local byte_limit = tonumber(ARGV[3])
+for index = first, math.min(len - 1, first + limit - 1) do
+    local row = redis.call('LINDEX', KEYS[1], index)
+    if not row then break end
+    if #rows > 0 and bytes + #row > byte_limit then break end
+    rows[#rows + 1] = row
+    bytes = bytes + #row
+    if bytes >= byte_limit then break end
+end
+return rows
+"#
+    .to_owned()
+});
+static ADVANCE_M22_CURSOR: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    script(
+        include_str!("lua/common.lua"),
+        r#"
+local cursor = redis.call('HGET', KEYS[2], ARGV[1])
+if ARGV[2] == '0' then
+    if cursor then return 0 end
+elseif cursor ~= ARGV[3] then
+    return 0
+end
+local selected = ARGV[4]
+local mode, boundary = ARGV[5], tonumber(ARGV[6])
+local version = redis.call('HGET', KEYS[2], ARGV[8]) or '0'
+if mode == 'report' then
+    if version ~= ARGV[9] then
+        selected = ARGV[11]
+    elseif redis.call('LLEN', KEYS[1]) <= boundary then
+        selected = ARGV[7]
+    end
+elseif mode == 'purge' then
+    if version ~= ARGV[9] then
+        selected = ARGV[11]
+    elseif ARGV[10] == '1' then
+        selected = ARGV[4]
+    elseif redis.call('LLEN', KEYS[1]) <= boundary then
+        selected = ARGV[7]
+    end
+else
+    return redis.error_reply('invalid M22 cursor phase')
+end
+redis.call('HSET', KEYS[2], ARGV[1], selected)
+return 1
+"#,
+    )
+});
 static PURGE_REPORTED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     script(
         include_str!("lua/common.lua"),
@@ -62,30 +115,86 @@ struct M22Tombstone {
     purged_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum M22CursorPhase {
+    Report,
+    Purge,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct M22Cursor {
+    phase: M22CursorPhase,
+    offset: usize,
+    #[serde(default)]
+    anchor: Option<String>,
+}
+
+fn row_fingerprint(raw: &[u8]) -> String {
+    let digest = Sha256::digest(raw);
+    let mut value = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut value, "{byte:02x}");
+    }
+    value
+}
+
 impl Relay {
     /// Inspect retained dead letters, create exactly one notice intent or an
-    /// unreachable record, then purge only reported originals by P12 age/count.
+    /// unreachable record, then advance one bounded report or purge page.
     #[implements("FR-1585-M22-T10", "FR-1585-M22-T11", "FR-1585-M22-T12")]
     pub(super) fn maintain_m22_dead_letters(&mut self, recipient: &AgentName) -> Result<()> {
         let dead_key = self.keys.dead_letter_key(recipient);
         let dead_len: usize = redis::cmd("LLEN").arg(&dead_key).query(&mut self.conn)?;
         if dead_len == 0 {
+            let _: usize = self.conn.hdel(
+                self.keys.receipt_meta_key(),
+                format!("m22:cursor:{recipient}"),
+            )?;
             return Ok(());
         }
         let now = self.relay_now_ms()?;
         let outbox = self.keys.validity_notices_key();
         self.key_type(&outbox, "hash")?;
-        let mut offset = 0_usize;
-        loop {
-            let page: Vec<Vec<u8>> = redis::cmd("LRANGE")
+        let meta_key = self.keys.receipt_meta_key();
+        let cursor_key = format!("m22:cursor:{}", recipient);
+        let version_key = format!("m22:dead-version:{}", recipient);
+        let cursor_raw: Option<String> = self.conn.hget(&meta_key, &cursor_key)?;
+        let cursor = cursor_raw
+            .as_deref()
+            .map(|raw| decode::<M22Cursor>(&meta_key, raw))
+            .transpose()?
+            .unwrap_or(M22Cursor {
+                phase: M22CursorPhase::Report,
+                offset: 0,
+                anchor: None,
+            });
+        let mut offset = cursor.offset;
+        if offset > dead_len {
+            offset = 0;
+        } else if offset > 0 {
+            let previous: Option<Vec<u8>> = redis::cmd("LINDEX")
                 .arg(&dead_key)
-                .arg(offset)
-                .arg(offset + M22_DEAD_LETTER_PAGE - 1)
+                .arg(offset - 1)
                 .query(&mut self.conn)?;
-            if page.is_empty() {
-                break;
+            if previous.as_deref().map(row_fingerprint).as_deref() != cursor.anchor.as_deref() {
+                offset = 0;
             }
-            let page_len = page.len();
+        }
+        let page: Vec<Vec<u8>> = redis::cmd("EVAL")
+            .arg(READ_M22_PAGE.as_str())
+            .arg(1)
+            .arg(&dead_key)
+            .arg(offset)
+            .arg(M22_DEAD_LETTER_PAGE)
+            .arg(M22_DEAD_LETTER_PAGE_BYTES)
+            .query(&mut self.conn)?;
+        let page_len = page.len();
+        let version: Option<String> = self.conn.hget(&meta_key, &version_key)?;
+        let version = version.unwrap_or_else(|| "0".to_owned());
+        if cursor.phase == M22CursorPhase::Report {
             for raw in &page {
                 let (message, metadata) = match super::receipts::decode_delivery_entry(raw) {
                     Ok((message, Some(metadata))) => (message, metadata),
@@ -176,12 +285,120 @@ impl Relay {
                 };
                 let _: bool = self.conn.hset_nx(&outbox, &receipt_id, encode(&notice))?;
             }
-            offset += page_len;
-            if page_len < M22_DEAD_LETTER_PAGE {
-                break;
-            }
+            let boundary = offset.saturating_add(page_len);
+            let more = encode(&M22Cursor {
+                phase: M22CursorPhase::Report,
+                offset: boundary,
+                anchor: page.last().map(|row| row_fingerprint(row)),
+            });
+            let done = encode(&M22Cursor {
+                phase: M22CursorPhase::Purge,
+                offset: 0,
+                anchor: None,
+            });
+            let retry = encode(&M22Cursor {
+                phase: M22CursorPhase::Report,
+                offset: 0,
+                anchor: None,
+            });
+            self.advance_m22_cursor(
+                &dead_key,
+                cursor_key,
+                cursor_raw,
+                more,
+                done,
+                "report",
+                boundary,
+                &version_key,
+                false,
+                &version,
+                retry,
+            )?;
+        } else {
+            let removed = self.purge_reported_page(recipient, offset, now, &page)?;
+            let after_len: usize = redis::cmd("LLEN").arg(&dead_key).query(&mut self.conn)?;
+            let version_after: Option<String> = self.conn.hget(&meta_key, &version_key)?;
+            let version_after = version_after.unwrap_or_else(|| "0".to_owned());
+            let initial_version = version.parse::<u64>().unwrap_or(0);
+            let current_version = version_after.parse::<u64>().unwrap_or(u64::MAX);
+            let external_change = current_version > initial_version.saturating_add(removed as u64);
+            let changed = removed > 0 || after_len != dead_len;
+            let next_offset = if external_change {
+                0
+            } else if changed {
+                offset
+            } else {
+                offset.saturating_add(page_len)
+            };
+            let more = encode(&M22Cursor {
+                phase: M22CursorPhase::Purge,
+                offset: next_offset,
+                anchor: if changed {
+                    cursor.anchor
+                } else {
+                    page.last().map(|row| row_fingerprint(row))
+                },
+            });
+            let done = encode(&M22Cursor {
+                phase: M22CursorPhase::Report,
+                offset: 0,
+                anchor: None,
+            });
+            let retry = encode(&M22Cursor {
+                phase: M22CursorPhase::Purge,
+                offset: 0,
+                anchor: None,
+            });
+            self.advance_m22_cursor(
+                &dead_key,
+                cursor_key,
+                cursor_raw,
+                more,
+                done,
+                "purge",
+                next_offset,
+                &version_key,
+                changed,
+                &version_after,
+                retry,
+            )?;
         }
-        self.purge_reported_prefix(recipient, now)
+        Ok(())
+    }
+
+    fn advance_m22_cursor(
+        &mut self,
+        dead_key: &str,
+        cursor_key: String,
+        expected: Option<String>,
+        more: String,
+        done: String,
+        mode: &str,
+        boundary: usize,
+        version_key: &str,
+        changed: bool,
+        version: &str,
+        retry: String,
+    ) -> Result<()> {
+        let changed = if changed { "1" } else { "0" };
+        let _: i64 = redis::cmd("EVAL")
+            .arg(ADVANCE_M22_CURSOR.as_str())
+            .arg(2)
+            .arg(dead_key)
+            .arg(self.keys.receipt_meta_key())
+            .arg(cursor_key)
+            .arg(if expected.is_some() { "1" } else { "0" })
+            .arg(expected.unwrap_or_default())
+            .arg(more)
+            .arg(mode)
+            .arg(boundary)
+            .arg(done)
+            .arg(version_key)
+            .arg(version)
+            .arg(changed)
+            .arg(retry)
+            .query(&mut self.conn)?;
+        Ok(())
     }
 
     fn store_unreachable(
@@ -211,73 +428,63 @@ impl Relay {
         Ok(())
     }
 
-    fn purge_reported_prefix(&mut self, recipient: &AgentName, now: i64) -> Result<()> {
+    fn purge_reported_page(
+        &mut self,
+        recipient: &AgentName,
+        offset: usize,
+        now: i64,
+        rows: &[Vec<u8>],
+    ) -> Result<usize> {
         let dead = self.keys.dead_letter_key(recipient);
-        let mut offset = 0_usize;
-        loop {
-            let rows: Vec<Vec<u8>> = redis::cmd("LRANGE")
+        let mut removed_count = 0_usize;
+        for (index, raw) in rows.iter().enumerate() {
+            let metadata = match super::receipts::decode_delivery_entry(raw) {
+                Ok((_, Some(metadata))) => metadata,
+                // A corrupt original stays retained, but does not block later
+                // independently reported rows from reaching their P12 check.
+                _ => continue,
+            };
+            let report_key = format!("m22:report:{}", metadata.original);
+            let Some(report_raw): Option<String> =
+                self.conn.hget(self.keys.receipt_meta_key(), &report_key)?
+            else {
+                continue;
+            };
+            let report: M22ReportRecord = match decode(&self.keys.receipt_meta_key(), &report_raw) {
+                Ok(report) => report,
+                Err(_) => continue,
+            };
+            let tombstone = M22Tombstone {
+                event_type: "E140 retention.expired".into(),
+                original_id: metadata.original.clone(),
+                reason: report.reason.clone(),
+                reported_state: report.state.clone(),
+                retained_at_ms: report.retained_at_ms,
+                purged_at_ms: now,
+            };
+            let removed: i64 = redis::cmd("EVAL")
+                .arg(PURGE_REPORTED.as_str())
+                .arg(2)
                 .arg(&dead)
-                .arg(offset)
-                .arg(offset + M22_DEAD_LETTER_PAGE - 1)
+                .arg(self.keys.receipt_meta_key())
+                .arg(raw)
+                .arg(&metadata.original)
+                .arg(now)
+                .arg(P12_AGE_MS)
+                .arg(crate::DEAD_LETTER_CAP)
+                .arg(encode(&tombstone))
+                .arg(report.sender)
+                .arg(report.recipient)
+                .arg(recipient.as_str())
+                .arg(offset.saturating_add(index))
+                .arg(self.keys.receipt_stream_key())
+                .arg(self.keys.receipt_meta_key())
                 .query(&mut self.conn)?;
-            if rows.is_empty() {
-                break;
-            }
-            let mut removed_from_page = 0_usize;
-            for raw in &rows {
-                let metadata = match super::receipts::decode_delivery_entry(raw) {
-                    Ok((_, Some(metadata))) => metadata,
-                    // A corrupt original stays retained, but does not block later
-                    // independently reported rows from reaching their P12 check.
-                    _ => continue,
-                };
-                let report_key = format!("m22:report:{}", metadata.original);
-                let Some(report_raw): Option<String> =
-                    self.conn.hget(self.keys.receipt_meta_key(), &report_key)?
-                else {
-                    continue;
-                };
-                let report: M22ReportRecord =
-                    match decode(&self.keys.receipt_meta_key(), &report_raw) {
-                        Ok(report) => report,
-                        Err(_) => continue,
-                    };
-                let tombstone = M22Tombstone {
-                    event_type: "E140 retention.expired".into(),
-                    original_id: metadata.original.clone(),
-                    reason: report.reason.clone(),
-                    reported_state: report.state.clone(),
-                    retained_at_ms: report.retained_at_ms,
-                    purged_at_ms: now,
-                };
-                let removed: i64 = redis::cmd("EVAL")
-                    .arg(PURGE_REPORTED.as_str())
-                    .arg(2)
-                    .arg(&dead)
-                    .arg(self.keys.receipt_meta_key())
-                    .arg(raw)
-                    .arg(&metadata.original)
-                    .arg(now)
-                    .arg(P12_AGE_MS)
-                    .arg(crate::DEAD_LETTER_CAP)
-                    .arg(encode(&tombstone))
-                    .arg(report.sender)
-                    .arg(report.recipient)
-                    .arg(self.keys.receipt_stream_key())
-                    .arg(self.keys.receipt_meta_key())
-                    .query(&mut self.conn)?;
-                if removed != 1 {
-                    continue;
-                }
-                removed_from_page += 1;
-            }
-            if removed_from_page > 0 {
-                offset = offset.saturating_sub(removed_from_page);
-            } else {
-                offset += rows.len();
+            if removed == 1 {
+                removed_count += 1;
             }
         }
-        Ok(())
+        Ok(removed_count)
     }
 
     /// Mark the sender notice reported only after its idempotent queue write.
