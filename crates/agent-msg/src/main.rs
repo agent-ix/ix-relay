@@ -704,7 +704,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
     )
 }
 
-#[implements("FR-039-AC-5", "FR-081-AC-1")]
+#[implements("FR-039-AC-5", "FR-081-AC-1", "FR-1586-AC-1")]
 fn dispatch<R: herdr_cli::ProcessRunner>(
     cli: Cli,
     settings: &relay_core::config::CoreSettings,
@@ -1568,12 +1568,13 @@ fn dispatch<R: herdr_cli::ProcessRunner>(
             // expectation. A stale resolution cannot win between display and
             // the store transition, while the existing operator command and
             // notification/Linear effects remain the same.
-            let expected_status = relay.get(&id)?.status;
+            let snapshot = relay.get(&id)?;
             let outcome = escalate::run_resolve_if_status(
                 &mut relay,
                 &RealLinear::new(),
                 &id,
-                expected_status,
+                snapshot.status,
+                snapshot.revision,
                 &decision,
                 &settings.human.value,
                 now_ms(),

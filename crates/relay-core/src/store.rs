@@ -2137,6 +2137,7 @@ return added
             &[EscalationStatus::Waiting, EscalationStatus::Investigating],
             EscalationStatus::Investigating,
             None,
+            None,
         )
     }
 
@@ -2164,18 +2165,20 @@ return added
             &[EscalationStatus::Waiting, EscalationStatus::Investigating],
             EscalationStatus::Resolved,
             Some(("decision", decision)),
+            None,
         )
     }
 
     /// Resolves an escalation only if its status still matches the caller's
-    /// exact observation. This is the compare-and-set entry point for a
-    /// Panel answer carrying `expected_status`; the status check and decision
-    /// write remain one Redis operation. Existing operator authorization is
-    /// still enforced by the caller before this method is reached.
+    /// exact status and revision observation. The status and revision checks
+    /// and decision write remain one Redis operation. This is a concurrency
+    /// fence; existing operator authorization is still enforced by the caller.
+    #[implements("FR-1586-AC-1", "FR-1586-AC-4")]
     pub fn resolve_if_status(
         &mut self,
         id: &EscalationId,
         expected_status: EscalationStatus,
+        expected_revision: u64,
         decision: &str,
     ) -> Result<Escalation> {
         if decision.trim().is_empty() {
@@ -2189,6 +2192,7 @@ return added
             &[expected_status],
             EscalationStatus::Resolved,
             Some(("decision", decision)),
+            Some(expected_revision),
         )
     }
 
@@ -2351,6 +2355,7 @@ return added
         allowed: &[EscalationStatus],
         to: EscalationStatus,
         extra: Option<(&str, &str)>,
+        expected_revision: Option<u64>,
     ) -> Result<Escalation> {
         // Returns "ok", "not_found", or "blocked:<current status>".
         const SCRIPT: &str = r"
@@ -2368,6 +2373,9 @@ return added
                 #revision > #max_revision or
                 (#revision == #max_revision and revision > max_revision) then
                 return 'invalid_revision'
+            end
+            if ARGV[5] ~= '' and revision ~= ARGV[5] then
+                return 'revision_changed:' .. revision
             end
             if revision == max_revision then return 'revision_exhausted' end
             local index = #revision
@@ -2400,6 +2408,7 @@ return added
             .arg(to.as_str())
             .arg(field)
             .arg(value)
+            .arg(expected_revision.map_or_else(String::new, |revision| revision.to_string()))
             .invoke(&mut self.conn)?;
         match outcome.as_str() {
             "ok" => self.get(id),
@@ -2410,6 +2419,24 @@ return added
                 reason: "missing or malformed M23 revision".to_owned(),
             }),
             "revision_exhausted" => Err(Error::EscalationRevisionExhausted(id.to_string())),
+            value if value.starts_with("revision_changed:") => {
+                let actual = value
+                    .strip_prefix("revision_changed:")
+                    .and_then(|revision| revision.parse::<u64>().ok())
+                    .ok_or_else(|| Error::CorruptEscalation {
+                        id: id.to_string(),
+                        reason: "invalid current revision returned by compare-and-set".to_owned(),
+                    })?;
+                let expected = expected_revision.ok_or_else(|| Error::CorruptEscalation {
+                    id: id.to_string(),
+                    reason: "revision mismatch returned without an expected revision".to_owned(),
+                })?;
+                Err(Error::EscalationRevisionChanged {
+                    id: id.to_string(),
+                    expected,
+                    actual,
+                })
+            }
             // Only `resolved` is ever excluded from `allowed` today (both
             // callers allow Waiting and Investigating), so this is always a
             // double resolve/investigate; kept as a match on the prefix

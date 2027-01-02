@@ -221,6 +221,16 @@ pub enum Error {
         /// The current status returned by the atomic transition.
         actual: String,
     },
+    /// The escalation revision changed since the caller's exact snapshot.
+    #[error("escalation {id} revision changed: expected {expected}, found {actual}")]
+    EscalationRevisionChanged {
+        /// The escalation whose compare-and-set failed.
+        id: String,
+        /// The caller's observed revision.
+        expected: u64,
+        /// The current revision returned by the atomic transition.
+        actual: u64,
+    },
     /// The escalation's revision reached the largest signed Redis hash integer.
     #[error("M23 revision is exhausted for escalation {0}")]
     EscalationRevisionExhausted(String),
@@ -409,6 +419,7 @@ impl Error {
             | Self::EscalationNotFound(_)
             | Self::EscalationAlreadyResolved(_)
             | Self::EscalationStatusChanged { .. }
+            | Self::EscalationRevisionChanged { .. }
             | Self::EscalationRevisionExhausted(_)
             | Self::M65OwnerLookupConflict(_)
             | Self::EmptyDecision { .. }
