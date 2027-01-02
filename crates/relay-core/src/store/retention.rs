@@ -19,7 +19,18 @@ local len, rows, bytes = redis.call('LLEN', KEYS[1]), {}, 0
 local first, limit = tonumber(ARGV[1]), tonumber(ARGV[2])
 local byte_limit = tonumber(ARGV[3])
 local high_water = tonumber(ARGV[4])
-for index = first, math.min(len - 1, high_water - 1, first + limit - 1) do
+local reverse = ARGV[5] == 'reverse'
+local start, finish, step
+if reverse then
+    finish = math.min(len, high_water)
+    start = math.max(0, finish - limit)
+    step = -1
+else
+    start = first
+    finish = math.min(len, high_water, first + limit)
+    step = 1
+end
+for index = reverse and (finish - 1) or start, reverse and start or (finish - 1), step do
     local row = redis.call('LINDEX', KEYS[1], index)
     if not row then break end
     local fingerprint = tostring(#row) .. ':' .. redis.sha1hex(row)
@@ -60,17 +71,29 @@ local mode, boundary = ARGV[5], tonumber(ARGV[6])
 local version = redis.call('HGET', KEYS[2], ARGV[8]) or '0'
 if mode == 'report' then
     if version ~= ARGV[9] then
-        selected = ARGV[11]
+        local retry = cjson.decode(ARGV[11])
+        retry.report_end = redis.call('LLEN', KEYS[1])
+        selected = cjson.encode(retry)
     elseif boundary >= tonumber(ARGV[12]) then
-        selected = ARGV[7]
+        local purge = cjson.decode(ARGV[7])
+        purge.purge_remaining = redis.call('LLEN', KEYS[1])
+        selected = cjson.encode(purge)
     end
 elseif mode == 'purge' then
     if version ~= ARGV[9] then
-        selected = ARGV[11]
+        local retry = cjson.decode(ARGV[11])
+        retry.purge_remaining = redis.call('LLEN', KEYS[1])
+        selected = cjson.encode(retry)
     elseif ARGV[10] == '1' then
+        local retry = cjson.decode(ARGV[11])
+        retry.purge_remaining = redis.call('LLEN', KEYS[1])
+        selected = cjson.encode(retry)
+    elseif tonumber(ARGV[13]) <= 0 then
+        local report = cjson.decode(ARGV[7])
+        report.report_end = redis.call('LLEN', KEYS[1])
+        selected = cjson.encode(report)
+    else
         selected = ARGV[4]
-    elseif redis.call('LLEN', KEYS[1]) <= boundary then
-        selected = ARGV[7]
     end
 else
     return redis.error_reply('invalid M22 cursor phase')
@@ -146,6 +169,8 @@ struct M22Cursor {
     anchor: Option<String>,
     #[serde(default)]
     report_end: usize,
+    #[serde(default)]
+    purge_remaining: usize,
 }
 
 struct M22PageEntry {
@@ -222,6 +247,7 @@ impl Relay {
                 offset: 0,
                 anchor: None,
                 report_end: dead_len,
+                purge_remaining: 0,
             });
         let mut offset = cursor.offset;
         let mut report_end = if cursor.phase == M22CursorPhase::Report {
@@ -229,6 +255,15 @@ impl Relay {
                 dead_len
             } else {
                 cursor.report_end
+            }
+        } else {
+            0
+        };
+        let purge_remaining = if cursor.phase == M22CursorPhase::Purge {
+            if cursor.purge_remaining == 0 {
+                dead_len
+            } else {
+                cursor.purge_remaining.min(dead_len)
             }
         } else {
             0
@@ -265,7 +300,12 @@ impl Relay {
             .arg(if cursor.phase == M22CursorPhase::Report {
                 report_end
             } else {
-                dead_len
+                purge_remaining
+            })
+            .arg(if cursor.phase == M22CursorPhase::Report {
+                "forward"
+            } else {
+                "reverse"
             })
             .query(&mut self.conn)?;
         let page = decode_m22_page(page_wire)?;
@@ -392,18 +432,21 @@ impl Relay {
                 offset: boundary,
                 anchor: page.last().map(|row| row.fingerprint.clone()),
                 report_end,
+                purge_remaining: 0,
             });
             let done = encode(&M22Cursor {
                 phase: M22CursorPhase::Purge,
                 offset: 0,
                 anchor: None,
                 report_end: 0,
+                purge_remaining: 0,
             });
             let retry = encode(&M22Cursor {
                 phase: M22CursorPhase::Report,
                 offset: 0,
                 anchor: None,
                 report_end: dead_len,
+                purge_remaining: 0,
             });
             self.advance_m22_cursor(
                 &dead_key,
@@ -418,6 +461,7 @@ impl Relay {
                 &version,
                 retry,
                 report_end,
+                0,
             )?;
         } else {
             let removed = self.purge_reported_page(recipient, now, &page)?;
@@ -426,37 +470,29 @@ impl Relay {
             let version_after = version_after.unwrap_or_else(|| "0".to_owned());
             let initial_version = version.parse::<u64>().unwrap_or(0);
             let current_version = version_after.parse::<u64>().unwrap_or(u64::MAX);
-            let external_change = current_version != initial_version.saturating_add(removed as u64);
-            let shifted_before_page = after_len < dead_len && removed == 0;
-            let changed = removed > 0 || external_change || shifted_before_page;
-            let next_offset = if external_change || shifted_before_page {
-                0
-            } else if removed > 0 {
-                offset
-            } else {
-                offset.saturating_add(page_len)
-            };
+            let external_change = current_version != initial_version.saturating_add(removed as u64)
+                || after_len < dead_len.saturating_sub(removed);
+            let next_remaining = purge_remaining.saturating_sub(page_len);
             let more = encode(&M22Cursor {
                 phase: M22CursorPhase::Purge,
-                offset: next_offset,
-                anchor: if changed {
-                    cursor.anchor
-                } else {
-                    page.last().map(|row| row.fingerprint.clone())
-                },
+                offset: 0,
+                anchor: None,
                 report_end: 0,
+                purge_remaining: next_remaining,
             });
             let done = encode(&M22Cursor {
                 phase: M22CursorPhase::Report,
                 offset: 0,
                 anchor: None,
-                report_end: offset.saturating_add(page_len),
+                report_end: 0,
+                purge_remaining: 0,
             });
             let retry = encode(&M22Cursor {
                 phase: M22CursorPhase::Purge,
                 offset: 0,
                 anchor: None,
                 report_end: 0,
+                purge_remaining: 0,
             });
             self.advance_m22_cursor(
                 &dead_key,
@@ -465,12 +501,13 @@ impl Relay {
                 more,
                 done,
                 "purge",
-                next_offset,
+                purge_remaining,
                 &version_key,
-                changed,
+                external_change,
                 &version_after,
                 retry,
                 0,
+                next_remaining,
             )?;
         }
         Ok(())
@@ -490,6 +527,7 @@ impl Relay {
         version: &str,
         retry: String,
         report_end: usize,
+        purge_remaining: usize,
     ) -> Result<()> {
         let changed = if changed { "1" } else { "0" };
         let _: i64 = redis::cmd("EVAL")
@@ -509,6 +547,7 @@ impl Relay {
             .arg(changed)
             .arg(retry)
             .arg(report_end)
+            .arg(purge_remaining)
             .query(&mut self.conn)?;
         Ok(())
     }

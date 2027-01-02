@@ -253,10 +253,21 @@ fn m22_report_cursor_resumes_after_restart_across_multiple_pages() {
     assert_eq!(
         report_keys
             .iter()
-            .filter(|key| key.starts_with("m22:report:undecodable:"))
+            .filter(|key| {
+                key.starts_with("m22:report:undecodable:")
+                    || key.starts_with("m22:report:oversized:")
+            })
             .count(),
         1,
         "one oversized corrupt row is isolated in its own bounded page"
+    );
+    assert_eq!(
+        report_keys
+            .iter()
+            .filter(|key| key.starts_with("m22:report:oversized:"))
+            .count(),
+        1,
+        "oversized data uses its fail-closed marker namespace"
     );
     let _: usize = raw.rpush(&dead, "appended-during-report-a").unwrap();
 
@@ -269,7 +280,10 @@ fn m22_report_cursor_resumes_after_restart_across_multiple_pages() {
     assert_eq!(
         report_keys
             .iter()
-            .filter(|key| key.starts_with("m22:report:undecodable:"))
+            .filter(|key| {
+                key.starts_with("m22:report:undecodable:")
+                    || key.starts_with("m22:report:oversized:")
+            })
             .count(),
         2,
         "the second oversized row advances by one and does not starve later rows"
@@ -280,7 +294,10 @@ fn m22_report_cursor_resumes_after_restart_across_multiple_pages() {
     assert_eq!(
         report_keys
             .iter()
-            .filter(|key| key.starts_with("m22:report:undecodable:"))
+            .filter(|key| {
+                key.starts_with("m22:report:undecodable:")
+                    || key.starts_with("m22:report:oversized:")
+            })
             .count(),
         130,
         "the report pass advances through its captured high-water mark"
@@ -290,7 +307,10 @@ fn m22_report_cursor_resumes_after_restart_across_multiple_pages() {
     assert_eq!(
         report_keys
             .iter()
-            .filter(|key| key.starts_with("m22:report:undecodable:"))
+            .filter(|key| {
+                key.starts_with("m22:report:undecodable:")
+                    || key.starts_with("m22:report:oversized:")
+            })
             .count(),
         132,
         "appends wait until the next report pass"
@@ -301,7 +321,10 @@ fn m22_report_cursor_resumes_after_restart_across_multiple_pages() {
     assert_eq!(
         report_keys
             .iter()
-            .filter(|key| key.starts_with("m22:report:undecodable:"))
+            .filter(|key| {
+                key.starts_with("m22:report:undecodable:")
+                    || key.starts_with("m22:report:oversized:")
+            })
             .count(),
         134,
         "the next high-water pass observes arrivals that followed the prior snapshot"
@@ -324,6 +347,13 @@ fn m22_purge_cursor_revisits_rows_shifted_by_removal() {
         .get_connection()
         .unwrap();
     let mut setup = redis::pipe();
+    for index in 0..relay_core::DEAD_LETTER_CAP {
+        setup
+            .cmd("RPUSH")
+            .arg(&dead)
+            .arg(format!("corrupt-shift-row-{index}"))
+            .ignore();
+    }
     for id in ["m22-shift-one", "m22-shift-two"] {
         let entry = serde_json::json!({
             "from": sender.to_string(),
@@ -355,22 +385,18 @@ fn m22_purge_cursor_revisits_rows_shifted_by_removal() {
             )
             .ignore();
     }
-    for index in 0..relay_core::DEAD_LETTER_CAP {
-        setup
-            .cmd("RPUSH")
-            .arg(&dead)
-            .arg(format!("corrupt-shift-row-{index}"))
-            .ignore();
-    }
     setup
         .cmd("HSET")
         .arg(&meta)
         .arg(&cursor_key)
-        .arg(r#"{"phase":"purge","offset":0}"#)
+        .arg(format!(
+            "{{\"phase\":\"purge\",\"offset\":0,\"purge_remaining\":{}}}",
+            relay_core::DEAD_LETTER_CAP + 2
+        ))
         .ignore();
     setup.query::<()>(&mut raw).unwrap();
 
-    retain_dead_letter_rounds(&mut store, 2);
+    retain_dead_letter_rounds(&mut store, 1);
     for id in ["m22-shift-one", "m22-shift-two"] {
         assert!(
             raw.hexists::<_, _, bool>(&meta, format!("m22:tombstone:{id}"))
@@ -390,6 +416,63 @@ fn m22_purge_cursor_revisits_rows_shifted_by_removal() {
         cursor["offset"], 0,
         "removal keeps the next scan at shifted rows"
     );
+    assert_eq!(
+        cursor["purge_remaining"],
+        relay_core::DEAD_LETTER_CAP - 126,
+        "the fixed snapshot decreases by every row scanned in the reverse page"
+    );
+}
+
+#[test]
+#[trace("FR-1585-M22-T12")]
+fn m22_purge_cursor_finishes_snapshot_under_appends() {
+    let Some(mut store) = relay("m22-purge-cursor-appends") else {
+        return;
+    };
+    let recipient = name("m22-purge-cursor-appends");
+    let dead = format!("{}deadletter:{recipient}", store.prefix);
+    let meta = format!("{}receipt-meta", store.prefix);
+    let cursor_key = format!("m22:cursor:{recipient}");
+    let mut raw = redis::Client::open(store.url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let mut setup = redis::pipe();
+    for index in 0..129 {
+        setup
+            .cmd("RPUSH")
+            .arg(&dead)
+            .arg(format!("purge-snapshot-row-{index}"))
+            .ignore();
+    }
+    setup
+        .cmd("HSET")
+        .arg(&meta)
+        .arg(&cursor_key)
+        .arg(r#"{"phase":"purge","offset":0,"purge_remaining":129}"#)
+        .ignore();
+    setup.query::<()>(&mut raw).unwrap();
+
+    retain_dead_letter_rounds(&mut store, 1);
+    let cursor: String = raw.hget(&meta, &cursor_key).unwrap();
+    let cursor: serde_json::Value = serde_json::from_str(&cursor).unwrap();
+    assert_eq!(cursor["phase"], "purge");
+    assert_eq!(cursor["purge_remaining"], 1);
+
+    let mut arrivals = redis::pipe();
+    for index in 0..128 {
+        arrivals
+            .cmd("RPUSH")
+            .arg(&dead)
+            .arg(format!("purge-arrival-{index}"))
+            .ignore();
+    }
+    arrivals.query::<()>(&mut raw).unwrap();
+    retain_dead_letter_rounds(&mut store, 1);
+    let cursor: String = raw.hget(&meta, &cursor_key).unwrap();
+    let cursor: serde_json::Value = serde_json::from_str(&cursor).unwrap();
+    assert_eq!(cursor["phase"], "report");
+    assert_eq!(cursor["report_end"], 257);
 }
 
 fn msg(from: &str, to: &str, text: &str, at: i64) -> Message {
