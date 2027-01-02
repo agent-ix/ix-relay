@@ -609,7 +609,7 @@ mod tests {
     };
 
     use relay_core::{
-        HerdrPlaceIds, MachineName, PaneId, Place, Registration, Relay, TabId,
+        Claim, HerdrPlaceIds, MachineName, PaneId, Place, Popper, Registration, Relay, TabId,
         directory_observation::{SourceAssociation, SourceDomain},
         registration::PaneLocator,
     };
@@ -1444,6 +1444,51 @@ mod tests {
             ))
         ));
         assert_eq!(linear.calls.borrow().len(), 1);
+    }
+
+    #[test]
+    #[trace("FR-1586-AC-4")]
+    fn dead_lettered_answer_keeps_the_committed_operator_decision() {
+        let Some(mut r) = relay("resolve-answer-dead-letter") else {
+            return;
+        };
+        let esc = escalate_for_resolve(&mut r);
+        let linear = FakeLinear {
+            fail: false,
+            calls: RefCell::default(),
+        };
+        let outcome = run_resolve(&mut r, &linear, &esc.id, "go with a", "operator", 2).unwrap();
+        assert!(outcome.lead_notified);
+
+        let popped = r
+            .pop_inbox_budget(
+                &esc.filing.lead,
+                std::num::NonZeroUsize::new(10).unwrap(),
+                16 * 1024,
+                Claim::new(Popper::Hook),
+            )
+            .unwrap();
+        assert_eq!(popped.messages.len(), 1);
+        let batch = popped.batch.expect("answer message has an M18 claim");
+        assert_eq!(
+            r.dead_letter_batch(
+                &esc.filing.lead,
+                batch,
+                Popper::Hook,
+                relay_core::receipts::DeadLetterReason::DeliveryUnconfirmed,
+            )
+            .unwrap(),
+            1
+        );
+
+        let stored = r.get(&esc.id).unwrap();
+        assert_eq!(stored.status, EscalationStatus::Resolved);
+        assert_eq!(stored.decision.as_deref(), Some("go with a"));
+        let dead = r
+            .dead_letters(&esc.filing.lead, std::num::NonZeroUsize::new(10).unwrap())
+            .unwrap();
+        assert_eq!(dead.messages.len(), 1);
+        assert!(dead.messages[0].text.contains("go with a"));
     }
 
     #[test]
