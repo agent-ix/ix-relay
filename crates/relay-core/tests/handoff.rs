@@ -4,14 +4,15 @@
 use std::{
     num::NonZeroUsize,
     process::{Child, Command, Stdio},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use ix_trace_rs::trace;
 use redis::Commands;
 use relay_core::{
-    AgentName, Claim, DirectoryRead, DirectoryRecipient, Error, HerdrPlaceIds, IdentityCommit,
-    LaneScope, Message, Place, Popper, Registration, Relay, ScopeRef, ScopeRefKind, Target,
+    AgentName, Claim, DirectoryRead, DirectoryRecipient, Error, HerdrPlaceIds, LaneScope, Message,
+    Place, Popper, Registration, Relay, ScopeRef, ScopeRefKind, Target,
+    directory_observation::{SourceAssociation, SourceDomain},
     handoff_grant::{
         HandoffAssignment, HandoffChallenge, HandoffExecution, HandoffExpected,
         HandoffIntent as GrantIntent, HandoffOrigin, HandoffOutcome, HandoffRecipient,
@@ -22,6 +23,7 @@ use relay_core::{
         ReceiptOutcome, ReceiptRequest,
     },
 };
+use relay_test_support::registration::{QualifiedRegistry, policies};
 
 #[path = "fixtures/redis_fault.rs"]
 mod redis_fault;
@@ -44,13 +46,15 @@ struct Fixture {
     relay: Relay,
     url: String,
     prefix: String,
+    authority: QualifiedRegistry,
 }
 
 impl Fixture {
     fn start() -> Option<Self> {
+        let authority = QualifiedRegistry::new("handoff-host".parse().unwrap());
         if std::env::var_os("IX_RELAY_TEST_URL").is_some() {
             let bus = relay_test_support::Bus::connect("handoff")?;
-            let relay = bus.another_connection();
+            let relay = authority.configure(bus.another_connection());
             return Some(Self {
                 child: None,
                 _dir: None,
@@ -58,6 +62,7 @@ impl Fixture {
                 url: bus.url.clone(),
                 prefix: bus.prefix.clone(),
                 _external: Some(bus),
+                authority,
             });
         }
         let dir = tempfile::tempdir().unwrap();
@@ -102,9 +107,10 @@ impl Fixture {
             child: Some(child),
             _dir: Some(dir),
             _external: None,
-            relay,
+            relay: authority.configure(relay),
             url,
             prefix: relay_core::DEFAULT_PREFIX.into(),
+            authority,
         })
     }
 }
@@ -116,7 +122,7 @@ fn handoff_waits_for_scope_and_survives_receiver_reconnect() {
         return;
     };
     let relay = &mut fixture.relay;
-    let (sender, receiver, _) = register(relay);
+    let (sender, receiver, _) = register(relay, &fixture.authority);
     assign(relay, &sender, TICKET, 0);
     let sender_proof = proof(relay, &sender);
     let receiver_proof = proof(relay, &receiver);
@@ -171,7 +177,8 @@ fn handoff_waits_for_scope_and_survives_receiver_reconnect() {
     let batch = received.batch.unwrap();
     let mut reconnected = Relay::connect(&fixture.url, Duration::from_secs(1))
         .unwrap()
-        .with_prefix(&fixture.prefix);
+        .with_prefix(&fixture.prefix)
+        .with_machine_policies(policies());
     assert_eq!(
         reconnected
             .observe_delivery(
@@ -244,25 +251,91 @@ fn registration(session: &str, number: u32) -> Registration {
     }
 }
 
-fn register(relay: &mut Relay) -> (Registration, Registration, Registration) {
+#[test]
+#[trace("FR-1576-AC-1", "FR-1576-AC-4", "FR-1575-AC-4")]
+fn qualified_fixture_refuses_unissued_native_metadata_and_unacquired_directory_frames() {
+    let Some(mut fixture) = Fixture::start() else {
+        return;
+    };
+    let unissued = registration("unissued", 9);
+    assert!(
+        matches!(fixture.relay.register(&unissued), Err(Error::Machine(ref refusal))
+        if refusal.code == relay_core::machine::RejectionCode::EvidenceUnknown)
+    );
+    assert!(
+        fixture
+            .relay
+            .registration_for_queue(&unissued.name)
+            .unwrap()
+            .is_none()
+    );
+    let held = fixture
+        .authority
+        .admit(unissued.clone(), association("unissued", 9), None);
+    let mut changed = unissued.clone();
+    changed.codex_home = Some("/caller/invented/home".into());
+    assert!(
+        matches!(fixture.relay.register(&changed), Err(Error::Machine(ref refusal))
+        if refusal.code == relay_core::machine::RejectionCode::EvidenceUnknown)
+    );
+    assert!(
+        fixture
+            .relay
+            .registration_state(&held.subject)
+            .unwrap()
+            .is_none()
+    );
+    let attempt = fixture
+        .relay
+        .begin_directory_observation(&unissued.machine)
+        .unwrap();
+    assert!(
+        matches!(fixture.relay.publish_directory(&attempt, &attempt.event, &[]), Err(Error::Machine(ref refusal))
+        if refusal.code == relay_core::machine::RejectionCode::EvidenceUnknown)
+    );
+    assert!(
+        fixture
+            .relay
+            .directory_state(&attempt.subject)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fixture.relay.inbox_len(&unissued.name).unwrap(), 0);
+    assert!(read(&mut fixture.relay).events.is_empty());
+}
+
+fn association(session: &str, number: u32) -> SourceAssociation {
+    SourceAssociation {
+        domain: SourceDomain::Herdr,
+        session: session.parse().unwrap(),
+        address: format!("handoff-host:handoff:{session}").parse().unwrap(),
+        pane: Some(relay_core::registration::PaneLocator {
+            machine: "handoff-host".parse().unwrap(),
+            workspace: "w1".parse().unwrap(),
+            tab: format!("w1:t{number}").parse().unwrap(),
+            pane: format!("w1:p{number}").parse().unwrap(),
+        }),
+    }
+}
+
+fn register(
+    relay: &mut Relay,
+    authority: &QualifiedRegistry,
+) -> (Registration, Registration, Registration) {
     let sender = registration("sender", 1);
     let receiver = registration("receiver", 2);
     let other = registration("other", 3);
     let registrations = [sender.clone(), receiver.clone(), other.clone()];
-    for reg in &registrations {
-        relay
-            .commit_identity(&IdentityCommit {
-                registration: Some(reg.clone()),
-                ..Default::default()
-            })
-            .unwrap();
+    let sources = [
+        association("sender", 1),
+        association("receiver", 2),
+        association("other", 3),
+    ];
+    for (reg, source) in registrations.iter().zip(sources) {
+        let record = authority.admit(reg.clone(), source, None);
+        authority.enroll(relay, &record);
     }
-    let revision = relay.begin_directory_observation(&sender.machine).unwrap();
-    assert!(
-        relay
-            .publish_directory(&sender.machine, revision, &registrations)
-            .unwrap()
-    );
+    authority.publish(relay, &registrations);
     (sender, receiver, other)
 }
 
@@ -396,8 +469,11 @@ fn grant_challenge(
     }
 }
 
-fn protected_send_fixture(relay: &mut Relay) -> (Registration, Registration, HandoffChallenge) {
-    let (sender, recipient, _) = register(relay);
+fn protected_send_fixture(
+    relay: &mut Relay,
+    authority: &QualifiedRegistry,
+) -> (Registration, Registration, HandoffChallenge) {
+    let (sender, recipient, _) = register(relay, authority);
     assign(relay, &sender, TICKET, 0);
     let challenge = grant_challenge(
         &sender,
@@ -426,7 +502,7 @@ fn protected_handoff_recovers_the_original_grant_after_lost_exec_or_cleanup_repl
             return;
         };
         let relay = &mut fixture.relay;
-        let (_, recipient, challenge) = protected_send_fixture(relay);
+        let (_, recipient, challenge) = protected_send_fixture(relay, &fixture.authority);
         let request = challenge
             .request(
                 challenge.expected.intent.clone(),
@@ -435,6 +511,7 @@ fn protected_handoff_recovers_the_original_grant_after_lost_exec_or_cleanup_repl
             .unwrap();
         let (mut proxy, worker) =
             redis_fault::intercept(&fixture.url, &fixture.prefix, command, || true);
+        proxy = proxy.with_machine_policies(policies());
         let error = proxy
             .commit_granted_handoff(&challenge, &request)
             .unwrap_err();
@@ -468,7 +545,7 @@ fn protected_handoff_watch_refuses_an_expired_reservation_or_competing_scope_at_
             return;
         };
         let relay = &mut fixture.relay;
-        let (sender, recipient, mut challenge) = protected_send_fixture(relay);
+        let (sender, recipient, mut challenge) = protected_send_fixture(relay, &fixture.authority);
         let now = relay.relay_now_ms().unwrap();
         if expires {
             challenge.expires_at_ms = now + 1_500;
@@ -478,7 +555,8 @@ fn protected_handoff_watch_refuses_an_expired_reservation_or_competing_scope_at_
             .unwrap();
         let mut alternate = Relay::connect(&fixture.url, Duration::from_secs(1))
             .unwrap()
-            .with_prefix(&fixture.prefix);
+            .with_prefix(&fixture.prefix)
+            .with_machine_policies(policies());
         let client = redis::Client::open(fixture.url.as_str()).unwrap();
         let mut redis = client.get_connection().unwrap();
         let key = format!("{}handoff-operation:{OPERATION}", fixture.prefix);
@@ -503,6 +581,7 @@ fn protected_handoff_watch_refuses_an_expired_reservation_or_competing_scope_at_
                 }
                 false
             });
+        proxy = proxy.with_machine_policies(policies());
         assert!(matches!(
             proxy.commit_granted_handoff(&challenge, &request),
             Err(Error::HandoffRejected(_))
@@ -535,8 +614,11 @@ fn read(relay: &mut Relay) -> ReceiptExport {
         .unwrap()
 }
 
-fn delivered_handoff(relay: &mut Relay) -> (Registration, DirectoryRecipient, String) {
-    let (sender, receiver, _) = register(relay);
+fn delivered_handoff(
+    relay: &mut Relay,
+    authority: &QualifiedRegistry,
+) -> (Registration, DirectoryRecipient, String) {
+    let (sender, receiver, _) = register(relay, authority);
     assign(relay, &sender, TICKET, 0);
     let sender_proof = proof(relay, &sender);
     let receiver_proof = proof(relay, &receiver);
@@ -589,15 +671,17 @@ fn handoff_watch_rejects_a_scope_change_between_read_and_exec() {
     let Some(mut fixture) = Fixture::start() else {
         return;
     };
-    let (receiver, proof, delivery) = delivered_handoff(&mut fixture.relay);
+    let (receiver, proof, delivery) = delivered_handoff(&mut fixture.relay, &fixture.authority);
     let mut writer = Relay::connect(&fixture.url, Duration::from_secs(1))
         .unwrap()
-        .with_prefix(&fixture.prefix);
+        .with_prefix(&fixture.prefix)
+        .with_machine_policies(policies());
     let (mut proxy, worker) =
         redis_fault::intercept(&fixture.url, &fixture.prefix, "EXEC", move || {
             assign(&mut writer, &receiver, TICKET, 1);
             false
         });
+    proxy = proxy.with_machine_policies(policies());
     assert!(proxy.accept_handoff(&proof, &delivery, TICKET, 1).is_err());
     drop(proxy);
     worker.join().unwrap();
@@ -615,9 +699,10 @@ fn handoff_commit_with_lost_exec_reply_reads_back_one_acted_event() {
     let Some(mut fixture) = Fixture::start() else {
         return;
     };
-    let (receiver, proof, delivery) = delivered_handoff(&mut fixture.relay);
+    let (receiver, proof, delivery) = delivered_handoff(&mut fixture.relay, &fixture.authority);
     let (mut proxy, worker) =
         redis_fault::intercept(&fixture.url, &fixture.prefix, "EXEC", || true);
+    proxy = proxy.with_machine_policies(policies());
     let lost = proxy
         .accept_handoff(&proof, &delivery, TICKET, 1)
         .unwrap_err();
@@ -649,12 +734,14 @@ fn handoff_commit_with_lost_exec_reply_reads_back_one_acted_event() {
     );
     let mut writer = Relay::connect(&fixture.url, Duration::from_secs(1))
         .unwrap()
-        .with_prefix(&fixture.prefix);
+        .with_prefix(&fixture.prefix)
+        .with_machine_policies(policies());
     let (mut readback, worker) =
         redis_fault::intercept(&fixture.url, &fixture.prefix, "EXEC", move || {
             assign(&mut writer, &receiver, TICKET, 1);
             false
         });
+    readback = readback.with_machine_policies(policies());
     assert!(
         readback
             .accept_handoff(&proof, &delivery, TICKET, 1)
@@ -671,7 +758,7 @@ fn protected_ticket_grant_commits_once_and_reads_back_exact_send() {
         return;
     };
     let relay = &mut fixture.relay;
-    let (sender, receiver, _) = register(relay);
+    let (sender, receiver, _) = register(relay, &fixture.authority);
     assign(relay, &sender, TICKET, 0);
     let sender_proof = proof(relay, &sender);
     let receiver_proof = proof(relay, &receiver);
@@ -679,10 +766,7 @@ fn protected_ticket_grant_commits_once_and_reads_back_exact_send() {
     let recipient_lane = receiver.full_address().unwrap().to_string();
     let (_, sender_scope_revision) = relay.lane_scope_versioned(&sender_lane).unwrap();
     let (_, recipient_scope_revision) = relay.lane_scope_versioned(&recipient_lane).unwrap();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
+    let now = relay.relay_now_ms().unwrap();
     let expires_at_ms = now + 30_000;
     let enrollment = |record: &Registration, proof: &DirectoryRecipient| {
         NativeStartReceipt::from_verified(
@@ -771,7 +855,7 @@ fn protected_acted_grant_is_bound_to_the_retained_delivery_attempt() {
         return;
     };
     let relay = &mut fixture.relay;
-    let (sender, receiver, _) = register(relay);
+    let (sender, receiver, _) = register(relay, &fixture.authority);
     assign(relay, &sender, TICKET, 0);
     let sender_proof = proof(relay, &sender);
     let receiver_proof = proof(relay, &receiver);
@@ -779,10 +863,7 @@ fn protected_acted_grant_is_bound_to_the_retained_delivery_attempt() {
     let recipient_lane = receiver.full_address().unwrap().to_string();
     let (_, sender_revision) = relay.lane_scope_versioned(&sender_lane).unwrap();
     let (_, recipient_revision) = relay.lane_scope_versioned(&recipient_lane).unwrap();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
+    let now = relay.relay_now_ms().unwrap();
     let send = grant_challenge(
         &sender,
         &receiver,
@@ -911,7 +992,7 @@ fn protected_send_grant_fences_a_durably_relinked_recipient()
         return Ok(());
     };
     let relay = &mut fixture.relay;
-    let (sender, receiver, _) = register(relay);
+    let (sender, receiver, _) = register(relay, &fixture.authority);
     assign(relay, &sender, TICKET, 0);
     let sender_proof = proof(relay, &sender);
     let receiver_proof = proof(relay, &receiver);
@@ -919,10 +1000,7 @@ fn protected_send_grant_fences_a_durably_relinked_recipient()
     let recipient_lane = receiver.full_address().unwrap().to_string();
     let (_, sender_revision) = relay.lane_scope_versioned(&sender_lane).unwrap();
     let (_, recipient_revision) = relay.lane_scope_versioned(&recipient_lane).unwrap();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
+    let now = relay.relay_now_ms().unwrap();
     let challenge = grant_challenge(
         &sender,
         &receiver,
@@ -948,18 +1026,15 @@ fn protected_send_grant_fences_a_durably_relinked_recipient()
 
     let mut relinked = receiver.clone();
     let tab: relay_core::TabId = "w1:t4".parse()?;
+    let mut observed = association("receiver", 2);
+    observed.pane.as_mut().unwrap().tab = tab.clone();
     relinked
         .place
         .as_mut()
         .and_then(|place| place.herdr_ids.as_mut())
         .ok_or("receiver has no verified Herdr placement")?
         .tab = tab;
-    relay
-        .commit_identity(&IdentityCommit {
-            registration: Some(relinked),
-            ..Default::default()
-        })
-        .unwrap();
+    fixture.authority.relocate(relay, relinked, observed);
 
     let deferred = relay
         .pop_inbox_budget(
@@ -985,7 +1060,7 @@ fn handoff_can_act_only_on_the_scoped_delivered_attempt() {
         return;
     };
     let relay = &mut fixture.relay;
-    let (sender, receiver, other) = register(relay);
+    let (sender, receiver, other) = register(relay, &fixture.authority);
     assign(relay, &sender, TICKET, 0);
     let sender_proof = proof(relay, &sender);
     let receiver_proof = proof(relay, &receiver);
@@ -1159,7 +1234,7 @@ fn handoff_refuses_scope_change_during_transport_and_unscoped_mail() {
         return;
     };
     let relay = &mut fixture.relay;
-    let (sender, receiver, _) = register(relay);
+    let (sender, receiver, _) = register(relay, &fixture.authority);
     assign(relay, &sender, TICKET, 0);
     let sender_proof = proof(relay, &sender);
     let receiver_proof = proof(relay, &receiver);
@@ -1246,7 +1321,7 @@ fn handoff_readback_distinguishes_identical_sends_and_native_callers() {
         return;
     };
     let relay = &mut fixture.relay;
-    let (sender, receiver, other) = register(relay);
+    let (sender, receiver, other) = register(relay, &fixture.authority);
     assign(relay, &sender, TICKET, 0);
     let sender_proof = proof(relay, &sender);
     let recipient = proof(relay, &receiver);
@@ -1289,7 +1364,7 @@ fn handoff_mixed_batch_acknowledges_ordinary_delivery_after_ticket_scope_changes
         return;
     };
     let relay = &mut fixture.relay;
-    let (sender, receiver, _) = register(relay);
+    let (sender, receiver, _) = register(relay, &fixture.authority);
     assign(relay, &sender, TICKET, 0);
     let sender_proof = proof(relay, &sender);
     let receiver_proof = proof(relay, &receiver);
@@ -1323,7 +1398,8 @@ fn handoff_mixed_batch_acknowledges_ordinary_delivery_after_ticket_scope_changes
     assign(relay, &receiver, TICKET, 1);
     let mut reconnected = Relay::connect(&fixture.url, Duration::from_secs(1))
         .unwrap()
-        .with_prefix(&fixture.prefix);
+        .with_prefix(&fixture.prefix)
+        .with_machine_policies(policies());
     assert!(
         reconnected
             .ack_delivered(
@@ -1373,7 +1449,7 @@ fn handoff_native_receipt_requires_exact_live_and_durable_session() {
         return;
     };
     let relay = &mut fixture.relay;
-    let (sender, receiver, _) = register(relay);
+    let (sender, receiver, other) = register(relay, &fixture.authority);
     let leased = proof(relay, &sender);
     let (registered, observed, expires) = relay.directory_proof_times(&leased).unwrap().unwrap();
     let session = sender.session_id.as_ref().unwrap();
@@ -1393,12 +1469,9 @@ fn handoff_native_receipt_requires_exact_live_and_durable_session() {
     let current = make(&sender, &registered).unwrap();
     assert_eq!(current.session_id, *session);
     assert_eq!(current.pane, sender.herdr_pane.clone().unwrap());
-    let next = relay.begin_directory_observation(&sender.machine).unwrap();
-    assert!(
-        relay
-            .publish_directory(&sender.machine, next, &[sender.clone(), receiver])
-            .unwrap()
-    );
+    fixture
+        .authority
+        .publish(relay, &[sender.clone(), receiver, other]);
     assert!(relay.directory_proof_times(&leased).unwrap().is_none());
     let refreshed = proof(relay, &sender);
     let (registered, observed, expires) = relay.directory_proof_times(&refreshed).unwrap().unwrap();
@@ -1423,16 +1496,13 @@ fn handoff_refuses_replaced_directory_without_queuing() {
         return;
     };
     let relay = &mut fixture.relay;
-    let (sender, receiver, other) = register(relay);
+    let (sender, receiver, other) = register(relay, &fixture.authority);
     assign(relay, &sender, TICKET, 0);
     let sender_proof = proof(relay, &sender);
     let receiver_proof = proof(relay, &receiver);
-    let revision = relay.begin_directory_observation(&sender.machine).unwrap();
-    assert!(
-        relay
-            .publish_directory(&sender.machine, revision, &[sender.clone(), other])
-            .unwrap()
-    );
+    fixture
+        .authority
+        .publish(relay, &[sender.clone(), receiver.clone(), other]);
     assert!(
         relay
             .send_handoff(

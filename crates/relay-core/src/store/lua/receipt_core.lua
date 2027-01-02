@@ -56,3 +56,22 @@ receipt_emit = function(f)
     return true
 end
 
+-- Preserve M22's original report-first reason and clock independently of the
+-- bounded, content-free receipt stream.
+receipt_store_m22_retained = function(entry, reason, now)
+    if not receipt_ready() then return false end
+    local metadata = receipt_metadata(entry)
+    local valid, message = pcall(cjson.decode, entry)
+    if not metadata or not valid or type(message) ~= 'table' then return false end
+    local record = {
+        event_type = 'E104 message.dead_lettered',
+        original_id = metadata.original,
+        sender = message.from,
+        recipient = metadata.recipient,
+        reason = reason,
+        retained_at_ms = now,
+    }
+    redis.call('HSETNX', receipt_meta, 'm22:retained:' .. metadata.original, cjson.encode(record))
+    return true
+end
+

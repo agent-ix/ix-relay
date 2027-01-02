@@ -14,7 +14,7 @@ use ix_trace_rs::implements;
 use redis::Commands;
 
 use super::scan::ScanCut;
-use super::{AgentName, MachineName, Registration, Relay, Result, decode_bytes, encode};
+use super::{AgentName, MachineName, Relay, Result, encode};
 use crate::health::{HeartbeatRead, MachineHeartbeat, WatcherHeartbeat};
 
 /// The most heartbeat keys one [`Relay::heartbeats`] scan returns. A bus has a
@@ -487,22 +487,17 @@ impl Relay {
         Ok(out)
     }
 
-    /// Sets `name`'s `last_seen_ms` to `now_ms`, but only if the registration is
-    /// still exactly the one the caller read (its `last_seen_ms` was
-    /// `seen_last_seen_ms`) and `now_ms` is newer. Returns whether it changed
-    /// anything: `false` when `name` is gone (a pruned lead is never brought
-    /// back), was registered again meanwhile (that registration is fresher) or
-    /// is already as fresh.
-    ///
-    /// Compare-and-set on the stored JSON, like [`Relay::refresh_place`]: the
-    /// new value is spliced into what was read, so members a newer binary wrote
-    /// survive. The script is the guard against a prune or a re-registration
-    /// between the read and the write.
+    /// Qualify native presence for the exact owning registration and diagnostic
+    /// snapshot identified by `seen_last_seen_ms`. The owning row commits its
+    /// approved lease and actual Redis-time diagnostic stamp together. Caller
+    /// `now_ms` supplies no clock or presence authority. Returns false if the
+    /// binding/metadata changed before CAS or no current registration exists.
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Redis`] when Redis fails or times out; [`crate::Error::Decode`] when the
-    /// stored record is not a registration.
+    /// Typed owning-evidence refusal when native/policy qualification is unknown;
+    /// Redis/codec errors when the exact current cut cannot be read.
+    #[implements("FR-042-AC-3", "FR-042-AC-6", "FR-1576-AC-2")]
     pub fn touch_last_seen(
         &mut self,
         name: &AgentName,
@@ -512,52 +507,44 @@ impl Relay {
         self.touch_last_seen_between(name, seen_last_seen_ms, now_ms, |_| Ok(()))
     }
 
-    /// [`Relay::touch_last_seen`] running `between` after the read and before the
-    /// script: the seam a test uses to change the registration in exactly the
-    /// window the script guards.
+    /// Run `between` after the read; the owning CAS still compares the complete
+    /// original binding and metadata after qualification.
+    #[implements("FR-042-AC-6", "FR-1576-AC-2")]
     fn touch_last_seen_between(
         &mut self,
         name: &AgentName,
         seen_last_seen_ms: i64,
-        now_ms: i64,
+        _now_ms: i64,
         between: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<bool> {
-        /// Replaces the field only if it still holds the JSON we read.
-        const SCRIPT: &str = r"
-            if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then
-                redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
-                return 1
-            end
-            return 0";
-        if now_ms <= seen_last_seen_ms {
-            return Ok(false);
-        }
-        let key = self.keys.agents_key();
-        let raw: Option<Vec<u8>> = self.conn.hget(&key, name.as_str())?;
-        let Some(raw) = raw else {
+        let Some(metadata) = self.machine_metadata(name)? else {
             return Ok(false);
         };
-        let reg: Registration = decode_bytes(&key, &raw)?;
-        if reg.last_seen_ms != seen_last_seen_ms {
+        if metadata.last_seen_ms != seen_last_seen_ms {
             return Ok(false);
         }
-        let mut stored: serde_json::Value = decode_bytes(&key, &raw)?;
-        let Some(members) = stored.as_object_mut() else {
-            return Ok(false);
-        };
-        members.insert("last_seen_ms".to_owned(), serde_json::Value::from(now_ms));
+        let before = self.registration_for_queue(name)?;
         between(self)?;
-        let swapped: i64 = redis::Script::new(SCRIPT)
-            .key(&key)
-            .arg(name.as_str())
-            .arg(&raw)
-            .arg(encode(&stored))
-            .invoke(&mut self.conn)?;
-        Ok(swapped == 1)
+        let renewal = self.normalize_registration_snapshot(
+            crate::native_start::RegistrationObservationKind::NativePresence,
+            &metadata,
+            before.as_ref().map(|state| &state.binding),
+        );
+        if matches!(&renewal, Err(crate::Error::Machine(refusal)) if refusal.code == crate::machine::RejectionCode::StaleRevision)
+        {
+            return Ok(false);
+        }
+        renewal?;
+        let after = self.registration_for_queue(name)?;
+        Ok(matches!((before, after), (Some(before), Some(after))
+            if before.binding.identity == after.binding.identity
+                && before.binding.native == after.binding.native
+                && after.binding.revision > before.binding.revision
+                && after.binding.status == crate::machine::RegistrationStatus::Live))
     }
 }
 
-/// One inbox's `LLEN` and `LINDEX 0` replies as an [`InboxOverview`].
+/// One inbox's length and first pending original.
 fn overview_of(
     len: redis::RedisResult<redis::Value>,
     oldest: redis::RedisResult<redis::Value>,
@@ -581,6 +568,7 @@ fn read_heartbeat(bytes: &[u8]) -> HeartbeatRead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Registration;
 
     fn relay(test: &str) -> Option<Relay> {
         let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {

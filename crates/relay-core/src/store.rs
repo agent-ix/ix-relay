@@ -27,10 +27,17 @@
 //! | `<prefix>program:<name>` | hash, no expiry | one program document (FR-077): `body` (JSON object), `revision`, `updated_by`, `updated_at_ms` |
 //! | `<prefix>programs` | set, no expiry | the names of every program document |
 
-use std::{cell::Cell, collections::HashMap, num::NonZeroUsize, time::Duration};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashMap},
+    num::NonZeroUsize,
+    time::Duration,
+};
 
 use ix_trace_rs::implements;
 use redis::{Commands, IntoConnectionInfo, streams::StreamRangeReply};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     error::{Error, Result},
@@ -43,10 +50,40 @@ use crate::{
     name::{AgentName, Target},
 };
 
-#[derive(Clone, Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct M17BroadcastAudience {
+    version: u8,
+    sender: String,
+    request_fingerprint: String,
+    recipients: Vec<M17BroadcastRecipient>,
+    dispositions: BTreeMap<String, M17BroadcastDisposition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct M17BroadcastRecipient {
+    queue: AgentName,
+    address: crate::Address,
+    binding: crate::machine::RegistrationBindingRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum M17BroadcastDisposition {
+    Pending,
+    Queued { original_id: String },
+    AlreadyQueued { original_id: String },
+    Refused,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub(super) enum PublicationFence {
-    StringEquals(String),
     HashFieldEquals { field: String, value: String },
+    HashFieldAbsent { field: String },
+    ClockBefore(String),
+    ClockNotBefore(String),
 }
 
 fn openshell_run_token_verifier(token: &str) -> String {
@@ -62,243 +99,6 @@ fn openshell_run_token_verifier(token: &str) -> String {
     }
     verifier
 }
-
-const REGISTER_OPEN_SHELL: &str = r#"
-local old_reg = redis.call('HGET', KEYS[1], ARGV[1])
-local old_target = redis.call('HGET', KEYS[2], ARGV[1])
-local current = redis.call('HGET', KEYS[3], ARGV[2])
-
-if old_reg then
-  if not old_target or current ~= ARGV[1] then return -1 end
-  local ok_old, old = pcall(cjson.decode, old_reg)
-  local ok_new, new = pcall(cjson.decode, ARGV[3])
-  local ok_old_target, old_target_record = pcall(cjson.decode, old_target)
-  local ok_new_target, new_target_record = pcall(cjson.decode, ARGV[4])
-  if not ok_old or not ok_new then return -2 end
-  local function same_place(a, b)
-    if a == cjson.null or b == cjson.null then return a == b end
-    return a.workspace == b.workspace and a.tab == b.tab and a.herdr_ids == b.herdr_ids
-  end
-  local same = old.name == new.name and old.machine == new.machine
-    and old.kind == new.kind and old.session_id == new.session_id
-    and old.cwd == new.cwd and old.herdr_pane == new.herdr_pane
-    and same_place(old.place, new.place)
-  if same and ok_old_target and ok_new_target
-      and type(old_target_record) == 'table' and type(new_target_record) == 'table'
-      and type(old_target_record.recipient) == 'table'
-      and type(new_target_record.recipient) == 'table'
-      and old_target_record.recipient.gateway == new_target_record.recipient.gateway
-      and old_target_record.recipient.workspace == new_target_record.recipient.workspace
-      and old_target_record.recipient.sandbox_name == new_target_record.recipient.sandbox_name
-      and old_target_record.recipient.sandbox_id == new_target_record.recipient.sandbox_id
-      and old_target_record.recipient.thread_id == new_target_record.recipient.thread_id
-      and old_target_record.recipient.lane == new_target_record.recipient.lane
-      and cjson.encode(old_target_record.exec_env or {}) == cjson.encode(new_target_record.exec_env or {}) then
-    local old_verifier = old_target_record.run_token_verifier
-    local new_verifier = new_target_record.run_token_verifier
-    if old_verifier and old_verifier ~= cjson.null and old_verifier ~= '' then
-      if not new_verifier or new_verifier == cjson.null then return 0 end
-      if new_verifier == old_verifier then return 0 end
-      if ARGV[8] ~= old_verifier then return -4 end
-    end
-    redis.call('HSET', KEYS[2], ARGV[1], ARGV[4])
-    return 0
-  end
-  return -1
-end
-if old_target then return -1 end
-
--- A lane with an ordinary identity is not taken over by a native handle.
-local all = redis.call('HVALS', KEYS[1])
-for _, raw in ipairs(all) do
-  local ok, reg = pcall(cjson.decode, raw)
-  if not ok then return -2 end
-  if reg.machine == ARGV[5] and reg.place ~= cjson.null
-    and reg.place.workspace == ARGV[6] and reg.place.tab == ARGV[7] then
-    if reg.kind ~= 'openshell-codex' then return -3 end
-    local existing_target = redis.call('HGET', KEYS[2], reg.name)
-    if not existing_target then return -2 end
-    local ok_target, target = pcall(cjson.decode, existing_target)
-    if not ok_target or target.recipient.lane ~= ARGV[2] then return -2 end
-  end
-end
-
-if current and current ~= ARGV[1] then
-  local current_reg = redis.call('HGET', KEYS[1], current)
-  local current_target = redis.call('HGET', KEYS[2], current)
-  if not current_reg or not current_target then return -2 end
-  local ok_reg, reg = pcall(cjson.decode, current_reg)
-  local ok_target, target = pcall(cjson.decode, current_target)
-  if not ok_reg or not ok_target or reg.kind ~= 'openshell-codex'
-    or target.recipient.lane ~= ARGV[2] then return -2 end
-end
-
--- Retire the prior public binding while preserving its inbox/in-flight keys for
--- settlement. The old lane must no longer resolve to a deliverable recipient.
-if current and current ~= ARGV[1] then
-  redis.call('HDEL', KEYS[1], current)
-end
-
-redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
-redis.call('HSET', KEYS[2], ARGV[1], ARGV[4])
-redis.call('HSET', KEYS[3], ARGV[2], ARGV[1])
-return 1
-"#;
-
-const UNREGISTER_OPEN_SHELL: &str = r#"
--- KEYS: agents, recipients, lanes, inbox, in-flight, dead letters, receipt stream, receipt meta,
--- directory, directory sequence, directory committed fence
--- ARGV: name, canonical lane, exact recipient JSON, server, workspace, tab, dead-letter cap, session, provider state, run-token verifier
-if not (readable(KEYS[1], 'hash') and readable(KEYS[2], 'hash')
-    and readable(KEYS[3], 'hash') and readable(KEYS[4], 'list')
-    and readable(KEYS[5], 'list') and readable(KEYS[6], 'list')
-    and readable(KEYS[9], 'string') and readable(KEYS[10], 'string')
-    and readable(KEYS[11], 'string'))
-    or not receipt_ready() then return { -1, 0, 0 } end
-
-local target_raw = redis.call('HGET', KEYS[2], ARGV[1])
-local reg_raw = redis.call('HGET', KEYS[1], ARGV[1])
-local current = redis.call('HGET', KEYS[3], ARGV[2])
-if not target_raw then
-    if not reg_raw and not current then return { 0, 0, 0 } end
-    return { -2, 0, 0 }
-end
-local target_ok, target_record = pcall(cjson.decode, target_raw)
-local expected_ok, expected = pcall(cjson.decode, ARGV[3])
-if not target_ok or not expected_ok or type(target_record) ~= 'table'
-    or type(target_record.recipient) ~= 'table' or type(expected) ~= 'table' then
-    return { -2, 0, 0 }
-end
-local recipient = target_record.recipient
-if recipient.gateway ~= expected.gateway or recipient.workspace ~= expected.workspace
-    or recipient.sandbox_name ~= expected.sandbox_name
-    or recipient.sandbox_id ~= expected.sandbox_id
-    or recipient.thread_id ~= expected.thread_id or recipient.lane ~= expected.lane
-    then return { -2, 0, 0 } end
--- Retire only a still-current native registration bound to this exact handle.
--- A stopped runner leaves the OpenShell row with place=null; that remains safe
--- only when all owner/session coordinates still match.
-if not reg_raw then
-    -- Exact tombstones make repeated unregister safe without opening a name for
-    -- another run. A live/mismatched lane pointer is never treated as retired.
-    if current == ARGV[1] then return { 0, 0, redis.call('LLEN', KEYS[5]) } end
-    return { -2, 0, 0 }
-end
-if current ~= ARGV[1] then return { -2, 0, 0 } end
-local reg_ok, reg = pcall(cjson.decode, reg_raw)
-if not reg_ok or type(reg) ~= 'table' or reg.kind ~= 'openshell-codex'
-    or reg.name ~= ARGV[1] or reg.machine ~= ARGV[4]
-    or reg.session_id ~= recipient.thread_id then return { -2, 0, 0 } end
-if reg.place ~= cjson.null and (type(reg.place) ~= 'table'
-    or reg.place.workspace ~= ARGV[5] or reg.place.tab ~= ARGV[6]) then
-    return { -2, 0, 0 }
-end
-local inflight_count = redis.call('LLEN', KEYS[5])
-if ARGV[9] == 'active' and inflight_count > 0 then return { -5, 0, inflight_count } end
-if ARGV[9] == 'unreachable' then
-    if type(target_record.run_token_verifier) ~= 'string'
-        or target_record.run_token_verifier == ''
-        or ARGV[10] ~= target_record.run_token_verifier then return { -6, 0, inflight_count } end
-    if inflight_count > 0 then return { -7, 0, inflight_count } end
-elseif ARGV[9] ~= 'active' and ARGV[9] ~= 'stopped' and ARGV[9] ~= 'absent' then
-    return { -5, 0, inflight_count }
-end
-
--- Remove this exact native session from the current leased directory snapshot.
--- Replacing the payload makes any previously resolved directory proof fail its
--- exact-publication check before enqueue. A malformed snapshot fails closed.
-local directory = redis.call('GET', KEYS[9])
-local directory_ttl = redis.call('PTTL', KEYS[9])
-local sequence = redis.call('GET', KEYS[10])
-local committed = redis.call('GET', KEYS[11])
-if (sequence and not string.match(sequence, '^%d+$'))
-    or (committed and not string.match(committed, '^%d+$')) then
-    return { -4, 0, 0 }
-end
-local filtered_directory = nil
-if directory then
-    if directory_ttl <= 0 then
-        filtered_directory = false
-    else
-        local directory_ok, publication = pcall(cjson.decode, directory)
-        if not directory_ok or type(publication) ~= 'table'
-            or type(publication.registrations) ~= 'table' then return { -4, 0, 0 } end
-        local retained = {}
-        for _, registration in ipairs(publication.registrations) do
-            if not (registration.name == ARGV[1] and registration.machine == ARGV[4]
-                and registration.session_id == ARGV[8]) then
-                retained[#retained + 1] = registration
-            end
-        end
-        publication.registrations = retained
-        if #retained == 0 then
-            filtered_directory = '{"revision":' .. string.format('%.0f', publication.revision)
-                .. ',"registrations":[]}'
-        else
-            filtered_directory = cjson.encode(publication)
-        end
-    end
-end
-
--- Validate every in-flight header before the first write. A malformed row is
--- retained for manual reconciliation instead of being dropped during cleanup.
-local queued = redis.call('LRANGE', KEYS[4], 0, -1)
-local inflight = redis.call('LRANGE', KEYS[5], 0, -1)
-local entries = {}
-for _, entry in ipairs(queued) do entries[#entries + 1] = entry end
-for _, row in ipairs(inflight) do
-    local id, who, deadline, entry = parse(row)
-    if not id then return { -3, 0, 0 } end
-    entries[#entries + 1] = entry
-end
-
-local now = now_ms('')
-for _, entry in ipairs(entries) do
-    receipt_append(entry, 'dead_lettered', now, nil, 'undeliverable')
-    receipt_finish(entry, now, false)
-    local core = split_count(entry)
-    redis.call('RPUSH', KEYS[6], core)
-end
-if #entries > 0 then
-    retain_dead_letters(KEYS[6])
-    local over = redis.call('LLEN', KEYS[6]) - tonumber(ARGV[7])
-    if over > 0 then redis.call('LTRIM', KEYS[6], -tonumber(ARGV[7]), -1) end
-end
-redis.call('DEL', KEYS[4], KEYS[5])
--- In-flight rows are settled only after the exact provider readback above proves
--- this sandbox is stopped/deleted/absent; active sandboxes returned before writes.
-redis.call('HDEL', KEYS[1], ARGV[1])
-if filtered_directory == false then
-    redis.call('DEL', KEYS[9])
-elseif filtered_directory then
-    redis.call('SET', KEYS[9], filtered_directory, 'PX', directory_ttl)
-end
--- Fence observations that started before this retirement. They cannot publish
--- their still-stale Herdr view after the directory snapshot was filtered.
-local fence = redis.call('INCR', KEYS[10])
-redis.call('SET', KEYS[11], fence)
--- Keep the immutable handle and lane mapping as tombstones so the run's unique
--- address cannot be rebound to another sandbox or thread.
-return { 1, #entries, #inflight }
-"#;
-
-static UNREGISTER_OPEN_SHELL_SCRIPT: std::sync::LazyLock<redis::Script> =
-    std::sync::LazyLock::new(|| {
-        redis::Script::new(&inflight::script(
-            include_str!("store/lua/common.lua"),
-            UNREGISTER_OPEN_SHELL,
-        ))
-    });
-
-const REGISTER_ORDINARY: &str = r#"
-if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then return -1 end
-if ARGV[2] ~= '' then
-  local current = redis.call('HGET', KEYS[3], ARGV[2])
-  if current and current ~= ARGV[1] then return -1 end
-end
-redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
-return 1
-"#;
 
 /// Key prefix used in production. Tests use their own so they can share one Redis.
 pub const DEFAULT_PREFIX: &str = "ixr:v3:";
@@ -347,21 +147,26 @@ mod inflight;
 mod inflight_fault_tests;
 mod keys;
 mod lane;
+mod machine_commit;
 mod moves;
+mod native_credentials;
 mod native_operation;
 mod orders;
 #[cfg(test)]
 mod pop_budget_tests;
 mod program;
 mod recovery;
+mod registration;
+mod replay;
+mod retention;
+mod route_attempts;
 mod validity;
 pub use recovery::{RecoveryMode, RecoveryOutcome, RecoveryRequest};
+pub use replay::ReplayRequest;
 pub(crate) mod receipts;
 mod scan;
 mod status;
 mod stranded;
-#[cfg(test)]
-mod stranded_fault_tests;
 mod work;
 
 pub use commit::{CommitOutcome, IdentityCommit};
@@ -396,6 +201,9 @@ type Connection = crate::test_support::ObservedConnection;
 
 /// A connection to the bus.
 pub struct Relay {
+    machine_policies: crate::config::MachinePolicies,
+    registration_owner: std::sync::Arc<dyn crate::native_start::RegistrationOwnerPort>,
+    directory_owner: std::sync::Arc<dyn crate::directory_observation::DirectoryObservationOwner>,
     delivery_observer: Option<crate::delivery_observation::DeliveryObserver>,
     conn: Connection,
     keys: Keys,
@@ -410,6 +218,36 @@ pub struct Relay {
 }
 
 impl Relay {
+    /// Install the actual local acquisition owner; configuration never supplies a frame.
+    pub fn with_directory_owner(
+        mut self,
+        owner: std::sync::Arc<dyn crate::directory_observation::DirectoryObservationOwner>,
+    ) -> Self {
+        self.directory_owner = owner;
+        self
+    }
+    /// Install the actual reader capability on an existing watcher connection.
+    pub fn install_directory_owner(
+        &mut self,
+        owner: std::sync::Arc<dyn crate::directory_observation::DirectoryObservationOwner>,
+    ) {
+        self.directory_owner = owner;
+    }
+    /// Install the actual native/registration owning input port. All normal
+    /// admission, observation, claim and retention adapters invoke this port.
+    pub fn with_registration_owner(
+        mut self,
+        owner: std::sync::Arc<dyn crate::native_start::RegistrationOwnerPort>,
+    ) -> Self {
+        self.registration_owner = owner;
+        self
+    }
+    /// Bind qualified owning policies to this adapter. The caller owns their
+    /// approval/readback; no default or legacy registration can supply them.
+    pub fn with_machine_policies(mut self, policies: crate::config::MachinePolicies) -> Self {
+        self.machine_policies = policies;
+        self
+    }
     /// Attach a per-connection observer for actual delivery producer boundaries.
     pub fn with_delivery_observer(
         mut self,
@@ -451,6 +289,11 @@ impl Relay {
         #[cfg(feature = "test-support")]
         let conn = Connection::new(conn);
         Ok(Self {
+            machine_policies: Default::default(),
+            registration_owner: std::sync::Arc::new(crate::native_start::NativeV1RegistrationPort),
+            directory_owner: std::sync::Arc::new(
+                crate::directory_observation::UnavailableDirectoryOwner,
+            ),
             delivery_observer: None,
             conn,
             keys: Keys::new(DEFAULT_PREFIX),
@@ -496,32 +339,17 @@ impl Relay {
         Ok(())
     }
 
-    /// Adds or refreshes a session-bound lead registration.
-    #[implements("FR-19430-AC-7")]
+    /// Normalize an observed session through the owning M16 admission port.
+    #[implements("FR-1576-AC-1", "FR-1576-AC-2")]
     pub fn register(&mut self, reg: &Registration) -> Result<()> {
-        // A claimed place selects only a collision-refusal key, never routing proof.
-        let lane = reg.place.as_ref().map_or_else(String::new, |place| {
-            place.tab_address(&reg.machine).to_string()
-        });
-        let reply: i64 = redis::Script::new(REGISTER_ORDINARY)
-            .key(self.keys.agents_key())
-            .key(self.keys.openshell_recipients_key())
-            .key(self.keys.openshell_lanes_key())
-            .arg(reg.name.as_str())
-            .arg(lane)
-            .arg(encode(reg))
-            .invoke(&mut self.conn)?;
-        if reply < 0 {
-            return Err(Error::UnverifiedEnrollment {
-                reason: "ordinary registration conflicts with a current OpenShell identity".into(),
-            });
-        }
-        Ok(())
+        self.normalize_registration_observation(
+            crate::native_start::RegistrationObservationKind::NativeStart,
+            reg,
+        )
     }
 
-    /// Registers a sandboxed Codex lead from the exact handle emitted by SPAWN.
-    /// The ordinary agent hash remains the public directory record; the target
-    /// hash holds the immutable OpenShell execution coordinates for the watcher.
+    /// Admit the exact SPAWN handle through M16 and retain its qualified private
+    /// credential record. The owning watcher separately publishes M15.
     #[implements("FR-19430-AC-1", "FR-19430-AC-7")]
     pub fn register_openshell(
         &mut self,
@@ -604,53 +432,19 @@ impl Relay {
             client_profile: client_profile.cloned(),
             exec_env: exec_env.to_vec(),
         };
-        let tab = address.tab().ok_or_else(|| Error::UnverifiedEnrollment {
-            reason: "OpenShell recipient lane has no tab".into(),
-        })?;
-        let reply: i64 = redis::Script::new(REGISTER_OPEN_SHELL)
-            .key(self.keys.agents_key())
-            .key(self.keys.openshell_recipients_key())
-            .key(self.keys.openshell_lanes_key())
-            .arg(reg.name.as_str())
-            .arg(address.to_string())
-            .arg(encode(reg))
-            .arg(encode(&registration))
-            .arg(address.server())
-            .arg(address.workspace())
-            .arg(tab)
-            .arg(
-                prior_run_token
-                    .map(openshell_run_token_verifier)
-                    .unwrap_or_default(),
-            )
-            .invoke(&mut self.conn)?;
-        match reply {
-            0 | 1 => {}
-            -3 => {
-                return Err(Error::UnverifiedEnrollment {
-                    reason: "OpenShell lane conflicts with an ordinary identity".into(),
-                });
-            }
-            -4 => {
-                return Err(Error::UnverifiedEnrollment {
-                    reason: "re-registering this OpenShell run requires its current run token"
-                        .into(),
-                });
-            }
-            _ => {
-                return Err(Error::UnverifiedEnrollment {
-                    reason: "OpenShell registration conflicts with an existing identity".into(),
-                });
-            }
-        }
-        Ok(())
+        let mut observation = crate::native_start::RegistrationObservation::without_generation(
+            crate::native_start::RegistrationObservationKind::NativeStart,
+            reg,
+        );
+        observation.native_target = Some(target.clone());
+        self.observe_registration_source(observation)?
+            .result
+            .map_err(Error::from)?;
+        self.commit_native_credentials(&reg.name, &registration, prior_run_token)
     }
 
-    /// Retires only the exact native registration named by its immutable handle
-    /// and matching provider readback. Queued mail is dead-lettered; in-flight
-    /// mail is settled only after the provider proves the sandbox stopped or absent.
-    /// The recipient record stays as a tombstone so the run-unique lane cannot be
-    /// rebound to different sandbox coordinates.
+    /// Submit exact native/provider retirement evidence to M16. A selected
+    /// retirement retains originals and requests M22 recovery without settlement.
     #[implements("FR-19430-AC-1", "FR-19430-AC-7", "FR-19430-AC-8")]
     pub fn unregister_openshell(
         &mut self,
@@ -660,9 +454,8 @@ impl Relay {
         self.unregister_openshell_with_run_token(recipient, proof, None)
     }
 
-    /// Retires a native run after gateway loss only when the run presents the
-    /// exact token minted during registration. Reachable provider readbacks keep
-    /// their existing lifecycle-proof path.
+    /// Verify withdrawal consent transiently, then separately qualify the exact
+    /// provider/native retirement evidence. A token or outage alone cannot retire.
     #[implements("FR-19430-AC-7", "FR-19430-AC-8")]
     pub fn unregister_openshell_with_run_token(
         &mut self,
@@ -683,146 +476,115 @@ impl Relay {
         let machine: MachineName = address.server().parse()?;
         let session: SessionId = recipient.thread_id.parse()?;
         let name = AgentName::for_session(&machine, &session);
-        let tab = address.tab().ok_or_else(|| Error::UnverifiedEnrollment {
-            reason: "OpenShell recipient lane has no tab".into(),
-        })?;
-        let result: (i64, usize, usize) = UNREGISTER_OPEN_SHELL_SCRIPT
-            .key(self.keys.agents_key())
-            .key(self.keys.openshell_recipients_key())
-            .key(self.keys.openshell_lanes_key())
-            .key(self.keys.inbox_key(&name))
-            .key(self.keys.inflight_key(&name))
-            .key(self.keys.dead_letter_key(&name))
-            .key(self.keys.receipt_stream_key())
-            .key(self.keys.receipt_meta_key())
-            .key(self.keys.directory_key(&machine))
-            .key(self.keys.directory_sequence_key(&machine))
-            .key(self.keys.directory_committed_key(&machine))
-            .arg(name.as_str())
-            .arg(address.to_string())
-            .arg(encode(recipient))
-            .arg(address.server())
-            .arg(address.workspace())
-            .arg(tab)
-            .arg(inflight::DEAD_LETTER_CAP)
-            .arg(recipient.thread_id.as_str())
-            .arg(match proof.state {
-                crate::OpenShellLifecycleState::Active => "active",
-                crate::OpenShellLifecycleState::Stopped => "stopped",
-                crate::OpenShellLifecycleState::Absent => "absent",
-                crate::OpenShellLifecycleState::GatewayUnreachable => "unreachable",
-            })
-            .arg(
-                run_token
-                    .map(openshell_run_token_verifier)
-                    .unwrap_or_default(),
+        let Some(registration) = self.machine_metadata(&name)? else {
+            return Err(crate::machine::Rejection::new(
+                crate::machine::RejectionCode::EvidenceUnknown,
+                "native retirement has no current M16 metadata",
             )
-            .arg(self.keys.receipt_stream_key())
-            .arg(self.keys.receipt_meta_key())
-            .invoke(&mut self.conn)?;
-        match result {
-            (0, dead_lettered, pending) => Ok((false, dead_lettered, pending)),
-            (1, dead_lettered, pending) => Ok((true, dead_lettered, pending)),
-            (-1, _, _) => Err(Error::InflightUnreadable { lead: name }),
-            (-3, _, _) => Err(Error::InflightUnreadable { lead: name }),
-            (-5, _, _) => Err(Error::UnverifiedEnrollment {
-                reason: "active OpenShell delivery is still in flight; unregister refused".into(),
-            }),
-            (-6, _, _) => Err(Error::UnverifiedEnrollment {
-                reason: "unreachable OpenShell gateway requires this run's exact token".into(),
-            }),
-            (-7, _, _) => Err(Error::UnverifiedEnrollment {
-                reason: "OpenShell delivery is still in flight while its gateway is unreachable; unregister refused".into(),
-            }),
-            (-4, _, _) => Err(Error::UnverifiedEnrollment {
-                reason: "leased directory snapshot is unreadable; unregister refused".into(),
-            }),
-            _ => Err(Error::UnverifiedEnrollment {
-                reason: "OpenShell handle does not match the current run registration".into(),
-            }),
+            .into());
+        };
+        let Some(target) = self.machine_native_target(&name)? else {
+            return Err(crate::machine::Rejection::new(
+                crate::machine::RejectionCode::EvidenceUnknown,
+                "native retirement has no exact owning provider target",
+            )
+            .into());
+        };
+        if target != *recipient {
+            return Err(Error::UnverifiedEnrollment {
+                reason: "retirement target changed native generation".into(),
+            });
         }
+        if let Some(state) = self.registration_for_queue(&name)?
+            && state.binding.status == crate::machine::RegistrationStatus::Retired
+            && self
+                .registration_revision_original(&state.binding.identity, state.binding.revision)?
+                .is_some_and(|original| {
+                    original.event.kind == crate::registration::Kind::RegistrationRetired
+                        && original.event.native == state.binding.native
+                        && original.disposition.source == "M16-T19"
+                        && original.disposition.status
+                            == crate::machine::RegistrationStatus::Retired
+                })
+        {
+            return Ok((true, 0, 0));
+        }
+        let mut observation = crate::native_start::RegistrationObservation::without_generation(
+            crate::native_start::RegistrationObservationKind::Retirement,
+            &registration,
+        );
+        observation.native_target = Some(target);
+        observation.retirement = Some(proof.clone());
+        observation.withdrawal = run_token
+            .map(|credential| {
+                self.registration_owner
+                    .verify_withdrawal(recipient, credential)
+            })
+            .transpose()
+            .map_err(|gap| {
+                let mut rejection = crate::machine::Rejection::new(
+                    crate::machine::RejectionCode::EvidenceUnknown,
+                    "native owner withdrawal verification unavailable",
+                );
+                rejection.gaps.push(gap);
+                Error::from(rejection)
+            })?;
+        let transition = self.observe_registration_source(observation)?.result?;
+        // M22 retains settlement authority. Selecting retirement cannot claim
+        // dead letters, provider termination or in-flight completion here.
+        Ok((
+            transition.next.binding.status == crate::machine::RegistrationStatus::Retired,
+            0,
+            0,
+        ))
     }
 
     /// The names of the current native registrations, leaving retired queues available
     /// for already in-flight settlement without publishing their old lane bindings.
     pub fn current_openshell_names(&mut self) -> Result<std::collections::HashSet<AgentName>> {
-        let (names, registered): (Vec<String>, Vec<String>) = redis::pipe()
-            .cmd("HVALS")
-            .arg(self.keys.openshell_lanes_key())
-            .cmd("HKEYS")
-            .arg(self.keys.agents_key())
-            .query(&mut self.conn)?;
-        let registered = registered
+        Ok(self
+            .agents()?
+            .registrations
             .into_iter()
-            .collect::<std::collections::HashSet<_>>();
-        names
-            .into_iter()
-            .filter(|name| registered.contains(name))
-            .map(|name| {
-                name.parse().map_err(|_| Error::UnverifiedEnrollment {
-                    reason: "current OpenShell lane index contains an invalid agent name".into(),
-                })
-            })
-            .collect()
+            .filter(|registration| registration.kind == crate::OPENSHELL_KIND)
+            .map(|registration| registration.name)
+            .collect())
     }
 
-    /// Native identities whose lane has moved to another registration. Their
-    /// queue and handle remain as tombstones so old mail can be settled without
-    /// publishing or delivering through the retired identity.
+    /// Non-Live native queues retain their immutable handle for original custody.
     pub fn retired_openshell_names(&mut self) -> Result<std::collections::HashSet<AgentName>> {
-        let registrations: HashMap<String, String> =
-            self.conn.hgetall(self.keys.openshell_recipients_key())?;
-        let registered: std::collections::HashSet<String> =
-            self.conn.hkeys(self.keys.agents_key())?;
         let mut retired = std::collections::HashSet::new();
-        for (name, raw) in registrations {
-            let name: AgentName = name.parse().map_err(|_| Error::UnverifiedEnrollment {
-                reason: "retired OpenShell identity has an invalid name".into(),
-            })?;
-            let registration: crate::OpenShellRegistration =
-                decode(&self.keys.openshell_recipients_key(), &raw)?;
-            let current: Option<String> = self.conn.hget(
-                self.keys.openshell_lanes_key(),
-                &registration.recipient.lane,
-            )?;
-            if current.as_deref() != Some(name.as_str()) || !registered.contains(name.as_str()) {
-                retired.insert(name);
+        for host in self.machine_hosts()? {
+            for queue in self.machine_host_queues(&host)? {
+                if self.machine_native_target(&queue)?.is_some()
+                    && self.current_registration(&queue)?.is_none()
+                {
+                    retired.insert(queue);
+                }
             }
         }
         Ok(retired)
     }
 
-    /// Reads the native target associated with one OpenShell registration.
+    /// Read the owning native handle, including a non-Live original's tombstone.
     pub fn openshell_recipient(
         &mut self,
         name: &AgentName,
     ) -> Result<Option<crate::OpenShellRecipient>> {
-        let raw: Option<String> = self
-            .conn
-            .hget(self.keys.openshell_recipients_key(), name.as_str())?;
-        raw.map(|raw| {
-            decode::<crate::OpenShellRegistration>(&self.keys.openshell_recipients_key(), &raw)
-                .map(|registration| registration.recipient)
-        })
-        .transpose()
+        self.machine_native_target(name)
     }
 
-    /// Explicit launch-manifest environment for one current native recipient.
+    /// Explicit launch environment of the exact owning native generation.
     pub fn openshell_exec_env(
         &mut self,
         name: &AgentName,
     ) -> Result<Option<Vec<crate::OpenShellExecEnv>>> {
-        let raw: Option<String> = self
-            .conn
-            .hget(self.keys.openshell_recipients_key(), name.as_str())?;
-        raw.map(|raw| {
-            decode::<crate::OpenShellRegistration>(&self.keys.openshell_recipients_key(), &raw)
-                .map(|registration| registration.exec_env)
-        })
-        .transpose()
+        Ok(self
+            .private_native_credentials(name)?
+            .map(|target| target.exec_env))
     }
 
-    /// Reads the exact registered client profile for one native handle.
+    /// Read the profile only for the exact owning native handle.
     pub fn openshell_client_profile(
         &mut self,
         recipient: &crate::OpenShellRecipient,
@@ -830,21 +592,16 @@ impl Relay {
         let address = recipient.validate()?;
         let machine: MachineName = address.server().parse()?;
         let session: SessionId = recipient.thread_id.parse()?;
-        let name = AgentName::for_session(&machine, &session);
-        let raw: Option<String> = self
-            .conn
-            .hget(self.keys.openshell_recipients_key(), name.as_str())?;
-        let Some(raw) = raw else {
+        let queue = AgentName::for_session(&machine, &session);
+        let Some(target) = self.private_native_credentials(&queue)? else {
             return Ok(None);
         };
-        let registration: crate::OpenShellRegistration =
-            decode(&self.keys.openshell_recipients_key(), &raw)?;
-        if registration.recipient != *recipient {
+        if target.recipient != *recipient {
             return Err(Error::UnverifiedEnrollment {
-                reason: "OpenShell client profile does not match the exact handle".into(),
+                reason: "profile read names another native generation".into(),
             });
         }
-        Ok(registration.client_profile)
+        Ok(target.client_profile)
     }
 
     /// Stores explicitly supplied capacity for one server with a Redis timestamp.
@@ -937,43 +694,17 @@ impl Relay {
     /// One undecodable record (written by a binary whose format this one cannot
     /// read, or by hand) must not hide every other lead from a mixed-version
     /// fleet, so it is reported in [`AgentList::skipped`] and the rest come back.
+    #[implements("FR-1576-AC-1", "FR-1576-AC-2", "FR-008-AC-4", "FR-008-AC-7")]
     pub fn agents(&mut self) -> Result<AgentList> {
-        let key = self.keys.agents_key();
-        // Bytes, not `String`: a record (or field) that is not UTF-8 must be
-        // skipped and reported like any other undecodable record, not fail
-        // the read of every lead (FR-008-AC-4).
-        let raw: Vec<(Vec<u8>, Vec<u8>)> = self.conn.hgetall(&key)?;
-        let mut registrations: Vec<Registration> = Vec::with_capacity(raw.len());
-        let mut skipped = Vec::new();
-        for (field, json) in raw {
-            match serde_json::from_slice(&json) {
-                Ok(reg) => registrations.push(reg),
-                Err(source) => skipped.push(SkippedRegistration {
-                    field: String::from_utf8_lossy(&field).into_owned(),
-                    error: Error::Decode {
-                        key: key.clone(),
-                        source,
-                    },
-                    raw: json,
-                }),
-            }
-        }
-        registrations.sort_by(|a, b| a.name.cmp(&b.name));
-        skipped.sort_by(|a, b| a.field.cmp(&b.field));
-        Ok(AgentList {
-            registrations,
-            skipped,
-        })
+        self.machine_inventory(None, true)
     }
 
-    /// One registered lead's entry, or `None` if `name` has never
-    /// registered. Used by AGE-2018's derived-name collision check: before
-    /// registering under a name derived from herdr location, look up
-    /// whether it's already live under a different machine.
+    /// Current Live M16 metadata; legacy registry rows grant no authority.
+    #[implements("FR-1576-AC-1", "FR-1576-AC-2")]
     pub fn agent(&mut self, name: &AgentName) -> Result<Option<Registration>> {
-        let key = self.keys.agents_key();
-        let raw: Option<Vec<u8>> = self.conn.hget(&key, name.as_str())?;
-        raw.map(|json| decode_bytes(&key, &json)).transpose()
+        Ok(self
+            .current_registration(name)?
+            .map(|current| current.metadata))
     }
 
     /// [`Relay::agent`] that tells "registered but unreadable" from an error:
@@ -1014,9 +745,9 @@ impl Relay {
         Ok(regs)
     }
 
-    /// Remove a registration only when its last-seen value still matches.
-    /// Concurrent session refreshes are preserved.
-    #[implements("FR-008-AC-6")]
+    /// Request M16 retention with a qualified final custody cut. The observed
+    /// last-seen value remains diagnostic and supplies no removal authority.
+    #[implements("FR-1576-AC-1", "FR-1576-AC-3")]
     pub fn prune(
         &mut self,
         name: &AgentName,
@@ -1025,12 +756,12 @@ impl Relay {
         self.prune_observed(name, seen_last_seen_ms, false)
     }
 
-    /// Prunes the observed registration only if queued and in-flight mail are
-    /// still empty in the same atomic operation. Concurrent sends are preserved.
+    /// Request the same M16 retention authority; empty lists alone cannot prove
+    /// final managed/Fleet/native/wake custody or settle an original operation.
     ///
     /// # Errors
     /// Fails when Redis cannot inspect the registry or mail lists.
-    #[implements("FR-008-AC-6")]
+    #[implements("FR-1576-AC-1", "FR-1576-AC-3")]
     pub fn prune_if_empty(
         &mut self,
         name: &AgentName,
@@ -1043,39 +774,32 @@ impl Relay {
     fn prune_observed(
         &mut self,
         name: &AgentName,
-        seen_last_seen_ms: i64,
-        require_empty: bool,
+        _seen_last_seen_ms: i64,
+        _require_empty: bool,
     ) -> Result<Option<Vec<AgentName>>> {
-        // Returns false on a changed record, otherwise an empty success payload.
-        const SCRIPT: &str = r"
-            if #KEYS > 1 and (redis.call('LLEN', KEYS[2]) > 0 or redis.call('LLEN', KEYS[3]) > 0) then return false end
-            local raw = redis.call('HGET', KEYS[1], ARGV[1])
-            if not raw then return false end
-            local ok, reg = pcall(cjson.decode, raw)
-            if not ok or type(reg) ~= 'table'
-                or reg.last_seen_ms ~= tonumber(ARGV[2]) then
-                return false
-            end
-            redis.call('HDEL', KEYS[1], ARGV[1])
-            return {}";
-        let script = redis::Script::new(SCRIPT);
-        let mut invocation = script.prepare_invoke();
-        invocation.key(self.keys.agents_key());
-        if require_empty {
-            invocation
-                .key(self.keys.inbox_key(name))
-                .key(self.keys.inflight_key(name));
+        let Some(registration) = self.machine_metadata(name)? else {
+            return Ok(None);
+        };
+        let observation = crate::native_start::RegistrationObservation::without_generation(
+            crate::native_start::RegistrationObservationKind::Prune,
+            &registration,
+        );
+        let transition = self.observe_registration_source(observation)?.result?;
+        if transition
+            .effects
+            .iter()
+            .any(|effect| effect.kind == crate::registration::EffectKind::RefuseCustody)
+        {
+            return Err(crate::machine::Rejection::new(
+                crate::machine::RejectionCode::Blocked,
+                "M16 retention refused unresolved custody",
+            )
+            .into());
         }
-        let removed: Option<Vec<String>> = invocation
-            .arg(name.as_str())
-            .arg(seen_last_seen_ms)
-            .invoke(&mut self.conn)?;
-        Ok(removed.map(|removed| {
-            let mut ids: Vec<AgentName> =
-                removed.into_iter().filter_map(|a| a.parse().ok()).collect();
-            ids.sort();
-            ids
-        }))
+        Ok(
+            (transition.next.binding.status == crate::machine::RegistrationStatus::Pruned)
+                .then(|| vec![transition.next.binding.queue]),
+        )
     }
 
     /// Read suppression and the session queue in one atomic request/reply.
@@ -1097,26 +821,28 @@ if type(cached) == 'table' and cached.err then cached = false end
 local suppressed = redis.call('EXISTS', KEYS[1])
 redis.call('EXPIRE', KEYS[1], ARGV[1])
 redis.call('EXPIRE', KEYS[2], ARGV[1])
-local registration = false
-if cached then
-  registration = redis.pcall('HGET', KEYS[3], cached)
-  if type(registration) == 'table' then registration = false end
-end
-return {suppressed, cached, registration}
+return {suppressed, cached}
 "#;
-        let (suppressed, name, registration): (bool, Option<String>, Option<String>) =
-            redis::cmd("EVAL")
-                .arg(SCRIPT)
-                .arg(3)
-                .arg(self.keys.suppressed_key(session_id))
-                .arg(self.keys.session_key(session_id))
-                .arg(self.keys.agents_key())
-                .arg(SESSION_TTL_SECS)
-                .query(&mut self.conn)?;
+        let (suppressed, name): (bool, Option<String>) = redis::cmd("EVAL")
+            .arg(SCRIPT)
+            .arg(2)
+            .arg(self.keys.suppressed_key(session_id))
+            .arg(self.keys.session_key(session_id))
+            .arg(SESSION_TTL_SECS)
+            .query(&mut self.conn)?;
+        let name: Option<AgentName> = name.and_then(|name| name.parse().ok());
+        let registration = name
+            .as_ref()
+            .map(|name| self.agent(name))
+            .transpose()?
+            .flatten()
+            .filter(|registration| registration.session_id.as_ref() == Some(session_id));
         Ok(SessionProbe {
             suppressed,
-            name: name.and_then(|s| s.parse().ok()),
-            registration: registration.and_then(|json| serde_json::from_str(&json).ok()),
+            name: registration
+                .as_ref()
+                .map(|registration| registration.name.clone()),
+            registration,
         })
     }
 
@@ -1303,54 +1029,44 @@ return added
     ) -> Result<Vec<AgentName>> {
         Self::validate_external_message(msg)?;
         Self::validate_message(msg)?;
-        let agents_key = self.keys.agents_key();
-        let recipients = match &msg.to {
-            Target::Agent(name) => {
-                let canonical = name.clone();
-                let known: bool = self.conn.hexists(&agents_key, canonical.as_str())?;
-                if !known {
-                    return Err(Error::UnknownAgent(name.clone()));
+        match &msg.to {
+            Target::All => self.send_directory_broadcast_with_validity(msg, valid_for),
+            Target::Agent(queue) => {
+                let current = self
+                    .current_registration(queue)?
+                    .ok_or_else(|| Error::UnknownAgent(queue.clone()))?;
+                let DirectoryRead::Unique(recipient) =
+                    self.directory_recipient(&current.binding.address)?
+                else {
+                    return Err(Error::DirectoryChanged);
+                };
+                if recipient.registration.name != *queue {
+                    return Err(Error::DirectoryChanged);
                 }
-                vec![canonical]
+                self.send_directory_with_validity(msg, &recipient, valid_for)
             }
-            Target::All => {
-                let names: Vec<Vec<u8>> = self.conn.hkeys(&agents_key)?;
-                let mut names = names
-                    .into_iter()
-                    .filter_map(|n| String::from_utf8(n).ok()?.parse::<AgentName>().ok())
-                    .filter(|n| *n != msg.from)
-                    .collect::<Vec<_>>();
-                let registrations = self.agents()?.registrations;
-                names.retain(|id| {
-                    !registrations.iter().any(|r| {
-                        &r.name == id
-                            && r.full_address().is_some_and(|a| {
-                                a.to_string().eq_ignore_ascii_case(msg.from.as_str())
-                            })
-                    })
-                });
-                names.sort();
-                names
-            }
-        };
-
-        // Snapshot the public recipient while retaining the immutable queue ID
-        // solely for enqueueing. History must not change when a tab is renamed.
-        let mut stored = msg.clone();
-        if let Target::Agent(id) = &msg.to
-            && id.as_str().starts_with("session/")
-            && let Some(address) = self.agent(id)?.and_then(|r| r.full_address())
-        {
-            stored.to = Target::Agent(address.to_string().parse()?);
         }
-        self.enqueue_receipted_with_validity(&stored, &recipients, &[], None, valid_for)?;
-        Ok(recipients)
     }
 
     /// Queues one direct message once for a stable operation key. The enqueue,
     /// receipt, and idempotency marker share the same Redis script.
     #[implements("FR-19430-AC-4", "FR-081-AC-2")]
     pub fn send_once(&mut self, msg: &Message, idempotency_key: &str) -> Result<bool> {
+        Ok(self
+            .send_once_with_validity(msg, idempotency_key, Default::default())?
+            .1)
+    }
+
+    /// Queues one direct message once for a stable operation key, with the
+    /// ordinary Relay validity policy. The inbox append, expiry metadata,
+    /// receipt and idempotency marker share the same Redis script.
+    #[implements("FR-081-AC-2", "FR-081-AC-6", "FR-1575-AC-2")]
+    pub fn send_once_with_validity(
+        &mut self,
+        msg: &Message,
+        idempotency_key: &str,
+        valid_for: crate::validity::ValidFor,
+    ) -> Result<(String, bool)> {
         Self::validate_external_message(msg)?;
         Self::validate_message(msg)?;
         if idempotency_key.is_empty()
@@ -1366,26 +1082,378 @@ return added
                 reason: "idempotent relay send requires one direct target".into(),
             });
         };
-        if !self
-            .conn
-            .hexists::<_, _, bool>(self.keys.agents_key(), name.as_str())?
-        {
-            return Err(Error::UnknownAgent(name.clone()));
+        let (sender, sender_fences) = self.current_send_sender(&msg.from)?;
+        let sender_identity = encode(&sender.binding.identity);
+        let operation_key = Self::scoped_send_key(idempotency_key, &sender_identity);
+        if let Some(original_id) = self.send_request_original(&operation_key)? {
+            self.validate_send_request_original(
+                &original_id,
+                msg,
+                name,
+                &operation_key,
+                valid_for,
+            )?;
+            return Ok((original_id, false));
+        }
+        let current = self
+            .current_registration(name)?
+            .ok_or_else(|| Error::UnknownAgent(name.clone()))?;
+        let DirectoryRead::Unique(recipient) =
+            self.directory_recipient(&current.binding.address)?
+        else {
+            return Err(Error::DirectoryChanged);
+        };
+        if recipient.registration.name != *name {
+            return Err(Error::DirectoryChanged);
         }
         let mut stored = msg.clone();
-        if name.as_str().starts_with("session/")
-            && let Some(address) = self
-                .agent(name)?
-                .and_then(|registration| registration.full_address())
-        {
-            stored.to = Target::Agent(address.to_string().parse()?);
-        }
-        self.enqueue_receipted(
+        stored.to = Target::Agent(recipient.proof.address.to_string().parse()?);
+        let mut fences = sender_fences;
+        fences.extend(recipient.fences.clone());
+        let queued = self.enqueue_receipted_with_validity(
             &stored,
             std::slice::from_ref(name),
-            &[],
-            Some(idempotency_key),
-        )
+            &fences,
+            Some(&operation_key),
+            valid_for,
+        )?;
+        let original_id: Option<String> = redis::cmd("HGET")
+            .arg(self.keys.openshell_replies_key())
+            .arg(&operation_key)
+            .query(&mut self.conn)?;
+        let Some(original_id) = original_id else {
+            return Err(Error::DirectoryChanged);
+        };
+        if !queued {
+            self.validate_send_request_original(
+                &original_id,
+                msg,
+                name,
+                &operation_key,
+                valid_for,
+            )?;
+        }
+        Ok((original_id, queued))
+    }
+
+    fn scoped_send_key(request_key: &str, sender_identity: &str) -> String {
+        let mut digest = Sha256::new();
+        digest.update(sender_identity.as_bytes());
+        digest.update([0]);
+        digest.update(request_key.as_bytes());
+        let suffix = digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        format!("m17:{suffix}")
+    }
+
+    fn send_request_original(&mut self, key: &str) -> Result<Option<String>> {
+        redis::cmd("HGET")
+            .arg(self.keys.openshell_replies_key())
+            .arg(key)
+            .query(&mut self.conn)
+            .map_err(Into::into)
+    }
+
+    fn validate_send_request_original(
+        &mut self,
+        original_id: &str,
+        requested: &Message,
+        recipient: &AgentName,
+        operation_key: &str,
+        valid_for: crate::validity::ValidFor,
+    ) -> Result<()> {
+        let rows: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
+            .arg(self.keys.log_key())
+            .arg(original_id)
+            .arg(original_id)
+            .arg("COUNT")
+            .arg(1)
+            .query(&mut self.conn)?;
+        let original = rows
+            .ids
+            .first()
+            .and_then(|row| row.get::<String>("msg"))
+            .ok_or(Error::DeliveryPreparation(
+                "send request original is unavailable",
+            ))?;
+        let original_bytes = original.as_bytes();
+        let validity = receipts::entry_validity(original_bytes)?.ok_or(
+            Error::DeliveryPreparation("send request original has no admitted validity"),
+        )?;
+        let original_duration = validity
+            .expires_at_ms
+            .checked_sub(validity.admitted_at_ms)
+            .ok_or(Error::DeliveryPreparation(
+                "send request original has invalid admitted validity",
+            ))?;
+        let original = receipts::decode_message(original_bytes)
+            .map_err(|_| Error::DeliveryPreparation("send request original is unreadable"))?;
+        let binding_raw: Option<String> = self.conn.hget(
+            self.keys.openshell_replies_key(),
+            format!("{operation_key}:recipient-binding"),
+        )?;
+        let binding_raw = binding_raw.ok_or(Error::DeliveryPreparation(
+            "send request original has no persisted recipient binding",
+        ))?;
+        let pinned: crate::machine::RegistrationBindingRef = serde_json::from_str(&binding_raw)
+            .map_err(|_| {
+                Error::DeliveryPreparation("send request recipient binding is unreadable")
+            })?;
+        let target = self
+            .queued_receipt_target(original_id)?
+            .ok_or(Error::DeliveryPreparation(
+                "send request original receipt is unavailable",
+            ))?;
+        let stored_target_matches = match &original.to {
+            Target::Agent(target) => {
+                target.as_str() == pinned.address.to_string() || target == recipient
+            }
+            Target::All => false,
+        };
+        if original.from != requested.from
+            || original.text != requested.text
+            || original.forwarded != requested.forwarded
+            || original.assignment != requested.assignment
+            || target != recipient.as_str()
+            || !stored_target_matches
+            || pinned.queue != *recipient
+            || original_duration != valid_for.duration_ms()
+        {
+            return Err(Error::DeliveryPreparation(
+                "send idempotency key conflicts with its original request",
+            ));
+        }
+        if let Some(current) = self.current_registration(recipient)?
+            && (pinned.address != current.binding.address
+                || pinned.identity != current.binding.identity
+                || pinned.native != current.binding.native)
+        {
+            return Err(Error::DeliveryPreparation(
+                "send idempotency recipient binding changed since the original enqueue",
+            ));
+        }
+        Ok(())
+    }
+
+    fn current_send_sender(
+        &mut self,
+        sender: &AgentName,
+    ) -> Result<(
+        crate::machine::CurrentRegistration,
+        Vec<(String, PublicationFence)>,
+    )> {
+        if let Some(current) = self.current_registration_with_fences(sender)? {
+            return Ok(current);
+        }
+        let address = sender.as_str().parse().map_err(|_| {
+            Error::DeliveryPreparation("send sender is not a verified full address")
+        })?;
+        self.current_registration_at_address(&address)?
+            .ok_or(Error::DeliveryPreparation(
+                "send sender has no unique current M16 binding",
+            ))
+    }
+
+    /// Queues a broadcast against one persisted audience. A retry uses that
+    /// original recipient set and resumes each direct operation independently.
+    #[implements("FR-1580-AC-4", "FR-081-AC-2")]
+    pub fn send_broadcast_once_with_validity(
+        &mut self,
+        msg: &Message,
+        idempotency_key: &str,
+        valid_for: crate::validity::ValidFor,
+    ) -> Result<Vec<(AgentName, String, bool)>> {
+        Self::validate_external_message(msg)?;
+        Self::validate_message(msg)?;
+        if msg.to != Target::All {
+            return Err(Error::UnverifiedEnrollment {
+                reason: "idempotent broadcast requires the all target".into(),
+            });
+        }
+        if idempotency_key.is_empty()
+            || idempotency_key.len() > 512
+            || idempotency_key.chars().any(char::is_control)
+        {
+            return Err(Error::UnverifiedEnrollment {
+                reason: "invalid relay send idempotency key".into(),
+            });
+        }
+        let (sender, _) = self.current_send_sender(&msg.from)?;
+        let sender_address = sender
+            .metadata
+            .full_address()
+            .ok_or(Error::DeliveryPreparation(
+                "send sender has no full address binding",
+            ))?;
+        let sender_identity = encode(&sender.binding.identity);
+        let mut request_digest = Sha256::new();
+        request_digest.update(msg.from.as_str().as_bytes());
+        request_digest.update([0]);
+        request_digest.update(msg.text.as_bytes());
+        request_digest.update([u8::from(msg.forwarded)]);
+        request_digest.update(encode(&msg.assignment).as_bytes());
+        request_digest.update(valid_for.duration_ms().to_be_bytes());
+        let request_fingerprint = request_digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let mut operation_digest = Sha256::new();
+        operation_digest.update(sender_identity.as_bytes());
+        operation_digest.update([0]);
+        operation_digest.update(idempotency_key.as_bytes());
+        let operation_id = operation_digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let record_key = format!("m17:broadcast-audience:{operation_id}");
+        let audience_raw: Option<String> =
+            self.conn.hget(self.keys.receipt_meta_key(), &record_key)?;
+        let mut audience: Option<M17BroadcastAudience> = audience_raw
+            .map(|raw| decode(&self.keys.receipt_meta_key(), &raw))
+            .transpose()?;
+        if audience.is_none() {
+            let mut recipients = BTreeMap::new();
+            for host in self.machine_hosts()? {
+                for registration in self
+                    .published_directory_registrations(&host)?
+                    .unwrap_or_default()
+                {
+                    let Some(address) = registration.full_address() else {
+                        continue;
+                    };
+                    if sender_address == address {
+                        continue;
+                    }
+                    let Some(current) = self.current_registration(&registration.name)? else {
+                        continue;
+                    };
+                    if current.binding.address != address {
+                        continue;
+                    }
+                    recipients.insert(
+                        registration.name.clone(),
+                        M17BroadcastRecipient {
+                            queue: registration.name.clone(),
+                            address,
+                            binding: current.binding,
+                        },
+                    );
+                }
+            }
+            let candidate = M17BroadcastAudience {
+                version: 1,
+                sender: sender_identity.clone(),
+                request_fingerprint: request_fingerprint.clone(),
+                recipients: recipients.into_values().collect(),
+                dispositions: BTreeMap::new(),
+            };
+            let _: bool = self.conn.hset_nx(
+                self.keys.receipt_meta_key(),
+                &record_key,
+                encode(&candidate),
+            )?;
+            let audience_raw: Option<String> =
+                self.conn.hget(self.keys.receipt_meta_key(), &record_key)?;
+            audience = audience_raw
+                .map(|raw| decode(&self.keys.receipt_meta_key(), &raw))
+                .transpose()?;
+        }
+        let mut audience = audience.ok_or(Error::DeliveryPreparation(
+            "broadcast audience record is unavailable",
+        ))?;
+        if audience.version != 1
+            || audience.sender != sender_identity
+            || audience.request_fingerprint != request_fingerprint
+        {
+            return Err(Error::DeliveryPreparation(
+                "broadcast idempotency key conflicts with its original sender",
+            ));
+        }
+        let mut results = Vec::with_capacity(audience.recipients.len());
+        for retained in audience.recipients.clone() {
+            let name = retained.queue.clone();
+            match audience.dispositions.get(name.as_str()) {
+                Some(M17BroadcastDisposition::Queued { original_id })
+                | Some(M17BroadcastDisposition::AlreadyQueued { original_id }) => {
+                    results.push((name, original_id.clone(), false));
+                    continue;
+                }
+                Some(M17BroadcastDisposition::Refused) => {
+                    return Err(Error::DeliveryPreparation(
+                        "broadcast recipient was refused under the initial audience binding",
+                    ));
+                }
+                Some(M17BroadcastDisposition::Pending) | None => {}
+            }
+            if let Some(current) = self.current_registration(&name)?
+                && (current.binding.address != retained.address
+                    || current.binding.identity != retained.binding.identity
+                    || current.binding.native != retained.binding.native)
+            {
+                audience
+                    .dispositions
+                    .insert(name.to_string(), M17BroadcastDisposition::Refused);
+                let _: usize =
+                    self.conn
+                        .hset(self.keys.receipt_meta_key(), &record_key, encode(&audience))?;
+                return Err(Error::DeliveryPreparation(
+                    "broadcast recipient binding changed since audience capture",
+                ));
+            }
+            if !audience.dispositions.contains_key(name.as_str()) {
+                audience
+                    .dispositions
+                    .insert(name.to_string(), M17BroadcastDisposition::Pending);
+                let _: usize =
+                    self.conn
+                        .hset(self.keys.receipt_meta_key(), &record_key, encode(&audience))?;
+            }
+            let mut direct = msg.clone();
+            direct.to = Target::Agent(name.clone());
+            let mut digest = Sha256::new();
+            digest.update(idempotency_key.as_bytes());
+            digest.update([0]);
+            digest.update(name.as_str().as_bytes());
+            let suffix = digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let key = format!("agent-msg-broadcast:{suffix}");
+            match self.send_once_with_validity(&direct, &key, valid_for) {
+                Ok((original_id, queued)) => {
+                    audience.dispositions.insert(
+                        name.to_string(),
+                        if queued {
+                            M17BroadcastDisposition::Queued {
+                                original_id: original_id.clone(),
+                            }
+                        } else {
+                            M17BroadcastDisposition::AlreadyQueued {
+                                original_id: original_id.clone(),
+                            }
+                        },
+                    );
+                    let _: usize = self.conn.hset(
+                        self.keys.receipt_meta_key(),
+                        &record_key,
+                        encode(&audience),
+                    )?;
+                    results.push((name, original_id, queued));
+                }
+                Err(error) => {
+                    // Keep Pending: the direct operation may have committed while
+                    // its reply was lost. Retry the same operation key to reconcile it.
+                    return Err(error);
+                }
+            }
+        }
+        Ok(results)
     }
 
     /// Enqueues one native reply only while its exact source registration is current.
@@ -1406,12 +1474,6 @@ return added
                 reason: "native reply must target one agent".into(),
             });
         };
-        if !self
-            .conn
-            .hexists::<_, _, bool>(self.keys.agents_key(), sender.as_str())?
-        {
-            return Err(Error::UnknownAgent(sender.clone()));
-        }
         if idempotency_key.is_empty()
             || idempotency_key.len() > 512
             || idempotency_key.chars().any(char::is_control)
@@ -1429,49 +1491,29 @@ return added
         let machine: MachineName = address.server().parse()?;
         let session: SessionId = recipient.thread_id.parse()?;
         let name = AgentName::for_session(&machine, &session);
-        let agents_key = self.keys.agents_key();
-        let recipients_key = self.keys.openshell_recipients_key();
-        let lanes_key = self.keys.openshell_lanes_key();
-        let reg_raw: Option<String> = self.conn.hget(&agents_key, name.as_str())?;
-        let target_raw: Option<String> = self.conn.hget(&recipients_key, name.as_str())?;
-        let lane_owner: Option<String> = self.conn.hget(&lanes_key, address.to_string())?;
-        let (Some(reg_raw), Some(target_raw)) = (reg_raw, target_raw) else {
+        let crate::DirectoryRead::Unique(source) = self.directory_recipient(&address)? else {
             return Ok(None);
         };
-        let registration: Registration = decode(&agents_key, &reg_raw)?;
-        let target: crate::OpenShellRegistration = decode(&recipients_key, &target_raw)?;
-        if lane_owner.as_deref() != Some(name.as_str())
-            || registration.name != name
-            || registration.machine != machine
-            || registration.kind != crate::OPENSHELL_KIND
-            || registration.session_id.as_ref() != Some(&session)
-            || target.recipient != *recipient
+        if source.registration.name != name
+            || source.registration.machine != machine
+            || source.registration.session_id.as_ref() != Some(&session)
+            || self.openshell_recipient(&name)?.as_ref() != Some(recipient)
         {
             return Ok(None);
         }
-        let publications = [
-            (
-                agents_key,
-                PublicationFence::HashFieldEquals {
-                    field: name.to_string(),
-                    value: reg_raw,
-                },
-            ),
-            (
-                recipients_key,
-                PublicationFence::HashFieldEquals {
-                    field: name.to_string(),
-                    value: target_raw,
-                },
-            ),
-            (
-                lanes_key,
-                PublicationFence::HashFieldEquals {
-                    field: address.to_string(),
-                    value: name.to_string(),
-                },
-            ),
-        ];
+        let destination = self
+            .current_registration(sender)?
+            .ok_or_else(|| Error::UnknownAgent(sender.clone()))?;
+        let crate::DirectoryRead::Unique(destination) =
+            self.directory_recipient(&destination.binding.address)?
+        else {
+            return Err(Error::DirectoryChanged);
+        };
+        if destination.registration.name != *sender {
+            return Err(Error::DirectoryChanged);
+        }
+        let mut publications = source.fences;
+        publications.extend(destination.fences);
         if self.enqueue_receipted(
             msg,
             std::slice::from_ref(sender),
@@ -2118,7 +2160,8 @@ pub struct SkippedRegistration {
     pub field: String,
     /// Why it failed to decode.
     pub error: Error,
-    /// The record's stored bytes, for [`SkippedRegistration::salvage`].
+    /// Legacy diagnostic bytes for [`SkippedRegistration::salvage`]. Authoritative
+    /// machine-record reports leave this empty and cannot become a salvage grant.
     pub raw: Vec<u8>,
 }
 

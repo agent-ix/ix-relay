@@ -36,6 +36,7 @@ enum Op {
     Requeue,
     Push,
     Native,
+    NativeEnd,
 }
 
 /// Shared state behind a [`FakeBus`], so a test can look inside afterwards.
@@ -85,6 +86,7 @@ struct World {
         NativeStart,
         Option<Registration>,
     )>,
+    native_ends: Vec<SessionId>,
     /// What `derive` answers.
     identity: Option<Derived>,
     /// When set, herdr could not name the session and `derive` says so; the flag
@@ -124,6 +126,7 @@ fn new_world(clock: &Rc<FakeClock>) -> Shared {
         pushes: 0,
         commits: Vec::new(),
         native: Vec::new(),
+        native_ends: Vec::new(),
         identity: Some(Derived::cached(name("receiver"))),
         herdr_failed: None,
         herdr_marked: BTreeSet::new(),
@@ -215,6 +218,12 @@ fn connect(world: &Shared, timeout: Duration) -> relay_core::Result<FakeBus> {
 }
 
 impl Bus for FakeBus {
+    fn observe_session_end(&mut self, session: &SessionId) -> relay_core::Result<()> {
+        let mut world = self.0.borrow_mut();
+        world.spend(Op::NativeEnd)?;
+        world.native_ends.push(session.clone());
+        Ok(())
+    }
     fn prepare_delivery(
         &mut self,
         _name: &AgentName,
@@ -2257,6 +2266,9 @@ fn a_suppressed_session_is_committed_alone() {
     // `derive` answers `Suppress` for this session via a dedicated bus.
     struct SuppressBus(FakeBus);
     impl Bus for SuppressBus {
+        fn observe_session_end(&mut self, session: &SessionId) -> relay_core::Result<()> {
+            self.0.observe_session_end(session)
+        }
         fn set_timeout(&mut self, t: Duration) -> relay_core::Result<()> {
             self.0.set_timeout(t)
         }
@@ -2997,7 +3009,7 @@ fn tc_030_12_a_crash_after_shipping_and_before_removing_ships_nothing_twice() {
 #[trace("FR-068-AC-17")]
 fn activity_only_hooks_spool_during_remote_outage_without_connect_or_derivation() {
     for kind in [relay_core::Harness::Claude, relay_core::Harness::Codex] {
-        for event in ["PreToolUse", "PostToolUse", "Notification", "SessionEnd"] {
+        for event in ["PreToolUse", "PostToolUse", "Notification"] {
             let mut h = Harness::new()
                 .with_fault(Op::Connect)
                 .with_inbox(&["unread"]);
@@ -3081,9 +3093,34 @@ fn pre_tool_notification_and_session_end_print_nothing_and_leave_mail_queued() {
         let w = h.world.borrow();
         assert_eq!(w.inbox.len(), 1, "{event}: mail is not popped");
         assert!(!w.calls.contains(&Op::Pop), "{event}");
-        assert!(w.calls.is_empty(), "{event}: no remote connection");
+        if event == "SessionEnd" {
+            assert_eq!(w.calls, [Op::Connect, Op::NativeEnd]);
+            assert_eq!(w.native_ends, ["s1".parse().unwrap()]);
+        } else {
+            assert!(w.calls.is_empty(), "{event}: no remote connection");
+        }
         drop(w);
         assert_eq!(events(&h).len(), 1, "{event}");
+    }
+}
+
+#[test]
+#[trace("FR-1576-AC-2", "FR-1576-AC-4", "FR-068-AC-17", "FR-017-AC-8")]
+fn session_end_owner_failure_preserves_spool_and_mail_without_identity_derivation() {
+    for failure in [Op::Connect, Op::NativeEnd] {
+        let h = Harness::new().with_fault(failure).with_inbox(&["original"]);
+        let out = h.run(true, &mut payload("SessionEnd", "").as_bytes(), false);
+        assert!(out.stdout.is_empty());
+        let world = h.world.borrow();
+        assert_eq!(world.inbox.len(), 1);
+        assert!(world.inflight.is_empty());
+        assert!(!world.calls.contains(&Op::Derive));
+        assert!(!world.calls.contains(&Op::Pop));
+        assert!(!world.calls.contains(&Op::Commit));
+        assert!(world.native_ends.is_empty());
+        assert_eq!(world.connect_timeouts.len(), 1);
+        drop(world);
+        assert_eq!(events(&h).len(), 1);
     }
 }
 

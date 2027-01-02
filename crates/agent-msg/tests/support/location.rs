@@ -166,7 +166,7 @@ TEST_LOCAL_MACHINE=host-c exec "$(dirname "$0")/herdr" "$@"
         let revision = relay.begin_directory_observation(&machine).unwrap();
         assert!(
             relay
-                .publish_directory(&machine, revision, &registrations)
+                .publish_directory(&revision, &revision.event, &registrations)
                 .unwrap()
         );
     }

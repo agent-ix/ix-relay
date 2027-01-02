@@ -10,12 +10,11 @@ relationships:
 
 ## Description
 
-When the herdr pane of a registered session no longer hosts that session, then
-`relay-watcher` shall hand the registration's queued mail to the session that now
-holds the same `server:workspace:tab` address, telling that session the mail was
-meant for a prior session, or, when nothing holds the address, move the mail to the
-dead-letter list and prune the registration, so that no message waits in an inbox
-nobody will ever read.
+When exact provider evidence establishes that a registration is gone or replaced,
+M16 selects its permitted lifecycle move and requests the original custody disposition
+from M22. The watcher is an evidence/effect adapter, not an independent successor,
+retention or prune authority. M22 owns forwarding/dead-letter settlement. Final
+M16 removal requires complete custody acknowledgement and an atomic current recheck.
 
 ## Background
 
@@ -90,9 +89,10 @@ the sender wrote it to a session whose context the new holder does not share.
   nothing if either registration changed, or was pruned, since the read.
 - The moved messages shall keep their relative order and shall come before any message
   that was queued for the new session itself and has not been popped.
-- Messages leased in flight to the replaced registration
-  ([FR-020](./FR-020-hook-never-loses-popped-messages.md)) shall not be moved by this pass;
-  when their lease expires they return to the inbox and the next pass moves them.
+- In-flight, managed/Fleet, retained native-operation and wake custody shall be
+  handed to their owning M18/M20/M22/M24 reconciliation under the exact original
+  identities and generations. No forwarding/prune pass may ignore them or infer
+  completion from lease expiry; unknown outcome retains the original reservation.
 
 ### The new session is told
 
@@ -125,17 +125,17 @@ the sender wrote it to a session whose context the new holder does not share.
 ### Nothing holds the address
 
 - When a registration's session is gone or replaced, no registration holds its address,
-  and the registration is old enough for the pruning rule (a `last_seen_ms` of 24 hours
-  or more), so that mail never waits forever on a new occupant that never registers,
-  then the watcher shall move every queued message of it to the dead-letter list with
+  and the exact M16 Stale-age policy is elapsed, the authorized M22 disposition
+  may move its original queued messages to the dead-letter list with
   reason `recipient-pruned`, byte for byte ([FR-031](./FR-031-dead-letters-instead-of-drops.md)),
-  and then prune the registration, as one compare-and-set against the registration it
-  read.
+  and return attributable final custody evidence. M16 then rechecks queued, in-flight,
+  managed/Fleet, native-operation and wake custody atomically before pruning against
+  the exact current registration revision. A concurrent send/claim prevents removal.
 - If the compare-and-set fails or the dead-lettering fails, then the watcher shall
   prune nothing and leave the mail where it is.
-- The pruning rule's age and herdr-liveness conditions are otherwise unchanged; only
-  its refusal to prune a registration with mail is replaced by dead-lettering that mail
-  first.
+- M16 owns the only prune rule. The approved configured retention value does not
+  turn last_seen into a Stale-age start; missing policy or unreadable custody is
+  unknown. No dead-letter primitive independently deletes a registration.
 
 ### Reporting
 
@@ -164,12 +164,16 @@ the sender wrote it to a session whose context the new holder does not share.
 | FR-053-AC-7 | Given a registration that is pruned, or registered again, between the watcher's read and the move, the move does nothing. | Test |
 | FR-053-AC-8 | Given a message moved to a session that was itself replaced, it moves again and the notice still names the first send time and the original sender. | Test |
 | FR-053-AC-9 | Given a registration of another machine in the same state, the watcher moves, forwards and prunes nothing for it. | Test |
-| FR-053-AC-10 | Given a registration 25 hours old whose pane herdr lists no agent in, holding two queued messages and no registration holding its address, one pass leaves both in the dead-letter list byte for byte with reason `recipient-pruned` and the registration pruned; given it is 23 hours old, nothing moves; given the dead-lettering fails, the registration is not pruned and the mail stays. | Test |
-| FR-053-AC-11 | Given a leased in-flight batch of a replaced registration, the pass does not move it, and after the lease expires the next pass does. | Test |
-| FR-053-AC-13 | Given a registration 25 hours old whose pane herdr says now hosts another session, holding two queued messages and no registration holding its address, one pass leaves both in the dead-letter list byte for byte with reason `recipient-pruned` and the registration pruned; given it is 23 hours old, nothing moves. | Test |
+| FR-053-AC-10 | Given a registration 25 hours old whose pane herdr lists no agent in, holding two queued messages and no registration holding its address, only an admitted M22 original disposition followed by M16's exact approved Stale-age and complete final custody recheck may dead-letter byte for byte with reason `recipient-pruned` and remove the binding; age alone, failed disposition or unknown custody removes nothing. | Test |
+| FR-053-AC-11 | Given a leased in-flight batch of a replaced registration, M16 hands its exact original attempt to M22 reconciliation, preserves its original outcome/deadline, and refuses prune until final custody is acknowledged; expiry alone grants no replay. | Test |
+| FR-053-AC-13 | Given a registration 25 hours old whose pane herdr says now hosts another session, holding two queued messages and no registration holding its address, only admitted M22 disposition and M16's approved Stale-age/current complete custody recheck permit dead-letter and prune; old last_seen alone grants neither. | Test |
 | FR-053-AC-14 | Given a registration whose session is gone from its pane (herdr lists no agent in the pane and no pane hosting the session) with two queued messages, one pass with exactly one verified registration holding its address moves both, in order, to it; with two registrations holding the address, or one whose session herdr does not verify, nothing moves. | Test |
 | FR-053-AC-15 | Given a watcher that restarted after the registration lost its place, a replaced session's mail is forwarded to the one verified holder of the address herdr lists for its pane, and a gone session's mail to the one verified holder of the address the watcher kept in its state file; the file holds at most one address per registered lead. | Test |
 | FR-053-AC-16 | Given a registration whose pane now hosts another session, `agent-msg who` prints `UNDELIVERABLE` for it while its inbox holds mail and not once the inbox is empty, and `agent-msg doctor`'s `registration_pane_gone` claims waiting mail only while the inbox holds some. | Test |
+
+## Lifecycle ownership
+
+[FR-1576](../machines/FR-1576.md) owns registration state, verified successor and prune eligibility. [M22](../machines/FR-1585.md) owns recovery/disposition. The atomic forwarding/burial mechanisms and rendering guarantees below execute only an admitted original effect; their observation/readback is not a second lifecycle decision.
 
 ## Dependencies
 

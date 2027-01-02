@@ -886,12 +886,12 @@ fn tc_040_03_an_identical_fresh_entry_does_not_inherit_a_redelivery_count() {
     assert_eq!(pop(&mut run, 1, 1_000), [(0, false)]);
 }
 
-/// Tracing: TC-040-04
-/// ACs: FR-040-AC-4
+/// Tracing: M22-T12
+/// ACs: FR-1585-M22-T12
 ///
-/// The dead-letter list keeps the newest [`DEAD_LETTER_CAP`] entries.
+/// M22 leaves over-threshold entries intact until each original is reported.
 #[test]
-fn tc_040_04_the_dead_letter_list_is_capped_at_the_newest_entries() {
+fn m22_keeps_over_threshold_dead_letters_until_reported() {
     let Some(mut run) = seeded("inflight-dead-cap", 0) else {
         return;
     };
@@ -910,12 +910,12 @@ fn tc_040_04_the_dead_letter_list_is_capped_at_the_newest_entries() {
         .reap_expired(&lead(1), Now::AtMs(run.model.now))
         .unwrap();
     assert_eq!(reaped.dead, DEAD_LETTER_CAP + 5);
-    assert_eq!(reaped.evicted, 5, "the eviction is reported, not silent");
+    assert_eq!(reaped.evicted, 0, "M22 retention never silently evicts");
     let len: usize = redis::cmd("LLEN")
         .arg(run.bus.key("deadletter:lead-1"))
         .query(&mut run.bus.raw)
         .unwrap();
-    assert_eq!(len, DEAD_LETTER_CAP);
+    assert_eq!(len, DEAD_LETTER_CAP + 5);
     let newest: Vec<u8> = redis::cmd("LINDEX")
         .arg(run.bus.key("deadletter:lead-1"))
         .arg(-1)

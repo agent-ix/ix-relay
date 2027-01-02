@@ -33,13 +33,14 @@ expects.
   receiving: the block applies to typing only.
 - While that member fails to decode, or herdr's listing has entries that cannot be
   decoded, the watcher shall keep the address of a session whose own live Claude Code
-  process vouches for it, move none of its queued mail, and publish its address as last
-  verified.
+  process vouches for it and move none of its queued mail. Such process evidence is
+  an M16 observation; it cannot publish a partial M15 snapshot or establish completeness.
 - While herdr's listing cannot be read at all, the watcher shall keep the last verified
   directory snapshot unchanged for its normal 90-second lease. Socket sessions may refresh
   their own last-seen time from their live process, but this shall not replace or narrow the
-  directory snapshot. When the snapshot lease expires, only live socket sessions remain
-  resolvable from their own verified process records.
+  directory snapshot. When its lease expires and complete relevant coverage is unavailable,
+  new M15 resolution is Unavailable. A live socket observation alone cannot establish
+  directory cardinality; existing custody keeps its own route and original deadlines.
 - While that member fails to decode, the watcher shall refresh the last-seen time of a
   live socket session from its own process, without asking herdr, and shall not prune it.
 - While that member fails to decode, the watcher shall name in its heartbeat the leads
@@ -83,7 +84,11 @@ expects.
 | FR-036-AC-6 | Given a herdr whose `agent list` has a claude pane with no `agent_session` beside one that has it, the check passes and does not block delivery. | Test |
 | FR-036-AC-7 | Given that herdr, a watcher tick types the healthy lead's mail into its pane and keeps the other lead's queued; given a member the watcher cannot type without failing to decode, the same tick types into no pane; given only an advisory finding, it delivers. | Test |
 | FR-036-AC-8 | Given a check that hangs, the watcher's loop is not delayed and one check is outstanding at a time. | Test |
-| FR-036-AC-9 | While the shape check blocks, a lead on the socket receives its mail and stays registered past the prune age without herdr being asked, a lead on the terminal route is not typed into, keeps its mail and is named in the heartbeat and by `doctor`; with the listing unreadable the last verified directory snapshot (including typed leads) remains resolvable during its 90-second lease, then only a live socket session remains resolvable from its own verified process record. | Test |
+| FR-036-AC-9 | While the shape check blocks, a lead on the socket receives its mail and stays registered past the prune age without herdr being asked, a lead on the terminal route is not typed into, keeps its mail and is named in the heartbeat and by `doctor`; with the listing unreadable the last verified directory snapshot (including typed leads) remains resolvable during its 90-second lease, then new resolution is Unavailable without complete relevant coverage, and native process observations remain M16 evidence without partial publication authority. | Test |
+
+## Registration ownership
+
+[FR-1575](../machines/FR-1575.md) owns publication/lookup authority and [FR-1576](../machines/FR-1576.md) owns registration admission. A last-seen observation cannot renew a registration lease or waive custody guards. This shape gate supplies native evidence and typing constraints, not an independent registration or pruning lifecycle.
 
 ## Dependencies
 

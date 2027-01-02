@@ -485,6 +485,8 @@ struct Pending {
     /// a send restored from a dead watcher's status file): what a count is kept under.
     version: String,
     batch: BatchId,
+    /// Exact M19 claims selected at the post boundary, retained across delayed receipts.
+    route_claims: Vec<relay_core::delivery::DeliveryClaim>,
     msg_id: String,
     at: Instant,
     /// When Claude Code first held the message, while it is held (or approved and
@@ -707,6 +709,7 @@ impl SocketDeliverer {
                     session: h.session,
                     version: String::new(),
                     batch: BatchId::new(h.batch),
+                    route_claims: h.route_claims,
                     msg_id: h.msg_id,
                     at: Instant::now(),
                     held_since: Some(since),
@@ -766,6 +769,9 @@ impl SocketDeliverer {
                 .values_mut()
                 .find(|p| p.lead == o.lead && p.batch == batch)
             {
+                if !o.route_claims.is_empty() {
+                    p.route_claims = o.route_claims;
+                }
                 p.resolution = Some(resolution);
                 continue;
             }
@@ -776,6 +782,7 @@ impl SocketDeliverer {
                     session: String::new(),
                     version: String::new(),
                     batch,
+                    route_claims: o.route_claims,
                     msg_id: format!("owed-{}", o.batch),
                     at: Instant::now(),
                     held_since: None,
@@ -1188,13 +1195,12 @@ impl SocketDeliverer {
             let mut stream = connect_bounded(&busy, &resolved.socket, CONNECT_TIMEOUT)
                 .map_err(|e| SocketError::NotSent(format!("cannot connect: {e}")))?;
             drop(state);
-            let prepared;
-            let text = if let Some(prepare) = prepare {
-                prepared = crate::deliver::prepared_text(prepare)
+            let (text, route_claims) = if let Some(prepare) = prepare {
+                let prepared = crate::deliver::prepared_delivery(prepare)
                     .map_err(|error| SocketError::NotSent(error.to_string()))?;
-                &prepared
+                (prepared.text, prepared.route_claims)
             } else {
-                text
+                (text.to_owned(), Vec::new())
             };
             let mut state = self.lock();
             if !matches!(&state.reply, ReplyState::Bound(reply) if reply.path == reply_path && Arc::ptr_eq(&reply.shared, &shared))
@@ -1208,7 +1214,7 @@ impl SocketDeliverer {
                         .into(),
                 ));
             }
-            let content = self.content(&reply_path, target, text);
+            let content = self.content(&reply_path, target, &text);
             let key = (session.to_owned(), hash_of(&content));
             let window = self.config.dedupe_window;
             state.sent.retain(|_, at| at.elapsed() < window);
@@ -1237,6 +1243,7 @@ impl SocketDeliverer {
                     session: session.to_owned(),
                     version: resolved.version.clone(),
                     batch: target.batch,
+                    route_claims,
                     msg_id: msg_id.clone(),
                     at: Instant::now(),
                     held_since: Some(Instant::now()),
@@ -1871,6 +1878,9 @@ impl SocketDeliverer {
                     why: "socket delivery awaits consumption or approval".to_owned(),
                     notice: None,
                     dead_letter_reason: None,
+                    route_claims: p.route_claims.clone(),
+                    route_state: None,
+                    late_proof_observed: false,
                 });
             }
             let due = p.next_try.is_none_or(|t| Instant::now() >= t);
@@ -1886,10 +1896,23 @@ impl SocketDeliverer {
                             Some(relay_core::receipts::DeadLetterReason::ReceiverDenied)
                         }
                         Some("hold_expired") => {
-                            Some(relay_core::receipts::DeadLetterReason::HoldExpired)
+                            Some(relay_core::receipts::DeadLetterReason::ApprovalUnanswered)
                         }
                         _ => None,
                     },
+                    route_claims: p.route_claims.clone(),
+                    route_state: match r.action {
+                        SettleAction::Ack => Some(relay_core::route::RouteAttemptState::Consumed),
+                        SettleAction::AckUnconfirmed => None,
+                        SettleAction::DeadLetter if r.reason == Some("denied") => {
+                            Some(relay_core::route::RouteAttemptState::Denied)
+                        }
+                        SettleAction::Requeue | SettleAction::Redeliver => {
+                            Some(relay_core::route::RouteAttemptState::NotSent)
+                        }
+                        _ => None,
+                    },
+                    late_proof_observed: false,
                 });
             }
         }
@@ -2068,6 +2091,7 @@ impl SocketDeliverer {
                     pid: p.process.as_ref().map(|(pid, _)| *pid),
                     proc_start: p.process.as_ref().map(|(_, started)| started.clone()),
                     transcript_from: p.from,
+                    route_claims: p.route_claims.clone(),
                 })
             })
             .collect();
@@ -2095,7 +2119,8 @@ impl SocketDeliverer {
                             SettleAction::AckPrompt
                             | SettleAction::AckCodexTurn(_)
                             | SettleAction::RecordFleetAcceptance(_)
-                            | SettleAction::ReleaseFleet(_) => return None,
+                            | SettleAction::ReleaseFleet(_)
+                            | SettleAction::ObserveLateProof => return None,
                             SettleAction::Requeue => "requeue",
                             SettleAction::Redeliver => "redeliver",
                             SettleAction::DeadLetter => "dead_letter",
@@ -2104,6 +2129,7 @@ impl SocketDeliverer {
                         .to_owned(),
                         reason: r.reason.map(str::to_owned),
                         since_ms: ms_ago(now, p.at),
+                        route_claims: p.route_claims.clone(),
                     })
                 })
                 .collect(),

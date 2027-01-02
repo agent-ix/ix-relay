@@ -237,6 +237,9 @@ impl CodexAttempt {
             why: why.to_owned(),
             notice: None,
             dead_letter_reason: None,
+            route_claims: self.route_claims.clone(),
+            route_state: None,
+            late_proof_observed: false,
         }
     }
 }

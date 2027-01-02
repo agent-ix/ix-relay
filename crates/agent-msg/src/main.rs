@@ -13,6 +13,8 @@ mod activity;
 mod activity_state;
 mod budget;
 mod claude_inbox;
+#[cfg(test)]
+mod command_contract_tests;
 mod doctor;
 mod find;
 mod hook;
@@ -21,6 +23,8 @@ mod identity;
 mod inbox_report;
 mod json;
 mod managed_native;
+#[cfg(test)]
+mod program_command_tests;
 mod render;
 mod report;
 mod retry;
@@ -108,6 +112,10 @@ enum Cmd {
         /// Ordinary-mail validity from Relay admission (positive ms, s, m or h).
         #[arg(long, default_value = "12h", conflicts_with = "expect_ticket")]
         valid_for: relay_core::validity::ValidFor,
+        /// Stable key for retrying the same send after an uncertain reply.
+        /// A reused key names the original atomic enqueue.
+        #[arg(long, value_name = "KEY", conflicts_with = "expect_ticket")]
+        idempotency_key: Option<String>,
         /// Bind this handoff to an exact ticket in the verified sender's scope.
         #[arg(long, value_name = "TICKET", requires = "handoff_socket")]
         expect_ticket: Option<String>,
@@ -137,6 +145,12 @@ enum Cmd {
         /// Per-invocation protected controller endpoint for a schema-4 grant.
         #[arg(long, conflicts_with = "managed_handoff_socket")]
         managed_handoff_grant_socket: Option<PathBuf>,
+    },
+    /// Request one ordinary replay of a retained message that you originally sent.
+    /// Managed and possibly delivered messages are never replayed by this command.
+    Replay {
+        /// Exact original Relay message ID printed when the message was queued.
+        original_id: String,
     },
     /// Read pending messages; without `--peek`, remove them from the inbox.
     Inbox {
@@ -645,7 +659,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
     };
     let redial = retry::Redial::new(&settings.url.value, &settings.prefix.value);
     let mut out = io::stdout().lock();
-    let mut relay = match redial.dial(CLI_TIMEOUT) {
+    let relay = match redial.dial(CLI_TIMEOUT) {
         Ok(relay) => relay,
         Err(error) => {
             if let Cmd::Log {
@@ -679,6 +693,27 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             });
         }
     };
+    dispatch(
+        cli,
+        settings,
+        body,
+        relay,
+        out,
+        redial,
+        identity::CallerSource::default(),
+    )
+}
+
+#[implements("FR-039-AC-5", "FR-081-AC-1")]
+fn dispatch<R: herdr_cli::ProcessRunner>(
+    cli: Cli,
+    settings: &relay_core::config::CoreSettings,
+    body: Option<String>,
+    mut relay: Relay,
+    mut out: impl Write,
+    redial: retry::Redial,
+    caller: identity::CallerSource<R>,
+) -> Result<(), BoxError> {
     match cli.cmd {
         Cmd::DeliveryStatus {
             address,
@@ -695,12 +730,13 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 &settings.machine.value,
             )?;
         }
-        Cmd::Work(args) => work::run(args, &mut relay, settings, &mut out)?,
+        Cmd::Work(args) => work::run(args, &mut relay, settings, &mut out, &caller)?,
         Cmd::Send {
             to,
             text: _,
             file: _,
             valid_for,
+            idempotency_key,
             expect_ticket,
             managed_handoff_socket,
             managed_handoff_grant_socket,
@@ -753,13 +789,14 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 )?;
                 return Ok(());
             }
-            let mut resolved = resolve_send_target(&mut relay, &settings.machine.value, &to)
-                .map_err(|error| send_result::failure(send_result::Stage::Resolve, error))?;
+            let resolved =
+                resolve_send_target(&mut relay, &settings.machine.value, &to, &caller)
+                    .map_err(|error| send_result::failure(send_result::Stage::Resolve, error))?;
             let broadcast = matches!(resolved.target, relay_core::Target::All);
             let unreadable = resolved.unreadable;
-            let mut msg = Message {
+            let msg = Message {
                 from: (|| -> Result<AgentName, BoxError> {
-                    let id = me(None, &mut relay, &settings.machine.value)?;
+                    let id = me(None, &mut relay, &settings.machine.value, &caller)?;
                     let address = relay
                         .agent(&id)?
                         .and_then(|r| r.full_address())
@@ -773,11 +810,42 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 forwarded: false,
                 assignment: None,
             };
-            let recipients =
-                enqueue_resolved_with_validity(&mut relay, &mut resolved, &mut msg, valid_for)
+            let caller_supplied_key = idempotency_key.is_some();
+            let key = idempotency_key
+                .unwrap_or_else(|| format!("agent-msg-send:{}", uuid::Uuid::new_v4().simple()));
+            let mut send_receipt_ids = Vec::new();
+            let recipients = match &msg.to {
+                relay_core::Target::Agent(recipient) => {
+                    let (original_id, queued) = relay
+                        .send_once_with_validity(&msg, &key, valid_for)
+                        .map_err(|error| {
+                            send_result::failure(send_result::Stage::Enqueue, error.into())
+                        })?;
+                    send_receipt_ids.push((recipient.clone(), original_id, queued));
+                    vec![recipient.clone()]
+                }
+                relay_core::Target::All => relay
+                    .send_broadcast_once_with_validity(&msg, &key, valid_for)
                     .map_err(|error| {
                         send_result::failure(send_result::Stage::Enqueue, error.into())
-                    })?;
+                    })?
+                    .into_iter()
+                    .map(|(recipient, original_id, queued)| {
+                        send_receipt_ids.push((recipient.clone(), original_id, queued));
+                        recipient
+                    })
+                    .collect(),
+            };
+            let current_states = if caller_supplied_key {
+                send_receipt_ids
+                    .iter()
+                    .map(|(_, original_id, _)| {
+                        relay.latest_receipt_outcome(original_id).ok().flatten()
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             let recipient = recipient_registration(
                 resolved.recipient,
                 resolved.registry.as_deref(),
@@ -801,6 +869,18 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 )?,
                 [one] => {
                     write!(out, "queued for {}", book.describe(one))?;
+                    if caller_supplied_key {
+                        if let (Some((_, original_id, queued)), Some(current_state)) =
+                            (send_receipt_ids.first(), current_states.first())
+                        {
+                            let state = if *queued { "new" } else { "existing" };
+                            write!(
+                                out,
+                                " (key {key}, message {original_id}, {state}, current {})",
+                                receipt_outcome_label(*current_state)
+                            )?;
+                        }
+                    }
                     // One more pipelined request, bounded: whatever it cannot
                     // read in time leaves the plain line (FR-041).
                     if let Some(seen) =
@@ -812,7 +892,26 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 }
                 many => {
                     let names = many.iter().map(|n| book.label(n)).collect::<Vec<_>>();
-                    writeln!(out, "queued for {}: {}", many.len(), names.join(", "))?;
+                    write!(out, "queued for {}: {}", many.len(), names.join(", "))?;
+                    if caller_supplied_key {
+                        write!(
+                            out,
+                            " (key {key}, messages {})",
+                            send_receipt_ids
+                                .iter()
+                                .zip(current_states.iter())
+                                .map(|((_, original_id, queued), current_state)| {
+                                    let state = if *queued { "new" } else { "existing" };
+                                    format!(
+                                        "{original_id}:{state}:current-{}",
+                                        receipt_outcome_label(*current_state)
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )?;
+                    }
+                    writeln!(out)?;
                 }
             }
         }
@@ -842,6 +941,19 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             let receipt = relay.handoff_readback(&intent, &reply)?;
             json::write_line(&mut out, &receipt)?;
         }
+        Cmd::Replay { original_id } => {
+            let requester = me(None, &mut relay, &settings.machine.value, &caller)?;
+            match relay.request_ordinary_replay(&requester, &original_id)? {
+                true => writeln!(
+                    out,
+                    "replay request recorded for {original_id}; awaiting authorized operator"
+                )?,
+                false => writeln!(
+                    out,
+                    "replay request already recorded for {original_id}; awaiting authorized operator"
+                )?,
+            }
+        }
         Cmd::Inbox {
             peek: true,
             max,
@@ -854,6 +966,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 &redial,
                 as_address.as_ref(),
                 &settings.machine.value,
+                &caller,
             )?;
             let peeked = relay.peek_inbox(&name, max)?;
             if json {
@@ -918,7 +1031,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
         Cmd::Inbox {
             dead: true, max, ..
         } => {
-            let name = me(None, &mut relay, &settings.machine.value)?;
+            let name = me(None, &mut relay, &settings.machine.value, &caller)?;
             let found = relay.dead_letters(&name, max)?;
             if found.messages.is_empty() && found.rejected.is_empty() {
                 writeln!(out, "no dead letters")?;
@@ -936,7 +1049,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             }
         }
         Cmd::Inbox { count: true, .. } => {
-            let name = me(None, &mut relay, &settings.machine.value)?;
+            let name = me(None, &mut relay, &settings.machine.value, &caller)?;
             let n = relay.inbox_len(&name)?;
             writeln!(out, "{n}")?;
         }
@@ -954,7 +1067,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             peek: false,
             as_address: None,
         } => {
-            let name = me(None, &mut relay, &settings.machine.value)?;
+            let name = me(None, &mut relay, &settings.machine.value, &caller)?;
             let popped = relay.pop_inbox(&name, max)?;
             if json {
                 let report = InboxReport::new(&popped, &display_book(&mut relay, &redial));
@@ -1113,10 +1226,16 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             }
         },
         Cmd::StatusRequest { lanes } => {
-            status_request::request(lanes, &mut relay, &settings.machine.value, &mut out)?;
+            status_request::request(
+                lanes,
+                &mut relay,
+                &settings.machine.value,
+                &mut out,
+                &caller,
+            )?;
         }
         Cmd::StatusReply(args) => {
-            status_request::reply(args, &mut relay, &settings.machine.value, &mut out)?;
+            status_request::reply(args, &mut relay, &settings.machine.value, &mut out, &caller)?;
         }
         Cmd::StatusReplies { request_id } => {
             status_request::replies(request_id, &mut relay, &mut out)?;
@@ -1307,18 +1426,21 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                     .ok_or("--pane is required with --claim")?
                     .parse::<PaneId>()?;
                 let address = relay_ops::enrollment::validate_address(&address)?;
-                let registration = identity::claim_socket_placement(
+                let intent = identity::claim_socket_placement(
                     &mut relay,
                     &settings.machine.value,
                     &address,
                     &pane,
                 )?;
-                let address = display_book(&mut relay, &redial).label(&registration.name);
-                writeln!(out, "claimed {address}")?;
+                writeln!(
+                    out,
+                    "claim admitted for {} ({:?}); successor verification and replacement completion remain separate",
+                    intent.request.old.address, intent.phase
+                )?;
                 return Ok(());
             }
             let _ = kind;
-            let name = me(None, &mut relay, &settings.machine.value)?;
+            let name = me(None, &mut relay, &settings.machine.value, &caller)?;
             let address = display_book(&mut relay, &redial).label(&name);
             writeln!(out, "registered {address}")?;
         }
@@ -1349,20 +1471,28 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
                 .collect::<Vec<_>>();
             candidates.dedup();
             let mut result = None;
+            let mut unavailable = None;
             for token in candidates {
                 match relay.unregister_openshell_with_run_token(&recipient, &proof, Some(token)) {
                     Ok(value) => {
                         result = Some(value);
                         break;
                     }
-                    Err(relay_core::Error::UnverifiedEnrollment { ref reason })
-                        if reason.contains("requires this run's exact token") => {}
+                    Err(error @ relay_core::Error::Machine(_)) if matches!(&error, relay_core::Error::Machine(rejection) if rejection.code == relay_core::machine::RejectionCode::EvidenceUnknown) =>
+                    {
+                        unavailable = Some(error);
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
-            let (removed, dead_lettered, in_flight) = match result {
+            let (removed, _, _) = match result {
                 Some(value) => value,
-                None => relay.unregister_openshell_with_run_token(&recipient, &proof, None)?,
+                None => {
+                    if let Some(error) = unavailable {
+                        return Err(error.into());
+                    }
+                    relay.unregister_openshell_with_run_token(&recipient, &proof, None)?
+                }
             };
             if removed {
                 remove_openshell_run_token(&openshell_handle)?;
@@ -1370,13 +1500,13 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             if removed {
                 writeln!(
                     out,
-                    "unregistered {}; marked {dead_lettered} queued message(s) undeliverable; settled {in_flight} in-flight message(s)",
+                    "retired registration {}; custody recovery remains pending",
                     recipient.lane,
                 )?;
             } else {
                 writeln!(
                     out,
-                    "already unregistered {}; marked {dead_lettered} queued message(s) undeliverable; {in_flight} in-flight message(s) remain",
+                    "registration {} was not retired; no custody settled",
                     recipient.lane,
                 )?;
             }
@@ -1387,7 +1517,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             option,
             recommend,
         } => {
-            let name = me(None, &mut relay, &settings.machine.value)?;
+            let name = me(None, &mut relay, &settings.machine.value, &caller)?;
             let outcome = escalate::run_escalate(
                 &mut relay,
                 &name,
@@ -1462,7 +1592,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
             // `derive` propagates as a real error here (via `?`), not a
             // silently-swallowed "not a lead".
             let identity = retry::read(&mut relay, &redial, |r| {
-                derive_or_hint(r, &settings.machine.value)
+                derive_or_hint(r, &settings.machine.value, &caller)
             })?;
             let address = identity.as_ref().and_then(|id| {
                 display_book(&mut relay, &redial)
@@ -1508,13 +1638,14 @@ fn require_interactive_claim(
     }
 }
 
-/// [`identity::derive`], with a way out added to the collision error: the
+/// [`identity::derive_with_source`], with a way out added to the collision error: the
 /// derived name is held by another live lead, so this one must be told a name.
-fn derive_or_hint(
+fn derive_or_hint<R: herdr_cli::ProcessRunner>(
     relay: &mut Relay,
     machine: &MachineName,
+    caller: &identity::CallerSource<R>,
 ) -> Result<Option<identity::Identity>, BoxError> {
-    identity::derive(relay, machine).map_err(|e| match e {
+    identity::derive_with_source(relay, machine, caller).map_err(|e| match e {
         identity::IdentityError::Relay(e) => e.into(),
     })
 }
@@ -1522,17 +1653,18 @@ fn derive_or_hint(
 /// Resolves this invocation's identity: `--as`/`AGENT_MSG_NAME` verbatim
 /// when set, else a name derived from this pane's herdr location
 /// ([`identity::derive`], AGE-2018).
-fn me(
+fn me<R: herdr_cli::ProcessRunner>(
     explicit_name: Option<&str>,
     relay: &mut Relay,
     machine: &MachineName,
+    caller: &identity::CallerSource<R>,
 ) -> Result<AgentName, BoxError> {
     let _ = explicit_name; // Preserved environment metadata, never a routing identity.
     // AGE-2018 PR review, finding 11: a genuine Redis failure inside
     // `derive` must surface as itself, not get relabeled "set
     // AGENT_MSG_NAME" — that message is only for the real "not a lead" case
     // (`Ok(None)`).
-    match derive_or_hint(relay, machine)? {
+    match derive_or_hint(relay, machine, caller)? {
         Some(id) => Ok(id.name),
         None => Err(
             "no verified lead location; run the genuine terminal session in Herdr (Codex requires --no-daemon)"
@@ -1544,14 +1676,15 @@ fn me(
 /// Resolves a peek target from its exact address in the verified directory;
 /// without `--as`, it uses this invocation's verified lead identity.
 #[implements("FR-012-AC-7")]
-fn inbox_peek_target(
+fn inbox_peek_target<R: herdr_cli::ProcessRunner>(
     relay: &mut Relay,
     redial: &retry::Redial,
     address: Option<&relay_core::Address>,
     machine: &MachineName,
+    caller: &identity::CallerSource<R>,
 ) -> Result<AgentName, BoxError> {
     let Some(address) = address else {
-        return me(None, relay, machine);
+        return me(None, relay, machine, caller);
     };
     match retry::read(relay, redial, |r| Ok(r.directory_recipient(address)?))? {
         relay_core::DirectoryRead::Unique(recipient) => Ok(recipient.registration.name),
@@ -1596,9 +1729,25 @@ fn registration(
     }
 }
 
+fn receipt_outcome_label(outcome: Option<relay_core::receipts::ReceiptOutcome>) -> &'static str {
+    use relay_core::receipts::ReceiptOutcome as O;
+    match outcome {
+        Some(O::Queued) => "queued",
+        Some(O::AttemptStarted) => "attempt_started",
+        Some(O::Delivered) => "delivered",
+        Some(O::Acknowledged) => "acknowledged",
+        Some(O::Acted) => "acted",
+        Some(O::TimedOut) => "timed_out",
+        Some(O::Requeued) => "requeued",
+        Some(O::Redelivered) => "redelivered",
+        Some(O::DeadLettered) => "dead_lettered",
+        Some(O::Removed) => "removed",
+        None => "unavailable",
+    }
+}
+
 /// Who `send` is addressed to, and the registry when resolving it had to read it.
 struct SendTarget {
-    directory: Option<relay_core::DirectoryRecipient>,
     target: relay_core::Target,
     /// Verified recipient metadata gathered during address resolution.
     registry: Option<Vec<Registration>>,
@@ -1606,44 +1755,6 @@ struct SendTarget {
     unreadable: bool,
     /// The unique live recipient enrolled by address resolution.
     recipient: Option<Registration>,
-}
-
-/// Retry only an atomic directory rejection, which proves nothing was queued.
-/// Transport timeouts remain uncertain and are never automatically retried.
-#[implements("FR-081-AC-6")]
-fn enqueue_resolved_with_validity(
-    relay: &mut Relay,
-    resolved: &mut SendTarget,
-    msg: &mut Message,
-    valid_for: relay_core::validity::ValidFor,
-) -> relay_core::Result<Vec<AgentName>> {
-    if matches!(msg.to, relay_core::Target::All) {
-        return relay.send_directory_broadcast_with_validity(msg, valid_for);
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        let Some(proof) = &resolved.directory else {
-            return relay.send_with_validity(msg, valid_for);
-        };
-        match relay.send_directory_with_validity(msg, proof, valid_for) {
-            Err(relay_core::Error::DirectoryChanged) if std::time::Instant::now() < deadline => {
-                let address = proof
-                    .registration
-                    .full_address()
-                    .ok_or(relay_core::Error::DirectoryChanged)?;
-                let relay_core::DirectoryRead::Unique(next) =
-                    relay.directory_recipient(&address)?
-                else {
-                    return Err(relay_core::Error::DirectoryChanged);
-                };
-                msg.to = relay_core::Target::Agent(next.registration.name.clone());
-                resolved.recipient = Some(next.registration.clone());
-                resolved.registry = Some(vec![next.registration.clone()]);
-                resolved.directory = Some(*next);
-            }
-            result => return result,
-        }
-    }
 }
 
 /// The registration of the single lead `queued_for`, from what resolving the
@@ -1664,17 +1775,17 @@ fn recipient_registration(
 
 /// Resolves full and relative addresses through the relay directory.
 /// The unique genuine recipient is enrolled before its durable queue is used.
-fn resolve_send_target(
+fn resolve_send_target<R: herdr_cli::ProcessRunner>(
     relay: &mut Relay,
     machine: &MachineName,
     input: &str,
+    caller: &identity::CallerSource<R>,
 ) -> Result<SendTarget, BoxError> {
     if input == "all" {
         if !relay.directory_available(machine)? {
             relay_ops::enrollment::refresh_local_directory(relay, machine)?;
         }
         return Ok(SendTarget {
-            directory: None,
             target: relay_core::Target::All,
             registry: None,
             unreadable: false,
@@ -1682,7 +1793,7 @@ fn resolve_send_target(
         });
     }
     let address = if let Some(relative) = input.strip_prefix(':') {
-        let identity = identity::derive(relay, machine)?
+        let identity = identity::derive_with_source(relay, machine, caller)?
             .ok_or("relative addresses require this session's verified Herdr location")?;
         let sender = relay
             .agent(&identity.name)?
@@ -1704,7 +1815,6 @@ fn resolve_send_target(
     let directory = relay_ops::enrollment::recipient(relay, machine, &address)?;
     let recipient = directory.registration.clone();
     Ok(SendTarget {
-        directory: Some(directory),
         target: relay_core::Target::Agent(recipient.name.clone()),
         registry: Some(vec![recipient.clone()]),
         unreadable: false,
@@ -2741,5 +2851,21 @@ mod unregister_cli_tests {
             }
         });
         assert!(exact_sandbox_state(&wrong_workspace, &recipient).is_err());
+    }
+}
+
+#[cfg(test)]
+mod replay_cli_tests {
+    use clap::Parser;
+
+    use super::{Cli, Cmd};
+
+    #[test]
+    fn replay_command_requires_one_original_id_and_requests_review() {
+        let parsed = Cli::try_parse_from(["agent-msg", "replay", "1740000000000-0"]).unwrap();
+        assert!(
+            matches!(parsed.cmd, Cmd::Replay { original_id } if original_id == "1740000000000-0")
+        );
+        assert!(Cli::try_parse_from(["agent-msg", "replay"]).is_err());
     }
 }

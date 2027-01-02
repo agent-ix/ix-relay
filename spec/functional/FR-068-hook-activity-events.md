@@ -149,8 +149,16 @@ agent's turn, and it never changes a tool permission.
 ## Acceptance Criteria
 
 Every hook call persists a normalized bounded event locally; activity-only calls
-(`PreToolUse`, `PostToolUse`, `Notification` and `SessionEnd`) never connect to Redis
+(`PreToolUse`, `PostToolUse` and `Notification`) never connect to Redis
 or derive identity through Herdr.
+After persisting its activity event, SessionEnd may use its remaining existing
+hook budget for one observation attempt at the M16 native-end owner port, scoped
+to the exact captured session. The hook's event is an observation request, not
+native-end, provider-termination or custody-finality proof. Only the owning port
+may qualify that evidence. Missing evidence, owner unavailability or timeout
+preserves the original M16 state and custody; the hook still exits successfully
+with empty stdout, performs no Herdr identity derivation and pops no mail. The
+activity spool retains its existing original capture time and retry rules.
 The watcher verifies the captured machine/session against a unique current verified
 registration and publishes on its reusable connection. Missing identity is retained
 until expiry, never assigned to another session. Mail remains with the watcher,

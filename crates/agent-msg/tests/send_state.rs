@@ -7,14 +7,12 @@
 
 mod support;
 
+#[path = "fixtures/recipient_probe.rs"]
+mod recipient_probe;
+use recipient_probe::{is_recipient_probe, stall_on_recipient_probe};
+
 use std::{
-    io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
+    net::{TcpListener, ToSocketAddrs},
     time::{Duration, Instant},
 };
 
@@ -86,7 +84,7 @@ impl Bus {
             relay_ops::enrollment::enroll(&mut relay, &registration).unwrap();
             let revision = relay.begin_directory_observation(&machine).unwrap();
             relay
-                .publish_directory(&machine, revision, &[registration])
+                .publish_directory(&revision, &revision.event, &[registration])
                 .unwrap();
         }
         Self {
@@ -227,59 +225,6 @@ fn tc_041_04_the_state_line_never_reaches_the_recipient_and_a_broadcast_has_none
     let broadcast = bus.send(&url, "all");
     assert_eq!(broadcast.status, 0, "{}", broadcast.stderr);
     assert_eq!(broadcast.stdout.trim(), "queued for hub:EA:code");
-}
-
-fn is_recipient_probe(command: &[Vec<u8>], inbox: &[u8], heartbeat: &[u8]) -> bool {
-    command.len() >= 5
-        && command[0].eq_ignore_ascii_case(b"EVAL")
-        && matches!(command[2].as_slice(), b"2" | b"4")
-        && command[3] == inbox
-        && command[4] == heartbeat
-}
-
-/// Forwards complete commands until the recipient-probe EVAL names the expected
-/// inbox and heartbeat keys, then stalls after the message was queued.
-fn stall_on_recipient_probe(upstream: SocketAddr, inbox: String, heartbeat: String) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    thread::spawn(move || {
-        for client in listener.incoming() {
-            let Ok(client) = client else { return };
-            let Ok(server) = TcpStream::connect(upstream) else {
-                return;
-            };
-            let stalled = Arc::new(AtomicBool::new(false));
-            let (mut client_r, mut client_w) = (client.try_clone().unwrap(), client);
-            let (mut server_r, mut server_w) = (server.try_clone().unwrap(), server);
-            let flag = Arc::clone(&stalled);
-            let inbox = inbox.clone();
-            let heartbeat = heartbeat.clone();
-            thread::spawn(move || {
-                let mut parser = redis::Parser::new();
-                while let Ok(value) = parser.parse_value(&mut client_r) {
-                    let Ok(command) = redis::from_redis_value::<Vec<Vec<u8>>>(value) else {
-                        return;
-                    };
-                    if is_recipient_probe(&command, inbox.as_bytes(), heartbeat.as_bytes()) {
-                        flag.store(true, Ordering::SeqCst);
-                        continue;
-                    }
-                    if server_w.write_all(&redis::pack_command(&command)).is_err() {
-                        return;
-                    }
-                }
-            });
-            thread::spawn(move || {
-                let mut buf = [0u8; 16 * 1024];
-                while let Ok(n @ 1..) = server_r.read(&mut buf) {
-                    if !stalled.load(Ordering::SeqCst) && client_w.write_all(&buf[..n]).is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-    });
-    format!("redis://{addr}")
 }
 
 #[trace("FR-041-AC-3")]
@@ -655,7 +600,7 @@ fn sender_and_status_query_expose_mid_turn_age_and_transport_acknowledgement() {
     let machine = "hub".parse().unwrap();
     let revision = bus.relay.begin_directory_observation(&machine).unwrap();
     bus.relay
-        .publish_directory(&machine, revision, &[])
+        .publish_directory(&revision, &revision.event, &[])
         .unwrap();
     let gone = query();
     let value: serde_json::Value = serde_json::from_str(&gone.stdout).unwrap();

@@ -53,18 +53,32 @@ impl Relay {
         attempt_id: u64,
         recipient: &OpenShellRecipient,
     ) -> Result<bool> {
-        recipient.validate()?;
+        let address = recipient.validate()?;
         let journal = self.keys.native_operations_key();
         let inflight = self.keys.inflight_key(lead);
         let key = NativeOperation::binding_key(lead, batch.get(), attempt_id);
+        if let Some(raw) = self.conn.hget::<_, _, Option<String>>(&journal, &key)? {
+            let original: NativeOperation = decode(&journal, &raw)?;
+            if original.schema != 1 || original.lead != *lead || original.recipient != *recipient {
+                return Err(INVALID);
+            }
+            return Ok(false);
+        }
+        let crate::DirectoryRead::Unique(directory) = self.directory_recipient(&address)? else {
+            return Err(INVALID);
+        };
+        if directory.registration.name != *lead {
+            return Err(INVALID);
+        }
         let keys = [
             journal.clone(),
             inflight.clone(),
-            self.keys.agents_key(),
+            self.keys.machine_authority_key(),
             self.keys.openshell_recipients_key(),
             self.keys.openshell_lanes_key(),
         ];
         self.watched_handoff(&keys, |relay| {
+            relay.require_delivery_session(&directory)?;
             if relay.openshell_recipient(lead)?.as_ref() != Some(recipient) {
                 return Err(INVALID);
             }
@@ -110,6 +124,14 @@ impl Relay {
                         .then(|| message.from.clone())
                 });
                 let metadata = metadata.ok_or(INVALID)?;
+                let binding = metadata.binding()?.ok_or(INVALID)?;
+                if directory.proof.binding.as_ref().is_none_or(|current| {
+                    current.identity != binding.identity
+                        || current.native != binding.native
+                        || current.queue != binding.queue
+                }) {
+                    return Err(INVALID);
+                }
                 let receipt_attempt = metadata.attempt.ok_or(INVALID)?;
                 if metadata.original.is_empty() || receipt_attempt.is_empty() {
                     return Err(INVALID);
@@ -152,7 +174,7 @@ impl Relay {
             for original in &operation.originals {
                 txn.lrem(&inflight, 1, &original.row).ignore();
             }
-            relay.execute_handoff(&txn)?;
+            relay.execute_machine_handoff(&txn, &directory.fences)?;
             Ok(true)
         })
     }
@@ -228,10 +250,12 @@ impl Relay {
     #[implements("FR-19430-AC-4", "FR-19430-AC-5", "FR-19430-AC-7")]
     pub fn settle_native_operation(&mut self, key: &str) -> Result<bool> {
         let journal = self.keys.native_operations_key();
+        let route_attempts = self.keys.route_attempts_key();
         let receipt_keys = [
             journal.clone(),
             self.keys.receipt_stream_key(),
             self.keys.receipt_meta_key(),
+            route_attempts.clone(),
         ];
         self.watched_handoff(&receipt_keys, |relay| {
             let raw: String = relay.conn.hget(&journal, key)?;
@@ -310,6 +334,25 @@ impl Relay {
                         events.push(event);
                     }
                     relay.append_handoff_receipts(&mut txn, &events)?;
+                    let mut route_settlements = Vec::new();
+                    for original in &operation.originals {
+                        let claim = crate::delivery::DeliveryClaim {
+                            original_id: original.original_id.clone(),
+                            attempt_id: original.receipt_attempt.clone(),
+                        };
+                        if relay.route_attempt(&claim)?.is_some() {
+                            route_settlements.push(crate::route::RouteAttemptSettlement {
+                                claim,
+                                state: crate::route::RouteAttemptState::Expired,
+                            });
+                        }
+                    }
+                    for (field, _expected, next) in relay.route_settlement_values(
+                        BatchId::new(operation.batch),
+                        &route_settlements,
+                    )? {
+                        txn.hset(&route_attempts, field, next).ignore();
+                    }
                     txn.hset(&journal, key, encode(&operation))
                         .ignore()
                         .hset(
@@ -386,6 +429,34 @@ impl Relay {
                     operation.settled = true;
                 }
             }
+            let route_state = match &operation.outcome {
+                NativeOutcome::Completed { .. } => Some(crate::route::RouteAttemptState::Consumed),
+                NativeOutcome::NotSent {
+                    undeliverable: true,
+                } => Some(crate::route::RouteAttemptState::Undeliverable),
+                NativeOutcome::NotSent {
+                    undeliverable: false,
+                } => Some(crate::route::RouteAttemptState::NotSent),
+                NativeOutcome::PossibleExec | NativeOutcome::Ambiguous => None,
+            };
+            if let Some(state) = route_state {
+                let mut route_settlements = Vec::new();
+                for original in &operation.originals {
+                    let claim = crate::delivery::DeliveryClaim {
+                        original_id: original.original_id.clone(),
+                        attempt_id: original.receipt_attempt.clone(),
+                    };
+                    if relay.route_attempt(&claim)?.is_some() {
+                        route_settlements
+                            .push(crate::route::RouteAttemptSettlement { claim, state });
+                    }
+                }
+                for (field, _expected, next) in relay
+                    .route_settlement_values(BatchId::new(operation.batch), &route_settlements)?
+                {
+                    txn.hset(&route_attempts, field, next).ignore();
+                }
+            }
             operation.receipts_committed = true;
             relay.append_handoff_receipts(&mut txn, &events)?;
             txn.hset(&journal, key, encode(&operation)).ignore();
@@ -407,9 +478,27 @@ impl Relay {
                 "native-reply:{}:{}",
                 operation.recipient.thread_id, original.original_id
             );
+            if self
+                .conn
+                .hexists::<_, _, bool>(self.keys.openshell_replies_key(), &idempotency)?
+            {
+                continue;
+            }
+            let sender = original.sender_queue.as_ref().ok_or(INVALID)?;
+            let current = self
+                .current_registration(sender)?
+                .ok_or_else(|| Error::UnknownAgent(sender.clone()))?;
+            let crate::DirectoryRead::Unique(destination) =
+                self.directory_recipient(&current.binding.address)?
+            else {
+                return Ok(false);
+            };
+            if destination.registration.name != *sender {
+                return Ok(false);
+            }
             let message = Message {
                 from: operation.recipient.lane.parse()?,
-                to: Target::Agent(original.message.from.clone()),
+                to: Target::Agent(destination.proof.address.to_string().parse()?),
                 text: format!(
                     "[reply batch={} thread={}] {}",
                     operation.batch, operation.recipient.thread_id, reply
@@ -420,20 +509,14 @@ impl Relay {
             };
             Self::validate_external_message(&message)?;
             Self::validate_message(&message)?;
-            let sender = original.sender_queue.as_ref().ok_or(INVALID)?;
-            if !self
-                .conn
-                .hexists::<_, _, bool>(self.keys.agents_key(), sender.as_str())?
-            {
-                return Err(Error::UnknownAgent(sender.clone()));
-            }
-            let publications = [(
+            let mut publications = destination.fences;
+            publications.push((
                 journal.clone(),
                 PublicationFence::HashFieldEquals {
                     field: key.to_owned(),
                     value: raw.clone(),
                 },
-            )];
+            ));
             if !self.enqueue_receipted(
                 &message,
                 std::slice::from_ref(sender),

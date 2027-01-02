@@ -12,16 +12,23 @@ use relay_core::{
         AssignmentSchema, AssignmentState, CLOCK_SKEW_MS, ManagedAssignmentStamp, STALE_AFTER_MS,
         assignment_state,
     },
+    directory_observation::{SourceAssociation, SourceDomain},
     receipts::{
         CodexQueueAcceptance, CodexTurn, DeliveryEvidence, FleetRelease, InboxEntry,
         ReceiptOutcome, ReceiptRequest,
     },
 };
-use relay_test_support::Bus;
+use relay_test_support::{
+    Bus,
+    registration::{QualifiedRegistry, policies},
+};
 
 #[path = "fixtures/redis_fault.rs"]
 mod redis_fault;
-use std::{collections::BTreeMap, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, HashMap},
+    num::NonZeroUsize,
+};
 
 const LANE: &str = "fixture:work:code";
 const AUTHOR: &str = "fixture:work:plan";
@@ -157,6 +164,14 @@ fn setup(test: &str) -> Option<(Bus, Registration, Registration)> {
 }
 
 fn setup_session(test: &str, recipient_session: &str) -> Option<(Bus, Registration, Registration)> {
+    setup_session_with_authority(test, recipient_session)
+        .map(|(bus, receiver, sender, _authority)| (bus, receiver, sender))
+}
+
+fn setup_session_with_authority(
+    test: &str,
+    recipient_session: &str,
+) -> Option<(Bus, Registration, Registration, QualifiedRegistry)> {
     let mut bus = Bus::connect(test)?;
     let now = bus.relay.relay_now_ms().unwrap();
     let registration = |session: &str, tab: &str, pane: &str| {
@@ -187,18 +202,528 @@ fn setup_session(test: &str, recipient_session: &str) -> Option<(Bus, Registrati
     };
     let receiver = registration(recipient_session, "code", "w1:p1");
     let sender = registration("sender", "plan", "w1:p2");
-    bus.relay.register(&receiver).unwrap();
-    bus.relay.register(&sender).unwrap();
-    let rev = bus
+    let authority = QualifiedRegistry::new(receiver.machine.clone());
+    bus.relay = authority.configure(bus.another_connection());
+    let sources = [
+        association(recipient_session, "code", Some("w1:p1")),
+        association("sender", "plan", Some("w1:p2")),
+    ];
+    for (registration, source) in [&receiver, &sender].into_iter().zip(sources) {
+        let record = authority.admit(registration.clone(), source, None);
+        authority.enroll(&mut bus.relay, &record);
+    }
+    authority.publish(&mut bus.relay, &[receiver.clone(), sender.clone()]);
+    Some((bus, receiver, sender, authority))
+}
+
+#[test]
+#[trace("FR-1582-AC-1", "FR-1582-AC-4")]
+fn m19_attempt_binds_route_and_current_recipient_before_submission() {
+    let Some((mut bus, receiver, _sender, _authority)) =
+        setup_session_with_authority("m19-attempt-owner", "recipient")
+    else {
+        return;
+    };
+    bus.relay
+        .send(&message(&receiver.name, "route attempt"))
+        .unwrap();
+    let popped = claim(&mut bus, &receiver);
+    let batch = popped.batch.unwrap();
+    let snapshot = bus
         .relay
-        .begin_directory_observation(&receiver.machine)
+        .prepare_delivery(&receiver.name, batch, Popper::Watcher)
+        .unwrap();
+    let exact_claim = snapshot.claims[0].clone().unwrap();
+    let current = bus
+        .relay
+        .current_registration(&receiver.name)
+        .unwrap()
+        .unwrap();
+    let attempt = bus
+        .relay
+        .prepare_route_attempt(
+            &receiver.name,
+            batch,
+            &exact_claim,
+            relay_core::route::RouteId::R03,
+            None,
+        )
+        .unwrap();
+    assert_eq!(attempt.claim, exact_claim);
+    assert_eq!(attempt.batch, batch.get());
+    assert_eq!(attempt.route, relay_core::route::RouteId::R03);
+    assert_eq!(attempt.destination, current.binding);
+    assert_eq!(
+        attempt.state,
+        relay_core::route::RouteAttemptState::Prepared
+    );
+    assert_eq!(
+        bus.relay
+            .transition_route_attempt(
+                &exact_claim,
+                relay_core::route::RouteAttemptState::Submitting
+            )
+            .unwrap()
+            .state,
+        relay_core::route::RouteAttemptState::Submitting
+    );
+    assert_eq!(
+        bus.relay
+            .transition_route_attempt(&exact_claim, relay_core::route::RouteAttemptState::Accepted)
+            .unwrap()
+            .state,
+        relay_core::route::RouteAttemptState::Accepted
+    );
+    let waiting = bus
+        .relay
+        .transition_route_attempt(
+            &exact_claim,
+            relay_core::route::RouteAttemptState::AwaitingProof,
+        )
+        .unwrap();
+    assert_eq!(
+        waiting.state,
+        relay_core::route::RouteAttemptState::AwaitingProof
+    );
+    assert!(
+        bus.relay
+            .transition_route_attempt(&exact_claim, relay_core::route::RouteAttemptState::NotSent,)
+            .is_err()
+    );
+    assert_eq!(
+        bus.relay.route_attempt(&exact_claim).unwrap(),
+        Some(waiting)
+    );
+    assert!(
+        bus.relay
+            .ack_delivered_with_route_attempts(
+                &receiver.name,
+                batch,
+                Popper::Watcher,
+                relay_core::receipts::DeliveryEvidence::CodexQueued,
+                &[relay_core::route::RouteAttemptSettlement {
+                    claim: exact_claim.clone(),
+                    state: relay_core::route::RouteAttemptState::Consumed,
+                }],
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        bus.relay
+            .route_attempt(&exact_claim)
+            .unwrap()
+            .unwrap()
+            .state,
+        relay_core::route::RouteAttemptState::Consumed
+    );
+    assert_eq!(
+        bus.relay
+            .latest_receipt_outcome(&exact_claim.original_id)
+            .unwrap(),
+        Some(relay_core::receipts::ReceiptOutcome::Acknowledged)
+    );
+    assert_eq!(bus.relay.inflight_len(&receiver.name).unwrap(), 0);
+}
+
+#[test]
+#[trace("FR-1582-AC-2", "FR-1582-AC-4")]
+fn m19_refuses_provider_entry_after_its_exact_m18_claim_is_requeued() {
+    let Some((mut bus, receiver, _sender, _authority)) =
+        setup_session_with_authority("m19-stale-claim", "recipient")
+    else {
+        return;
+    };
+    bus.relay
+        .send(&message(&receiver.name, "stale route claim"))
+        .unwrap();
+    let started = 1_800_000_000_000_i64;
+    let due = started + i64::try_from(relay_core::WATCHER_LEASE.as_millis()).unwrap();
+    let popped = bus
+        .relay
+        .pop_inbox_budget(
+            &receiver.name,
+            NonZeroUsize::new(20).unwrap(),
+            16 * 1024,
+            Claim::new(Popper::Watcher)
+                .with_lease(relay_core::WATCHER_LEASE)
+                .at(relay_core::Now::AtMs(started)),
+        )
+        .unwrap();
+    let batch = popped.batch.unwrap();
+    let snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, batch, Popper::Watcher)
+        .unwrap();
+    let exact_claim = snapshot.claims[0].clone().unwrap();
+    bus.relay
+        .prepare_route_attempt(
+            &receiver.name,
+            batch,
+            &exact_claim,
+            relay_core::route::RouteId::R03,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        bus.relay
+            .reap_expired(&receiver.name, relay_core::Now::AtMs(due))
+            .unwrap()
+            .requeued,
+        1
+    );
+    assert!(
+        bus.relay
+            .transition_route_attempt(
+                &exact_claim,
+                relay_core::route::RouteAttemptState::Submitting,
+            )
+            .is_err()
+    );
+    assert_eq!(
+        bus.relay
+            .route_attempt(&exact_claim)
+            .unwrap()
+            .unwrap()
+            .state,
+        relay_core::route::RouteAttemptState::Prepared
+    );
+    assert_eq!(bus.relay.inflight_len(&receiver.name).unwrap(), 0);
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+
+    let current = bus
+        .relay
+        .pop_inbox_budget(
+            &receiver.name,
+            NonZeroUsize::new(20).unwrap(),
+            16 * 1024,
+            Claim::new(Popper::Watcher)
+                .with_lease(relay_core::WATCHER_LEASE)
+                .at(relay_core::Now::AtMs(due)),
+        )
+        .unwrap();
+    let current_batch = current.batch.unwrap();
+    let current_snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, current_batch, Popper::Watcher)
+        .unwrap();
+    let current_claim = current_snapshot.claims[0].clone().unwrap();
+    assert_ne!(current_claim, exact_claim);
+    bus.relay
+        .prepare_route_attempt(
+            &receiver.name,
+            current_batch,
+            &current_claim,
+            relay_core::route::RouteId::R03,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        bus.relay
+            .transition_route_attempt(
+                &current_claim,
+                relay_core::route::RouteAttemptState::Submitting,
+            )
+            .unwrap()
+            .state,
+        relay_core::route::RouteAttemptState::Submitting
+    );
+}
+
+#[test]
+#[trace("FR-1582-AC-4")]
+fn m19_retained_history_does_not_permanently_block_new_route_attempts() {
+    let Some((mut bus, receiver, _sender, _authority)) =
+        setup_session_with_authority("m19-retained-history", "recipient")
+    else {
+        return;
+    };
+    let key = bus.key("route-attempts:v1");
+    let mut rows = redis::pipe();
+    for index in 0..10_000 {
+        rows.hset(&key, format!("retained-{index}"), "retained")
+            .ignore();
+    }
+    rows.query::<()>(&mut bus.raw).unwrap();
+    bus.relay
+        .send(&message(&receiver.name, "route after historical volume"))
+        .unwrap();
+    let popped = claim(&mut bus, &receiver);
+    let batch = popped.batch.unwrap();
+    let snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, batch, Popper::Watcher)
+        .unwrap();
+    let route_claim = snapshot.claims[0].clone().unwrap();
+    let attempt = bus
+        .relay
+        .prepare_route_attempt(
+            &receiver.name,
+            batch,
+            &route_claim,
+            relay_core::route::RouteId::R03,
+            None,
+        )
+        .unwrap();
+    assert_eq!(attempt.claim, route_claim);
+    assert_eq!(
+        attempt.state,
+        relay_core::route::RouteAttemptState::Prepared
+    );
+}
+
+#[test]
+#[trace("FR-1582-AC-4")]
+fn m19_rejects_late_denial_without_dropping_ambiguous_original_custody() {
+    let Some((mut bus, receiver, _sender, _authority)) =
+        setup_session_with_authority("m19-late-denial", "recipient")
+    else {
+        return;
+    };
+    bus.relay
+        .send(&message(&receiver.name, "late denial"))
+        .unwrap();
+    let popped = claim(&mut bus, &receiver);
+    let batch = popped.batch.unwrap();
+    let snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, batch, Popper::Watcher)
+        .unwrap();
+    let route_claim = snapshot.claims[0].clone().unwrap();
+    bus.relay
+        .prepare_route_attempt(
+            &receiver.name,
+            batch,
+            &route_claim,
+            relay_core::route::RouteId::R01,
+            None,
+        )
+        .unwrap();
+    bus.relay
+        .transition_route_attempt(
+            &route_claim,
+            relay_core::route::RouteAttemptState::Submitting,
+        )
+        .unwrap();
+    bus.relay
+        .transition_route_attempt(
+            &route_claim,
+            relay_core::route::RouteAttemptState::Ambiguous,
+        )
         .unwrap();
     assert!(
         bus.relay
-            .publish_directory(&receiver.machine, rev, &[receiver.clone(), sender.clone()])
-            .unwrap()
+            .dead_letter_batch_with_route_attempts(
+                &receiver.name,
+                batch,
+                Popper::Watcher,
+                relay_core::receipts::DeadLetterReason::ReceiverDenied,
+                &[relay_core::route::RouteAttemptSettlement {
+                    claim: route_claim.clone(),
+                    state: relay_core::route::RouteAttemptState::Denied,
+                }],
+            )
+            .is_err()
     );
-    Some((bus, receiver, sender))
+    assert_eq!(bus.relay.inflight_len(&receiver.name).unwrap(), 1);
+    assert!(
+        bus.relay
+            .dead_letters(&receiver.name, NonZeroUsize::new(1).unwrap())
+            .unwrap()
+            .messages
+            .is_empty()
+    );
+    assert_eq!(
+        bus.relay
+            .route_attempt(&route_claim)
+            .unwrap()
+            .unwrap()
+            .state,
+        relay_core::route::RouteAttemptState::Ambiguous
+    );
+}
+
+#[test]
+#[trace("FR-1582-AC-2", "FR-1582-AC-4")]
+fn m18_reaper_keeps_expired_claim_with_possible_effect_route_in_custody() {
+    let Some((mut bus, receiver, _sender, _authority)) =
+        setup_session_with_authority("m19-reaper-possible-effect", "recipient")
+    else {
+        return;
+    };
+    bus.relay
+        .send(&message(&receiver.name, "possible effect route"))
+        .unwrap();
+    let started = 1_800_000_000_000_i64;
+    let due = started + i64::try_from(relay_core::WATCHER_LEASE.as_millis()).unwrap();
+    let popped = bus
+        .relay
+        .pop_inbox_budget(
+            &receiver.name,
+            NonZeroUsize::new(20).unwrap(),
+            16 * 1024,
+            Claim::new(Popper::Watcher)
+                .with_lease(relay_core::WATCHER_LEASE)
+                .at(relay_core::Now::AtMs(started)),
+        )
+        .unwrap();
+    let batch = popped.batch.unwrap();
+    let snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, batch, Popper::Watcher)
+        .unwrap();
+    let route_claim = snapshot.claims[0].clone().unwrap();
+    bus.relay
+        .prepare_route_attempt(
+            &receiver.name,
+            batch,
+            &route_claim,
+            relay_core::route::RouteId::R01,
+            None,
+        )
+        .unwrap();
+    bus.relay
+        .transition_route_attempt(
+            &route_claim,
+            relay_core::route::RouteAttemptState::Submitting,
+        )
+        .unwrap();
+    let reaped = bus
+        .relay
+        .reap_expired(&receiver.name, relay_core::Now::AtMs(due))
+        .unwrap();
+    assert_eq!(reaped.requeued, 0);
+    assert_eq!(reaped.stuck, 1);
+    let pop_after_expiry = bus
+        .relay
+        .pop_inbox_budget(
+            &receiver.name,
+            NonZeroUsize::new(20).unwrap(),
+            16 * 1024,
+            Claim::new(Popper::Watcher)
+                .with_lease(relay_core::WATCHER_LEASE)
+                .at(relay_core::Now::AtMs(due)),
+        )
+        .unwrap();
+    assert!(pop_after_expiry.batch.is_none());
+    assert_eq!(bus.relay.inflight_len(&receiver.name).unwrap(), 1);
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 0);
+    assert_eq!(
+        bus.relay
+            .route_attempt(&route_claim)
+            .unwrap()
+            .unwrap()
+            .state,
+        relay_core::route::RouteAttemptState::Submitting
+    );
+}
+
+#[test]
+#[trace("FR-1582-AC-4", "FR-075-AC-14")]
+fn m19_route_expiry_requeue_and_late_observation_preserve_custody() {
+    let Some((mut bus, receiver, _sender, _authority)) =
+        setup_session_with_authority("m19-expiry-owner", "recipient")
+    else {
+        return;
+    };
+    bus.relay
+        .send(&message(&receiver.name, "route expiry"))
+        .unwrap();
+    let popped = claim(&mut bus, &receiver);
+    let batch = popped.batch.unwrap();
+    let snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, batch, Popper::Watcher)
+        .unwrap();
+    let exact_claim = snapshot.claims[0].clone().unwrap();
+    bus.relay
+        .prepare_route_attempt(
+            &receiver.name,
+            batch,
+            &exact_claim,
+            relay_core::route::RouteId::R03,
+            None,
+        )
+        .unwrap();
+    bus.relay
+        .transition_route_attempt(
+            &exact_claim,
+            relay_core::route::RouteAttemptState::Submitting,
+        )
+        .unwrap();
+    bus.relay
+        .transition_route_attempt(&exact_claim, relay_core::route::RouteAttemptState::Accepted)
+        .unwrap();
+    bus.relay
+        .transition_route_attempt(
+            &exact_claim,
+            relay_core::route::RouteAttemptState::AwaitingProof,
+        )
+        .unwrap();
+    assert_eq!(
+        bus.relay
+            .requeue_batch_with_route_attempts(
+                &receiver.name,
+                batch,
+                Popper::Watcher,
+                &[relay_core::route::RouteAttemptSettlement {
+                    claim: exact_claim.clone(),
+                    state: relay_core::route::RouteAttemptState::Expired,
+                }],
+            )
+            .unwrap(),
+        1
+    );
+    assert_eq!(bus.relay.inflight_len(&receiver.name).unwrap(), 0);
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+    assert_eq!(
+        bus.relay
+            .route_attempt(&exact_claim)
+            .unwrap()
+            .unwrap()
+            .state,
+        relay_core::route::RouteAttemptState::Expired
+    );
+    assert_eq!(
+        bus.relay
+            .latest_receipt_outcome(&exact_claim.original_id)
+            .unwrap(),
+        Some(relay_core::receipts::ReceiptOutcome::Requeued)
+    );
+    let observed = bus
+        .relay
+        .observe_late_route_proof(batch, &exact_claim)
+        .unwrap();
+    assert_eq!(
+        observed.state,
+        relay_core::route::RouteAttemptState::Expired
+    );
+    assert!(observed.late_proof_observed_at_ms.is_some());
+    assert_eq!(bus.relay.inflight_len(&receiver.name).unwrap(), 0);
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+    assert_eq!(
+        bus.relay
+            .latest_receipt_outcome(&exact_claim.original_id)
+            .unwrap(),
+        Some(relay_core::receipts::ReceiptOutcome::Requeued)
+    );
+}
+
+fn association(session: &str, tab: &str, pane: Option<&str>) -> SourceAssociation {
+    SourceAssociation {
+        domain: if pane.is_some() {
+            SourceDomain::Herdr
+        } else {
+            SourceDomain::Native
+        },
+        session: session.parse().unwrap(),
+        address: format!("fixture:work:{tab}").parse().unwrap(),
+        pane: pane.map(|pane| relay_core::registration::PaneLocator {
+            machine: "fixture".parse().unwrap(),
+            workspace: "w1".parse().unwrap(),
+            tab: format!("w1:t-{tab}").parse().unwrap(),
+            pane: pane.parse().unwrap(),
+        }),
+    }
 }
 fn scope(author: &str, ticket: &str) -> LaneScope {
     LaneScope {
@@ -226,10 +751,87 @@ fn namespace(bus: &mut Bus) -> BTreeMap<String, Vec<u8>> {
     bus.keys()
         .into_iter()
         .map(|key| {
-            let value: Vec<u8> = redis::cmd("DUMP").arg(&key).query(&mut bus.raw).unwrap();
+            let value = relay_test_support::canonical_dump(&mut bus.raw, &key);
             (key, value)
         })
         .collect()
+}
+fn custody_namespace(bus: &mut Bus) -> BTreeMap<String, Vec<u8>> {
+    let authority = bus.key("machine-authority:v2");
+    namespace(bus)
+        .into_iter()
+        .filter(|(key, _)| key != &authority)
+        .collect()
+}
+fn current_authority(
+    bus: &mut Bus,
+    receiver: &Registration,
+) -> (
+    relay_core::registration::State,
+    relay_core::directory::Record,
+) {
+    let state = bus
+        .relay
+        .registration_for_queue(&receiver.name)
+        .unwrap()
+        .unwrap();
+    let watcher = policies().directory.unwrap().watcher.unwrap();
+    let publication = bus
+        .relay
+        .directory_state(&relay_core::directory::publication_subject(
+            &receiver.machine,
+            &watcher,
+        ))
+        .unwrap()
+        .unwrap();
+    (state, publication)
+}
+
+fn forget_original_recipient_bindings(bus: &mut Bus, receiver: &Registration, claimed: bool) {
+    let key = bus.key(&format!(
+        "{}:{}",
+        if claimed { "inflight" } else { "inbox" },
+        receiver.name
+    ));
+    let rows: Vec<String> = bus.raw.lrange(&key, 0, -1).unwrap();
+    let mut removed = 0;
+    for (offset, row) in rows.iter().enumerate() {
+        let (header, body) = if claimed {
+            let mut parts = row.splitn(4, ' ');
+            let header = [
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+            ]
+            .join(" ");
+            (Some(header), parts.next().unwrap())
+        } else {
+            (None, row.as_str())
+        };
+        let mut stored: serde_json::Value = serde_json::from_str(body).unwrap();
+        if stored.get("assignment").is_some() {
+            let original = stored["_relay"]["original"].clone();
+            assert!(
+                stored["_relay"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("registration_binding")
+                    .is_some()
+            );
+            assert_eq!(stored["_relay"]["original"], original);
+            let body = serde_json::to_string(&stored).unwrap();
+            let edited = header.map_or_else(|| body.clone(), |header| format!("{header} {body}"));
+            let _: () = bus
+                .raw
+                .lset(&key, isize::try_from(offset).unwrap(), edited)
+                .unwrap();
+            removed += 1;
+        }
+    }
+    assert!(
+        removed > 0,
+        "fixture removes only original per-message recipient proof"
+    );
 }
 fn proof(bus: &mut Bus, address: &str) -> relay_core::DirectoryRecipient {
     let DirectoryRead::Unique(proof) = bus
@@ -314,6 +916,7 @@ fn codex_fleet_custody_survives_reaping_and_old_readers() {
     assert_eq!(prepared.states, [AssignmentState::Current]);
     let claims: Vec<_> = prepared.claims.into_iter().collect::<Option<_>>().unwrap();
     let (mut dropping, proxy) = redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", || true);
+    dropping = dropping.with_machine_policies(policies());
     assert!(
         dropping
             .reserve_codex_fleet(agent, batch, session, &claims)
@@ -487,6 +1090,7 @@ fn codex_fleet_custody_survives_reaping_and_old_readers() {
     let inbox = bus.key(&format!("inbox:{agent}"));
     let _: usize = bus.raw.rpush(&inbox, vec![filler; 4097]).unwrap();
     let (mut dropping, proxy) = redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", || true);
+    dropping = dropping.with_machine_policies(policies());
     assert!(
         dropping
             .settle_codex_fleet(agent, batch, session, &claims, turn)
@@ -742,9 +1346,15 @@ fn openshell_preparation_supports_managed_assignments_and_retains_unvalidated_fe
         }),
         last_seen_ms: 1,
     };
-    bus.relay
-        .register_openshell(&receiver, &recipient, &[])
-        .unwrap();
+    let authority = QualifiedRegistry::new(receiver.machine.clone());
+    bus.relay = authority.configure(bus.another_connection());
+    let record = authority.admit(
+        receiver.clone(),
+        association("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "code", None),
+        Some(recipient.clone()),
+    );
+    authority.enroll(&mut bus.relay, &record);
+    authority.publish(&mut bus.relay, std::slice::from_ref(&receiver));
     // FR-072 is supported for the genuine native registration; absence of a Herdr
     // pane must not turn supported work into a marker-only or silent-drop path.
     bus.relay
@@ -777,17 +1387,19 @@ fn openshell_preparation_supports_managed_assignments_and_retains_unvalidated_fe
     );
     let mut replaced = recipient.clone();
     replaced.sandbox_id = "different-native-instance".into();
-    let before = namespace(&mut bus);
+    let before = custody_namespace(&mut bus);
+    let authority_before = current_authority(&mut bus, &receiver);
     assert!(
         bus.relay
             .prepare_openshell_delivery(&receiver.name, popped.batch.unwrap(), &replaced)
             .is_err()
     );
     assert_eq!(
-        namespace(&mut bus),
+        custody_namespace(&mut bus),
         before,
         "changed native target must retain lease without receipts"
     );
+    assert_eq!(current_authority(&mut bus, &receiver), authority_before);
     let snapshot = bus
         .relay
         .prepare_openshell_delivery(&receiver.name, popped.batch.unwrap(), &recipient)
@@ -830,7 +1442,8 @@ fn openshell_preparation_supports_managed_assignments_and_retains_unvalidated_fe
         };
         let edited = format!("{header} {}", serde_json::to_string(&body).unwrap());
         let _: () = bus.raw.lset(&key, -1, edited).unwrap();
-        let before = namespace(&mut bus);
+        let before = custody_namespace(&mut bus);
+        let authority_before = current_authority(&mut bus, &receiver);
         assert!(
             bus.relay
                 .prepare_openshell_delivery(&receiver.name, batch, &recipient)
@@ -838,10 +1451,11 @@ fn openshell_preparation_supports_managed_assignments_and_retains_unvalidated_fe
             "fence {fence}"
         );
         assert_eq!(
-            namespace(&mut bus),
+            custody_namespace(&mut bus),
             before,
             "fence {fence}: failure must retain lease and receipt truth"
         );
+        assert_eq!(current_authority(&mut bus, &receiver), authority_before);
         // Remove only this synthetic row after its no-write oracle, so it does
         // not alter the next independent fence's claimed batch.
         let _: () = bus.raw.del(&key).unwrap();
@@ -928,6 +1542,304 @@ fn all_external_message_ingresses_refuse_copied_and_fabricated_stamps_before_any
             2,
             "unstamped control"
         );
+    }
+}
+
+#[test]
+#[trace("FR-1580-AC-4", "FR-081-AC-2")]
+fn m17_direct_send_replays_one_atomic_original_and_rejects_key_reuse_for_changed_content() {
+    let Some((mut bus, receiver, _sender, authority)) =
+        setup_session_with_authority("m17-send-original", "recipient")
+    else {
+        return;
+    };
+    let original = message(&receiver.name, "one direct send");
+    let before = namespace(&mut bus);
+    let first = bus
+        .relay
+        .send_once_with_validity(
+            &original,
+            "m17-operation-001",
+            relay_core::validity::ValidFor::default(),
+        )
+        .unwrap();
+    assert!(first.1);
+    assert_eq!(
+        bus.relay.latest_receipt_outcome(&first.0).unwrap(),
+        Some(relay_core::receipts::ReceiptOutcome::Queued)
+    );
+    assert_eq!(
+        bus.relay.inbox_len(&receiver.name).unwrap(),
+        1,
+        "the first operation creates one inbox copy"
+    );
+    let after_first = namespace(&mut bus);
+    assert_ne!(after_first, before);
+
+    let mut retry_request = original.clone();
+    retry_request.sent_at_ms += 1;
+    let replay = bus
+        .relay
+        .send_once_with_validity(
+            &retry_request,
+            "m17-operation-001",
+            relay_core::validity::ValidFor::default(),
+        )
+        .unwrap();
+    assert!(!replay.1);
+    assert_eq!(
+        replay.0, first.0,
+        "same key returns the original enqueue ID"
+    );
+    assert_eq!(namespace(&mut bus), after_first, "replay writes nothing");
+
+    let mut conflicting = original;
+    conflicting.text = "different content under the same key".into();
+    assert!(matches!(
+        bus.relay.send_once_with_validity(
+            &conflicting,
+            "m17-operation-001",
+            relay_core::validity::ValidFor::default(),
+        ),
+        Err(Error::DeliveryPreparation(_))
+    ));
+    assert_eq!(namespace(&mut bus), after_first, "conflict writes nothing");
+    assert!(
+        matches!(
+            bus.relay.send_once_with_validity(
+                &retry_request,
+                "m17-operation-001",
+                "1h".parse().unwrap(),
+            ),
+            Err(Error::DeliveryPreparation(_))
+        ),
+        "validity duration is part of the canonical send request"
+    );
+    assert_eq!(
+        namespace(&mut bus),
+        after_first,
+        "validity conflict writes nothing"
+    );
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+
+    let mut changed_queue = retry_request.clone();
+    changed_queue.to = Target::Agent(
+        receiver
+            .full_address()
+            .unwrap()
+            .to_string()
+            .parse()
+            .unwrap(),
+    );
+    assert!(
+        matches!(
+            bus.relay.send_once_with_validity(
+                &changed_queue,
+                "m17-operation-001",
+                relay_core::validity::ValidFor::default(),
+            ),
+            Err(Error::DeliveryPreparation(_))
+        ),
+        "the same address expressed under a different target identity cannot reuse the operation"
+    );
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+
+    let mut raw = redis::Client::open(bus.url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let replies = format!("{}openshell:replies", bus.prefix);
+    let markers: BTreeMap<String, String> = raw.hgetall(&replies).unwrap();
+    let operation_key = markers
+        .iter()
+        .find(|(key, value)| *value == &first.0 && !key.ends_with(":recipient-binding"))
+        .map(|(key, _)| key.clone())
+        .unwrap();
+    let binding_key = format!("{operation_key}:recipient-binding");
+    let original_binding: String = raw.hget(&replies, &binding_key).unwrap();
+
+    let mut moved_address: serde_json::Value = serde_json::from_str(&original_binding).unwrap();
+    moved_address["address"] = serde_json::json!("fixture:work:moved");
+    let _: usize = raw
+        .hset(&replies, &binding_key, moved_address.to_string())
+        .unwrap();
+    assert!(
+        matches!(
+            bus.relay.send_once_with_validity(
+                &retry_request,
+                "m17-operation-001",
+                relay_core::validity::ValidFor::default(),
+            ),
+            Err(Error::DeliveryPreparation(_))
+        ),
+        "same queue with a new pinned address cannot reuse the operation"
+    );
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+    let _: usize = raw.hset(&replies, &binding_key, &original_binding).unwrap();
+
+    let mut new_generation: serde_json::Value = serde_json::from_str(&original_binding).unwrap();
+    new_generation["native"]["generation"]["id"] = serde_json::json!("replacement-generation");
+    let _: usize = raw
+        .hset(&replies, &binding_key, new_generation.to_string())
+        .unwrap();
+    assert!(
+        matches!(
+            bus.relay.send_once_with_validity(
+                &retry_request,
+                "m17-operation-001",
+                relay_core::validity::ValidFor::default(),
+            ),
+            Err(Error::DeliveryPreparation(_))
+        ),
+        "same address with a new native generation cannot reuse the operation"
+    );
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+
+    let _: usize = raw.hset(&replies, &binding_key, &original_binding).unwrap();
+    let mut moved = receiver.clone();
+    moved.place.as_mut().unwrap().tab = "moved".into();
+    moved
+        .place
+        .as_mut()
+        .unwrap()
+        .herdr_ids
+        .as_mut()
+        .unwrap()
+        .tab = "w1:t-moved".parse().unwrap();
+    let moved_record = authority.relocate(
+        &mut bus.relay,
+        moved,
+        association("recipient", "moved", Some("w1:p1")),
+    );
+    assert_eq!(
+        moved_record
+            .registration
+            .full_address()
+            .unwrap()
+            .to_string(),
+        "fixture:work:moved"
+    );
+    assert!(
+        matches!(
+            bus.relay.send_once_with_validity(
+                &retry_request,
+                "m17-operation-001",
+                relay_core::validity::ValidFor::default(),
+            ),
+            Err(Error::DeliveryPreparation(_))
+        ),
+        "same queue after an actual M16 address move cannot reuse the original target"
+    );
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+}
+
+#[test]
+#[trace("FR-1580-AC-4", "FR-081-AC-2")]
+fn m17_broadcast_send_replays_each_recipient_original_independently() {
+    let Some((mut bus, receiver, sender, authority)) =
+        setup_session_with_authority("m17-broadcast-original", "recipient")
+    else {
+        return;
+    };
+    let mut original = message(&receiver.name, "one broadcast send");
+    original.to = Target::All;
+    let first = bus
+        .relay
+        .send_broadcast_once_with_validity(
+            &original,
+            "m17-broadcast-operation-001",
+            relay_core::validity::ValidFor::default(),
+        )
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].2);
+    let after_first = namespace(&mut bus);
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+
+    let mut late = receiver.clone();
+    let late_session: relay_core::SessionId = "late-recipient".parse().unwrap();
+    late.name = AgentName::for_session(&late.machine, &late_session);
+    late.session_id = Some(late_session);
+    late.herdr_pane = Some("w1:p3".parse().unwrap());
+    late.place = Some(Place {
+        workspace: "work".into(),
+        tab: "late".into(),
+        herdr_ids: Some(HerdrPlaceIds {
+            workspace: "w1".parse().unwrap(),
+            tab: "w1:t-late".parse().unwrap(),
+            pane: "w1:p3".parse().unwrap(),
+            session_id: "late-recipient".parse().unwrap(),
+            verified_at_ms: TIME,
+        }),
+    });
+    let late_record = authority.admit(
+        late.clone(),
+        association("late-recipient", "late", Some("w1:p3")),
+        None,
+    );
+    authority.enroll(&mut bus.relay, &late_record);
+    authority.publish(&mut bus.relay, &[receiver.clone(), sender, late.clone()]);
+
+    let replay = bus
+        .relay
+        .send_broadcast_once_with_validity(
+            &original,
+            "m17-broadcast-operation-001",
+            relay_core::validity::ValidFor::default(),
+        )
+        .unwrap();
+    assert_eq!(replay.len(), 1);
+    assert!(!replay[0].2);
+    assert_eq!(replay[0].1, first[0].1);
+    assert_ne!(namespace(&mut bus), after_first, "disposition is persisted");
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+    assert_eq!(
+        bus.relay.inbox_len(&late.name).unwrap(),
+        0,
+        "late recipients are excluded"
+    );
+    let mut raw = redis::Client::open(bus.url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let metadata: HashMap<String, String> =
+        raw.hgetall(format!("{}receipt-meta", bus.prefix)).unwrap();
+    let audience = metadata
+        .iter()
+        .find(|(key, _)| key.starts_with("m17:broadcast-audience:"))
+        .map(|(_, value)| serde_json::from_str::<serde_json::Value>(value).unwrap())
+        .unwrap();
+    assert_eq!(audience["recipients"].as_array().unwrap().len(), 1);
+    assert_eq!(audience["recipients"][0]["queue"], receiver.name.as_str());
+    assert_eq!(
+        audience["recipients"][0]["address"],
+        receiver.full_address().unwrap().to_string()
+    );
+    assert_eq!(
+        audience["dispositions"][receiver.name.as_str()]["state"],
+        "queued"
+    );
+}
+
+#[test]
+#[trace("FR-1580-AC-4", "FR-081-AC-2")]
+fn m17_direct_send_refuses_unknown_or_non_address_senders_before_writing() {
+    let Some((mut bus, receiver, _sender)) = setup("m17-sender-guard") else {
+        return;
+    };
+    let before = namespace(&mut bus);
+    for sender in ["synthetic", "fixture:work:missing"] {
+        let mut requested = message(&receiver.name, "unverified sender");
+        requested.from = sender.parse().unwrap();
+        assert!(matches!(
+            bus.relay.send_once_with_validity(
+                &requested,
+                &format!("m17-sender-guard-{sender}"),
+                relay_core::validity::ValidFor::default(),
+            ),
+            Err(Error::DeliveryPreparation(_))
+        ));
+        assert_eq!(namespace(&mut bus), before);
     }
 }
 
@@ -1096,7 +2008,7 @@ fn changed_authority_or_direct_clear_is_uncertain_and_missing_recipient_is_retai
                     .unwrap();
             }
             "recipient" => {
-                let _: usize = bus.raw.del(bus.key("directory:fixture")).unwrap();
+                forget_original_recipient_bindings(&mut bus, &receiver, true);
             }
             _ => unreachable!(),
         }
@@ -1201,7 +2113,7 @@ fn delivery_recovery_conflict_and_lost_committed_reply_never_return_a_successful
                 1,
             )
             .unwrap();
-        let mut changing = bus.another_connection();
+        let mut changing = bus.another_connection().with_machine_policies(policies());
         let (mut guarded, proxy) =
             redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", move || {
                 if !lose_reply {
@@ -1209,6 +2121,7 @@ fn delivery_recovery_conflict_and_lost_committed_reply_never_return_a_successful
                 }
                 lose_reply
             });
+        guarded = guarded.with_machine_policies(policies());
         let result =
             guarded.prepare_delivery(&receiver.name, popped.batch.unwrap(), Popper::Watcher);
         assert!(
@@ -1255,8 +2168,8 @@ fn plain_pop_watches_assignments_arriving_after_discovery_before_removing_a_repl
             return;
         };
         assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 0);
-        let mut assigning = bus.another_connection();
-        let mut clearing = bus.another_connection();
+        let mut assigning = bus.another_connection().with_machine_policies(policies());
+        let mut clearing = bus.another_connection().with_machine_policies(policies());
         let mut raw = redis::Client::open(bus.url.as_str())
             .unwrap()
             .get_connection()
@@ -1296,6 +2209,7 @@ fn plain_pop_watches_assignments_arriving_after_discovery_before_removing_a_repl
                 ),
             ],
         );
+        guarded = guarded.with_machine_policies(policies());
         let result = guarded.pop_inbox(&receiver.name, NonZeroUsize::new(20).unwrap());
         drop(guarded);
         proxy.join().unwrap();
@@ -1370,12 +2284,13 @@ fn delivery_recovery_ordinary_preparation_does_not_conflict_with_another_lanes_r
         .send(&message(&receiver.name, "ordinary queued text"))
         .unwrap();
     let popped = claim(&mut bus, &receiver);
-    let mut changing = bus.another_connection();
+    let mut changing = bus.another_connection().with_machine_policies(policies());
     let other = message(&sender.name, "unrelated receipt traffic");
     let (mut guarded, proxy) = redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", move || {
         changing.send(&other).unwrap();
         false
     });
+    guarded = guarded.with_machine_policies(policies());
     let snapshot = guarded
         .prepare_delivery(&receiver.name, popped.batch.unwrap(), Popper::Watcher)
         .unwrap();
@@ -1589,7 +2504,7 @@ fn withheld_assignments_keep_their_place_and_hold_no_other_mail_back() {
             .unwrap();
     }
     bus.relay.send(&message(agent, "mail")).unwrap();
-    let _: usize = bus.raw.del(bus.key("directory:fixture")).unwrap();
+    forget_original_recipient_bindings(&mut bus, &receiver, false);
     let waiting = |bus: &mut Bus| -> Vec<String> {
         let waiting = bus
             .relay

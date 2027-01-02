@@ -24,6 +24,14 @@ pub(super) struct Keys {
 }
 
 impl Keys {
+    pub(super) fn owns(&self, key: &str) -> bool {
+        key.starts_with(&self.prefix)
+    }
+    /// Single M15/M16 CAS domain: states, original dispositions and outbox fields.
+    #[implements("FR-1575-AC-4", "FR-1576-AC-4")]
+    pub(super) fn machine_authority_key(&self) -> String {
+        format!("{}machine-authority:v2", self.prefix)
+    }
     #[implements("FR-079-AC-1", "FR-079-AC-2")]
     pub(super) fn coord_events_key(&self) -> String {
         format!("{}coord-events", self.prefix)
@@ -76,14 +84,6 @@ impl Keys {
 
     pub(super) fn directory_sequence_key(&self, machine: &MachineName) -> String {
         format!("{}directory-sequence:{machine}", self.prefix)
-    }
-
-    pub(super) fn directory_committed_key(&self, machine: &MachineName) -> String {
-        format!("{}directory-committed:{machine}", self.prefix)
-    }
-
-    pub(super) fn directory_refresh_key(&self, machine: &MachineName) -> String {
-        format!("{}directory-refresh:{machine}", self.prefix)
     }
 
     pub(super) fn work_key(
@@ -226,6 +226,20 @@ impl Keys {
 
     pub(super) fn native_operations_key(&self) -> String {
         format!("{}native-operations", self.prefix)
+    }
+
+    /// Durable M19 route attempts, keyed by the exact original and claim IDs.
+    pub(super) fn route_attempts_key(&self) -> String {
+        format!("{}route-attempts:v1", self.prefix)
+    }
+
+    /// Bounded-by-batch lookup used by the M18 reaper to retain possible-effect custody.
+    pub(super) fn route_attempt_batch_key(&self, batch: u64) -> String {
+        format!("{}route-attempts:batch:v1:{batch}", self.prefix)
+    }
+
+    pub(super) fn route_attempt_batch_prefix(&self) -> String {
+        format!("{}route-attempts:batch:v1:", self.prefix)
     }
 
     pub(super) fn validity_notices_key(&self) -> String {
@@ -378,18 +392,11 @@ mod tests {
         let request: StatusRequestId = "r1".parse().unwrap();
         let lane = Address::new("node-a", "EA", Some("code"));
         vec![
-            (
-                "directory_committed_key",
-                relay.directory_committed_key(&machine),
-            ),
+            ("machine_authority_key", relay.machine_authority_key()),
             ("directory_key", relay.directory_key(&machine)),
             (
                 "directory_sequence_key",
                 relay.directory_sequence_key(&machine),
-            ),
-            (
-                "directory_refresh_key",
-                relay.directory_refresh_key(&machine),
             ),
             ("work_key", relay.work_key(&machine, &sid, 42)),
             (
@@ -427,6 +434,7 @@ mod tests {
             ("receipt_stream_key", relay.receipt_stream_key()),
             ("receipt_meta_key", relay.receipt_meta_key()),
             ("native_operations_key", relay.native_operations_key()),
+            ("route_attempts_key", relay.route_attempts_key()),
             ("validity_notices_key", relay.validity_notices_key()),
             (
                 "handoff_operation_key",
@@ -464,10 +472,9 @@ mod tests {
     #[test]
     fn the_keys_are_the_documented_ones() {
         let want = [
-            ("directory_committed_key", "p:directory-committed:node-a"),
+            ("machine_authority_key", "p:machine-authority:v2"),
             ("directory_key", "p:directory:node-a"),
             ("directory_sequence_key", "p:directory-sequence:node-a"),
-            ("directory_refresh_key", "p:directory-refresh:node-a"),
             ("work_key", "p:work:node-a:sid-1:42"),
             ("work_activity_key", "p:work-activity:node-a:sid-1:42"),
             ("activity_key", "p:activity"),
@@ -501,6 +508,7 @@ mod tests {
             ("receipt_stream_key", "p:receipts"),
             ("receipt_meta_key", "p:receipt-meta"),
             ("native_operations_key", "p:native-operations"),
+            ("route_attempts_key", "p:route-attempts:v1"),
             ("validity_notices_key", "p:validity-notices"),
             (
                 "handoff_operation_key",
@@ -562,10 +570,9 @@ mod tests {
         let request: StatusRequestId = "r1".parse().unwrap();
         let lane = Address::new("node-a", "EA", Some("code"));
         let moved = [
-            other.directory_committed_key(&machine),
+            other.machine_authority_key(),
             other.directory_key(&machine),
             other.directory_sequence_key(&machine),
-            other.directory_refresh_key(&machine),
             other.work_key(&machine, &sid, 42),
             other.work_activity_key(&machine, &sid, 42),
             other.activity_key(),

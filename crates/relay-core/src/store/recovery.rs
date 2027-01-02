@@ -6,7 +6,7 @@ use super::{
     LOG_CAP, Relay, Result, codex_wake_route::ScopedWakeReady, decode_bytes, encode, keys::Keys,
     lane::revision_key,
 };
-use crate::{AgentName, Message, PaneId, Registration, SessionId, Target, work::WorkBinding};
+use crate::{AgentName, DirectoryRead, Message, PaneId, SessionId, Target, work::WorkBinding};
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -121,6 +121,31 @@ pub(super) struct ScopedWakeDelivery<'a> {
     pub(super) source_observed_at_ms: Option<i64>,
 }
 
+pub(super) struct RecoveryCut<'a> {
+    pub(super) recipient: &'a crate::DirectoryRecipient,
+    pub(super) fences: &'a [(String, super::PublicationFence)],
+}
+
+fn valid_request(req: &RecoveryRequest, binding: &WorkBinding, idle: bool, now: i64) -> bool {
+    req.version == 1
+        && crate::program::is_program_name(&req.program)
+        && req.lane.eq_ignore_ascii_case(&binding.address)
+        && req.process_id == binding.process_id
+        && req.pane == binding.pane
+        && req.session == binding.session
+        && req.scope_set_at_ms > 0
+        && req.scope_set_at_ms <= req.observed_at_ms
+        && (0..=10_000).contains(&now.saturating_sub(req.observed_at_ms))
+        && req.claim.len() == 64
+        && req
+            .claim
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && req.ticket.parse::<crate::TicketId>().is_ok()
+        && req.assigned.contains(&req.ticket)
+        && (req.mode == RecoveryMode::Claim || idle)
+}
+
 impl Relay {
     /// Recheck the native observation and take one shared claim. Never rebind a lane.
     ///
@@ -153,53 +178,53 @@ impl Relay {
         watched: bool,
         wake_delivery: Option<WakeDelivery<'_>>,
     ) -> Result<RecoveryOutcome> {
+        binding.validate()?;
+        if !valid_request(req, binding, idle, self.relay_now_ms()?) {
+            return Ok(RecoveryOutcome::Refused);
+        }
+        let address = crate::assignment::lane_address(&binding.address)?;
+        let DirectoryRead::Unique(recipient) = self.directory_recipient(&address)? else {
+            return Ok(RecoveryOutcome::Refused);
+        };
+        self.recover_work_at_cut_inner(
+            req,
+            binding,
+            idle,
+            watched,
+            wake_delivery,
+            RecoveryCut {
+                recipient: &recipient,
+                fences: &recipient.fences,
+            },
+        )
+    }
+
+    pub(super) fn recover_work_at_cut_inner(
+        &mut self,
+        req: &RecoveryRequest,
+        binding: &WorkBinding,
+        idle: bool,
+        watched: bool,
+        wake_delivery: Option<WakeDelivery<'_>>,
+        cut: RecoveryCut<'_>,
+    ) -> Result<RecoveryOutcome> {
         use RecoveryOutcome::{Claimed, Duplicate, Eligible, Queued, Refused};
         binding.validate()?;
         let now = self.relay_now_ms()?;
-        if req.version != 1
-            || !crate::program::is_program_name(&req.program)
-            || !req.lane.eq_ignore_ascii_case(&binding.address)
-            || req.process_id != binding.process_id
-            || req.pane != binding.pane
-            || req.session != binding.session
-            || req.scope_set_at_ms <= 0
-            || req.scope_set_at_ms > req.observed_at_ms
-            || !(0..=10_000).contains(&now.saturating_sub(req.observed_at_ms))
-            || req.claim.len() != 64
-            || !req
-                .claim
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || req.ticket.parse::<crate::TicketId>().is_err()
-            || !req.assigned.contains(&req.ticket)
-            || (req.mode != RecoveryMode::Claim && !idle)
-        {
+        if !valid_request(req, binding, idle, now) {
             return Ok(Refused);
         }
         let address = crate::assignment::lane_address(&binding.address)?;
-        let Some((_, false)) = self.registry_lane(&address)? else {
-            return Ok(Refused);
-        };
+        let recipient = cut.recipient;
         let target = AgentName::for_session(&binding.machine, &binding.session);
-        let agents = self.keys.agents_key();
-        let Some(proof): Option<Vec<u8>> =
-            redis::Commands::hget(&mut self.conn, &agents, target.as_str())?
-        else {
-            return Ok(Refused);
-        };
-        let reg: Registration = decode_bytes(&agents, &proof)?;
+        let reg = &recipient.registration;
         if reg.name != target
             || reg.full_address().as_ref() != Some(&address)
             || reg.kind != binding.kind
             || reg
                 .verified_place()
                 .and_then(|p| p.herdr_ids.as_ref())
-                .is_none_or(|ids| {
-                    ids.pane != req.pane
-                        || ids.session_id != req.session
-                        || ids.verified_at_ms > now
-                        || ids.is_stale(now)
-                })
+                .is_none_or(|ids| ids.pane != req.pane || ids.session_id != req.session)
         {
             return Ok(Refused);
         }
@@ -249,7 +274,7 @@ impl Relay {
             .arg(17)
             .arg(delivery_keys.inbox_key(&target))
             .arg(delivery_keys.log_key())
-            .arg(agents)
+            .arg(self.keys.machine_authority_key())
             .arg(self.keys.lane_pause_key())
             .arg(self.keys.lane_scope_key())
             .arg(self.keys.scope_versions_key())
@@ -269,7 +294,7 @@ impl Relay {
             .arg(scoped.map_or(inbox.as_str(), |scoped| scoped.lease_key))
             .arg(encode(req))
             .arg(target.as_str())
-            .arg(proof)
+            .arg(encode(&cut.fences))
             .arg(&lane)
             .arg(revision_key(&lane))
             .arg(spellings)
@@ -286,6 +311,7 @@ impl Relay {
                     .and_then(|scoped| scoped.source_observed_at_ms)
                     .unwrap_or(0),
             )
+            .arg(encode(&recipient.proof.binding))
             // The shared receipt prelude reads its keys from the final two arguments.
             .arg(delivery_keys.receipt_stream_key())
             .arg(delivery_keys.receipt_meta_key());

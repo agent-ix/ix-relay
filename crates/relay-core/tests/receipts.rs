@@ -200,6 +200,53 @@ fn claim(bus: &mut Bus, at: i64) -> relay_core::BudgetPopResult {
         .unwrap()
 }
 
+#[test]
+#[trace("FR-1581-M18-T04", "FR-1585-M22-T18")]
+fn undecodable_claim_is_quarantined_with_its_original_bytes() {
+    let Some(mut bus) = Bus::connect("m18-undecodable-claim") else {
+        return;
+    };
+    let raw = b"not a relay message";
+    let valid = Message {
+        from: name("sender"),
+        to: Target::Agent(name("receiver")),
+        text: "valid neighbor".into(),
+        sent_at_ms: 42,
+        forwarded: false,
+        assignment: None,
+    };
+    let inbox = bus.key("inbox:receiver");
+    let _: () = bus
+        .raw
+        .rpush(&inbox, serde_json::to_vec(&valid).unwrap())
+        .unwrap();
+    let _: () = bus.raw.rpush(&inbox, raw).unwrap();
+
+    let claimed = bus
+        .relay
+        .pop_inbox_budget(
+            &name("receiver"),
+            NonZeroUsize::new(2).unwrap(),
+            10_000,
+            Claim::new(Popper::Watcher)
+                .with_lease(Duration::from_millis(20))
+                .at(Now::AtMs(42)),
+        )
+        .unwrap();
+    assert_eq!(
+        claimed.messages,
+        [valid],
+        "valid neighbor remains deliverable"
+    );
+    assert_eq!(claimed.rejected.len(), 1);
+    assert!(claimed.batch.is_some());
+    assert_eq!(bus.relay.inflight_len(&name("receiver")).unwrap(), 1);
+
+    let dead_key = bus.key("deadletter:receiver");
+    let dead: Vec<Vec<u8>> = bus.raw.lrange(&dead_key, 0, -1).unwrap();
+    assert_eq!(dead, [raw.to_vec()], "quarantine preserves exact bytes");
+}
+
 fn snapshot(bus: &mut Bus) -> BTreeMap<String, Vec<u8>> {
     bus.keys()
         .into_iter()
@@ -1196,7 +1243,7 @@ fn receipts_expired_approval_retains_its_typed_reason_without_claiming_denial() 
             &name("receiver"),
             batch,
             Popper::Watcher,
-            relay_core::receipts::DeadLetterReason::HoldExpired,
+            relay_core::receipts::DeadLetterReason::ApprovalUnanswered,
         )
         .unwrap();
     let report = export(&mut bus);
@@ -1205,7 +1252,7 @@ fn receipts_expired_approval_retains_its_typed_reason_without_claiming_denial() 
         .iter()
         .find(|row| row.event.outcome == ReceiptOutcome::DeadLettered)
         .unwrap();
-    assert_eq!(dead.event.reason.as_deref(), Some("hold_expired"));
+    assert_eq!(dead.event.reason.as_deref(), Some("approval_unanswered"));
     assert!(!report.events.iter().any(|row| matches!(
         row.event.outcome,
         ReceiptOutcome::Delivered | ReceiptOutcome::Acknowledged
@@ -1213,8 +1260,8 @@ fn receipts_expired_approval_retains_its_typed_reason_without_claiming_denial() 
 }
 
 #[test]
-#[trace("FR-040-AC-4")]
-fn dead_letter_retention_expires_new_and_legacy_lists_without_refreshing_existing_ttl() {
+#[trace("FR-1585-M22-T12")]
+fn dead_letter_retention_clears_legacy_expiry_until_reported_purge() {
     let Some(mut bus) = bus() else {
         return;
     };
@@ -1232,7 +1279,7 @@ fn dead_letter_retention_expires_new_and_legacy_lists_without_refreshing_existin
         .unwrap();
     let key = format!("{}deadletter:receiver", bus.prefix);
     let ttl: i64 = redis::cmd("TTL").arg(&key).query(&mut bus.raw).unwrap();
-    assert!((604790..=604800).contains(&ttl));
+    assert_eq!(ttl, -1, "M22 does not age out an unreported original");
     let _: bool = redis::cmd("EXPIRE")
         .arg(&key)
         .arg(120)
@@ -1240,11 +1287,10 @@ fn dead_letter_retention_expires_new_and_legacy_lists_without_refreshing_existin
         .unwrap();
     bus.relay.retain_dead_letters(0).unwrap();
     let ttl: i64 = redis::cmd("TTL").arg(&key).query(&mut bus.raw).unwrap();
-    assert!((110..=120).contains(&ttl));
-    let _: bool = redis::cmd("PERSIST").arg(&key).query(&mut bus.raw).unwrap();
+    assert_eq!(ttl, -1, "M22 removes legacy expiry before report/purge");
     bus.relay.retain_dead_letters(0).unwrap();
     let ttl: i64 = redis::cmd("TTL").arg(&key).query(&mut bus.raw).unwrap();
-    assert!((604790..=604800).contains(&ttl));
+    assert_eq!(ttl, -1);
     let entries = bus
         .relay
         .dead_letters(&name("receiver"), NonZeroUsize::new(10).unwrap())
@@ -1253,8 +1299,8 @@ fn dead_letter_retention_expires_new_and_legacy_lists_without_refreshing_existin
 }
 
 #[test]
-#[trace("FR-040-AC-4")]
-fn resumed_dead_letter_maintenance_reaches_beyond_one_thousand_legacy_lists() {
+#[trace("FR-1585-M22-T12")]
+fn resumed_dead_letter_maintenance_clears_expiry_beyond_one_thousand_lists() {
     let Some(mut bus) = bus() else {
         return;
     };
@@ -1281,7 +1327,7 @@ fn resumed_dead_letter_maintenance_reaches_beyond_one_thousand_legacy_lists() {
             .arg(format!("{}deadletter:fixture-{n}", bus.prefix))
             .query(&mut bus.raw)
             .unwrap();
-        assert!((604700..=604800).contains(&ttl), "list {n}: {ttl}");
+        assert_eq!(ttl, -1, "list {n} must remain retained");
     }
 }
 

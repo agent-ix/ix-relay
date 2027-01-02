@@ -99,15 +99,8 @@ pub fn pane_has_current_location(reg: &Registration, layout: &Layout) -> bool {
         .places
         .get(pane)
         .and_then(|place| place.herdr_ids.as_ref())
-        .is_some_and(|ids| {
-            &ids.pane == pane
-                && (&ids.session_id == session
-                    || (reg.kind == relay_core::CLAUDE_OPERATOR_CLAIM_KIND
-                        && reg.name == relay_core::AgentName::for_session(&reg.machine, session)))
-        });
-    pane_ids_match
-        && (reg.kind == relay_core::CLAUDE_OPERATOR_CLAIM_KIND
-            || matches!(layout.sessions.get(pane), Some(Some(live)) if live == session))
+        .is_some_and(|ids| &ids.pane == pane && &ids.session_id == session);
+    pane_ids_match && matches!(layout.sessions.get(pane), Some(Some(live)) if live == session)
 }
 
 /// What was already reported, so a condition that lasts is logged once per
@@ -120,6 +113,8 @@ pub struct Reported {
     trouble: HashSet<AgentName>,
     /// Leads whose replaced-pane marker could not be written, cleared or read.
     marker_trouble: HashSet<AgentName>,
+    /// Leads whose owning relink commit is unavailable, independently of markers.
+    relink_write_trouble: HashSet<AgentName>,
     /// Whether reading the markers is failing.
     marker_read_failing: bool,
 }
@@ -202,6 +197,9 @@ pub fn relink_moved(
         ) {
             reported.trouble.remove(name);
         }
+        if !matches!(verdict, Verdict::Relink(_)) {
+            reported.relink_write_trouble.remove(name);
+        }
         match verdict {
             Verdict::Alive => {
                 if markers.contains(name) {
@@ -225,7 +223,6 @@ pub fn relink_moved(
                 {
                     regs[i].herdr_pane = moved.pane;
                     regs[i].place = moved.new_place;
-                    regs[i].last_seen_ms = now_ms.max(reg.last_seen_ms);
                     relinked.insert(name.clone());
                 }
             }
@@ -272,6 +269,9 @@ pub fn relink_moved(
         .collect();
     reported.trouble.retain(|name| live.contains(name));
     reported.marker_trouble.retain(|name| live.contains(name));
+    reported
+        .relink_write_trouble
+        .retain(|name| live.contains(name));
     Ok(relinked)
 }
 
@@ -348,6 +348,7 @@ fn relink_one(
     match relay.relink_pane(reg, to, place, now_ms) {
         Ok(Some(event)) => {
             reported.trouble.remove(name);
+            reported.relink_write_trouble.remove(name);
             reported.marker_trouble.remove(name);
             log(format!(
                 "{name}: its session moved from pane {} to {to}; registration relinked",
@@ -358,7 +359,7 @@ fn relink_one(
         Ok(None) => Ok(None),
         Err(e) => {
             once_per_episode(
-                &mut reported.marker_trouble,
+                &mut reported.relink_write_trouble,
                 name,
                 e,
                 "could not relink its registration",
@@ -374,15 +375,21 @@ mod tests {
     use std::time::Duration;
 
     use herdr_cli::{Output, ProcessRunner};
+    use ix_trace_rs::trace;
     use proptest::prelude::*;
-    use relay_core::{Place, moves::MoveKind};
-    use relay_test_support::Bus;
+    use redis::Commands;
+    use relay_core::{
+        Place,
+        machine::{Output as MachineOutput, RegistrationStatus as Status, RejectionCode},
+        moves::MoveKind,
+    };
 
     use super::*;
     use crate::{
         WatcherState,
         herdr::{AgentGet, Herdr, ProcessError, read_layout},
         refresh_places,
+        stranded::tests::fixture::{NativeRecord, QualifiedBus, policies},
         test_support::{Fault, FaultProxy},
     };
 
@@ -397,6 +404,7 @@ mod tests {
     /// Tracing: TC-043-02
     /// ACs: FR-043-AC-2
     #[test]
+    #[trace("FR-043-AC-2")]
     fn address_location_requires_a_matching_herdr_session_id() {
         let reg = Registration {
             name: name("lead"),
@@ -475,6 +483,7 @@ mod tests {
     /// Tracing: TC-043-01
     /// ACs: FR-043-AC-1
     #[test]
+    #[trace("FR-043-AC-1")]
     fn tc_043_01_a_session_on_another_pane_is_followed_only_when_the_old_pane_is_gone_or_replaced()
     {
         let s = sid("s1");
@@ -511,6 +520,7 @@ mod tests {
     /// Tracing: TC-043-02
     /// ACs: FR-043-AC-2
     #[test]
+    #[trace("FR-043-AC-2")]
     fn tc_043_02_anything_uncertain_relinks_nothing() {
         let s = sid("s1");
         let old = pane("w1:p3");
@@ -557,6 +567,7 @@ mod tests {
         /// Tracing: TC-043-01
         /// ACs: FR-043-AC-1, FR-033-AC-3
         #[test]
+        #[trace("FR-043-AC-1", "FR-033-AC-3")]
         fn tc_043_01_a_relink_target_always_hosts_the_registered_session_alone(
             listing in arbitrary_listing(),
             session in (1..4_u8).prop_map(|n| sid(&format!("s{n}"))),
@@ -656,6 +667,9 @@ mod tests {
     struct FakeHerdr(Result<Layout, ()>);
 
     impl Herdr for FakeHerdr {
+        fn directory_observations(&self) -> bool {
+            true
+        }
         fn get(&self, _pane: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
             Ok(None)
         }
@@ -670,331 +684,19 @@ mod tests {
         }
     }
 
-    fn replayed(snapshot: &'static str) -> FakeHerdr {
-        FakeHerdr(Ok(layout_of(snapshot)))
-    }
-
-    fn register(
-        bus: &mut Bus,
-        n: &str,
-        machine: &str,
-        session: Option<&str>,
-        pane: &str,
-        place: Option<Place>,
-    ) {
-        bus.relay
-            .register(&Registration {
-                name: name(n),
-                machine: machine.parse().unwrap(),
-                kind: "claude".into(),
-                session_id: session.map(sid),
-                cwd: None,
-                codex_home: None,
-                herdr_pane: Some(self::pane(pane)),
-                place,
-                last_seen_ms: 1_000,
-            })
-            .unwrap();
-    }
-
-    /// The replaced-pane markers of `leads`.
-    fn markers_of(
-        bus: &mut Bus,
-        leads: &[&str],
-    ) -> std::collections::BTreeMap<AgentName, PaneReplaced> {
-        let names: Vec<AgentName> = leads.iter().map(|n| name(n)).collect();
-        let refs: Vec<&AgentName> = names.iter().collect();
-        bus.relay.panes_replaced(&refs).unwrap().found
-    }
-
-    fn get(bus: &mut Bus, n: &str) -> Registration {
-        bus.relay.agent(&name(n)).unwrap().unwrap()
-    }
-
-    /// One place-refresh period passes and the watcher reads `herdr`.
-    fn refresh(bus: &mut Bus, herdr: &FakeHerdr, state: &mut WatcherState, log: &mut Vec<String>) {
-        state.last_place_refresh = None;
-        // The gap that limits one lead's rename events has passed (the flapping
-        // test uses `refresh_now`).
-        state.last_rename_event.clear();
-        refresh_now(bus, herdr, state, log);
-    }
-
-    /// [`refresh`] without letting the rename gap pass.
-    fn refresh_now(
-        bus: &mut Bus,
-        herdr: &FakeHerdr,
-        state: &mut WatcherState,
-        log: &mut Vec<String>,
-    ) {
-        state.last_place_refresh = None;
-        let mut snapshot = bus.relay.agents().unwrap().registrations;
-        refresh_places(
-            &mut bus.relay,
-            herdr,
-            &mut snapshot,
-            &hub(),
-            state,
-            &mut |line| {
-                log.push(line);
-            },
-        )
-        .unwrap();
-    }
-
-    /// What the moves stream holds, oldest first, as (kind, lead, from, to).
-    fn moves(bus: &mut Bus) -> Vec<(MoveKind, String, Option<String>, Option<String>)> {
-        let mut found = bus.relay.recent_moves(100).unwrap().entries;
-        found.reverse();
-        found
-            .into_iter()
-            .map(|e| {
-                (
-                    e.kind,
-                    e.lead.to_string(),
-                    e.previous_pane.map(|p| p.to_string()),
-                    e.pane.map(|p| p.to_string()),
-                )
-            })
-            .collect()
-    }
-
-    fn row(
-        kind: MoveKind,
-        lead: &str,
-        from: Option<&str>,
-        to: &str,
-    ) -> (MoveKind, String, Option<String>, Option<String>) {
-        (kind, lead.into(), from.map(str::to_owned), Some(to.into()))
-    }
-
-    fn place(workspace: &str, tab: &str, _tabs: u32) -> Place {
-        Place {
-            workspace: workspace.into(),
-            tab: tab.into(),
-            herdr_ids: None,
-        }
-    }
-
-    /// Missing startup enrollment is healed from genuine live topology only.
-    #[test]
-    fn watcher_enrolls_missing_unique_sessions_and_never_creates_tab_aliases() {
-        let Some(mut bus) = Bus::connect("watcher-auto-enrollment") else {
-            return;
-        };
-        let mut state = WatcherState::default();
-        let mut log = Vec::new();
-        refresh(&mut bus, &replayed("start"), &mut state, &mut log);
-        let initial = bus.relay.agents().unwrap().registrations;
-        // sess-A1 and sess-A3 share wsA:1 and must not be auto-enrolled.
-        assert_eq!(initial.len(), 2);
-        for session in ["sess-A2", "sess-B1"] {
-            let id = AgentName::for_session(&hub(), &session.parse().unwrap());
-            let reg = bus.relay.agent(&id).unwrap().unwrap();
-            assert!(reg.full_address().is_some());
-        }
-        refresh(&mut bus, &replayed("tab-renamed"), &mut state, &mut log);
-        assert_eq!(bus.relay.agents().unwrap().registrations.len(), 2);
-        let id = AgentName::for_session(&hub(), &"sess-A2".parse().unwrap());
-        assert_eq!(
-            bus.relay
-                .agent(&id)
-                .unwrap()
-                .unwrap()
-                .full_address()
-                .unwrap()
-                .to_string(),
-            "hub:wsA-renamed:tabB-renamed"
-        );
-    }
-
-    /// The whole measured sequence, replayed through the watcher's refresh: a
-    /// workspace rename, a tab rename, a pane move within its workspace (same id,
-    /// new tab), a pane move to another workspace (new id), neighbours closing and
-    /// a server restart. One event per rename and per relink, none for anything
-    /// else, and the lead keeps its bus name throughout.
-    ///
-    /// Tracing: TC-043-03
-    /// ACs: FR-043-AC-3, FR-034-AC-2, FR-034-AC-3, FR-033-AC-1
-    #[test]
-    fn tc_043_03_a_measured_herdr_session_is_followed_with_one_event_per_change() {
-        let Some(mut bus) = Bus::connect("relink-replay") else {
-            return;
-        };
-        let start = layout_of("start");
-        for (n, session, p) in [
-            ("session/687562/736573732d4131", "sess-A1", "w1:p1"),
-            ("session/687562/736573732d4132", "sess-A2", "w1:p2"),
-            ("session/687562/736573732d4133", "sess-A3", "w1:p3"),
-            ("session/687562/736573732d4231", "sess-B1", "w2:p1"),
-        ] {
-            let at = start.places.get(&pane(p)).cloned();
-            register(&mut bus, n, "hub", Some(session), p, at);
-        }
-        let mut state = WatcherState::default();
-        let mut log = Vec::new();
-        let (rename, relink) = (MoveKind::Rename, MoveKind::Relink);
-        let mut expect = Vec::new();
-
-        // Workspace `wsA` renamed: the three leads in it are renamed, ids untouched.
-        refresh(
-            &mut bus,
-            &replayed("workspace-renamed"),
-            &mut state,
-            &mut log,
-        );
-        expect.extend([
-            row(rename, "session/687562/736573732d4131", None, "w1:p1"),
-            row(rename, "session/687562/736573732d4132", None, "w1:p2"),
-            row(rename, "session/687562/736573732d4133", None, "w1:p3"),
-        ]);
-        let mut seen = moves(&mut bus);
-        seen.sort_by(|a, b| a.1.cmp(&b.1));
-        assert_eq!(seen, expect);
-        assert!(place_matches(
-            &get(&mut bus, "session/687562/736573732d4133").place,
-            &place("wsA-renamed", "1", 2)
-        ));
-        assert!(place_matches(
-            &get(&mut bus, "session/687562/736573732d4231").place,
-            &place("wsB", "1", 1)
-        ));
-
-        // Tab `tabB` renamed: only its lead.
-        refresh(&mut bus, &replayed("tab-renamed"), &mut state, &mut log);
-        expect.push(row(rename, "session/687562/736573732d4132", None, "w1:p2"));
-        assert_eq!(moves(&mut bus).last(), expect.last());
-        assert_eq!(moves(&mut bus).len(), expect.len());
-
-        // Ten polls with nothing changed: no event (FR-034-AC-3).
-        for _ in 0..10 {
-            refresh(&mut bus, &replayed("tab-renamed"), &mut state, &mut log);
-        }
-        assert_eq!(moves(&mut bus).len(), expect.len());
-
-        // `w1:p3` moved to another tab of its workspace: the pane id is the same,
-        // so this is a place change, not a relink.
-        refresh(
-            &mut bus,
-            &replayed("pane-moved-same-workspace"),
-            &mut state,
-            &mut log,
-        );
-        expect.push(row(rename, "session/687562/736573732d4133", None, "w1:p3"));
-        assert_eq!(moves(&mut bus).last(), expect.last());
-        assert_eq!(
-            get(&mut bus, "session/687562/736573732d4133").herdr_pane,
-            Some(pane("w1:p3"))
-        );
-        assert!(place_matches(
-            &get(&mut bus, "session/687562/736573732d4133").place,
-            &place("wsA-renamed", "tabB-renamed", 2)
-        ));
-
-        // `w1:p3` moved to workspace `wsB`: herdr gave it the id `w2:p2` and kept
-        // its session, so the registration follows the session.
-        refresh(
-            &mut bus,
-            &replayed("pane-moved-other-workspace"),
-            &mut state,
-            &mut log,
-        );
-        expect.push(row(
-            relink,
-            "session/687562/736573732d4133",
-            Some("w1:p3"),
-            "w2:p2",
-        ));
-        assert_eq!(moves(&mut bus).last(), expect.last());
-        let moved = get(&mut bus, "session/687562/736573732d4133");
-        assert_eq!(moved.herdr_pane, Some(pane("w2:p2")));
-        assert!(place_matches(&moved.place, &place("wsB", "1", 1)));
-        assert_eq!(moved.session_id, Some(sid("sess-A3")));
-        assert!(
-            log.iter()
-                .any(|l| l.contains("session/687562/736573732d4133") && l.contains("relinked"))
-        );
-
-        // Neighbours closed (lead-a's tab, and with it its pane and session): the
-        // lead remains registered for the prune rule, but its location proof is
-        // invalidated because Herdr can no longer verify that pane.
-        let before_a = get(&mut bus, "session/687562/736573732d4131");
-        refresh(
-            &mut bus,
-            &replayed("neighbours-closed"),
-            &mut state,
-            &mut log,
-        );
-        // Only the workspace's tab count changed for lead-b: its address is kept
-        // true and no rename is recorded.
-        assert!(place_matches(
-            &get(&mut bus, "session/687562/736573732d4132").place,
-            &place("wsA-renamed", "tabB-renamed", 1)
-        ));
-        let after_a = get(&mut bus, "session/687562/736573732d4131");
-        assert_eq!(after_a.place, None);
-        assert_eq!(after_a.herdr_pane, before_a.herdr_pane);
-        assert_eq!(after_a.session_id, before_a.session_id);
-        assert_eq!(moves(&mut bus), expect);
-
-        // The server restarted: every pane id survived but no harness has
-        // reported a session yet, so old place proofs are invalidated. The leads
-        // stay registered and no move is recorded.
-        let before: Vec<_> = [
-            "session/687562/736573732d4131",
-            "session/687562/736573732d4132",
-            "session/687562/736573732d4133",
-            "session/687562/736573732d4231",
-        ]
-        .map(|n| get(&mut bus, n))
-        .into();
-        refresh(
-            &mut bus,
-            &replayed("server-restarted"),
-            &mut state,
-            &mut log,
-        );
-        let after: Vec<_> = [
-            "session/687562/736573732d4131",
-            "session/687562/736573732d4132",
-            "session/687562/736573732d4133",
-            "session/687562/736573732d4231",
-        ]
-        .map(|n| get(&mut bus, n))
-        .into();
-        for (before, after) in before.iter().zip(&after) {
-            assert_eq!(before.name, after.name);
-            assert_eq!(before.session_id, after.session_id);
-            assert_eq!(before.herdr_pane, after.herdr_pane);
-            assert_eq!(after.place, None);
-        }
-        assert_eq!(moves(&mut bus), expect);
-        assert!(
-            markers_of(
-                &mut bus,
-                &[
-                    "session/687562/736573732d4131",
-                    "session/687562/736573732d4132",
-                    "session/687562/736573732d4133",
-                    "session/687562/736573732d4231"
-                ]
-            )
-            .is_empty(),
-            "no pane hosted another session at any point"
-        );
-    }
-
     fn layout_with(rows: &[(&str, Option<&str>)], places: &[(&str, Place)]) -> Layout {
         let sessions = listed(rows);
-        let mut places: HashMap<PaneId, Place> =
-            places.iter().map(|(p, at)| (pane(p), at.clone())).collect();
+        let mut places: HashMap<PaneId, Place> = places
+            .iter()
+            .map(|(pane, place)| (self::pane(pane), place.clone()))
+            .collect();
         for (pane, place) in &mut places {
-            if let Some(Some(session_id)) = sessions.get(pane) {
+            if let Some(Some(session)) = sessions.get(pane) {
                 place.herdr_ids = Some(relay_core::HerdrPlaceIds {
                     workspace: "test-workspace".parse().unwrap(),
                     tab: "test-tab".parse().unwrap(),
                     pane: pane.clone(),
-                    session_id: session_id.clone(),
+                    session_id: session.clone(),
                     verified_at_ms: 1,
                 });
             }
@@ -1006,299 +708,782 @@ mod tests {
         }
     }
 
-    fn place_matches(actual: &Option<Place>, expected: &Place) -> bool {
-        actual.as_ref().is_some_and(|actual| {
-            actual.workspace == expected.workspace
-                && actual.tab == expected.tab
-                && actual.herdr_ids.is_some()
+    fn place(workspace: &str, tab: &str) -> Place {
+        Place {
+            workspace: workspace.into(),
+            tab: tab.into(),
+            herdr_ids: None,
+        }
+    }
+
+    fn record(
+        world: &mut QualifiedBus,
+        session: &str,
+        pane_id: &str,
+        workspace: &str,
+        tab: &str,
+    ) -> NativeRecord {
+        let layout = layout_with(
+            &[(pane_id, Some(session))],
+            &[(pane_id, place(workspace, tab))],
+        );
+        NativeRecord::new(Registration {
+            name: AgentName::for_session(&hub(), &sid(session)),
+            machine: hub(),
+            kind: relay_core::CLAUDE_KIND.into(),
+            session_id: Some(sid(session)),
+            cwd: None,
+            codex_home: None,
+            herdr_pane: Some(pane(pane_id)),
+            place: layout.places.get(&pane(pane_id)).cloned(),
+            last_seen_ms: world.bus.relay.relay_now_ms().unwrap(),
         })
     }
 
+    fn candidate(record: &NativeRecord, pane_id: &str, workspace: &str, tab: &str) -> NativeRecord {
+        let mut moved = record.clone();
+        let session = record.metadata.session_id.as_ref().unwrap().as_str();
+        let layout = layout_with(
+            &[(pane_id, Some(session))],
+            &[(pane_id, place(workspace, tab))],
+        );
+        moved.metadata.herdr_pane = Some(pane(pane_id));
+        moved.metadata.place = layout.places.get(&pane(pane_id)).cloned();
+        moved
+    }
+
     fn run_pass(
-        bus: &mut Bus,
+        world: &mut QualifiedBus,
         layout: &Layout,
-        machine: &str,
-        at: i64,
+        regs: &mut [Registration],
         reported: &mut Reported,
-    ) -> Vec<String> {
-        let mut snapshot = bus.relay.agents().unwrap().registrations;
+    ) -> (HashSet<AgentName>, Vec<String>) {
         let mut log = Vec::new();
-        relink_moved(
-            &mut bus.relay,
+        let relinked = relink_moved(
+            &mut world.bus.relay,
             layout,
-            &mut snapshot,
-            &machine.parse().unwrap(),
-            at,
+            regs,
+            &hub(),
+            9_000_000_000_000,
             reported,
             &mut |line| log.push(line),
         )
         .unwrap();
-        log
+        (relinked, log)
     }
 
-    /// Tracing: TC-043-02
-    /// ACs: FR-043-AC-2, FR-033-AC-4
-    #[test]
-    fn tc_043_02_the_guards_hold_at_the_watcher_a_pane_of_another_session_another_machine_no_session()
-     {
-        let Some(mut bus) = Bus::connect("relink-guards-watcher") else {
-            return;
+    fn queue_original(world: &mut QualifiedBus, record: &NativeRecord) {
+        let message = relay_core::Message {
+            from: "hub:work:sender".parse().unwrap(),
+            to: relay_core::Target::Agent(record.metadata.name.clone()),
+            text: "unchanged original".into(),
+            sent_at_ms: world.bus.relay.relay_now_ms().unwrap(),
+            forwarded: false,
+            assignment: None,
         };
-        let here = place("wsA", "1", 1);
-        let there = place("wsB", "1", 1);
-        // lead-a: session s1, registered on w1:p3, which now hosts s9; s1 is on w2:p2.
-        register(
-            &mut bus,
-            "lead-a",
-            "hub",
-            Some("s1"),
-            "w1:p3",
-            Some(here.clone()),
-        );
-        // lead-t: the same ids on another machine: a different herdr's panes.
-        register(
-            &mut bus,
-            "lead-t",
-            "node-a",
-            Some("s1"),
-            "w1:p3",
-            Some(here.clone()),
-        );
-        // lead-n: no session, pane w1:p4.
-        register(&mut bus, "lead-n", "hub", None, "w1:p4", Some(here.clone()));
-        let layout = layout_with(
-            &[
-                ("w1:p3", Some("s9")),
-                ("w2:p2", Some("s1")),
-                ("w1:p4", Some("s5")),
-            ],
-            &[
-                ("w2:p2", there.clone()),
-                ("w1:p3", here.clone()),
-                ("w1:p4", here.clone()),
-            ],
-        );
-        let node_a_before = get(&mut bus, "lead-t");
-        let none_before = get(&mut bus, "lead-n");
-        let mut reported = Reported::default();
-        let log = run_pass(&mut bus, &layout, "hub", 5_000, &mut reported);
-
-        assert_eq!(get(&mut bus, "lead-a").herdr_pane, Some(pane("w2:p2")));
-        assert_eq!(
-            get(&mut bus, "lead-t"),
-            node_a_before,
-            "another machine's registration is untouched"
-        );
-        assert_eq!(
-            get(&mut bus, "lead-n"),
-            none_before,
-            "no session id: never relinked"
-        );
-        assert_eq!(log.len(), 1, "one line for the one relink: {log:?}");
-        assert_eq!(
-            moves(&mut bus),
-            [row(MoveKind::Relink, "lead-a", Some("w1:p3"), "w2:p2")]
-        );
+        let bytes = serde_json::to_vec(&message).unwrap();
+        world
+            .bus
+            .relay
+            .requeue_front(
+                &record.metadata.name,
+                &[relay_core::receipts::InboxEntry::try_from(bytes.as_slice()).unwrap()],
+            )
+            .unwrap();
+        world
+            .bus
+            .relay
+            .pop_inbox_budget(
+                &record.metadata.name,
+                std::num::NonZeroUsize::new(1).unwrap(),
+                16 * 1024,
+                relay_core::Claim::new(relay_core::Popper::Watcher),
+            )
+            .unwrap();
+        let second = relay_core::Message {
+            from: "hub:work:sender".parse().unwrap(),
+            to: relay_core::Target::Agent(record.metadata.name.clone()),
+            text: "queued original".into(),
+            sent_at_ms: world.bus.relay.relay_now_ms().unwrap(),
+            forwarded: false,
+            assignment: None,
+        };
+        let bytes = serde_json::to_vec(&second).unwrap();
+        world
+            .bus
+            .relay
+            .requeue_front(
+                &record.metadata.name,
+                &[relay_core::receipts::InboxEntry::try_from(bytes.as_slice()).unwrap()],
+            )
+            .unwrap();
     }
 
-    /// Tracing: TC-032-02
-    /// ACs: FR-032-AC-2, FR-032-AC-4
-    #[test]
-    fn tc_032_02_a_pane_hosting_another_session_is_recorded_once_and_ends_when_the_session_is_back()
-    {
-        let Some(mut bus) = Bus::connect("relink-replaced-watcher") else {
-            return;
-        };
-        let here = place("wsA", "1", 1);
-        register(
-            &mut bus,
-            "lead-a",
-            "hub",
-            Some("s1"),
-            "w1:p3",
-            Some(here.clone()),
-        );
-        let replaced = layout_with(&[("w1:p3", Some("s9"))], &[("w1:p3", place("wsA", "1", 1))]);
-        let mut reported = Reported::default();
-
-        let first = run_pass(&mut bus, &replaced, "hub", 5_000, &mut reported);
-        let again = run_pass(&mut bus, &replaced, "hub", 9_000, &mut reported);
-        assert_eq!(first.len(), 1);
-        assert!(again.is_empty(), "the finding is logged once: {again:?}");
-        let found = markers_of(&mut bus, &["lead-a"]);
-        assert_eq!(
-            found[&name("lead-a")].since_ms,
-            5_000,
-            "since the first finding"
-        );
-        assert_eq!(found[&name("lead-a")].pane, pane("w1:p3"));
-        assert_eq!(found[&name("lead-a")].seen_last_seen_ms, 1_000);
-        assert_eq!(
-            get(&mut bus, "lead-a").herdr_pane,
-            Some(pane("w1:p3")),
-            "the registration is kept"
-        );
-        assert!(moves(&mut bus).is_empty(), "replaced is not a move");
-
-        // The pane's place is another lead's: it is not copied onto the registration
-        // as a rename, and no event is recorded.
-        let other = layout_with(&[("w1:p3", Some("s9"))], &[("w1:p3", place("wsZ", "9", 4))]);
-        let mut state = WatcherState::default();
-        refresh(&mut bus, &FakeHerdr(Ok(other)), &mut state, &mut Vec::new());
-        assert_eq!(
-            get(&mut bus, "lead-a").place,
-            None,
-            "another session in the pane invalidates its previous location proof"
-        );
-        assert!(moves(&mut bus).is_empty());
-
-        // The lead's session is in its pane again (a resume): the marker ends.
-        let back = layout_with(&[("w1:p3", Some("s1"))], &[("w1:p3", here)]);
-        run_pass(&mut bus, &back, "hub", 12_000, &mut reported);
-        assert!(markers_of(&mut bus, &["lead-a", "lead-b", "lead-c", "lead-d"]).is_empty());
+    fn custody(world: &mut QualifiedBus) -> std::collections::BTreeMap<String, Vec<u8>> {
+        world
+            .bus
+            .keys()
+            .into_iter()
+            .filter(|key| {
+                [
+                    "inbox:",
+                    "inflight:",
+                    "dead:",
+                    "lease:",
+                    "claim:",
+                    "receipt-meta",
+                    "inbox-meta",
+                ]
+                .iter()
+                .any(|part| key.contains(part))
+            })
+            .map(|key| {
+                let bytes = relay_test_support::canonical_dump(&mut world.bus.raw, &key);
+                (key, bytes)
+            })
+            .collect()
     }
 
-    /// Tracing: TC-043-02
-    /// ACs: FR-043-AC-2
-    #[test]
-    fn tc_043_02_an_ambiguous_session_a_held_target_and_an_unplaced_target_move_nothing() {
-        let Some(mut bus) = Bus::connect("relink-refusals") else {
-            return;
-        };
-        let here = place("wsA", "1", 1);
-        register(
-            &mut bus,
-            "lead-a",
-            "hub",
-            Some("s1"),
-            "w1:p1",
-            Some(here.clone()),
-        );
-        register(
-            &mut bus,
-            "lead-b",
-            "hub",
-            Some("s2"),
-            "w1:p2",
-            Some(here.clone()),
-        );
-        register(
-            &mut bus,
-            "lead-c",
-            "hub",
-            Some("s3"),
-            "w1:p4",
-            Some(here.clone()),
-        );
-        // A held target: another registration of the same session names the pane.
-        register(
-            &mut bus,
-            "lead-c2",
-            "hub",
-            Some("s3"),
-            "w2:p3",
-            Some(here.clone()),
-        );
-        let before: Vec<_> = ["lead-a", "lead-b", "lead-c", "lead-c2"]
-            .map(|n| get(&mut bus, n))
-            .into();
-        let layout = layout_with(
-            &[
-                // lead-a's session on two panes.
-                ("w2:p1", Some("s1")),
-                ("w2:p2", Some("s1")),
-                // lead-b's session on one pane herdr gave no place.
-                ("w3:p1", Some("s2")),
-                // lead-c's session on the pane lead-c2 holds.
-                ("w2:p3", Some("s3")),
-            ],
-            &[
-                ("w2:p1", here.clone()),
-                ("w2:p2", here.clone()),
-                ("w2:p3", here.clone()),
-            ],
-        );
-        let mut reported = Reported::default();
-        let log = run_pass(&mut bus, &layout, "hub", 5_000, &mut reported);
-        let after: Vec<_> = ["lead-a", "lead-b", "lead-c", "lead-c2"]
-            .map(|n| get(&mut bus, n))
-            .into();
-        assert_eq!(before, after);
-        assert!(moves(&mut bus).is_empty());
-        assert_eq!(
-            log,
-            [
-                "lead-a: its session is hosted by more than one pane, so its registration is not moved",
-                "lead-b: its session is on pane w3:p1, which herdr gave no workspace or tab label, so its registration is not moved",
-                "lead-c: pane w2:p3 is already registered by another lead with the same session, so its registration is not moved",
-            ],
-            "each lasting refusal is logged once, the missing place included"
-        );
-        let again = run_pass(&mut bus, &layout, "hub", 9_000, &mut reported);
-        assert!(again.is_empty(), "and not again: {again:?}");
+    struct QualifiedRead<'a> {
+        herdr: &'a FakeHerdr,
+        source: std::sync::Arc<relay_test_support::directory::DirectorySource>,
     }
-
-    /// Tracing: TC-043-06
-    /// ACs: FR-043-AC-6
-    #[test]
-    fn tc_043_06_a_herdr_that_cannot_answer_changes_nothing_and_logs_one_episode() {
-        let Some(mut bus) = Bus::connect("relink-herdr-down") else {
-            return;
-        };
-        let start = layout_of("start");
-        let at = start.places.get(&pane("w1:p3")).cloned();
-        register(&mut bus, "lead-c", "hub", Some("sess-A3"), "w1:p3", at);
-        let before = get(&mut bus, "lead-c");
-        let mut state = WatcherState::default();
-        let mut log = Vec::new();
-        for _ in 0..5 {
-            refresh(&mut bus, &FakeHerdr(Err(())), &mut state, &mut log);
+    impl Herdr for QualifiedRead<'_> {
+        fn directory_observations(&self) -> bool {
+            true
         }
-        assert_eq!(get(&mut bus, "lead-c"), before);
-        assert!(moves(&mut bus).is_empty());
-        assert_eq!(
-            log.len(),
-            1,
-            "one line for the episode, not one per refresh: {log:?}"
-        );
-
-        // It comes back: the move that happened meanwhile is followed, and the
-        // end of the episode is one line.
-        refresh(
-            &mut bus,
-            &replayed("pane-moved-other-workspace"),
-            &mut state,
-            &mut log,
-        );
-        assert_eq!(get(&mut bus, "lead-c").herdr_pane, Some(pane("w2:p2")));
-        assert!(log.iter().any(|l| l.contains("readable again")));
-        // A later failure is a new episode.
-        let lines = log.len();
-        refresh(&mut bus, &FakeHerdr(Err(())), &mut state, &mut log);
-        assert_eq!(log.len(), lines + 1);
+        fn get(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
+            self.herdr.get(pane)
+        }
+        fn notify(&self, title: &str, body: &str) -> Result<(), ProcessError> {
+            self.herdr.notify(title, body)
+        }
+        fn layout(&self, machine: &MachineName) -> Result<Layout, ProcessError> {
+            self.herdr.layout(machine)
+        }
+        fn acquire_directory(
+            &self,
+            attempt: &relay_core::directory_observation::ObservationAttempt,
+        ) -> crate::directory_source::Acquisition {
+            let layout = self.herdr.layout(&attempt.local.host);
+            let source = match &layout {
+                Err(_) => self
+                    .source
+                    .fail(
+                        attempt,
+                        relay_core::machine::EvidenceGap {
+                            cause: "actual_controlled_Herdr_read_failed".into(),
+                            owner: "controlled local Herdr reader".into(),
+                            subject: Some(attempt.subject.clone()),
+                        },
+                    )
+                    .ok(),
+                Ok(layout) if layout.view.as_ref().is_some_and(|view| view.dropped == 0) => {
+                    self.source.acquire(attempt).ok()
+                }
+                Ok(_) => None,
+            };
+            crate::directory_source::Acquisition { layout, source }
+        }
     }
 
-    /// Tracing: TC-043-06
-    /// ACs: FR-043-AC-6
+    fn refresh(
+        world: &mut QualifiedBus,
+        herdr: &FakeHerdr,
+        state: &mut WatcherState,
+        regs: &mut Vec<Registration>,
+    ) -> (relay_core::Result<HashSet<AgentName>>, Vec<String>) {
+        state.last_place_refresh = None;
+        let mut log = Vec::new();
+        let acquired = QualifiedRead {
+            herdr,
+            source: world.directory.clone(),
+        };
+        let result = refresh_places(
+            &mut world.bus.relay,
+            &acquired,
+            regs,
+            &hub(),
+            state,
+            &mut |line| log.push(line),
+        );
+        (result, log)
+    }
+
+    fn one_session(snapshot: &'static str, session: &str) -> Layout {
+        let mut layout = layout_of(snapshot);
+        let view = layout.view.as_mut().unwrap();
+        view.agents.retain(|agent| {
+            agent
+                .session_id
+                .as_ref()
+                .is_some_and(|actual| actual.as_str() == session)
+        });
+        let panes: HashSet<_> = view
+            .agents
+            .iter()
+            .map(|agent| agent.pane_id.clone())
+            .collect();
+        layout.sessions.retain(|pane, _| panes.contains(pane));
+        layout.places.retain(|pane, _| panes.contains(pane));
+        layout
+    }
+
+    fn observed_record(original: &NativeRecord, layout: &Layout) -> NativeRecord {
+        let mut record = original.clone();
+        record.metadata = relay_ops::enrollment::registrations(layout.view.as_ref().unwrap())
+            .unwrap()
+            .into_iter()
+            .find(|metadata| metadata.name == original.metadata.name)
+            .unwrap();
+        if record.metadata.kind == "codex" {
+            record
+                .metadata
+                .codex_home
+                .clone_from(&original.metadata.codex_home);
+        }
+        record
+    }
+
     #[test]
-    fn tc_043_06_a_redis_cut_in_the_middle_of_a_relink_changes_nothing() {
-        let Some(mut bus) = Bus::connect("relink-redis-cut") else {
-            return;
+    #[trace("FR-043-AC-2")]
+    fn recorded_herdr_session_kinds_do_not_turn_paths_into_native_identity() {
+        for snapshot in [
+            "start",
+            "workspace-renamed",
+            "tab-renamed",
+            "pane-moved-same-workspace",
+            "pane-moved-other-workspace",
+            "neighbours-closed",
+            "server-restarted",
+            "path-kind",
+        ] {
+            let layout = layout_of(snapshot);
+            for (pane, session) in &layout.sessions {
+                if let Some(session) = session {
+                    let ids = layout.places.get(pane).unwrap().herdr_ids.as_ref().unwrap();
+                    assert_eq!(&ids.pane, pane);
+                    assert_eq!(&ids.session_id, session);
+                }
+            }
+        }
+        let path = layout_of("path-kind");
+        assert_eq!(path.sessions.get(&pane("w1:p1")), Some(&None));
+        assert_eq!(
+            path.sessions.get(&pane("w1:p2")),
+            Some(&Some(sid("sess-P2")))
+        );
+    }
+
+    #[test]
+    #[trace("FR-1576-AC-1", "FR-1576-AC-4", "FR-1575-AC-4")]
+    fn real_watcher_enrollment_requires_qualified_native_topology_home_and_first_presence() {
+        let mut world = QualifiedBus::new("relink-normal-startup");
+        let layout = one_session("start", "sess-A3");
+        let metadata = relay_ops::enrollment::registrations(layout.view.as_ref().unwrap())
+            .unwrap()
+            .remove(0);
+        let record = NativeRecord::new(metadata);
+        world.set_source(&record);
+        assert!(
+            world
+                .bus
+                .relay
+                .registration_for_queue(&record.metadata.name)
+                .unwrap()
+                .is_none()
+        );
+        let mut state = WatcherState::default();
+        let mut regs = Vec::new();
+        let (result, _) = refresh(&mut world, &FakeHerdr(Ok(layout)), &mut state, &mut regs);
+        result.unwrap();
+        let live = world.state(&record);
+        assert_eq!(live.binding.status, Status::Live);
+        assert_eq!(live.binding.native, record.native);
+        assert_eq!(live.binding.queue, record.metadata.name);
+        assert_eq!(
+            (1..=3)
+                .map(|revision| world
+                    .bus
+                    .relay
+                    .registration_revision_original(&live.binding.identity, revision)
+                    .unwrap()
+                    .unwrap()
+                    .disposition
+                    .source)
+                .collect::<Vec<_>>(),
+            ["M16-T01", "M16-T03", "M16-T05"]
+        );
+        let current = world
+            .bus
+            .relay
+            .current_registration(&record.metadata.name)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.binding, live.binding);
+        assert_eq!(regs.len(), 1);
+        assert_eq!(regs[0].name, current.metadata.name);
+        let relay_core::DirectoryRead::Unique(proof) = world
+            .bus
+            .relay
+            .directory_recipient(&live.binding.address)
+            .unwrap()
+        else {
+            panic!("actual complete watcher publication must resolve the admitted generation");
         };
-        let seen = Registration {
-            name: name("lead-c"),
-            machine: hub(),
-            kind: "claude".into(),
-            session_id: Some(sid("sess-A3")),
-            cwd: None,
-            codex_home: None,
-            herdr_pane: Some(pane("w1:p3")),
-            place: Some(place("wsA", "1", 2)),
-            last_seen_ms: 1_000,
-        };
-        bus.relay.register(&seen).unwrap();
-        // The connection dies when the compare-and-set script is sent.
-        let proxy = FaultProxy::start(&bus.url, |command| {
+        assert_eq!(proof.proof.binding.as_ref(), Some(&live.binding));
+        assert!(
+            world
+                .bus
+                .raw
+                .hlen::<_, usize>(world.bus.key("agents"))
+                .unwrap()
+                == 0
+        );
+    }
+
+    #[test]
+    #[trace("FR-1576-AC-1", "FR-1576-AC-4", "FR-1575-AC-4")]
+    fn native_v1_watcher_cannot_auto_enroll_or_publish_from_genuine_layout_alone() {
+        let mut world = QualifiedBus::new("relink-native-v1");
+        world.native_v1();
+        let layout = one_session("start", "sess-A3");
+        let metadata = relay_ops::enrollment::registrations(layout.view.as_ref().unwrap())
+            .unwrap()
+            .remove(0);
+        let mut state = WatcherState::default();
+        let mut regs = Vec::new();
+        let (result, log) = refresh(&mut world, &FakeHerdr(Ok(layout)), &mut state, &mut regs);
+        assert!(
+            matches!(result, Err(relay_core::Error::Machine(ref refusal)) if refusal.code == RejectionCode::EvidenceUnknown)
+        );
+        assert!(
+            log.iter()
+                .any(|line| line.contains("owning registration observation refused"))
+        );
+        assert!(
+            world
+                .bus
+                .relay
+                .registration_for_queue(&metadata.name)
+                .unwrap()
+                .is_none()
+        );
+        assert!(world.bus.relay.agents().unwrap().registrations.is_empty());
+        assert!(!world.bus.relay.directory_available(&hub()).unwrap());
+        assert!(world.hash().keys().all(|key| {
+            !["registration/", "metadata/", "address/", "outbox/"]
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+        }));
+        assert!(regs.is_empty());
+    }
+
+    #[test]
+    #[trace(
+        "FR-043-AC-1",
+        "FR-043-AC-3",
+        "FR-043-AC-4",
+        "FR-1576-AC-2",
+        "FR-1576-AC-4"
+    )]
+    fn qualified_relink_holds_then_commits_one_original_without_minting_generation_or_moving_custody()
+     {
+        let mut world = QualifiedBus::new("relink-qualified");
+        let record = record(&mut world, "native-moved", "w1:p1", "old-work", "code");
+        let live = world.live(&record);
+        queue_original(&mut world, &record);
+        let originals = custody(&mut world);
+        let moved = candidate(&record, "w2:p2", "new-work", "plan");
+        world.set_source(&moved);
+        let layout = layout_with(
+            &[("w2:p2", Some("native-moved"))],
+            &[("w2:p2", moved.metadata.place.clone().unwrap())],
+        );
+        let mut regs = vec![record.metadata.clone()];
+        let mut reported = Reported::default();
+        let (first, _) = run_pass(&mut world, &layout, &mut regs, &mut reported);
+        assert!(first.is_empty());
+        let held = world.state(&record);
+        assert_eq!(held.binding.status, Status::Relinking);
+        assert_eq!(held.binding.native, live.binding.native);
+        assert_eq!(held.binding.queue, live.binding.queue);
+        assert_eq!(regs.as_slice(), std::slice::from_ref(&record.metadata));
+        assert!(
+            world
+                .bus
+                .relay
+                .recent_moves(100)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        let deadline = held
+            .deadlines()
+            .find(|deadline| {
+                deadline.purpose == relay_core::machine::ClockPurpose::Relink
+                    && deadline.ended_by.is_none()
+            })
+            .unwrap()
+            .clone();
+        assert_ne!(deadline.started.now_ms, 9_000_000_000_000);
+        let (second, log) = run_pass(&mut world, &layout, &mut regs, &mut reported);
+        assert_eq!(second, [record.metadata.name.clone()].into_iter().collect());
+        let current = world.state(&record);
+        assert_eq!(current.binding.status, Status::Live);
+        assert_eq!(current.binding.native, live.binding.native);
+        assert_eq!(current.binding.queue, live.binding.queue);
+        assert_eq!(
+            current.binding.address,
+            moved.metadata.full_address().unwrap()
+        );
+        let retained = world
+            .transition(&current)
+            .clock_changes
+            .into_iter()
+            .find(|clock| clock.identity == deadline.identity)
+            .unwrap();
+        assert_eq!(retained.started, deadline.started);
+        assert_eq!(retained.ends_at_ms, deadline.ends_at_ms);
+        assert!(retained.ended_by.is_some());
+        assert_eq!(regs[0].herdr_pane, moved.metadata.herdr_pane);
+        assert_eq!(regs[0].place, moved.metadata.place);
+        assert!(
+            log.iter()
+                .any(|line| line.contains("registration relinked"))
+        );
+        let diagnostics = world.bus.relay.recent_moves(100).unwrap().entries;
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].kind, MoveKind::Relink);
+        assert_eq!(diagnostics[0].previous_pane, record.metadata.herdr_pane);
+        assert_eq!(diagnostics[0].pane, moved.metadata.herdr_pane);
+        assert_eq!(custody(&mut world), originals);
+        let original_state = world.state(&record);
+        let original_outputs = world.outboxes();
+        regs[0] = world
+            .bus
+            .relay
+            .current_registration(&record.metadata.name)
+            .unwrap()
+            .unwrap()
+            .metadata;
+        assert!(
+            run_pass(&mut world, &layout, &mut regs, &mut reported)
+                .0
+                .is_empty()
+        );
+        assert_eq!(world.state(&record), original_state);
+        assert_eq!(world.outboxes(), original_outputs);
+        assert_eq!(
+            world.bus.relay.recent_moves(100).unwrap().entries,
+            diagnostics
+        );
+    }
+
+    #[test]
+    #[trace("FR-043-AC-2", "FR-1576-AC-4")]
+    fn uncertain_or_foreign_location_classification_never_invokes_an_owner_or_mutates_originals() {
+        let mut world = QualifiedBus::new("relink-guards");
+        let record = record(&mut world, "native-guard", "w1:p1", "work", "code");
+        let live = world.live(&record);
+        queue_original(&mut world, &record);
+        let originals = custody(&mut world);
+        let calls = world.owner.calls().len();
+        let outputs = world.outboxes();
+        let cases = [
+            Layout::default(),
+            layout_with(
+                &[("w1:p1", None), ("w2:p2", Some("native-guard"))],
+                &[("w2:p2", place("elsewhere", "plan"))],
+            ),
+            layout_with(
+                &[
+                    ("w2:p2", Some("native-guard")),
+                    ("w3:p3", Some("native-guard")),
+                ],
+                &[
+                    ("w2:p2", place("elsewhere", "plan")),
+                    ("w3:p3", place("third", "plan")),
+                ],
+            ),
+            layout_with(&[("w2:p2", Some("native-guard"))], &[]),
+        ];
+        for layout in cases {
+            let mut regs = vec![record.metadata.clone()];
+            let mut reported = Reported::default();
+            assert!(
+                run_pass(&mut world, &layout, &mut regs, &mut reported)
+                    .0
+                    .is_empty()
+            );
+            assert_eq!(regs.as_slice(), std::slice::from_ref(&record.metadata));
+        }
+        let mut foreign = record.metadata.clone();
+        foreign.machine = "other-host".parse().unwrap();
+        let layout = layout_with(
+            &[("w2:p2", Some("native-guard"))],
+            &[("w2:p2", place("elsewhere", "plan"))],
+        );
+        let mut regs = vec![foreign.clone()];
+        assert!(
+            run_pass(&mut world, &layout, &mut regs, &mut Reported::default())
+                .0
+                .is_empty()
+        );
+        assert_eq!(regs, [foreign]);
+        assert_eq!(world.owner.calls().len(), calls);
+        assert_eq!(world.state(&record), live);
+        assert_eq!(world.outboxes(), outputs);
+        assert_eq!(custody(&mut world), originals);
+    }
+
+    #[test]
+    #[trace("FR-033-AC-3", "FR-043-AC-1", "FR-043-AC-3", "FR-1576-AC-4")]
+    fn tc_033_03_identical_labels_never_move_a_registration_only_the_session_does() {
+        let mut world = QualifiedBus::new("relink-identical-labels-qualified");
+        let record = record(
+            &mut world,
+            "native-identical-labels",
+            "w1:p1",
+            "work",
+            "code",
+        );
+        let live = world.live(&record);
+        queue_original(&mut world, &record);
+        let originals = custody(&mut world);
+        let moved = candidate(&record, "w2:p2", "work", "code");
+        assert_eq!(
+            moved.metadata.full_address(),
+            record.metadata.full_address()
+        );
+        world.set_source(&moved);
+        let layout = layout_with(
+            &[("w2:p2", Some("native-identical-labels"))],
+            &[("w2:p2", moved.metadata.place.clone().unwrap())],
+        );
+        let mut regs = vec![record.metadata.clone()];
+        let mut reported = Reported::default();
+        assert!(
+            run_pass(&mut world, &layout, &mut regs, &mut reported)
+                .0
+                .is_empty()
+        );
+        let held = world.state(&record);
+        assert_eq!(
+            held.binding.status,
+            Status::Relinking,
+            "qualified same-address pane movement must enter the owning relink row"
+        );
+        assert_eq!(held.binding.address, live.binding.address);
+        assert_eq!(held.binding.native, live.binding.native);
+        let relinked = run_pass(&mut world, &layout, &mut regs, &mut reported).0;
+        assert!(relinked.contains(&record.metadata.name));
+        let current = world.state(&record);
+        assert_eq!(current.binding.status, Status::Live);
+        assert_eq!(current.binding.address, live.binding.address);
+        assert_eq!(current.binding.native, live.binding.native);
+        assert_eq!(current.binding.queue, live.binding.queue);
+        assert_eq!(regs[0].herdr_pane, moved.metadata.herdr_pane);
+        let events = world.bus.relay.recent_moves(100).unwrap().entries;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, MoveKind::Relink);
+        assert_eq!(events[0].previous_pane, record.metadata.herdr_pane);
+        assert_eq!(events[0].pane, moved.metadata.herdr_pane);
+        assert_eq!(custody(&mut world), originals);
+    }
+
+    #[test]
+    #[trace("FR-1576-AC-4", "FR-043-AC-3", "FR-043-AC-4")]
+    fn unchanged_physical_location_dispatches_only_independent_native_presence() {
+        let mut world = QualifiedBus::new("relink-unchanged-physical-location");
+        let layout = one_session("start", "sess-A3");
+        let metadata = relay_ops::enrollment::registrations(layout.view.as_ref().unwrap())
+            .unwrap()
+            .remove(0);
+        let record = NativeRecord::new(metadata);
+        let live = world.live(&record);
+        let calls = world.owner.calls().len();
+        let mut later = record.clone();
+        later.metadata.last_seen_ms += 1000;
+        later
+            .metadata
+            .place
+            .as_mut()
+            .unwrap()
+            .herdr_ids
+            .as_mut()
+            .unwrap()
+            .verified_at_ms += 1000;
+        world.set_source(&later);
+        let mut regs = vec![later.metadata.clone()];
+        let mut state = WatcherState::default();
+        refresh(&mut world, &FakeHerdr(Ok(layout)), &mut state, &mut regs)
+            .0
+            .unwrap();
+        let current = world.state(&record);
+        assert_eq!(current.pane, live.pane);
+        assert_eq!(current.binding.native, live.binding.native);
+        assert_eq!(world.transition(&current).source, "M16-T06");
+        assert_eq!(
+            &world.owner.calls()[calls..],
+            &[relay_core::native_start::RegistrationObservationKind::NativePresence]
+        );
+        assert!(
+            world
+                .bus
+                .relay
+                .recent_moves(100)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        assert!(
+            world
+                .hash()
+                .keys()
+                .all(|field| !field.starts_with("scope-follow/"))
+        );
+    }
+
+    #[test]
+    #[trace("FR-1576-AC-4", "FR-043-AC-4")]
+    fn unchanged_location_and_new_timestamp_cannot_replace_native_presence_or_policy() {
+        for missing_policy in [false, true] {
+            let mut world = QualifiedBus::new("relink-no-presence-authority");
+            let layout = one_session("start", "sess-A3");
+            let metadata = relay_ops::enrollment::registrations(layout.view.as_ref().unwrap())
+                .unwrap()
+                .remove(0);
+            let record = NativeRecord::new(metadata);
+            let live = world.live(&record);
+            if missing_policy {
+                let mut unapproved = policies();
+                unapproved.registration.as_mut().unwrap().heartbeat = None;
+                world.bus.relay = Relay::connect(&world.bus.url, Duration::from_secs(3))
+                    .unwrap()
+                    .with_prefix(world.bus.prefix.clone())
+                    .with_machine_policies(unapproved)
+                    .with_registration_owner(world.owner.clone());
+            } else {
+                world.native_v1();
+            }
+            let mut later = record.clone();
+            later.metadata.last_seen_ms += 1000;
+            later
+                .metadata
+                .place
+                .as_mut()
+                .unwrap()
+                .herdr_ids
+                .as_mut()
+                .unwrap()
+                .verified_at_ms += 1000;
+            world.set_source(&later);
+            let mut regs = vec![later.metadata];
+            let (result, lines) = refresh(
+                &mut world,
+                &FakeHerdr(Ok(layout)),
+                &mut WatcherState::default(),
+                &mut regs,
+            );
+            if let Err(error) = result {
+                assert!(
+                    matches!(error, relay_core::Error::Machine(ref refusal) if refusal.code == RejectionCode::EvidenceUnknown)
+                );
+            }
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("owning registration observation refused"))
+            );
+            assert_eq!(world.state(&record), live);
+            assert!(
+                world
+                    .bus
+                    .relay
+                    .recent_moves(100)
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
+            assert!(
+                world
+                    .hash()
+                    .keys()
+                    .all(|field| !field.starts_with("scope-follow/"))
+            );
+        }
+    }
+
+    #[test]
+    #[trace("FR-043-AC-2", "FR-043-AC-6", "FR-1576-AC-4")]
+    fn unqualified_relink_and_replacement_observations_log_once_and_preserve_the_committed_generation()
+     {
+        let mut world = QualifiedBus::new("relink-unknown");
+        let record = record(&mut world, "native-unknown", "w1:p1", "work", "code");
+        let live = world.live(&record);
+        queue_original(&mut world, &record);
+        let originals = custody(&mut world);
+        let outputs = world.outboxes();
+        world.native_v1();
+        let moved = layout_with(
+            &[("w2:p2", Some("native-unknown"))],
+            &[("w2:p2", place("elsewhere", "plan"))],
+        );
+        let mut regs = vec![record.metadata.clone()];
+        let mut reported = Reported::default();
+        let mut lines = Vec::new();
+        for _ in 0..3 {
+            lines.extend(run_pass(&mut world, &moved, &mut regs, &mut reported).1);
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("could not relink its registration"))
+                .count(),
+            1
+        );
+        let replaced = layout_with(
+            &[("w1:p1", Some("different-native"))],
+            &[("w1:p1", place("untrusted", "tab"))],
+        );
+        let mut lines = Vec::new();
+        for _ in 0..3 {
+            lines.extend(run_pass(&mut world, &replaced, &mut regs, &mut reported).1);
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("could not record its replaced pane"))
+                .count(),
+            1
+        );
+        assert_eq!(world.state(&record), live);
+        assert_eq!(world.outboxes(), outputs);
+        assert!(
+            world
+                .bus
+                .relay
+                .panes_replaced(&[&record.metadata.name])
+                .unwrap()
+                .found
+                .is_empty()
+        );
+        assert_eq!(custody(&mut world), originals);
+    }
+
+    #[test]
+    #[trace("FR-043-AC-4", "FR-043-AC-6", "FR-1576-AC-4")]
+    fn interrupted_relink_read_and_stale_snapshot_cannot_overwrite_the_qualified_original() {
+        let mut world = QualifiedBus::new("relink-read-cut");
+        let record = record(&mut world, "native-cut", "w1:p1", "work", "code");
+        let live = world.live(&record);
+        queue_original(&mut world, &record);
+        let originals = custody(&mut world);
+        let outputs = world.outboxes();
+        let moved = candidate(&record, "w2:p2", "elsewhere", "plan");
+        world.set_source(&moved);
+        let proxy = FaultProxy::start(&world.bus.url, |command| {
             if command.starts_with("EVAL") {
                 Fault::Cut
             } else {
@@ -1307,352 +1492,221 @@ mod tests {
         });
         let mut cut = relay_core::Relay::connect(&proxy.url, Duration::from_millis(400))
             .unwrap()
-            .with_prefix(bus.prefix.clone());
-        let failed = cut
-            .relink_pane(&seen, &pane("w2:p2"), &place("wsB", "1", 1), 2_000)
+            .with_prefix(world.bus.prefix.clone())
+            .with_machine_policies(policies())
+            .with_registration_owner(world.owner.clone());
+        let error = cut
+            .relink_pane(
+                &record.metadata,
+                moved.metadata.herdr_pane.as_ref().unwrap(),
+                moved.metadata.place.as_ref().unwrap(),
+                5,
+            )
             .unwrap_err();
-        assert!(failed.is_connection(), "{failed}");
-        // Nothing changed and nothing was recorded: the next pass starts clean.
-        assert_eq!(get(&mut bus, "lead-c"), seen);
-        assert!(moves(&mut bus).is_empty());
-        let moved = bus
-            .relay
-            .relink_pane(&seen, &pane("w2:p2"), &place("wsB", "1", 1), 3_000)
-            .unwrap();
-        assert!(moved.is_some());
-        assert_eq!(moves(&mut bus).len(), 1);
-    }
-
-    /// A herdr for whole ticks: it shows one layout, answers `agent get` only for
-    /// the pane that hosts the lead, and records every pane it was asked about and
-    /// typed into.
-    struct TickHerdr {
-        layout: Layout,
-        hosts: Option<(PaneId, SessionId)>,
-        gets: std::cell::RefCell<Vec<PaneId>>,
-        typed: std::cell::RefCell<Vec<PaneId>>,
-    }
-
-    impl TickHerdr {
-        fn new(snapshot: &'static str, hosts: Option<(&str, &str)>) -> Self {
-            Self {
-                layout: layout_of(snapshot),
-                hosts: hosts.map(|(p, s)| (pane(p), sid(s))),
-                gets: std::cell::RefCell::default(),
-                typed: std::cell::RefCell::default(),
-            }
-        }
-    }
-
-    impl Herdr for TickHerdr {
-        fn get(&self, pane: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
-            self.gets.borrow_mut().push(pane.clone());
-            Ok(self
-                .hosts
-                .as_ref()
-                .filter(|(p, _)| p == pane)
-                .map(|(_, s)| AgentGet {
-                    status: crate::herdr::AgentStatus::Idle,
-                    state_change_seq: 1,
-                    session_id: Some(s.clone()),
-                }))
-        }
-        fn notify(&self, _title: &str, _body: &str) -> Result<(), ProcessError> {
-            Ok(())
-        }
-        fn layout(&self, _machine: &MachineName) -> Result<Layout, ProcessError> {
-            Ok(self.layout.clone())
-        }
-    }
-
-    impl crate::deliver::Deliverer for TickHerdr {
-        fn deliver(&self, pane: &PaneId, _text: &str) -> Result<(), crate::deliver::DeliverError> {
-            self.typed.borrow_mut().push(pane.clone());
-            Ok(())
-        }
-    }
-
-    fn day_ago_ms() -> i64 {
-        crate::now_ms() - 25 * 60 * 60 * 1000
-    }
-
-    /// The reviewer's sequence: a lead last seen over a day ago (the machine slept),
-    /// an empty inbox, its pane moved to another workspace. It is relinked and it
-    /// is still registered after the tick: the same tick never prunes the lead it
-    /// just found alive (AGE-2033 review, finding 1).
-    ///
-    /// Tracing: TC-043-03
-    /// ACs: FR-043-AC-3
-    #[test]
-    fn tc_043_03_a_relinked_lead_last_seen_a_day_ago_is_not_pruned_by_the_same_tick() {
-        let Some(mut bus) = Bus::connect("relink-then-prune") else {
-            return;
-        };
-        let start = layout_of("start");
-        let at = start.places.get(&pane("w1:p3")).cloned();
-        register(&mut bus, "lead-c", "hub", Some("sess-A3"), "w1:p3", at);
-        let stale = Registration {
-            last_seen_ms: day_ago_ms(),
-            ..get(&mut bus, "lead-c")
-        };
-        bus.relay.register(&stale).unwrap();
-        // herdr shows the session at its new pane and answers nothing for the old one.
-        let herdr = TickHerdr::new("pane-moved-other-workspace", Some(("w2:p2", "sess-A3")));
-        let mut state = WatcherState::default();
-        let mut log = Vec::new();
-        let mut tick = |bus: &mut Bus, state: &mut WatcherState| {
-            crate::tick(&mut bus.relay, &herdr, &hub(), state, &mut |l| {
-                log.push(l);
-            })
-            .unwrap();
-        };
-        tick(&mut bus, &mut state);
-        // The cached registry, which the next wakes within its lifetime reuse,
-        // carries the new pane, not the one the lead left.
-        let cached = state
-            .registry
-            .as_ref()
-            .map(|(_, regs)| regs.clone())
-            .unwrap_or_default();
-        assert_eq!(
-            cached
-                .iter()
-                .find(|r| r.name == name("lead-c"))
-                .and_then(|r| r.herdr_pane.clone()),
-            Some(pane("w2:p2"))
+        assert!(error.is_connection());
+        drop(cut);
+        drop(proxy);
+        assert_eq!(world.state(&record), live);
+        assert_eq!(world.outboxes(), outputs);
+        assert_eq!(custody(&mut world), originals);
+        let layout = layout_with(
+            &[("w2:p2", Some("native-cut"))],
+            &[("w2:p2", moved.metadata.place.clone().unwrap())],
         );
-        state.wake = crate::Wake::Retry;
-        tick(&mut bus, &mut state);
-        let after = bus.relay.agent(&name("lead-c")).unwrap();
-        assert!(after.is_some(), "the rescued lead is still registered");
-        let after = after.unwrap();
-        assert_eq!(after.herdr_pane, Some(pane("w2:p2")));
-        assert!(
-            after.last_seen_ms > day_ago_ms() + 60_000,
-            "stamped by the relink"
-        );
-        assert!(
-            !herdr.gets.borrow().contains(&pane("w1:p3")),
-            "the pane the lead left was never asked about: {:?}",
-            herdr.gets.borrow()
-        );
-        assert_eq!(moves(&mut bus).len(), 1);
-    }
-
-    /// A relinked lead with mail waiting is left out of the rest of the tick: the
-    /// pane it left is neither asked about nor typed into, the message stays queued,
-    /// and the next tick delivers to the new pane.
-    ///
-    /// Tracing: TC-043-03
-    /// ACs: FR-043-AC-3
-    #[test]
-    fn tc_043_03_a_relinked_lead_with_mail_is_delivered_at_its_new_pane_on_the_next_tick() {
-        let Some(mut bus) = Bus::connect("relink-then-deliver") else {
-            return;
-        };
-        let start = layout_of("start");
-        let at = start.places.get(&pane("w1:p3")).cloned();
-        register(&mut bus, "lead-c", "hub", Some("sess-A3"), "w1:p3", at);
-        bus.relay
-            .send(&relay_core::Message {
-                from: name("sender"),
-                to: relay_core::Target::Agent(name("lead-c")),
-                text: "hi".into(),
-                sent_at_ms: 1,
-                forwarded: false,
-                assignment: None,
-            })
-            .unwrap();
-        let herdr = TickHerdr::new("pane-moved-other-workspace", Some(("w2:p2", "sess-A3")));
-        let mut state = WatcherState::default();
-        let mut log = Vec::new();
-        crate::tick(&mut bus.relay, &herdr, &hub(), &mut state, &mut |l| {
-            log.push(l)
-        })
-        .unwrap();
-        assert!(
-            herdr.gets.borrow().is_empty(),
-            "no herdr call about a pane: {:?}",
-            herdr.gets.borrow()
-        );
-        assert!(herdr.typed.borrow().is_empty());
-        assert_eq!(
-            bus.relay.inbox_len(&name("lead-c")).unwrap(),
-            1,
-            "still queued"
-        );
-        assert_eq!(get(&mut bus, "lead-c").herdr_pane, Some(pane("w2:p2")));
-
-        state.wake = crate::Wake::Sweep;
-        crate::tick(&mut bus.relay, &herdr, &hub(), &mut state, &mut |l| {
-            log.push(l)
-        })
-        .unwrap();
-        assert_eq!(*herdr.typed.borrow(), [pane("w2:p2")], "{log:?}");
-    }
-
-    /// herdr's `agent_session.kind` is `id` or `path`: a path is no session id, so a
-    /// healthy lead whose pane reports a path is never marked replaced or relinked
-    /// (AGE-2033 review, finding 3).
-    ///
-    /// Tracing: TC-043-02
-    /// ACs: FR-043-AC-2
-    #[test]
-    fn tc_043_02_a_session_reported_as_a_path_is_no_session_known() {
-        let Some(mut bus) = Bus::connect("relink-path-kind") else {
-            return;
-        };
-        let at = place("wsP", "1", 1);
-        register(
-            &mut bus,
-            "lead-a",
-            "hub",
-            Some("sess-X"),
-            "w1:p1",
-            Some(at.clone()),
-        );
-        register(
-            &mut bus,
-            "lead-b",
-            "hub",
-            Some("sess-P2"),
-            "w1:p2",
-            Some(at),
-        );
-        let layout = layout_of("path-kind");
-        assert_eq!(
-            layout.sessions[&pane("w1:p1")],
-            None,
-            "a path reads as no session"
-        );
-        assert_eq!(layout.sessions[&pane("w1:p2")], Some(sid("sess-P2")));
-        let before = get(&mut bus, "lead-a");
         let mut reported = Reported::default();
-        let log = run_pass(&mut bus, &layout, "hub", 5_000, &mut reported);
-        assert!(log.is_empty(), "{log:?}");
-        assert_eq!(get(&mut bus, "lead-a"), before);
-        assert!(
-            markers_of(&mut bus, &["lead-a", "lead-b"]).is_empty(),
-            "nobody is UNDELIVERABLE"
+        let mut regs = vec![record.metadata.clone()];
+        run_pass(&mut world, &layout, &mut regs, &mut reported);
+        run_pass(&mut world, &layout, &mut regs, &mut reported);
+        let committed = world.state(&record);
+        assert_eq!(committed.binding.status, Status::Live);
+        let original_outputs = world.outboxes();
+        let mut stale = vec![record.metadata.clone()];
+        let elsewhere = layout_with(
+            &[("w3:p3", Some("native-cut"))],
+            &[("w3:p3", place("another", "place"))],
         );
-        assert!(moves(&mut bus).is_empty());
+        assert!(
+            run_pass(&mut world, &elsewhere, &mut stale, &mut Reported::default())
+                .0
+                .is_empty()
+        );
+        assert_eq!(world.state(&record), committed);
+        assert_eq!(world.outboxes(), original_outputs);
+        assert_eq!(custody(&mut world), originals);
     }
 
-    /// A data error on the markers is one line per episode, however many refreshes.
-    ///
-    /// Tracing: TC-032-02
-    /// ACs: FR-032-AC-2
     #[test]
-    fn tc_032_02_a_marker_that_cannot_be_written_is_logged_once() {
-        let Some(mut bus) = Bus::connect("relink-marker-error") else {
-            return;
-        };
-        register(
-            &mut bus,
-            "lead-a",
-            "hub",
-            Some("s1"),
-            "w1:p3",
-            Some(place("wsA", "1", 1)),
-        );
-        let () = redis::cmd("LPUSH")
-            .arg(bus.key("health:replaced:lead-a"))
-            .arg("x")
-            .exec(&mut bus.raw)
-            .unwrap();
-        let replaced = layout_with(&[("w1:p3", Some("s9"))], &[("w1:p3", place("wsA", "1", 1))]);
-        let mut reported = Reported::default();
+    #[trace("FR-043-AC-6", "FR-1576-AC-4", "FR-1575-AC-4")]
+    fn unreadable_herdr_refresh_has_one_episode_and_preserves_actual_native_and_mail_custody() {
+        let mut world = QualifiedBus::new("relink-herdr-failure");
+        let record = record(&mut world, "native-layout", "w1:p1", "work", "code");
+        let live = world.live(&record);
+        queue_original(&mut world, &record);
+        let originals = custody(&mut world);
+        let outputs: Vec<_> = world
+            .outboxes()
+            .into_iter()
+            .filter(|entry| {
+                matches!(
+                    entry.output,
+                    MachineOutput::RegistrationEffect(_) | MachineOutput::RegistrationEvent(_)
+                )
+            })
+            .collect();
+        let calls = world.owner.calls().len();
+        let mut state = WatcherState::default();
+        let mut regs = vec![record.metadata.clone()];
         let mut lines = Vec::new();
-        for at in 0..5 {
-            lines.extend(run_pass(
-                &mut bus,
-                &replaced,
-                "hub",
-                5_000 + at,
-                &mut reported,
-            ));
+        for _ in 0..3 {
+            let (result, log) = refresh(&mut world, &FakeHerdr(Err(())), &mut state, &mut regs);
+            result.unwrap();
+            lines.extend(log);
         }
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(
-            lines[0].contains("could not record its replaced pane"),
-            "{lines:?}"
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("could not read herdr's layout"))
+                .count(),
+            1
         );
+        assert_eq!(world.state(&record), live);
+        assert_eq!(world.owner.calls().len(), calls);
+        assert_eq!(
+            world
+                .outboxes()
+                .into_iter()
+                .filter(|entry| matches!(
+                    entry.output,
+                    MachineOutput::RegistrationEffect(_) | MachineOutput::RegistrationEvent(_)
+                ))
+                .collect::<Vec<_>>(),
+            outputs
+        );
+        assert_eq!(custody(&mut world), originals);
     }
 
-    /// A label that flaps is followed but recorded once per gap, with one log line
-    /// (review finding 7).
-    ///
-    /// Tracing: TC-043-03
-    /// ACs: FR-043-AC-3
     #[test]
-    fn tc_043_03_a_flapping_label_is_one_event_per_gap() {
-        let Some(mut bus) = Bus::connect("relink-flap") else {
-            return;
-        };
-        register(
-            &mut bus,
-            "lead-a",
-            "hub",
-            Some("s1"),
-            "w1:p1",
-            Some(place("w0", "1", 1)),
-        );
+    #[trace("FR-043-AC-3", "FR-1576-AC-4", "FR-1575-AC-4")]
+    fn qualified_recorded_moves_keep_native_identity_and_suppress_only_visible_renames_inside_the_gap()
+     {
+        let mut world = QualifiedBus::new("relink-recorded-flow");
+        let initial = one_session("start", "sess-A3");
+        let metadata = relay_ops::enrollment::registrations(initial.view.as_ref().unwrap())
+            .unwrap()
+            .remove(0);
+        let mut record = NativeRecord::new(metadata);
+        world.set_source(&record);
         let mut state = WatcherState::default();
-        let mut log = Vec::new();
-        for label in ["w1", "w2", "w1", "w2"] {
-            let layout = layout_with(&[("w1:p1", Some("s1"))], &[("w1:p1", place(label, "1", 1))]);
-            refresh_now(&mut bus, &FakeHerdr(Ok(layout)), &mut state, &mut log);
-            assert!(
-                place_matches(&get(&mut bus, "lead-a").place, &place(label, "1", 1)),
-                "the address follows with current Herdr proof"
+        let mut regs = Vec::new();
+        refresh(&mut world, &FakeHerdr(Ok(initial)), &mut state, &mut regs)
+            .0
+            .unwrap();
+        let original = world.state(&record);
+        queue_original(&mut world, &record);
+        let originals = custody(&mut world);
+        for snapshot in [
+            "workspace-renamed",
+            "tab-renamed",
+            "pane-moved-same-workspace",
+            "pane-moved-other-workspace",
+        ] {
+            let layout = one_session(snapshot, "sess-A3");
+            record = observed_record(&record, &layout);
+            world.set_source(&record);
+            let (result, lines) = refresh(
+                &mut world,
+                &FakeHerdr(Ok(layout.clone())),
+                &mut state,
+                &mut regs,
+            );
+            assert!(result.is_ok(), "{snapshot}: {result:?}; {lines:?}");
+            let current = world.state(&record);
+            assert_eq!(current.binding.status, Status::Live);
+            assert_eq!(current.binding.native, original.binding.native);
+            assert_eq!(current.binding.queue, original.binding.queue);
+            assert_eq!(
+                current.binding.address,
+                record.metadata.full_address().unwrap()
+            );
+            assert_eq!(
+                world
+                    .bus
+                    .relay
+                    .current_registration(&record.metadata.name)
+                    .unwrap()
+                    .unwrap()
+                    .metadata
+                    .herdr_pane,
+                record.metadata.herdr_pane
+            );
+            let relay_core::DirectoryRead::Unique(proof) = world
+                .bus
+                .relay
+                .directory_recipient(&current.binding.address)
+                .unwrap()
+            else {
+                panic!("only actual complete current topology may authorize the moved address");
+            };
+            assert_eq!(proof.proof.binding.as_ref(), Some(&current.binding));
+        }
+        let diagnostics = world.bus.relay.recent_moves(100).unwrap().entries;
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|entry| entry.kind == MoveKind::Rename)
+                .count(),
+            1
+        );
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|entry| entry.kind == MoveKind::Relink)
+                .count(),
+            1
+        );
+        let retained = world.outboxes();
+        let layout = one_session("pane-moved-other-workspace", "sess-A3");
+        for _ in 0..10 {
+            refresh(
+                &mut world,
+                &FakeHerdr(Ok(layout.clone())),
+                &mut state,
+                &mut regs,
+            )
+            .0
+            .unwrap();
+        }
+        assert_eq!(
+            world.bus.relay.recent_moves(100).unwrap().entries,
+            diagnostics
+        );
+        for original in retained {
+            let mut current = world
+                .bus
+                .relay
+                .machine_outbox(&original.identity)
+                .unwrap()
+                .unwrap();
+            if original.acknowledgement.is_none()
+                && let Some(acknowledgement) = &current.acknowledgement
+            {
+                assert!(
+                    matches!(&original.output,
+                    MachineOutput::RegistrationEffect(effect) if effect.kind == relay_core::registration::EffectKind::MarkPublicationDirty)
+                        || matches!(&original.output, MachineOutput::DirectoryEffect(effect) if matches!(effect.kind,
+                        relay_core::directory::EffectKind::MarkPublicationDirty | relay_core::directory::EffectKind::RequestRefresh))
+                );
+                assert_eq!(
+                    original.consumer.as_ref().unwrap().id,
+                    acknowledgement.identity.issuer
+                );
+                current.acknowledgement = None;
+            }
+            assert_eq!(
+                current, original,
+                "publication acknowledgment preserves the immutable original"
             );
         }
-        assert_eq!(
-            moves(&mut bus).len(),
-            1,
-            "one event for the first change in the gap"
-        );
-        assert_eq!(
-            log.iter()
-                .filter(|l| l.contains("changed again within"))
-                .count(),
-            1,
-            "{log:?}"
-        );
-    }
-
-    /// Two panes with identical workspace and tab labels: a registration moves
-    /// between them only when its session is seen in the other one.
-    ///
-    /// Tracing: TC-033-03
-    /// ACs: FR-033-AC-3
-    #[test]
-    fn tc_033_03_identical_labels_never_move_a_registration_only_the_session_does() {
-        let Some(mut bus) = Bus::connect("relink-identical-labels") else {
-            return;
-        };
-        let same = place("wsA", "1", 1);
-        register(
-            &mut bus,
-            "lead-a",
-            "hub",
-            Some("s1"),
-            "w1:p1",
-            Some(same.clone()),
-        );
-        let both = [("w1:p1", same.clone()), ("w1:p2", same)];
-        let mut reported = Reported::default();
-        // Another session sits in the other, identically labelled pane: no move.
-        let other = layout_with(&[("w1:p1", Some("s1")), ("w1:p2", Some("s2"))], &both);
-        run_pass(&mut bus, &other, "hub", 1, &mut reported);
-        assert_eq!(get(&mut bus, "lead-a").herdr_pane, Some(pane("w1:p1")));
-        // Both panes hold other sessions and its own is nowhere: no move.
-        let nowhere = layout_with(&[("w1:p1", Some("s3")), ("w1:p2", Some("s2"))], &both);
-        run_pass(&mut bus, &nowhere, "hub", 2, &mut reported);
-        assert_eq!(get(&mut bus, "lead-a").herdr_pane, Some(pane("w1:p1")));
-        // Its session appears in the other pane: it follows the session.
-        let moved = layout_with(&[("w1:p1", Some("s3")), ("w1:p2", Some("s1"))], &both);
-        run_pass(&mut bus, &moved, "hub", 3, &mut reported);
-        assert_eq!(get(&mut bus, "lead-a").herdr_pane, Some(pane("w1:p2")));
+        assert_eq!(custody(&mut world), originals);
     }
 }

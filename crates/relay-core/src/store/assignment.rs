@@ -132,13 +132,21 @@ impl Relay {
         let crate::Target::Agent(target) = &message.to else {
             return Err(AssignError::SessionChanged(lane.to_string()).into());
         };
-        // Compare exactly the bytes read. Heartbeats and place refreshes may
-        // reorder fields or preserve extensions unknown to this version.
-        let agents = self.keys.agents_key();
-        let proof: Option<Vec<u8>> =
-            redis::Commands::hget(&mut self.conn, &agents, target.as_str())?;
-        let proof = proof.ok_or_else(|| crate::Error::UnknownAgent(target.clone()))?;
-        let registration: crate::Registration = super::decode_bytes(&agents, &proof)?;
+        let agents = self.keys.machine_authority_key();
+        let crate::DirectoryRead::Unique(recipient) = self.directory_recipient(&lane)? else {
+            return Err(AssignError::SessionChanged(lane.to_string()).into());
+        };
+        if recipient.registration.name != *target {
+            return Err(AssignError::SessionChanged(lane.to_string()).into());
+        }
+        let proof = encode(&recipient.fences);
+        let binding = recipient
+            .proof
+            .binding
+            .as_ref()
+            .ok_or(AssignError::SessionChanged(lane.to_string()))?;
+        let bindings = encode(&BTreeMap::from([(target.as_str(), encode(binding))]));
+        let registration = recipient.registration;
         if registration.full_address().as_ref() != Some(&lane)
             || registration.session_id.as_ref().is_none_or(|session| {
                 crate::AgentName::for_session(&registration.machine, session) != *target
@@ -266,6 +274,7 @@ impl Relay {
             .arg(self.lane_spellings(true)?)
             .arg(epoch_mode)
             .arg(epoch_record)
+            .arg(bindings)
             .arg(self.keys.receipt_stream_key())
             .arg(self.keys.receipt_meta_key())
             .query(&mut self.conn)?;
@@ -436,8 +445,8 @@ impl Relay {
         old: Option<&crate::Place>,
         new: &crate::Place,
         machine: &crate::MachineName,
-    ) {
-        let Some(old) = old else { return };
+    ) -> Result<()> {
+        let Some(old) = old else { return Ok(()) };
         let (from, to) = (
             old.address(machine).to_string(),
             new.address(machine).to_string(),
@@ -452,8 +461,10 @@ impl Relay {
                 eprintln!(
                     "ix-relay: lane scope of {from} did not follow its lane to {to}: {error}"
                 );
+                return Err(error);
             }
             Ok(_) => {}
         }
+        Ok(())
     }
 }

@@ -4,24 +4,15 @@
 //! Scoped wake transport for one accepted ix-build request, including its queue time.
 
 use super::{
-    AgentName, CodexWakeChildGuard, CodexWakeLease, Digest, LEASE_MS, LeaseView, RecoveryMode,
-    RecoveryOutcome, RecoveryRequest, Relay, Result, SOURCE_AGE_MS, ScopedWakeDelivery,
-    ScopedWakeReady, Sha256, StoredLease, TERMINAL_STATES, WakeAssignment, WakeDelivery, WakeRoute,
-    WorkBinding, encode,
+    AgentName, CodexWakeChildGuard, CodexWakeLease, Digest, LEASE_MS, LeaseView, PublicationFence,
+    RecoveryCut, RecoveryMode, RecoveryOutcome, RecoveryRequest, Relay, Result, SOURCE_AGE_MS,
+    ScopedWakeDelivery, ScopedWakeReady, Sha256, StoredLease, TERMINAL_STATES, WakeAssignment,
+    WakeDelivery, WakeRoute, WorkBinding, encode,
 };
 use crate::store::keys::Keys;
 use ix_trace_rs::implements;
 use redis::Commands;
 use serde::{Deserialize, Serialize};
-
-const CHANGE_CURRENT: &str = r"
-local time = redis.call('TIME')
-local now = time[1] * 1000 + math.floor(time[2] / 1000)
-if now >= tonumber(ARGV[1]) or redis.call('GET', KEYS[1]) ~= ARGV[2]
-    or redis.call('GET', KEYS[2]) ~= ARGV[3] then return 0 end
-if not redis.call('SET', KEYS[1], ARGV[4], 'XX', 'KEEPTTL') then return 0 end
-return 1
-";
 
 /// Exact identity of the ix-build request store observed by the recovery service.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -392,12 +383,15 @@ impl Relay {
         }
         let key = self.codex_wake_lane_key(&request.lane)?;
         let ready = self.scoped_codex_wake_ready(&request.program, &request.lane, watcher)?;
+        let Some(cut) = self.codex_wake_machine_cut(watcher, recipient)? else {
+            return Ok(None);
+        };
         let mut keys = self.codex_wake_watch_keys(&key, &request.program, watcher, recipient);
         keys.push(ready.key.clone());
         self.watched_handoff(&keys, |relay| {
             let now = relay.relay_now_ms()?;
             let claim = request.claim(recipient);
-            let scope = relay.codex_wake_authority(&request.into(), watcher, recipient)?;
+            let scope = relay.codex_wake_authority(&request.into(), watcher, recipient, &cut)?;
             let Some(scope) = scope.filter(|scope| scope.has_ticket_epochs) else {
                 return Ok(None);
             };
@@ -414,12 +408,9 @@ impl Relay {
                     && scoped.scope_revision == scope.revision
                     && scoped.retained_tickets == scope.retained_tickets
                 {
-                    let verified: Option<()> = redis::pipe()
-                        .atomic()
-                        .cmd("PING")
-                        .ignore()
-                        .query(&mut relay.conn)?;
-                    return Ok(verified.map(|()| scoped));
+                    return Ok(relay
+                        .confirm_codex_wake_cut(&cut, scoped.expires_at_ms)?
+                        .then_some(scoped));
                 }
                 return Ok(None);
             }
@@ -445,7 +436,7 @@ impl Relay {
                 scoped: lease.clone(),
             };
             Ok(relay
-                .commit_codex_wake(&key, &record, Some(&ready), None)?
+                .commit_codex_wake(&key, &record, Some(&ready), None, &cut.fences)?
                 .then_some(lease))
         })
     }
@@ -465,7 +456,7 @@ impl Relay {
             expected,
             &expected.recipient,
             None,
-            |relay, key, ready, prior, now| {
+            |relay, key, ready, prior, now, fences| {
                 if !admission.matches(&expected.request, now)
                     || expected
                         .admission
@@ -476,7 +467,7 @@ impl Relay {
                 }
                 let mut next = expected.clone();
                 next.admission.get_or_insert_with(|| admission.clone());
-                relay.replace_current_codex_wake_v2(key, ready, prior, next)
+                relay.replace_current_codex_wake_v2(key, ready, prior, next, fences)
             },
         )
     }
@@ -501,7 +492,7 @@ impl Relay {
             expected,
             &expected.recipient,
             None,
-            |relay, key, ready, prior, now| {
+            |relay, key, ready, prior, now, fences| {
                 if !request.fresh(now)
                     || expected
                         .admission
@@ -520,7 +511,7 @@ impl Relay {
                     scoped: next.clone(),
                 };
                 Ok(relay
-                    .commit_codex_wake(key, &record, Some(ready), Some(prior))?
+                    .commit_codex_wake(key, &record, Some(ready), Some(prior), fences)?
                     .then_some(next))
             },
         )
@@ -574,16 +565,23 @@ impl Relay {
             expected,
             replacement,
             guard,
-            |relay, key, ready, prior, _| {
+            |relay, key, ready, prior, _, fences| {
                 let next = CodexWakeLeaseV2 {
                     recipient: replacement.clone(),
                     ..expected.clone()
                 };
-                relay.replace_current_codex_wake_v2(key, ready, prior, next)
+                relay.replace_current_codex_wake_v2(key, ready, prior, next, fences)
             },
         )
     }
 
+    #[implements(
+        "FR-078-AC-8",
+        "FR-078-AC-10",
+        "FR-078-AC-12",
+        "FR-1575-AC-2",
+        "FR-1576-AC-2"
+    )]
     fn change_codex_wake_v2(
         &mut self,
         expected: &CodexWakeLeaseV2,
@@ -595,6 +593,7 @@ impl Relay {
             &ScopedWakeReady,
             &StoredLease,
             i64,
+            &[(String, PublicationFence)],
         ) -> Result<Option<CodexWakeLeaseV2>>,
     ) -> Result<Option<CodexWakeLeaseV2>> {
         if WakeRoute::configured()? != WakeRoute::Scoped {
@@ -604,6 +603,9 @@ impl Relay {
         let watcher = &expected.watcher;
         let key = self.codex_wake_lane_key(&request.lane)?;
         let ready = self.scoped_codex_wake_ready(&request.program, &request.lane, watcher)?;
+        let Some(cut) = self.codex_wake_machine_cut(watcher, recipient)? else {
+            return Ok(None);
+        };
         let mut keys = self.codex_wake_watch_keys(&key, &request.program, watcher, recipient);
         keys.push(ready.key.clone());
         self.watched_child_wake(keys, &request.program, recipient, guard, None, |relay| {
@@ -615,7 +617,7 @@ impl Relay {
                 || now >= expected.expires_at_ms
                 || !relay.scoped_codex_wake_ready_now(&ready)?
                 || !relay
-                    .codex_wake_authority(&request.into(), watcher, recipient)?
+                    .codex_wake_authority(&request.into(), watcher, recipient, &cut)?
                     .is_some_and(|scope| {
                         scope.has_ticket_epochs
                             && scope.revision == expected.scope_revision
@@ -627,33 +629,25 @@ impl Relay {
             {
                 return Ok(None);
             }
-            change(relay, &key, &ready, &prior, now)
+            change(relay, &key, &ready, &prior, now, &cut.fences)
         })
     }
 
+    #[implements("FR-078-AC-8", "FR-078-AC-12", "FR-1575-AC-2", "FR-1576-AC-2")]
     fn replace_current_codex_wake_v2(
         &mut self,
         key: &str,
         ready: &ScopedWakeReady,
         prior: &StoredLease,
         next: CodexWakeLeaseV2,
+        fences: &[(String, PublicationFence)],
     ) -> Result<Option<CodexWakeLeaseV2>> {
         let replacement = StoredLease::V2 {
             scoped: next.clone(),
         };
-        let committed: Option<(i64,)> = redis::pipe()
-            .atomic()
-            .cmd("EVAL")
-            .arg(CHANGE_CURRENT)
-            .arg(2)
-            .arg(key)
-            .arg(&ready.key)
-            .arg(next.expires_at_ms)
-            .arg(encode(prior))
-            .arg(&ready.owner)
-            .arg(encode(&replacement))
-            .query(&mut self.conn)?;
-        Ok((committed == Some((1,))).then_some(next))
+        Ok(self
+            .replace_codex_wake_record(key, ready, prior, &replacement, fences)?
+            .then_some(next))
     }
 
     /// Spend the request-stable claim and queue one continuation from the exact
@@ -706,6 +700,9 @@ impl Relay {
         let recipient = &expected.recipient;
         let key = self.codex_wake_lane_key(&request.lane)?;
         let ready = self.scoped_codex_wake_ready(&request.program, &request.lane, watcher)?;
+        let Some(cut) = self.codex_wake_machine_cut(watcher, recipient)? else {
+            return Ok(RecoveryOutcome::Refused);
+        };
         let mut keys = self.codex_wake_watch_keys(&key, &request.program, watcher, recipient);
         keys.push(ready.key.clone());
         self.watched_child_wake(
@@ -720,6 +717,7 @@ impl Relay {
                     &request.lane,
                     &expected.id,
                     WakeRoute::Scoped,
+                    &cut,
                 )?
                 else {
                     return Ok(RecoveryOutcome::Refused);
@@ -747,7 +745,17 @@ impl Relay {
                         source_observed_at_ms: Some(completion.terminal_observed_at_ms),
                     }),
                 };
-                relay.recover_work_inner(&recovery, recipient, idle, true, Some(delivery))
+                relay.recover_work_at_cut_inner(
+                    &recovery,
+                    recipient,
+                    idle,
+                    true,
+                    Some(delivery),
+                    RecoveryCut {
+                        recipient: &cut.recipient,
+                        fences: &cut.fences,
+                    },
+                )
             },
         )
     }

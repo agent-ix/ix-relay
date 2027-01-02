@@ -173,6 +173,8 @@ pub(crate) enum ErrorKind {
     /// An acknowledgement found its batch no longer in flight: its lease had run
     /// out first, so the messages were, or will be, delivered again.
     LeaseExpired,
+    /// A machine commit may have succeeded; recover its original disposition.
+    OutcomeUnknown,
     /// A code a newer binary wrote that this one does not know. It lets a
     /// record with a new code decode, and be shipped as written, instead of
     /// being skipped and then removed by [`Flush::finish`].
@@ -187,6 +189,8 @@ impl ErrorKind {
     pub(crate) fn of(error: &relay_core::Error) -> Self {
         use relay_core::Error as E;
         match error {
+            E::Machine(_) => Self::Rejected,
+            E::MachineOutcomeUnknown { .. } => Self::OutcomeUnknown,
             E::DeliveryPreparation(_) => Self::Rejected,
             E::ExternalAssignmentStamp | E::InvalidCodexWakeRoute => Self::Rejected,
             E::Redis(e) if e.is_timeout() => Self::Timeout,
@@ -683,6 +687,7 @@ fn compact_bytes(bytes: &[u8], target: u64) -> Vec<u8> {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
+    use ix_trace_rs::trace;
     use proptest::prelude::*;
 
     use super::*;
@@ -1054,6 +1059,7 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-1575-AC-4", "FR-1576-AC-4", "FR-030-AC-1")]
     fn every_relay_error_has_a_code() {
         let timed_out = relay_core::Error::Redis(redis::RedisError::from(std::io::Error::from(
             std::io::ErrorKind::TimedOut,
@@ -1065,6 +1071,20 @@ mod tests {
         assert_eq!(ErrorKind::of(&timed_out), ErrorKind::Timeout);
         assert_eq!(ErrorKind::of(&refused), ErrorKind::Connection);
         assert_eq!(ErrorKind::of(&bad_name), ErrorKind::InvalidName);
+        let unknown = relay_core::Error::MachineOutcomeUnknown {
+            event: relay_core::machine::IdentityRef {
+                kind: "event".into(),
+                issuer: "fixture-owner".into(),
+                id: "original".into(),
+            },
+            cause: Box::new(timed_out),
+        };
+        assert_eq!(ErrorKind::of(&unknown), ErrorKind::OutcomeUnknown);
+        let refused = relay_core::Error::Machine(relay_core::machine::Rejection::new(
+            relay_core::machine::RejectionCode::EvidenceUnknown,
+            "fixture owner evidence missing",
+        ));
+        assert_eq!(ErrorKind::of(&refused), ErrorKind::Rejected);
     }
 
     /// One step of the spool model.
@@ -1161,6 +1181,7 @@ mod tests {
     /// for these inputs (AGE-2027 phase B), and an older binary reads what this
     /// one writes.
     #[test]
+    #[trace("FR-008-AC-7")]
     fn a_spool_record_is_byte_identical_to_main() {
         let minimal = SpoolRecord::new(3, &subject(), Stage::Pop, ErrorKind::Timeout);
         assert_eq!(

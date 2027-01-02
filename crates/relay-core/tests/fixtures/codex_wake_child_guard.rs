@@ -7,7 +7,9 @@ use relay_core::{
 };
 use relay_work_wire::AssignmentEpochs;
 
-use super::{LANE, PrivateRedis, assignment_epoch, codex_wake_v2, queued, redis_fault, trace};
+use super::{
+    Bus, LANE, PrivateRedis, assignment_epoch, codex_wake_v2, policies, queued, redis_fault, trace,
+};
 
 enum Lease {
     V1(CodexWakeLease),
@@ -288,7 +290,7 @@ fn exercise_guarded_wake(version_two: bool) {
 }
 
 fn exercise_invalid_assignment(
-    bus: &mut relay_test_support::Bus,
+    bus: &mut Bus,
     lease: &Lease,
     replacement: &WorkBinding,
     recovery: &RecoveryRequest,
@@ -302,7 +304,7 @@ fn exercise_invalid_assignment(
     let valid_scope: String = bus.raw.hget(&scope_key, LANE).unwrap();
     let valid_epochs: String = bus.raw.hget(&epoch_key, EPOCH_FIELD).unwrap();
     let original_lease: String = bus.raw.get(&lease_key).unwrap();
-    let assert_refused = |bus: &mut relay_test_support::Bus, guard| {
+    let assert_refused = |bus: &mut Bus, guard| {
         assert!(lease.rebind(&mut bus.relay, replacement, guard).is_none());
         assert_eq!(
             lease.recover(&mut bus.relay, recovery, guard),
@@ -389,7 +391,7 @@ fn exercise_invalid_assignment(
 }
 
 fn intercept_change(
-    bus: &relay_test_support::Bus,
+    bus: &Bus,
     key: &str,
     value: &str,
     epoch_key: &str,
@@ -402,7 +404,7 @@ fn intercept_change(
     let is_epoch = key == epoch_key;
     let (key, value) = (key.to_owned(), value.to_owned());
     let restore = restore.map(str::to_owned);
-    redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", move || {
+    let (relay, worker) = redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", move || {
         if is_epoch {
             writer
                 .hset::<_, _, _, ()>(&key, "epoch:host-c:swm:code", &value)
@@ -419,15 +421,11 @@ fn intercept_change(
             }
         }
         false
-    })
+    });
+    (relay.with_machine_policies(policies()), worker)
 }
 
-fn assert_preserved_change(
-    bus: &mut relay_test_support::Bus,
-    key: &str,
-    value: &str,
-    epoch_key: &str,
-) {
+fn assert_preserved_change(bus: &mut Bus, key: &str, value: &str, epoch_key: &str) {
     let stored: String = if key == epoch_key {
         bus.raw.hget(key, "epoch:host-c:swm:code").unwrap()
     } else {

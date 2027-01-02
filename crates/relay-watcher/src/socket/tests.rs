@@ -366,6 +366,59 @@ fn final_preparation_runs_without_socket_lock_and_empty_or_failed_checks_post_no
     }
 }
 
+#[test]
+#[trace("FR-1582-AC-4")]
+fn delayed_socket_consumption_settles_the_exact_retained_route_claim() {
+    let rig = Rig::tuned(Act::Silent, |config| {
+        config.ack_wait = Duration::from_millis(1)
+    });
+    let target = BatchTarget {
+        kind: "claude",
+        batch: BatchId::new(77),
+        lead: "ea",
+        session: Some(&rig.session),
+        senders: "hub:EA:1",
+    };
+    let claim = relay_core::delivery::DeliveryClaim {
+        original_id: "original-77".into(),
+        attempt_id: "attempt-77".into(),
+    };
+    let mut prepare = || {
+        Ok(Some(crate::deliver::PreparedDelivery {
+            text: "prepared route message".into(),
+            fleet_claims: None,
+            route_claims: vec![claim.clone()],
+        }))
+    };
+    assert!(matches!(
+        rig.deliverer.deliver_prepared(&target, &mut prepare),
+        Err(SocketError::Pending(_))
+    ));
+    let received = rig.claude.received();
+    let msg_id = received[0]["msg_id"].as_str().unwrap();
+    let path = rig.home.transcript(SESSION);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut transcript = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(
+        transcript,
+        "{}",
+        json!({"type":"user","origin":{"kind":"peer","msg_id":msg_id}})
+    )
+    .unwrap();
+    let settled = without_renewals(rig.deliverer.settle());
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].action, SettleAction::Ack);
+    assert_eq!(settled[0].route_claims, [claim]);
+    assert_eq!(
+        settled[0].route_state,
+        Some(relay_core::route::RouteAttemptState::Consumed)
+    );
+}
+
 /// `session::resolve` over `home`'s directories.
 fn resolve(home: &Home, session: &str, procs: &dyn Procs) -> Result<session::Resolved, Unresolved> {
     session::resolve(
@@ -4222,6 +4275,10 @@ fn held_batch(lead: &str, batch: u64, since_ms: i64) -> relay_core::socket_statu
         pid: None,
         proc_start: None,
         transcript_from: None,
+        route_claims: vec![relay_core::delivery::DeliveryClaim {
+            original_id: format!("original-{batch}"),
+            attempt_id: format!("attempt-{batch}"),
+        }],
     }
 }
 
@@ -4278,6 +4335,13 @@ fn tc_044_13_adoption_validates_every_field_and_the_caps() {
     assert_eq!(renewals[0].batch, BatchId::new(5));
     let status = SocketStatus::read(&home.status()).unwrap();
     assert_eq!(status.dead_lettered.len(), 32, "the cap holds on adoption");
+    assert_eq!(
+        status.held_batches[0].route_claims,
+        [relay_core::delivery::DeliveryClaim {
+            original_id: "original-5".into(),
+            attempt_id: "attempt-5".into(),
+        }]
+    );
     assert!(
         status.dead_lettered.iter().all(|n| n.lead != "old"),
         "old reasons expire"
@@ -4910,6 +4974,10 @@ fn tc_044_13_owed_decisions_from_a_status_file_are_validated() {
             action: action.into(),
             reason: reason.map(str::to_owned),
             since_ms,
+            route_claims: vec![relay_core::delivery::DeliveryClaim {
+                original_id: format!("original-{batch}"),
+                attempt_id: format!("attempt-{batch}"),
+            }],
         }
     };
     let pid = 999_999;
@@ -4934,6 +5002,13 @@ fn tc_044_13_owed_decisions_from_a_status_file_are_validated() {
     let got = d.settle();
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].batch, BatchId::new(1));
+    assert_eq!(
+        got[0].route_claims,
+        [relay_core::delivery::DeliveryClaim {
+            original_id: "original-1".into(),
+            attempt_id: "attempt-1".into(),
+        }]
+    );
 }
 
 /// Tracing: TC-044-13
@@ -4966,6 +5041,7 @@ fn tc_044_13_an_owed_ack_or_requeue_never_touches_the_hooks_batch() {
                 action: action.into(),
                 reason: reason.map(str::to_owned),
                 since_ms: wall_ms() - 10,
+                route_claims: Vec::new(),
             }],
             ..SocketStatus::default()
         }
@@ -5012,6 +5088,9 @@ fn tc_044_11_a_settlement_failed_note_is_cleared_only_by_its_own_batch() {
         why: "x".into(),
         notice: None,
         dead_letter_reason: None,
+        route_claims: Vec::new(),
+        route_state: None,
+        late_proof_observed: false,
     };
     rig.deliverer.applied(&other, &Ok(1));
     let _ = rig.deliverer.settle();

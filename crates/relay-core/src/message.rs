@@ -263,10 +263,7 @@ impl Registration {
             (Some(pane), _, None) => PlacementState::Claimed { pane },
             (Some(_), Some(session), Some(place))
                 if place.herdr_ids.as_ref().is_some_and(|ids| {
-                    Some(&ids.pane) == self.herdr_pane.as_ref()
-                        && (&ids.session_id == session
-                            || (self.kind == CLAUDE_OPERATOR_CLAIM_KIND
-                                && self.name == AgentName::for_session(&self.machine, session)))
+                    Some(&ids.pane) == self.herdr_pane.as_ref() && &ids.session_id == session
                 }) =>
             {
                 PlacementState::Verified { place }
@@ -705,7 +702,7 @@ mod tests {
 
     #[trace("FR-074-AC-1", "FR-074-AC-2")]
     #[test]
-    fn an_operator_claim_is_socket_routable_at_its_explicit_pane() {
+    fn a_legacy_operator_kind_cannot_verify_a_different_native_session() {
         let machine: MachineName = "hub".parse().unwrap();
         let session: SessionId = "background-job-session".parse().unwrap();
         let pane: PaneId = "w1:p1".parse().unwrap();
@@ -732,9 +729,9 @@ mod tests {
         };
         assert!(matches!(
             registration.placement_state(),
-            PlacementState::Verified { .. }
+            PlacementState::Unverifiable { .. }
         ));
-        assert!(registration.verified_place().is_some());
+        assert!(registration.verified_place().is_none());
         assert!(tries_socket(&registration.kind));
     }
 

@@ -315,20 +315,6 @@ impl Fleet {
         panes.home_takes = Cell::new(self.herdr.herdr().home_takes.get());
         panes
     }
-
-    /// Registers the first lane again, in `home` or without one.
-    fn works_in(&mut self, home: Option<&Path>) {
-        self.lanes[0].codex_home = home.map(Path::to_owned);
-        self.relay.register(&self.lanes[0]).unwrap();
-        let revision = self
-            .relay
-            .begin_directory_observation(&self.machine)
-            .unwrap();
-        let published = self
-            .relay
-            .publish_directory(&self.machine, revision, &self.lanes);
-        assert!(published.unwrap());
-    }
 }
 
 /// How a scenario's message reaches its lane.
@@ -357,12 +343,17 @@ impl Kind {
 /// A lane with one message of `kind` in its inbox. Its history is larger than one answer of
 /// the app server may be.
 fn sent(test: &str, kind: Kind) -> Option<Fleet> {
+    sent_home(test, kind, InitialHome::Own)
+}
+
+fn sent_home(test: &str, kind: Kind, home: InitialHome) -> Option<Fleet> {
     let runs = if kind == Kind::Typed {
         Runs::Embedded
     } else {
         Runs::Loaded
     };
-    let mut fleet = Fleet::new(&format!("machine-{test}-{kind:?}"), &[runs])?;
+    let mut fleet =
+        Fleet::registered_home(&format!("machine-{test}-{kind:?}"), &[runs], home, true)?;
     let output = json!({"type": "commandExecution", "id": "x", "output": "x".repeat(1_500_000)});
     fleet.thread(0).turns[0].2.push(output.clone());
     if kind.in_turn() {
@@ -888,15 +879,24 @@ fn launch(home: &Path, socket: &Path) -> Command {
 struct OtherHome(tempfile::TempDir);
 
 impl OtherHome {
+    fn empty() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
     fn of(fleet: &Fleet) -> Self {
         Self::with_history(fleet, false)
     }
 
     fn with_history(fleet: &Fleet, large: bool) -> Self {
-        let home = Self(tempfile::tempdir().unwrap());
+        let home = Self::empty();
+        home.seed(fleet, large);
+        home
+    }
+
+    fn seed(&self, fleet: &Fleet, large: bool) {
         let session = fleet.lanes[0].session_id.clone().unwrap().to_string();
         let daemon = Daemon {
-            home: Some(home.path()),
+            home: Some(self.path()),
             threads: BTreeMap::from([(
                 session,
                 Thread {
@@ -915,11 +915,10 @@ impl OtherHome {
             ..Daemon::default()
         };
         fs::write(
-            home.0.path().join("threads.json"),
+            self.0.path().join("threads.json"),
             serde_json::to_vec(&daemon).unwrap(),
         )
         .unwrap();
-        home
     }
 
     fn path(&self) -> PathBuf {
@@ -944,8 +943,15 @@ fn home_row(row: &[&'static str], kind: Kind, shared: bool) -> Option<&'static s
     let [id, _, registered, live, used, change] = *row else {
         panic!("{row:?}");
     };
-    let mut fleet = sent(&format!("{id}-{shared}"), kind)?;
-    let other = OtherHome::of(&fleet);
+    let other = OtherHome::empty();
+    let recipient_home = match registered {
+        "yes" if shared => InitialHome::Own,
+        "yes" => InitialHome::External(other.path()),
+        "no" => InitialHome::Unknown,
+        other => panic!("{other}"),
+    };
+    let mut fleet = sent_home(&format!("{id}-{shared}"), kind, recipient_home)?;
+    other.seed(&fleet, false);
     let daemons = fleet.home.path().canonicalize().unwrap();
     let (named, stranger) = if shared {
         (daemons, other.path())
@@ -964,11 +970,6 @@ fn home_row(row: &[&'static str], kind: Kind, shared: bool) -> Option<&'static s
     };
     if slow {
         fleet.herdr.herdr().home_takes.set(2 * SLOW);
-    }
-    match registered {
-        "yes" => fleet.works_in(Some(&named)),
-        "no" => fleet.works_in(None),
-        other => panic!("{other}"),
     }
     let at = fleet.home.path().to_owned();
     let codex = if slow {
@@ -1032,34 +1033,31 @@ fn enrolled_home_protocol_rows_cover_both_history_sizes_and_restart_bindings() {
         for shared in [false, true] {
             for large in [false, true] {
                 let label = format!("enrolled-home-{explicit}-{shared}-{large}");
-                let Some(mut fleet) = Fleet::new(&label, &[Runs::Loaded]) else {
+                let private = OtherHome::empty();
+                let recipient_home = if shared {
+                    InitialHome::Own
+                } else {
+                    InitialHome::External(private.path())
+                };
+                let Some(mut fleet) =
+                    Fleet::registered_home(&label, &[Runs::Loaded], recipient_home, explicit)
+                else {
                     return;
                 };
                 let output = json!({"type":"commandExecution", "id":"prior-output",
                     "output":"x".repeat(if large { 1_500_000 } else { 32 })});
                 fleet.thread(0).turns[0].2.push(output);
-                let private = OtherHome::with_history(&fleet, large);
+                private.seed(&fleet, large);
                 let original_home = if shared {
                     fleet.home.path().canonicalize().unwrap()
                 } else {
                     private.path()
                 };
-                let user = tempfile::tempdir().unwrap();
-                std::os::unix::fs::symlink(&original_home, user.path().join(".codex")).unwrap();
-                let topology =
-                    relay_ops::find::RealFindHerdr::with_runner(EnrollmentTopology(&fleet.lanes));
-                let registration = relay_ops::enrollment::current_with(
-                    &topology,
-                    &fleet.machine,
-                    fleet.lanes[0].session_id.as_ref().unwrap(),
-                    Duration::from_secs(2),
-                    explicit.then(|| original_home.as_os_str().to_owned()),
-                    Some(user.path().as_os_str().to_owned()),
-                )
-                .unwrap();
-                assert_eq!(registration.codex_home.as_ref(), Some(&original_home));
-                relay_ops::enrollment::enroll(&mut fleet.relay, &registration).unwrap();
-                fleet.lanes[0] = registration;
+                assert_eq!(fleet.lanes[0].codex_home.as_ref(), Some(&original_home));
+                let original_state = fleet
+                    .relay
+                    .registration_state(&fleet.native[0].subject)
+                    .unwrap();
                 *fleet.herdr.herdr().live.borrow_mut() = Live::In(original_home.clone());
                 let home = fleet.home.path().to_owned();
                 fleet.herdr =
@@ -1083,30 +1081,14 @@ fn enrolled_home_protocol_rows_cover_both_history_sizes_and_restart_bindings() {
                     .cloned();
                 if observed_refusal.is_none() {
                     let other = OtherHome::of(&fleet);
-                    let topology = relay_ops::find::RealFindHerdr::with_runner(EnrollmentTopology(
-                        &fleet.lanes,
-                    ));
-                    let moved = relay_ops::enrollment::current_with(
-                        &topology,
-                        &fleet.machine,
-                        fleet.lanes[0].session_id.as_ref().unwrap(),
-                        Duration::from_secs(2),
-                        Some(other.path().into_os_string()),
-                        None,
-                    )
-                    .unwrap();
-                    relay_ops::enrollment::enroll(&mut fleet.relay, &moved).unwrap();
-                    fleet.lanes[0] = moved;
-                    // Restart the adapter but retain original attempt records on disk.
-                    fleet.herdr = Routed::socket_unavailable(
-                        fleet.panes(),
-                        "none",
-                        Some(fleet.home.path().to_owned()),
-                        None,
-                    )
-                    .with_codex(Some(
-                        CodexDeliverer::at_home(fleet.home.path().to_owned()).launching(launch),
-                    ));
+                    // Only the watcher execution home changes. Recipient native
+                    // home and original attempt records remain immutable.
+                    fleet.herdr =
+                        Routed::socket_unavailable(fleet.panes(), "none", Some(other.path()), None)
+                            .with_codex(Some(
+                                CodexDeliverer::moved_to(&other.path(), fleet.home.path())
+                                    .launching(launch),
+                            ));
                     fleet.state = WatcherState::default();
                     fleet.ticks(3);
                     assert!(
@@ -1115,6 +1097,15 @@ fn enrolled_home_protocol_rows_cover_both_history_sizes_and_restart_bindings() {
                     );
                     let (here, there) = (fleet.thread(0).reads.len(), private.reads().len());
                     assert_eq!((here, there), if shared { (1, 0) } else { (0, 1) });
+                    assert_eq!(fleet.lanes[0].codex_home.as_ref(), Some(&original_home));
+                    assert_eq!(
+                        fleet
+                            .relay
+                            .registration_state(&fleet.native[0].subject)
+                            .unwrap(),
+                        original_state,
+                        "watcher execution home cannot rebind native generation, home, or clocks"
+                    );
                 } else {
                     assert_eq!(fleet.waiting(0), 1);
                     assert!(fleet.thread(0).reads.is_empty());
@@ -1184,12 +1175,67 @@ fn other_server_rows() -> Option<[&'static str; 2]> {
         .insert("thread/queue/add");
     fleet.tick();
     assert_eq!(fleet.state(), "Unconfirmed");
+    let original_registration = fleet.lanes[0].clone();
+    let original_state = fleet
+        .relay
+        .registration_state(&fleet.native[0].subject)
+        .unwrap();
+    let original_attempts: Vec<_> = fs::read_dir(fleet.kept().join("codex"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .map(|path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap())
+        .collect();
+    assert_eq!(original_attempts.len(), 1);
+    assert_eq!(original_attempts[0]["home"], json!(fleet.home.path()));
+    let claim = fleet.observations.lock().unwrap()[0].claims[0].clone();
+    let original_receipt = fleet
+        .relay
+        .codex_fleet_receipt(&fleet.lanes[0].name, &claim)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        original_receipt.submission.as_ref().unwrap().home,
+        fleet.home.path()
+    );
     let other = OtherHome::of(&fleet);
-    fleet.works_in(Some(&other.path()));
-    fleet.restart();
+    fleet.herdr = Routed::socket_unavailable(fleet.panes(), "none", Some(other.path()), None)
+        .with_codex(Some(
+            CodexDeliverer::moved_to(&other.path(), fleet.home.path()).launching(launch),
+        ));
+    fleet.state = WatcherState::default();
     fleet.ticks(2);
     assert_eq!(fleet.state(), "Read", "{:#?}", fleet.log);
     assert!(other.reads().is_empty());
+    assert_eq!(fleet.lanes[0], original_registration);
+    let settled = fleet
+        .relay
+        .codex_fleet_receipt(&fleet.lanes[0].name, &claim)
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.claim, original_receipt.claim);
+    assert_eq!(settled.batch, original_receipt.batch);
+    assert_eq!(settled.session, original_receipt.session);
+    assert_eq!(settled.submission, original_receipt.submission);
+    assert_eq!(
+        settled.managed.as_ref().unwrap().submitted_at_ms,
+        original_receipt.managed.as_ref().unwrap().submitted_at_ms
+    );
+    assert_eq!(
+        settled.managed.as_ref().unwrap().deadline_ms,
+        original_receipt.managed.as_ref().unwrap().deadline_ms
+    );
+    assert_eq!(
+        fleet
+            .relay
+            .registration_state(&fleet.native[0].subject)
+            .unwrap(),
+        original_state,
+        "S5 restarts watcher execution without changing recipient home/native/clocks"
+    );
     Some(["S4", "S5"])
 }
 

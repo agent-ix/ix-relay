@@ -13,5 +13,5 @@ publish = false
 workspace = true
 
 [dependencies]
-relay-core.workspace = true
+relay-core = { workspace = true, features = ["test-support"] }
 redis.workspace = true

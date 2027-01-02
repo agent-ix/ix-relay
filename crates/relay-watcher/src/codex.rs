@@ -506,16 +506,20 @@ impl CodexDeliverer {
             };
         }
         let pending = self.pending_attempts();
-        if pending
-            .iter()
-            .any(|(_, attempt)| attempt.lead == target.lead && attempt.order.is_none())
-        {
+        if pending.iter().any(|(_, attempt)| {
+            !attempt.late_only && attempt.lead == target.lead && attempt.order.is_none()
+        }) {
             return Err(Refusal::ambiguous(
                 "another Codex batch for this lead still needs reconciliation",
                 CodexReason::LeadHeld,
             ));
         }
-        if pending.len() >= MAX_PENDING_ATTEMPTS {
+        if pending
+            .iter()
+            .filter(|(_, attempt)| !attempt.late_only)
+            .count()
+            >= MAX_PENDING_ATTEMPTS
+        {
             return Err(Refusal::refused(
                 "Codex reconciliation state reached its pending-batch limit",
                 CodexReason::AttemptLimit,
@@ -540,6 +544,9 @@ impl CodexDeliverer {
             .as_ref()
             .map_or(text, |prepared| prepared.text.as_str());
         let mut attempt = CodexAttempt::new(target, session, &client_id, &home, false);
+        if let Some(prepared) = &prepared {
+            attempt.route_claims = prepared.route_claims.clone();
+        }
         if let Some(claims) = prepared
             .as_ref()
             .and_then(|value| value.fleet_claims.as_ref())
@@ -736,7 +743,8 @@ impl CodexDeliverer {
     #[implements("FR-075-AC-3", "FR-075-AC-17")]
     pub(crate) fn holds(&self, lead: &str) -> bool {
         self.pending_attempts().iter().any(|(_, attempt)| {
-            attempt.lead == lead
+            !attempt.late_only
+                && attempt.lead == lead
                 && (attempt.order.is_some() || self.sends.running(&attempt.client_message_id))
         })
     }
@@ -745,7 +753,7 @@ impl CodexDeliverer {
     pub(crate) fn unsettled(&self, lead: &str) -> bool {
         self.pending_attempts()
             .iter()
-            .any(|(_, attempt)| attempt.lead == lead)
+            .any(|(_, attempt)| !attempt.late_only && attempt.lead == lead)
     }
 
     #[cfg(test)]
@@ -817,6 +825,9 @@ impl CodexDeliverer {
             why,
             notice: None,
             dead_letter_reason: None,
+            route_claims: attempt.route_claims.clone(),
+            route_state: None,
+            late_proof_observed: false,
         })
     }
 
@@ -827,6 +838,26 @@ impl CodexDeliverer {
     #[implements("FR-075-AC-3")]
     pub(crate) fn applied(&self, settlement: &Settlement, result: &Result<usize, String>) {
         let marker = self.attempt_path(&settlement.lead, settlement.batch);
+        if settlement.action == SettleAction::ObserveLateProof {
+            if settlement.late_proof_observed && result.is_ok() && remove_attempt(&marker).is_ok() {
+                self.forget(&self.client_message_id(&settlement.lead, settlement.batch));
+            }
+            return;
+        }
+        if settlement.action == SettleAction::Requeue
+            && settlement.route_state == Some(relay_core::route::RouteAttemptState::Expired)
+        {
+            if !matches!(result, Ok(moved) if *moved > 0) {
+                return;
+            }
+            if let Some(mut attempt) = self.read_pending_attempt(&marker) {
+                attempt.late_only = true;
+                if let Err(why) = replace_attempt(&marker, &attempt) {
+                    eprintln!("relay-watcher: {why}");
+                }
+            }
+            return;
+        }
         let moved = match result {
             Ok(moved) => *moved > 0,
             Err(_) => return,
@@ -1148,6 +1179,15 @@ struct CodexAttempt {
     batch: u64,
     session: String,
     client_message_id: String,
+    /// Exact M19 claims selected at final preparation, retained through P9 reconciliation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    route_claims: Vec<relay_core::delivery::DeliveryClaim>,
+    /// Expired attempt retained only to record an exact late proof; it never holds a lane.
+    #[serde(default)]
+    late_only: bool,
+    /// Original attempt timestamp, preserved when the proof-only tombstone is rewritten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_at_ms: Option<i64>,
     /// The home whose queue holds the batch; a record without it is of the shared daemon's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     home: Option<PathBuf>,
@@ -1177,6 +1217,9 @@ impl CodexAttempt {
             batch: target.batch.get(),
             session: session.as_str().to_owned(),
             client_message_id: client_id.to_owned(),
+            route_claims: Vec::new(),
+            late_only: false,
+            started_at_ms: Some(crate::now_ms()),
             home: Some(home.to_owned()),
             fleet: fleet.then(FleetAttempt::new),
             order: None,
@@ -2193,7 +2236,8 @@ mod tests {
                 None,
                 &mut || Ok(Some(crate::deliver::PreparedDelivery {
                     text: text.into(),
-                    fleet_claims: Some(vec![claim.clone()])
+                    fleet_claims: Some(vec![claim.clone()]),
+                    route_claims: Vec::new(),
                 })),
                 &mut |claims, _submission| {
                     assert_eq!(claims, std::slice::from_ref(&claim));

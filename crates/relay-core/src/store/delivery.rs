@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Agent-IX
 //! Final delivery authority checks and removal-only supersession (FR-081).
 
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use ix_trace_rs::implements;
@@ -16,7 +17,42 @@ use crate::{
     receipts::{ReceiptEvent, ReceiptOutcome},
 };
 
+static RECOVERY_CURRENT: LazyLock<String> = LazyLock::new(|| {
+    super::inflight::script(
+        include_str!("lua/common.lua"),
+        concat!(
+            include_str!("lua/recovery_pop.lua"),
+            "\n",
+            include_str!("lua/recovery_check.lua")
+        ),
+    )
+});
+
 impl Relay {
+    /// Recheck the exact persisted recovery fence and M14 binding immediately before submit.
+    #[implements("FR-1582-R15")]
+    pub fn recovery_order_current(
+        &mut self,
+        agent: &AgentName,
+        claim: &DeliveryClaim,
+    ) -> Result<bool> {
+        let Some((current, _)) = self.current_registration_cut(agent)? else {
+            return Ok(false);
+        };
+        let inbox = self.keys.inbox_key(agent);
+        let inflight = self.keys.inflight_key(agent);
+        let binding = super::encode(&Some(current.binding));
+        redis::Script::new(&RECOVERY_CURRENT)
+            .key(inbox)
+            .key(inflight)
+            .arg(&claim.original_id)
+            .arg(&claim.attempt_id)
+            .arg(binding)
+            .invoke(&mut self.conn)
+            .map(|current: i64| current == 1)
+            .map_err(Into::into)
+    }
+
     /// Refresh a claimed batch immediately before irreversible transport input.
     /// Suppressed rows receive removal-only receipts; uncertain recipients stay queued.
     /// Failure, including unknown EXEC outcome, never authorizes a send or acknowledgement.
@@ -90,7 +126,7 @@ impl Relay {
                 && let Some(stamp) = message.assignment
             {
                 keys.extend([
-                    self.keys.agents_key(),
+                    self.keys.machine_authority_key(),
                     self.keys.scope_versions_key(),
                     self.keys.lane_scope_key(),
                     self.keys.openshell_recipients_key(),
@@ -126,11 +162,31 @@ impl Relay {
         deadline: Instant,
         native: Option<&crate::OpenShellRecipient>,
     ) -> Result<DeliverySnapshot> {
+        let current = self
+            .current_registration(agent)?
+            .ok_or(Error::DeliveryPreparation(
+                "current M16 recipient unavailable",
+            ))?;
+        let DirectoryRead::Unique(directory) =
+            self.directory_recipient(&current.binding.address)?
+        else {
+            return Err(Error::DeliveryPreparation(
+                "current M15 recipient proof unavailable",
+            ));
+        };
+        if directory.registration.name != *agent
+            || directory.proof.binding.as_ref() != Some(&current.binding)
+        {
+            return Err(Error::DeliveryPreparation(
+                "M15 and current M16 recipient disagree",
+            ));
+        }
         let inflight = self.keys.inflight_key(agent);
         let inbox = self.keys.inbox_key(agent);
         let fleet = self.keys.codex_fleet_key(agent);
         let notices = self.keys.validity_notices_key();
         let mut keys = vec![
+            self.keys.machine_authority_key(),
             inflight.clone(),
             inbox.clone(),
             fleet.clone(),
@@ -145,6 +201,13 @@ impl Relay {
         }
         self.preparation_timeout(deadline, 1)?;
         self.watched_handoff(&keys, |relay| {
+            relay.require_delivery_session(&directory)?;
+            let Some((current, mut fences)) = relay.current_registration_cut(agent)? else {
+                return Err(Error::DeliveryPreparation(
+                    "current M16 generation or original registration lease unavailable",
+                ));
+            };
+            fences.extend(directory.fences.clone());
             if let Some(expected) = native {
                 relay.preparation_timeout(deadline, 4)?;
                 if !relay.current_native_recipient(agent, expected)? {
@@ -221,6 +284,7 @@ impl Relay {
                         sender_queue: super::receipts::entry_sender_queue(body)?,
                         target: agent.clone(),
                         expires_at_ms: validity.expires_at_ms,
+                        detail: None,
                     };
                     txn.lrem(&inflight, 1, row)
                         .ignore()
@@ -263,7 +327,20 @@ impl Relay {
                 } else {
                     false
                 };
+                let original_binding = metadata
+                    .as_ref()
+                    .map(|metadata| metadata.binding())
+                    .transpose()?
+                    .flatten();
                 let mut state = match &message.assignment {
+                    _ if original_binding.as_ref().is_none_or(|binding| {
+                        binding.identity != current.binding.identity
+                            || binding.native != current.binding.native
+                            || binding.queue != current.binding.queue
+                    }) =>
+                    {
+                        AssignmentState::RecipientUncertain
+                    }
                     _ if fleet_pending => AssignmentState::RecipientUncertain,
                     None => AssignmentState::Unmanaged,
                     Some(stamp) => {
@@ -347,6 +424,9 @@ impl Relay {
                     AssignmentState::Unmanaged
                     | AssignmentState::Current
                     | AssignmentState::AuthorityUncertain => {
+                        let recovery_order = metadata
+                            .as_ref()
+                            .is_some_and(|meta| meta.has_recovery_fence());
                         snapshot.redelivered.push(body.last() == Some(&b' '));
                         snapshot.claims.push(metadata.and_then(|meta| {
                             (meta.recipient == agent.as_str()).then_some(())?;
@@ -355,6 +435,7 @@ impl Relay {
                                 attempt_id: meta.attempt?,
                             })
                         }));
+                        snapshot.recovery_orders.push(recovery_order);
                         snapshot.messages.push(message);
                         snapshot.states.push(state);
                     }
@@ -389,7 +470,7 @@ impl Relay {
             txn.cmd("PING").ignore();
             relay.preparation_timeout(deadline, 3)?;
             snapshot.checked_at_ms = Some(relay.relay_now_ms()?);
-            relay.execute_handoff(&txn)?;
+            relay.execute_machine_handoff(&txn, &fences)?;
             relay.observe_delivery_phase(
                 batch,
                 crate::delivery_observation::DeliveryPhase::Preparing,
@@ -420,24 +501,11 @@ impl Relay {
         agent: &AgentName,
         stamp: &ManagedAssignmentStamp,
     ) -> Result<AssignmentState> {
-        let verified = if stamp.recipient != *agent {
-            false
-        } else if let Some(recipient) = self.openshell_recipient(agent)? {
-            recipient.lane.parse::<crate::Address>().ok().as_ref() == Some(&stamp.lane)
-                && recipient.thread_id == stamp.session.as_str()
-                && self.current_native_recipient(agent, &recipient)?
-        } else {
-            match self.directory_recipient(&stamp.lane)? {
-                DirectoryRead::Unique(proof) => {
-                    proof.registration.name == *agent
-                        && proof.registration.session_id.as_ref() == Some(&stamp.session)
-                        && self.require_delivery_session(&proof).is_ok()
-                }
-                DirectoryRead::Absent | DirectoryRead::Unavailable | DirectoryRead::Ambiguous => {
-                    false
-                }
-            }
-        };
+        let verified = self.current_registration(agent)?.is_some_and(|current| {
+            stamp.recipient == *agent
+                && current.binding.address == stamp.lane
+                && current.metadata.session_id.as_ref() == Some(&stamp.session)
+        });
         let key = revision_key(&stamp.lane.to_string());
         let versions = self.keys.scope_versions_key();
         let current_revision: Option<u64> = self.conn.hget(&versions, &key)?;
@@ -462,11 +530,7 @@ impl Relay {
         expected: &crate::OpenShellRecipient,
     ) -> Result<bool> {
         let address = expected.validate()?;
-        let current: Option<String> = self
-            .conn
-            .hget(self.keys.openshell_lanes_key(), address.to_string())?;
-        Ok(current.as_deref() == Some(agent.as_str())
-            && self.openshell_recipient(agent)?.as_ref() == Some(expected)
+        Ok(self.openshell_recipient(agent)?.as_ref() == Some(expected)
             && self.agent(agent)?.is_some_and(|registration| {
                 registration.kind == crate::OPENSHELL_KIND
                     && registration

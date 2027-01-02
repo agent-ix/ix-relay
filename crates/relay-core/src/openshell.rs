@@ -26,7 +26,7 @@ pub struct OpenShellRecipient {
 }
 
 /// Native recipient plus explicitly approved non-secret launch environment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenShellRegistration {
     /// The six-field handle emitted by SPAWN.
@@ -40,6 +40,18 @@ pub struct OpenShellRegistration {
     /// Explicitly approved process environment from the launch manifest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exec_env: Vec<OpenShellExecEnv>,
+}
+
+impl std::fmt::Debug for OpenShellRegistration {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OpenShellRegistration")
+            .field("recipient", &self.recipient)
+            .field("run_token_verifier", &"[redacted]")
+            .field("client_profile", &"[private]")
+            .field("exec_env", &"[redacted]")
+            .finish()
+    }
 }
 
 /// Client profile captured when this native registration was created.
@@ -85,7 +97,7 @@ impl OpenShellClientProfile {
 
 /// Lifecycle state from an authenticated exact-sandbox read, or a transport
 /// failure reaching its recorded gateway.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum OpenShellLifecycleState {
     /// Provider reports the sandbox is active; it cannot be retired with in-flight mail.
     Active,
@@ -98,7 +110,7 @@ pub enum OpenShellLifecycleState {
 }
 
 /// Exact provider coordinates and state read back before native unregister.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OpenShellLifecycleProof {
     /// Gateway read from the provider command scope.
     pub gateway: String,

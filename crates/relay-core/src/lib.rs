@@ -15,6 +15,7 @@ pub mod config;
 pub mod delivery;
 pub mod delivery_observation;
 pub mod directory;
+pub mod directory_observation;
 mod env;
 mod error;
 mod escalation;
@@ -24,6 +25,7 @@ pub mod health;
 pub mod hook_skips;
 mod ids;
 pub mod lane_registry;
+pub mod machine;
 mod message;
 pub mod moves;
 mod name;
@@ -32,7 +34,9 @@ pub mod native_start;
 mod openshell;
 pub mod program;
 pub mod receipts;
+pub mod registration;
 mod resolve;
+pub mod route;
 pub mod scope;
 pub mod socket_status;
 pub mod status;
@@ -89,7 +93,7 @@ pub use store::{
     LeadOverview, LeaseState, MAX_HEARTBEAT_KEYS, MAX_INFLIGHT_BATCHES, MAX_INFLIGHT_BYTES,
     MAX_LEASE, MAX_MESSAGE_BYTES, MAX_REDELIVERIES, Moves, Now, PanesReplaced, PeekResult,
     PlaceRefresh, PopResult, Popper, Reaped, RecipientProbe, RecoveryMode, RecoveryOutcome,
-    RecoveryRequest, Relay, ReplyOutcome, Salvage, Salvaged, ScanCut, SessionProbe,
+    RecoveryRequest, Relay, ReplayRequest, ReplyOutcome, Salvage, Salvaged, ScanCut, SessionProbe,
     SkippedRegistration, Sweep, WATCHER_LEASE, WaitingOrder,
 };
 

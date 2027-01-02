@@ -5,9 +5,82 @@ use std::num::NonZeroUsize;
 use ix_trace_rs::trace;
 use relay_core::{
     Address, AgentName, Error, HerdrPlaceIds, LaneScope, Message, Place, Registration, ScopeRef,
-    ScopeRefKind, Target, assignment::AssignError, fleet::HostLaneList,
+    ScopeRefKind, Target,
+    assignment::AssignError,
+    directory_observation::{SourceAssociation, SourceDomain},
+    fleet::HostLaneList,
 };
-use relay_test_support::Bus;
+use relay_test_support::{
+    Bus as RedisBus,
+    registration::{QualifiedRegistry, policies},
+};
+
+struct Bus {
+    relay: relay_core::Relay,
+    raw: redis::Connection,
+    url: String,
+    prefix: String,
+    registry: QualifiedRegistry,
+    registrations: Vec<Registration>,
+    _support: Option<RedisBus>,
+}
+
+impl Bus {
+    fn connect(test: &str) -> Option<Self> {
+        let support = RedisBus::connect(test)?;
+        let raw = redis::Client::open(support.url.as_str())
+            .unwrap()
+            .get_connection()
+            .unwrap();
+        let mut bus = Self::new(support.url.clone(), support.prefix.clone(), raw);
+        bus._support = Some(support);
+        Some(bus)
+    }
+    fn new(url: String, prefix: String, raw: redis::Connection) -> Self {
+        let registry = QualifiedRegistry::new("host-c".parse().unwrap());
+        let relay = registry.configure(
+            relay_core::Relay::connect(&url, std::time::Duration::from_secs(2))
+                .unwrap()
+                .with_prefix(prefix.clone()),
+        );
+        Self {
+            relay,
+            raw,
+            url,
+            prefix,
+            registry,
+            registrations: Vec::new(),
+            _support: None,
+        }
+    }
+    fn key(&self, tail: &str) -> String {
+        format!("{}{tail}", self.prefix)
+    }
+    fn keys(&mut self) -> Vec<String> {
+        redis::cmd("KEYS")
+            .arg(format!("{}*", self.prefix))
+            .query(&mut self.raw)
+            .unwrap()
+    }
+    fn another_connection(&self) -> relay_core::Relay {
+        self.registry.configure(
+            relay_core::Relay::connect(&self.url, std::time::Duration::from_secs(2))
+                .unwrap()
+                .with_prefix(self.prefix.clone()),
+        )
+    }
+    fn hset_raw(&mut self, table: &str, field: &str, value: &str) {
+        redis::cmd("HSET")
+            .arg(self.key(table))
+            .arg(field)
+            .arg(value)
+            .exec(&mut self.raw)
+            .unwrap();
+    }
+    fn publish(&mut self) -> relay_core::directory_observation::ObservationAttempt {
+        self.registry.publish(&mut self.relay, &self.registrations)
+    }
+}
 
 #[path = "fixtures/redis_fault.rs"]
 mod redis_fault;
@@ -60,14 +133,7 @@ impl PrivateRedis {
                     .is_ok_and(|response| response == "PONG")
             {
                 let prefix = "assignment-epoch:".to_owned();
-                return Bus {
-                    relay: relay_core::Relay::connect(&url, std::time::Duration::from_secs(2))
-                        .unwrap()
-                        .with_prefix(prefix.clone()),
-                    raw,
-                    url,
-                    prefix,
-                };
+                return Bus::new(url, prefix, raw);
             }
             assert!(
                 self.child.try_wait().unwrap().is_none(),
@@ -583,21 +649,129 @@ fn place_of(session: &relay_core::SessionId, pane: &str, tab: &str) -> Place {
 }
 
 fn lead(bus: &mut Bus, session: &str, pane: &str, tab: &str) -> Registration {
+    lead_of_kind(bus, session, pane, tab, "claude")
+}
+
+fn lead_of_kind(bus: &mut Bus, session: &str, pane: &str, tab: &str, kind: &str) -> Registration {
+    let reg = registration(session, pane, tab, kind);
+    let record = bus
+        .registry
+        .admit(reg.clone(), source(session, pane, tab), None);
+    bus.registry.enroll(&mut bus.relay, &record);
+    bus.registrations.push(reg.clone());
+    bus.publish();
+    let lanes: Vec<_> = bus
+        .registrations
+        .iter()
+        .map(|registration| registration.full_address().unwrap().to_string())
+        .collect();
+    bus.relay.publish_lane_list(&reg.machine, &lanes).unwrap();
+    reg
+}
+
+fn registration(session: &str, pane: &str, tab: &str, kind: &str) -> Registration {
     let machine: relay_core::MachineName = "host-c".parse().unwrap();
     let session: relay_core::SessionId = session.parse().unwrap();
-    let reg = Registration {
+    Registration {
         name: AgentName::for_session(&machine, &session),
         machine,
-        kind: "claude".into(),
+        kind: kind.into(),
         session_id: Some(session.clone()),
         cwd: None,
         codex_home: None,
         herdr_pane: Some(pane.parse().unwrap()),
         place: Some(place_of(&session, pane, tab)),
         last_seen_ms: 1,
-    };
-    bus.relay.register(&reg).unwrap();
-    reg
+    }
+}
+
+fn source(session: &str, pane: &str, tab: &str) -> SourceAssociation {
+    SourceAssociation {
+        domain: SourceDomain::Herdr,
+        session: session.parse().unwrap(),
+        address: format!("host-c:SWM:{tab}").parse().unwrap(),
+        pane: Some(relay_core::registration::PaneLocator {
+            machine: "host-c".parse().unwrap(),
+            workspace: "w1".parse().unwrap(),
+            tab: format!("w1:t-{pane}").parse().unwrap(),
+            pane: pane.parse().unwrap(),
+        }),
+    }
+}
+
+fn competing_lead(
+    bus: &mut Bus,
+    previous: &Registration,
+    session: &str,
+    pane: &str,
+    tab: &str,
+) -> Registration {
+    let lane = previous.full_address().unwrap().to_string();
+    let scope = bus.relay.lane_scope_versioned(&lane).unwrap();
+    let spent = bus.relay.recovery_spent(&lane).unwrap();
+    let inbox = bus.key(&format!("inbox:{}", previous.name));
+    let inflight = bus.key(&format!("inflight:{}", previous.name));
+    let queued: Vec<Vec<u8>> = redis::Commands::lrange(&mut bus.raw, &inbox, 0, -1).unwrap();
+    let claimed: Vec<Vec<u8>> = redis::Commands::lrange(&mut bus.raw, &inflight, 0, -1).unwrap();
+    let original = bus
+        .relay
+        .registration_for_queue(&previous.name)
+        .unwrap()
+        .unwrap();
+    let watcher = policies().directory.unwrap().watcher.unwrap();
+    let subject = relay_core::directory::publication_subject(&previous.machine, &watcher);
+    let publication = bus.relay.directory_state(&subject).unwrap();
+    let candidate = registration(session, pane, tab, "claude");
+    let record = bus
+        .registry
+        .admit(candidate.clone(), source(session, pane, tab), None);
+    bus.relay.register(&candidate).unwrap();
+    let pending = bus
+        .relay
+        .registration_state(&record.subject)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pending.binding.status,
+        relay_core::machine::RegistrationStatus::Pending
+    );
+    assert!(
+        matches!(bus.relay.observe_registration_topology(&candidate), Err(Error::Machine(ref refusal))
+        if refusal.code == relay_core::machine::RejectionCode::Blocked)
+    );
+    assert_eq!(
+        bus.relay.registration_state(&record.subject).unwrap(),
+        Some(pending)
+    );
+    bus.relay.observe_registration_topology(previous).unwrap();
+    let held = bus
+        .relay
+        .registration_for_queue(&previous.name)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        held.binding.status,
+        relay_core::machine::RegistrationStatus::Unverified
+    );
+    assert_eq!(held.binding.identity, original.binding.identity);
+    assert_eq!(held.binding.native, original.binding.native);
+    assert_eq!(held.binding.lease, original.binding.lease);
+    assert_eq!(held.admission, original.admission);
+    assert_eq!(held.home, original.home);
+    assert_eq!(held.pane, original.pane);
+    assert_eq!(bus.relay.directory_state(&subject).unwrap(), publication);
+    assert_eq!(bus.relay.lane_scope_versioned(&lane).unwrap(), scope);
+    assert_eq!(bus.relay.recovery_spent(&lane).unwrap(), spent);
+    assert_eq!(
+        redis::Commands::lrange::<_, Vec<Vec<u8>>>(&mut bus.raw, &inbox, 0, -1).unwrap(),
+        queued
+    );
+    assert_eq!(
+        redis::Commands::lrange::<_, Vec<Vec<u8>>>(&mut bus.raw, &inflight, 0, -1).unwrap(),
+        claimed
+    );
+    bus.registrations.push(candidate.clone());
+    candidate
 }
 
 fn message(to: &Registration, text: &str) -> Message {
@@ -629,10 +803,14 @@ fn an_assignment_sends_the_message_and_stores_the_scope() {
         return;
     };
     let reg = lead(&mut bus, "s-1", "w1:p1", "code");
-    assert!(bus.relay.touch_last_seen(&reg.name, 1, 2).unwrap());
+    let original = bus.relay.registration_for_queue(&reg.name).unwrap();
     let mut place = reg.place.clone().unwrap();
     place.herdr_ids.as_mut().unwrap().verified_at_ms = 3;
     bus.relay.refresh_place(&reg.name, &place, 3, true).unwrap();
+    assert_eq!(
+        bus.relay.registration_for_queue(&reg.name).unwrap(),
+        original
+    );
     let done = bus
         .relay
         .assign(
@@ -795,7 +973,22 @@ fn a_stale_host_refuses_raises_the_defect_and_a_refresh_restores_the_assignment(
     restored.machine = "oldhost".parse().unwrap();
     restored.name =
         AgentName::for_session(&restored.machine, restored.session_id.as_ref().unwrap());
-    bus.relay.register(&restored).unwrap();
+    let registry = QualifiedRegistry::new("oldhost".parse().unwrap());
+    bus.relay = registry.configure(bus.another_connection());
+    let source = SourceAssociation {
+        domain: SourceDomain::Herdr,
+        session: "s-1".parse().unwrap(),
+        address: "oldhost:SWM:code".parse().unwrap(),
+        pane: Some(relay_core::registration::PaneLocator {
+            machine: "oldhost".parse().unwrap(),
+            workspace: "w1".parse().unwrap(),
+            tab: "w1:t-w1:p1".parse().unwrap(),
+            pane: "w1:p1".parse().unwrap(),
+        }),
+    };
+    let record = registry.admit(restored.clone(), source, None);
+    registry.enroll(&mut bus.relay, &record);
+    registry.publish(&mut bus.relay, std::slice::from_ref(&restored));
     bus.relay
         .assign(
             "oldhost:SWM:code",
@@ -938,21 +1131,44 @@ fn a_pause_or_replaced_session_cannot_receive_an_assignment() {
         bus.relay.assign(LANE, &proposed, &broadcast, 0),
         Err(Error::Assign(AssignError::SessionChanged(_)))
     ));
-    let other = lead(&mut bus, "s-2", "w1:p2", "code");
-    assert!(matches!(
-        bus.relay.assign(LANE, &proposed, &msg, 0),
-        Err(Error::Assign(AssignError::SessionChanged(_)))
-    ));
-    let session = reg.session_id.as_ref().unwrap();
-    bus.relay
-        .refresh_place(&reg.name, &place_of(session, "w1:p1", "moved"), 5, true)
-        .unwrap();
+    let other = competing_lead(&mut bus, &reg, "s-2", "w1:p2", "code");
     assert!(matches!(
         bus.relay.assign(LANE, &proposed, &msg, 0),
         Err(Error::Assign(AssignError::SessionChanged(_)))
     ));
     assert_eq!(queued(&mut bus, &reg), 0);
     assert_eq!(queued(&mut bus, &other), 0);
+    assert_eq!(bus.relay.lane_scope_versioned(LANE).unwrap(), (None, 0));
+    let Some(mut bus) = Bus::connect("assign-moved-session") else {
+        return;
+    };
+    let reg = lead(&mut bus, "s-1", "w1:p1", "code");
+    let msg = message(&reg, "go");
+    let session = reg.session_id.as_ref().unwrap();
+    let mut moved = reg.clone();
+    moved.place = Some(place_of(session, "w1:p1", "moved"));
+    let source = SourceAssociation {
+        domain: SourceDomain::Herdr,
+        session: "s-1".parse().unwrap(),
+        address: "host-c:SWM:moved".parse().unwrap(),
+        pane: Some(relay_core::registration::PaneLocator {
+            machine: "host-c".parse().unwrap(),
+            workspace: "w1".parse().unwrap(),
+            tab: "w1:t-w1:p1".parse().unwrap(),
+            pane: "w1:p1".parse().unwrap(),
+        }),
+    };
+    bus.registry.relocate(&mut bus.relay, moved.clone(), source);
+    *bus.registrations
+        .iter_mut()
+        .find(|candidate| candidate.name == reg.name)
+        .unwrap() = moved;
+    bus.publish();
+    assert!(matches!(
+        bus.relay.assign(LANE, &proposed, &msg, 0),
+        Err(Error::Assign(AssignError::SessionChanged(_)))
+    ));
+    assert_eq!(queued(&mut bus, &reg), 0);
     assert_eq!(bus.relay.lane_scope_versioned(LANE).unwrap(), (None, 0));
 }
 
@@ -1006,7 +1222,7 @@ fn unicode_aliases_cannot_bypass_a_pause_an_occupant_or_a_scope() {
         Err(Error::Assign(AssignError::Paused(_)))
     ));
     bus.relay.resume_lane(alias).unwrap();
-    let other = lead(&mut bus, "s-2", "w1:p2", "équipe");
+    let other = competing_lead(&mut bus, &reg, "s-2", "w1:p2", "équipe");
     assert!(matches!(
         bus.relay.assign(lane, &proposed, &msg, 0),
         Err(Error::Assign(AssignError::SessionChanged(_)))
@@ -1041,22 +1257,20 @@ mod recovery {
     }
 
     fn ready_at(bus: &mut Bus, tab: &str) -> (Registration, WorkBinding, RecoveryRequest) {
-        let mut reg = lead(bus, "s-1", "w1:p1", tab);
+        ready_of_kind(bus, tab, "claude")
+    }
+
+    fn ready_of_kind(
+        bus: &mut Bus,
+        tab: &str,
+        kind: &str,
+    ) -> (Registration, WorkBinding, RecoveryRequest) {
+        let reg = lead_of_kind(bus, "s-1", "w1:p1", tab, kind);
         let lane = reg.full_address().unwrap().to_string();
         let now = bus.relay.relay_now_ms().unwrap();
         let heartbeat=serde_json::from_value(serde_json::json!({"machine":"host-c","pid":1,"version":"test","started_at_ms":1,"last_tick_ms":now,"sweep_secs":15,"herdr_ok":true,"redis_ok":true,"leads_watched":1})).unwrap();
         bus.relay
             .write_heartbeat(&heartbeat, std::time::Duration::from_secs(60))
-            .unwrap();
-        reg.place
-            .as_mut()
-            .unwrap()
-            .herdr_ids
-            .as_mut()
-            .unwrap()
-            .verified_at_ms = now;
-        bus.relay
-            .refresh_place(&reg.name, reg.place.as_ref().unwrap(), now, true)
             .unwrap();
         bus.relay
             .put_program_doc(
@@ -1071,7 +1285,7 @@ mod recovery {
             pane: reg.herdr_pane.clone().unwrap(),
             session: reg.session_id.clone().unwrap(),
             process_id: 4,
-            kind: "claude".into(),
+            kind: kind.into(),
             address: lane.clone(),
         };
         let held = bus
@@ -1081,7 +1295,16 @@ mod recovery {
         bus.relay
             .record_activity(
                 &lane.parse().unwrap(),
-                &ActivityEvent::new(ActivityKind::Idle, Harness::Claude, "s-1", now),
+                &ActivityEvent::new(
+                    ActivityKind::Idle,
+                    if kind == "codex" {
+                        Harness::Codex
+                    } else {
+                        Harness::Claude
+                    },
+                    "s-1",
+                    now,
+                ),
             )
             .unwrap();
         let req = RecoveryRequest {
@@ -1124,9 +1347,9 @@ mod recovery {
         RecoveryRequest,
         CodexWakeRequest,
     ) {
-        let (mut recipient, mut binding, mut recovery) = ready_at(bus, tab);
+        let (recipient, binding, mut recovery) = ready_of_kind(bus, tab, "codex");
         let lane = binding.address.clone();
-        let mut coordinator = lead(bus, "coordinator-session", "w1:p2", "coord");
+        let coordinator = lead(bus, "coordinator-session", "w1:p2", "coord");
         let now = bus.relay.relay_now_ms().unwrap();
         bus.relay
             .send(&message(
@@ -1134,29 +1357,7 @@ mod recovery {
                 "Initialize the existing receipt stream",
             ))
             .unwrap();
-        recipient.kind = "codex".into();
-        binding.kind = recipient.kind.clone();
-        for reg in [&mut recipient, &mut coordinator] {
-            reg.place
-                .as_mut()
-                .unwrap()
-                .herdr_ids
-                .as_mut()
-                .unwrap()
-                .verified_at_ms = now;
-            bus.relay.register(reg).unwrap();
-        }
-        let revision = bus
-            .relay
-            .begin_directory_observation(&recipient.machine)
-            .unwrap();
-        bus.relay
-            .publish_directory(
-                &recipient.machine,
-                revision,
-                &[recipient.clone(), coordinator.clone()],
-            )
-            .unwrap();
+        bus.publish();
         let coordinator_lane = "host-c:SWM:coord";
         let watcher = WorkBinding {
             machine: coordinator.machine,
@@ -1281,125 +1482,73 @@ mod recovery {
             ..old.clone()
         };
         let place = registered.verified_place().unwrap().clone();
-        let directory = bus.relay.directory_entries(&old.machine).unwrap().unwrap();
-        let without_lead: Vec<_> = directory
-            .into_iter()
-            .filter(|row| row.name != registered.name)
-            .collect();
-        assert!(bus.relay.invalidate_place(&registered).unwrap());
-        let unplaced = bus.relay.agent(&registered.name).unwrap().unwrap();
-        let vacant_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
-        assert!(
-            bus.relay
-                .publish_directory(&old.machine, vacant_revision, &without_lead)
-                .unwrap()
-        );
-        assert!(
-            bus.relay
-                .retains_codex_resume_registration(&replacement, "SWM")
-                .unwrap()
-        );
-
-        let native_session: relay_core::SessionId =
-            "cccccccc-cccc-4ccc-8ccc-cccccccccccc".parse().unwrap();
-        let native_recipient = relay_core::OpenShellRecipient {
-            gateway: "fixture".into(),
-            workspace: "fixture".into(),
-            sandbox_name: "fixture-owner".into(),
-            sandbox_id: "fixture-native-id".into(),
-            thread_id: native_session.to_string(),
-            lane: alias.into(),
-        };
-        let native = Registration {
-            name: AgentName::for_session(&old.machine, &native_session),
-            machine: old.machine.clone(),
-            kind: relay_core::OPENSHELL_KIND.into(),
-            session_id: Some(native_session),
-            cwd: None,
-            codex_home: None,
-            herdr_pane: None,
-            place: Some(Place {
-                workspace: place.workspace.clone(),
-                tab: "équipe".into(),
-                herdr_ids: None,
-            }),
-            last_seen_ms: bus.relay.relay_now_ms().unwrap(),
-        };
-        bus.relay
-            .register_openshell(&native, &native_recipient, &[])
+        let original = bus
+            .relay
+            .registration_for_queue(&registered.name)
+            .unwrap()
+            .unwrap();
+        let watcher_owner = policies().directory.unwrap().watcher.unwrap();
+        let subject = relay_core::directory::publication_subject(&old.machine, &watcher_owner);
+        let publication = bus.relay.directory_state(&subject).unwrap().unwrap();
+        let wake_key = bus.key("codex-wake:host-c:swm:équipe");
+        let original_wake: Vec<u8> = redis::Commands::get(&mut bus.raw, &wake_key).unwrap();
+        let expiry: i64 = redis::cmd("PEXPIRETIME")
+            .arg(&wake_key)
+            .query(&mut bus.raw)
             .unwrap();
         assert!(
-            !bus.relay
+            bus.relay
                 .retains_codex_resume_registration(&replacement, "SWM")
                 .unwrap()
         );
-        assert!(
-            bus.relay
-                .publish_scoped_codex_resume(
-                    &replacement,
-                    "SWM",
-                    vacant_revision,
-                    &unplaced,
-                    &place
-                )
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            bus.relay.directory_entries(&old.machine).unwrap(),
-            Some(without_lead.clone())
-        );
 
-        // Test the directory fence independently of the native owner index.
-        let owners = bus.key("openshell:lanes");
-        let removed: usize = redis::Commands::hdel(&mut bus.raw, &owners, alias).unwrap();
-        assert_eq!(removed, 1);
-        let mut occupied = without_lead.clone();
-        occupied.push(native);
-        let occupied_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
+        let alias_binding = WorkBinding {
+            address: alias.into(),
+            ..replacement.clone()
+        };
         assert!(
-            bus.relay
-                .publish_directory(&old.machine, occupied_revision, &occupied)
+            !bus.relay
+                .retains_codex_resume_registration(&alias_binding, "SWM")
                 .unwrap()
         );
+        let mut unissued_place = place.clone();
+        unissued_place.tab = "équipe".into();
         assert!(
-            bus.relay
-                .publish_scoped_codex_resume(
-                    &replacement,
-                    "SWM",
-                    occupied_revision,
-                    &unplaced,
-                    &place
-                )
-                .unwrap()
-                .is_none()
+            matches!(bus.relay.observe_scoped_codex_resume(&alias_binding, &unissued_place),
+            Err(Error::Machine(ref refusal)) if refusal.code == relay_core::machine::RejectionCode::EvidenceUnknown)
         );
         assert_eq!(
-            bus.relay.agent(&registered.name).unwrap(),
-            Some(unplaced.clone())
+            bus.relay.registration_for_queue(&registered.name).unwrap(),
+            Some(original.clone())
         );
         assert_eq!(
-            bus.relay.directory_entries(&old.machine).unwrap(),
-            Some(occupied)
+            bus.relay.directory_state(&subject).unwrap(),
+            Some(publication)
         );
-
-        let vacant_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
-        assert!(
+        let current = bus
+            .relay
+            .observe_scoped_codex_resume(&replacement, &place)
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.binding.identity, original.binding.identity);
+        assert_eq!(current.binding.native, original.binding.native);
+        bus.publish();
+        assert!(matches!(
             bus.relay
-                .publish_directory(&old.machine, vacant_revision, &without_lead)
-                .unwrap()
-        );
-        assert_eq!(
-            bus.relay
-                .publish_scoped_codex_resume(
-                    &replacement,
-                    "SWM",
-                    vacant_revision,
-                    &unplaced,
-                    &place
-                )
+                .directory_recipient(&lane.parse().unwrap())
                 .unwrap(),
-            Some(registered)
+            relay_core::DirectoryRead::Unique(_)
+        ));
+        assert_eq!(
+            redis::Commands::get::<_, Vec<u8>>(&mut bus.raw, &wake_key).unwrap(),
+            original_wake
+        );
+        assert_eq!(
+            redis::cmd("PEXPIRETIME")
+                .arg(&wake_key)
+                .query::<i64>(&mut bus.raw)
+                .unwrap(),
+            expiry
         );
     }
 
@@ -1484,34 +1633,24 @@ mod recovery {
                 .is_none()
         );
         renew(&mut bus);
-        let directory = bus.relay.directory_entries(&old.machine).unwrap().unwrap();
-        let directory_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
-        bus.relay
-            .publish_directory(&old.machine, directory_revision, &[])
-            .unwrap();
+        let watcher_owner = policies().directory.unwrap().watcher.unwrap();
+        let subject = relay_core::directory::publication_subject(&old.machine, &watcher_owner);
+        let publication = bus.relay.directory_state(&subject).unwrap().unwrap();
+        let incomplete = bus.relay.begin_directory_observation(&old.machine).unwrap();
         assert!(
-            bus.relay
-                .rebind_scoped_codex_wake(&lease, &replacement)
-                .unwrap()
-                .is_none()
+            matches!(bus.relay.publish_directory(&incomplete, &incomplete.event, &[]),
+            Err(Error::Machine(ref refusal)) if refusal.code == relay_core::machine::RejectionCode::EvidenceUnknown)
         );
-        let directory_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
-        bus.relay
-            .publish_directory(&old.machine, directory_revision, &directory)
+        assert_eq!(
+            bus.relay.directory_state(&subject).unwrap(),
+            Some(publication.clone())
+        );
+        let registered = bus
+            .relay
+            .registration_for_queue(&recipient.name)
+            .unwrap()
             .unwrap();
-
-        let registered = bus.relay.agent(&recipient.name).unwrap().unwrap();
-        let place = registered.verified_place().unwrap().clone();
-        assert!(bus.relay.invalidate_place(&registered).unwrap());
-        let without_recipient: Vec<_> = directory
-            .iter()
-            .filter(|entry| entry.name != registered.name)
-            .cloned()
-            .collect();
-        let directory_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
-        bus.relay
-            .publish_directory(&old.machine, directory_revision, &without_recipient)
-            .unwrap();
+        let place = recipient.verified_place().unwrap().clone();
         assert!(
             bus.relay
                 .retains_codex_resume_registration(&replacement, "SWM")
@@ -1526,198 +1665,51 @@ mod recovery {
                 .retains_codex_resume_registration(&other_pane, "SWM")
                 .unwrap()
         );
-        let unplaced = bus.relay.agent(&registered.name).unwrap().unwrap();
         assert!(
             bus.relay
-                .publish_scoped_codex_resume(
-                    &replacement,
-                    "SWM",
-                    directory_revision,
-                    &registered,
-                    &place
-                )
+                .observe_scoped_codex_resume(&other_pane, &place)
                 .unwrap()
-                .is_none(),
-            "the old registry snapshot cannot write over the newer row"
+                .is_none()
         );
         assert!(
             !bus.relay
                 .retains_codex_resume_registration(&replacement, "OTHER")
                 .unwrap()
         );
-        assert!(
-            bus.relay
-                .publish_scoped_codex_resume(
-                    &replacement,
-                    "OTHER",
-                    directory_revision,
-                    &unplaced,
-                    &place
-                )
-                .unwrap()
-                .is_none()
-        );
-
         let scoped_prefix = bus.relay.scoped_codex_wake_prefix("SWM").unwrap();
-        let ready_to_remove = format!("{scoped_prefix}ready:{}", LANE.to_lowercase());
-        let mut writer = redis::Client::open(bus.url.as_str())
+        let resume_before: Vec<u8> = redis::Commands::get(&mut bus.raw, &lease_key).unwrap();
+        let current = bus
+            .relay
+            .observe_scoped_codex_resume(&replacement, &place)
             .unwrap()
-            .get_connection()
             .unwrap();
-        let (mut guarded, proxy) =
-            redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", move || {
-                let removed: usize = redis::Commands::del(&mut writer, ready_to_remove).unwrap();
-                assert_eq!(removed, 1);
-                false
-            });
-        let restored = guarded.publish_scoped_codex_resume(
-            &replacement,
-            "SWM",
-            directory_revision,
-            &unplaced,
-            &place,
-        );
-        drop(guarded);
-        proxy.join().unwrap();
-        assert_eq!(restored.unwrap(), None);
+        assert_eq!(current.binding.identity, registered.binding.identity);
+        assert_eq!(current.binding.native, registered.binding.native);
+        assert_eq!(current.binding.queue, registered.binding.queue);
         assert_eq!(
-            bus.relay.agent(&registered.name).unwrap(),
-            Some(unplaced.clone())
+            bus.relay.directory_state(&subject).unwrap(),
+            Some(publication.clone()),
+            "resume source observation does not mint publication coverage or P13"
         );
-        assert_eq!(
-            bus.relay.directory_entries(&old.machine).unwrap(),
-            Some(without_recipient.clone())
-        );
-        renew(&mut bus);
-
-        let native_session: relay_core::SessionId =
-            "cccccccc-cccc-4ccc-8ccc-cccccccccccc".parse().unwrap();
-        let native_recipient = relay_core::OpenShellRecipient {
-            gateway: "fixture".into(),
-            workspace: "fixture".into(),
-            sandbox_name: "fixture-owner".into(),
-            sandbox_id: "fixture-native-id".into(),
-            thread_id: native_session.to_string(),
-            lane: LANE.into(),
-        };
-        let native = Registration {
-            name: AgentName::for_session(&old.machine, &native_session),
-            machine: old.machine.clone(),
-            kind: relay_core::OPENSHELL_KIND.into(),
-            session_id: Some(native_session),
-            cwd: None,
-            codex_home: None,
-            herdr_pane: None,
-            place: Some(Place {
-                workspace: place.workspace.clone(),
-                tab: place.tab.clone(),
-                herdr_ids: None,
-            }),
-            last_seen_ms: bus.relay.relay_now_ms().unwrap(),
-        };
-        let mut writer = bus.another_connection();
-        let competing_native = native.clone();
-        let (mut guarded, proxy) =
-            redis_fault::intercept(&bus.url, &bus.prefix, "EXEC", move || {
-                writer
-                    .register_openshell(&competing_native, &native_recipient, &[])
-                    .unwrap();
-                false
-            });
-        let restored = guarded.publish_scoped_codex_resume(
-            &replacement,
-            "SWM",
-            directory_revision,
-            &unplaced,
-            &place,
-        );
-        drop(guarded);
-        proxy.join().unwrap();
-        assert_eq!(restored.unwrap(), None);
-        assert_eq!(
-            bus.relay.agent(&registered.name).unwrap(),
-            Some(unplaced.clone())
-        );
-        assert_eq!(bus.relay.agent(&native.name).unwrap(), Some(native.clone()));
-        assert!(
-            !bus.relay
-                .retains_codex_resume_registration(&replacement, "SWM")
-                .unwrap()
-        );
-        let native_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
-        let mut native_directory = without_recipient.clone();
-        native_directory.push(native);
-        bus.relay
-            .publish_directory(&old.machine, native_revision, &native_directory)
-            .unwrap();
-        assert!(
+        bus.publish();
+        assert!(matches!(
             bus.relay
-                .publish_scoped_codex_resume(
-                    &replacement,
-                    "SWM",
-                    native_revision,
-                    &unplaced,
-                    &place
-                )
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            bus.relay.directory_entries(&old.machine).unwrap(),
-            Some(native_directory)
-        );
-
-        // End the competing ownership in this private fixture and publish a new
-        // complete native observation. The expired revision cannot add to it.
-        let lane_owners = bus.key("openshell:lanes");
-        let removed: usize = redis::Commands::hdel(&mut bus.raw, &lane_owners, LANE).unwrap();
-        assert_eq!(removed, 1);
-        let vacant_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
-        bus.relay
-            .publish_directory(&old.machine, vacant_revision, &without_recipient)
-            .unwrap();
-        assert!(
-            bus.relay
-                .publish_scoped_codex_resume(
-                    &replacement,
-                    "SWM",
-                    native_revision,
-                    &unplaced,
-                    &place
-                )
-                .unwrap()
-                .is_none()
-        );
-        let directory_key = bus.key("directory:host-c");
-        let deadline: i64 = redis::cmd("PEXPIRETIME")
-            .arg(&directory_key)
-            .query(&mut bus.raw)
-            .unwrap();
-        assert!(deadline > 0);
-        assert_eq!(
-            bus.relay
-                .publish_scoped_codex_resume(
-                    &replacement,
-                    "SWM",
-                    vacant_revision,
-                    &unplaced,
-                    &place
-                )
+                .directory_recipient(&LANE.parse().unwrap())
                 .unwrap(),
-            Some(registered.clone())
-        );
-        let retained_deadline: i64 = redis::cmd("PEXPIRETIME")
-            .arg(&directory_key)
-            .query(&mut bus.raw)
-            .unwrap();
+            relay_core::DirectoryRead::Unique(_)
+        ));
         assert_eq!(
-            retained_deadline, deadline,
-            "a supplemental resume must not extend the directory TTL"
+            redis::Commands::get::<_, Vec<u8>>(&mut bus.raw, &lease_key).unwrap(),
+            resume_before
         );
-        let directory_revision = bus.relay.begin_directory_observation(&old.machine).unwrap();
-        bus.relay
-            .publish_directory(&old.machine, directory_revision, &directory)
-            .unwrap();
+        assert_eq!(
+            redis::cmd("PEXPIRETIME")
+                .arg(&lease_key)
+                .query::<i64>(&mut bus.raw)
+                .unwrap(),
+            original_expiry,
+            "resume observation and genuine publication do not renew wake custody"
+        );
 
         let foreign = WorkBinding {
             session: "other-session".parse().unwrap(),
@@ -1756,6 +1748,7 @@ mod recovery {
                 assert_eq!(removed, 1);
                 false
             });
+        guarded = guarded.with_machine_policies(policies());
         let refused = guarded.rebind_scoped_codex_wake(&lease, &replacement);
         drop(guarded);
         proxy.join().unwrap();
@@ -1844,6 +1837,7 @@ mod recovery {
                 assert_eq!(expired, 1);
                 false
             });
+        guarded = guarded.with_machine_policies(policies());
         let renewal = guarded.renew_scoped_codex_wake_lease(&rebound, &next);
         drop(guarded);
         proxy.join().unwrap();
@@ -2036,6 +2030,75 @@ mod recovery {
             RecoveryOutcome::Refused,
         );
         assert_eq!(queued(&mut bus, &recipient), 1);
+    }
+
+    #[trace("FR-1582-AC-1", "FR-1582-AC-4")]
+    #[test]
+    fn recovery_order_snapshot_rechecks_its_persisted_fence_and_m14_binding() {
+        if std::env::var("IX_RELAY_CODEX_WAKE_ROUTE").as_deref() == Ok("scoped") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "recovery::recovery_order_snapshot_rechecks_its_persisted_fence_and_m14_binding",
+                    "--nocapture",
+                ])
+                .env_remove("IX_RELAY_CODEX_WAKE_ROUTE")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let Some(mut bus) = Bus::connect("recovery-order-final-fence") else {
+            return;
+        };
+        let (recipient, binding, watcher, mut recovery, request) = codex_build_fixture(&mut bus);
+        recovery.claim = ordinary_wake_claim(&recovery);
+        let lease = bus
+            .relay
+            .register_codex_wake(&request, &watcher, &binding)
+            .unwrap()
+            .unwrap();
+        let completion = CodexWakeCompletion {
+            lease_id: lease.id,
+            attempt_sha256: request.attempt_sha256.clone(),
+            finished_at_ms: request.running_at_ms,
+            terminal_state: "succeeded".into(),
+        };
+        assert_eq!(
+            bus.relay
+                .recover_codex_wake(&recovery, &watcher, &binding, true, &completion)
+                .unwrap(),
+            RecoveryOutcome::Queued
+        );
+
+        let popped = bus
+            .relay
+            .pop_inbox_budget(
+                &recipient.name,
+                NonZeroUsize::new(1).unwrap(),
+                8192,
+                Claim::new(Popper::Watcher),
+            )
+            .unwrap();
+        let batch = popped.batch.unwrap();
+        let snapshot = bus
+            .relay
+            .prepare_delivery(&recipient.name, batch, Popper::Watcher)
+            .unwrap();
+        assert_eq!(snapshot.recovery_orders, [true]);
+        let claim = snapshot.claims[0].as_ref().unwrap();
+        assert!(
+            bus.relay
+                .recovery_order_current(&recipient.name, claim)
+                .unwrap()
+        );
+
+        bus.relay.clear_lane_scope(LANE, 1).unwrap();
+        assert!(
+            !bus.relay
+                .recovery_order_current(&recipient.name, claim)
+                .unwrap()
+        );
     }
 
     #[trace("FR-078-AC-5", "FR-078-AC-6", "FR-079-AC-5")]
@@ -2645,7 +2708,15 @@ fn pop_rechecks_a_second_occupant_but_ignores_unrelated_unicode_pauses() {
                 )
                 .unwrap();
             if ambiguous {
-                lead(&mut bus, "s-2", "w1:p2", "CODE");
+                let key = bus.key(&format!("inbox:{}", reg.name));
+                let original: Vec<Vec<u8>> =
+                    redis::Commands::lrange(&mut bus.raw, &key, 0, -1).unwrap();
+                let _pending = competing_lead(&mut bus, &reg, "s-2", "w1:p2", "CODE");
+                assert_eq!(
+                    redis::Commands::lrange::<_, Vec<Vec<u8>>>(&mut bus.raw, &key, 0, -1).unwrap(),
+                    original,
+                    "ambiguous source admission cannot rewrite original queued wake custody"
+                );
             }
             let one = NonZeroUsize::new(1).unwrap();
             if plain {

@@ -11,6 +11,7 @@ local function current_recovery(meta, now, inbox)
     local f = meta.recovery
     local keys = f.keys
     if now >= f.until_ms or inbox ~= f.inbox
+        or not machine_cut_valid(keys[1], f.machine_cut)
         or (redis.call('HGET', keys[3], f.key) or '0') ~= f.rev
         or redis.call('HGET', keys[4], 'revision') ~= f.program_revision
         or (redis.call('GET', keys[5]) or 'null') ~= 'null'
@@ -25,20 +26,9 @@ local function current_recovery(meta, now, inbox)
         if type(record) ~= 'table' or type(record.scoped) ~= 'table'
             or record.scoped.id ~= route.lease_id then return false end
     end
-    local registration = cjson.decode(redis.call('HGET', keys[1], meta.recipient))
     local function same_lane(label)
         local folded = string.gsub(label, '[\194-\244][\128-\191]*', f.folds)
         return string.lower(folded) == f.key
-    end
-    local registrations = redis.call('HGETALL', keys[1])
-    for i = 1, #registrations, 2 do
-        if registrations[i] ~= meta.recipient then
-            local reg = cjson.decode(registrations[i+1])
-            if type(reg.place) == 'table' and type(reg.place.herdr_ids) == 'table'
-                and same_lane(reg.machine .. ':' .. reg.place.workspace .. ':' .. reg.place.tab) then
-                return false
-            end
-        end
     end
     local changes = redis.call('XRANGE', f.events, string.format('%d-0', f.observed), '+', 'COUNT', 129)
     if #changes > 128 then return false end
@@ -48,12 +38,6 @@ local function current_recovery(meta, now, inbox)
             if fields[i] == 'binding' and cjson.decode(fields[i+1]).session == f.session then return false end
         end
     end
-    local place = registration.place
-    local ids = place.herdr_ids
-    if registration.herdr_pane ~= f.pane or registration.session_id ~= f.session
-        or ids.pane ~= f.pane or ids.session_id ~= f.session
-        or ids.verified_at_ms > now or now-ids.verified_at_ms > 90000
-        or registration.machine .. ':' .. place.workspace .. ':' .. place.tab ~= f.address then return false end
     local pauses = redis.call('HGETALL', keys[2])
     for i = 1, #pauses, 2 do
         if same_lane(pauses[i]) then

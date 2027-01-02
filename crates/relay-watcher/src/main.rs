@@ -38,6 +38,7 @@ mod codex;
 #[cfg(test)]
 mod codex_lane_tests;
 mod deliver;
+mod directory_source;
 mod episodes;
 mod fleet;
 mod herdr;
@@ -45,6 +46,8 @@ mod herdr_gate;
 mod last_seen;
 mod liveness;
 mod otlp;
+#[cfg(test)]
+mod registration_freshness_tests;
 mod relink;
 mod scoped_wake;
 mod socket;
@@ -343,6 +346,122 @@ fn prepare_native_task(
             "native final preparation withheld every entry".into(),
         ));
     }
+    if snapshot.recovery_orders.len() != snapshot.messages.len() {
+        return Err(DeliverError::Deferred(
+            "native recovery fence rows do not align with surviving messages".into(),
+        ));
+    }
+    let recovery_order = snapshot
+        .recovery_orders
+        .iter()
+        .all(|is_recovery| *is_recovery);
+    if snapshot
+        .recovery_orders
+        .iter()
+        .any(|is_recovery| *is_recovery)
+        && !recovery_order
+    {
+        return Err(DeliverError::Deferred(
+            "native recovery batch lacks one typed fence per prepared message".into(),
+        ));
+    }
+    if recovery_order {
+        let claims = snapshot
+            .claims
+            .iter()
+            .cloned()
+            .collect::<Option<Vec<_>>>()
+            .filter(|claims| claims.len() == snapshot.messages.len())
+            .ok_or_else(|| {
+                DeliverError::NotSent(
+                    "native recovery route lacks an exact original and claim identity".into(),
+                )
+            })?;
+        for claim in &claims {
+            if !relay
+                .recovery_order_current(&task.lead, claim)
+                .map_err(|error| {
+                    DeliverError::Deferred(format!(
+                        "native recovery fence recheck could not complete: {error}"
+                    ))
+                })?
+            {
+                return Err(DeliverError::Deferred(
+                    "native recovery fence or current M14 binding changed before submit".into(),
+                ));
+            }
+        }
+    }
+    let message = if recovery_order {
+        relay_core::route::MessageRouteKind::RecoveryOrder
+    } else if snapshot
+        .messages
+        .iter()
+        .any(|message| message.event_kind() == relay_core::EventKind::AssignmentOrder)
+    {
+        relay_core::route::MessageRouteKind::ManagedAssignment
+    } else {
+        relay_core::route::MessageRouteKind::Ordinary
+    };
+    let decision = relay_core::route::select_route(relay_core::route::RouteFacts {
+        message,
+        recipient: relay_core::route::RecipientRouteKind::OpenShell,
+        harness: relay_core::route::HarnessRouteKind::Other,
+        socket_connected: false,
+        codex_app_server_reachable: false,
+        codex_home_resolved: false,
+        r04_qualified: false,
+        opencode_plugin_receipt: false,
+        forced_herdr: false,
+        pane_ready: false,
+        managed_authority: relay_core::route::managed_authority(&snapshot.states),
+    });
+    match decision {
+        relay_core::route::RouteDecision::Select(relay_core::route::RouteId::R11)
+        | relay_core::route::RouteDecision::SelectDelegate {
+            route: relay_core::route::RouteId::R15,
+            delegate: relay_core::route::RouteId::R11,
+        } => {}
+        relay_core::route::RouteDecision::Hold(why) => {
+            return Err(DeliverError::Deferred(format!(
+                "OpenShell route held after final preparation: {why:?}"
+            )));
+        }
+        relay_core::route::RouteDecision::Refuse(why) => {
+            return Err(DeliverError::NotSent(format!(
+                "OpenShell route refused after final preparation: {why:?}"
+            )));
+        }
+        other => {
+            return Err(DeliverError::Deferred(format!(
+                "OpenShell adapter cannot carry route decision {other:?}"
+            )));
+        }
+    }
+    for (index, claim) in snapshot.claims.iter().enumerate() {
+        let claim = claim.as_ref().ok_or_else(|| {
+            DeliverError::NotSent("native M19 route has no exact original claim".into())
+        })?;
+        let (route, delegate) = if snapshot.recovery_orders[index] {
+            (
+                relay_core::route::RouteId::R15,
+                Some(relay_core::route::RouteId::R11),
+            )
+        } else {
+            (relay_core::route::RouteId::R11, None)
+        };
+        relay
+            .prepare_route_attempt(&task.lead, task.batch, claim, route, delegate)
+            .and_then(|_| {
+                relay.transition_route_attempt(
+                    claim,
+                    relay_core::route::RouteAttemptState::Submitting,
+                )
+            })
+            .map_err(|error| {
+                DeliverError::Deferred(format!("native M19 attempt could not be fenced: {error}"))
+            })?;
+    }
     if !relay
         .reserve_native_operation(&task.lead, task.batch, task.attempt_id, &task.recipient)
         .map_err(|error| DeliverError::Deferred(error.to_string()))?
@@ -397,7 +516,33 @@ fn persist_native_result(
         ),
         Err(_) => (NativeOutcome::Ambiguous, None),
     };
-    relay.complete_native_operation(&key, &outcome, unavailable)
+    relay.complete_native_operation(&key, &outcome, unavailable)?;
+    let attempts = relay.native_operations()?;
+    let Some(operation) = attempts.iter().find(|operation| operation.key() == key) else {
+        return Err(relay_core::Error::DeliveryPreparation(
+            "native attempt vanished before M19 settlement",
+        ));
+    };
+    for original in &operation.originals {
+        let claim = relay_core::delivery::DeliveryClaim {
+            original_id: original.original_id.clone(),
+            attempt_id: original.receipt_attempt.clone(),
+        };
+        let statuses = match &outcome {
+            NativeOutcome::Completed { .. } => vec![
+                relay_core::route::RouteAttemptState::Accepted,
+                relay_core::route::RouteAttemptState::AwaitingProof,
+            ],
+            NativeOutcome::NotSent { .. } => Vec::new(),
+            NativeOutcome::PossibleExec | NativeOutcome::Ambiguous => {
+                vec![relay_core::route::RouteAttemptState::Ambiguous]
+            }
+        };
+        for status in statuses {
+            relay.transition_route_attempt(&claim, status)?;
+        }
+    }
+    Ok(())
 }
 
 struct NativePending {
@@ -1059,43 +1204,11 @@ fn alive_leads(
         .collect()
 }
 
-/// The registrations of `alive` that the directory can carry as last verified: a
-/// canonical session queue with a verified address, and a session `listed` does not
-/// already name.
-#[implements("FR-074-AC-1")]
-fn last_verified(
-    regs: &[relay_core::Registration],
-    alive: &HashSet<AgentName>,
-    listed: &[relay_core::Registration],
-    native_current: &HashSet<AgentName>,
-    machine: &MachineName,
-) -> Vec<relay_core::Registration> {
-    regs.iter()
-        .filter(|r| r.kind != relay_core::CLAUDE_OPERATOR_DISPLACED_KIND)
-        .filter(|r| {
-            (alive.contains(&r.name)
-                || (r.kind == relay_core::OPENSHELL_KIND && r.machine == *machine))
-                && r.verified_place().is_some()
-                && (r.kind != relay_core::OPENSHELL_KIND || native_current.contains(&r.name))
-        })
-        .filter(|r| {
-            r.session_id.as_ref().is_some_and(|s| {
-                r.name == AgentName::for_session(&r.machine, s)
-                    && !listed.iter().any(|l| l.session_id.as_ref() == Some(s))
-            }) && !listed.iter().any(|l| l.full_address() == r.full_address())
-                && r.full_address()
-                    .is_some_and(|a| a.to_string().split(':').count() == 3)
-        })
-        .cloned()
-        .collect()
-}
-
-fn retain_declared_resumes(
+fn observe_declared_resumes(
     relay: &mut Relay,
     herdr: &impl Herdr,
     view: &relay_ops::find::MachineView,
     registered: &mut [relay_core::Registration],
-    revision: u64,
 ) -> relay_core::Result<HashSet<AgentName>> {
     let mut retained = HashSet::new();
     for registration in registered {
@@ -1137,16 +1250,10 @@ fn retain_declared_resumes(
         {
             continue;
         }
-        match relay.publish_scoped_codex_resume(
-            binding,
-            &proof.program,
-            revision,
-            registration,
-            &proof.place,
-        ) {
+        match relay.observe_scoped_codex_resume(binding, &proof.place) {
             Ok(Some(published)) => {
-                retained.insert(published.name.clone());
-                *registration = published;
+                retained.insert(published.metadata.name.clone());
+                *registration = published.metadata;
             }
             Ok(None) => {}
             Err(error) => per_lead(
@@ -1231,8 +1338,52 @@ fn refresh_places(
     state: &mut WatcherState,
     log: &mut impl FnMut(String),
 ) -> relay_core::Result<HashSet<AgentName>> {
+    relay.drain_registration_scope_follows(machine)?;
+    let clock_now = relay.relay_now_ms()?;
+    let (observations, refused) = decodable(
+        relay.registration_observation_inventory(machine)?,
+        &mut state.skipped_reported,
+    );
+    state.refused.extend(refused);
+    for registration in observations {
+        let Some(owning) = relay.registration_for_queue(&registration.name)? else {
+            continue;
+        };
+        let stale_due = owning.deadlines().any(|deadline| {
+            deadline.ended_by.is_none()
+                && deadline.purpose == relay_core::machine::ClockPurpose::Stale
+                && deadline.ends_at_ms <= clock_now
+        });
+        let outcome = if stale_due {
+            relay
+                .prune(&registration.name, registration.last_seen_ms)
+                .map(|_| ())
+        } else {
+            relay.observe_registration_clock(&registration.name)
+        };
+        if let Err(error) = outcome {
+            if error.is_connection() {
+                return Err(error);
+            }
+            log(format!(
+                "{}: owning M16 clock/retention observation refused: {error}",
+                registration.name
+            ));
+        }
+    }
     let observes_directory = herdr.directory_observations();
-    let requested = observes_directory && relay.take_directory_refresh(machine)?;
+    let requested = if observes_directory {
+        match relay.take_directory_refresh(machine) {
+            Ok(requested) => requested,
+            Err(error) if error.is_connection() => return Err(error),
+            Err(error) => {
+                log(format!("owning directory scheduling unavailable: {error}"));
+                false
+            }
+        }
+    } else {
+        false
+    };
     if !requested
         && state
             .last_place_refresh
@@ -1243,8 +1394,22 @@ fn refresh_places(
     state.last_place_refresh = Some(Instant::now());
     // Allocate the observation fence before asking herdr so a delayed complete
     // snapshot cannot be overtaken by a later failed-layout fallback.
-    let directory_revision = if observes_directory {
-        Some(relay.begin_directory_observation(machine)?)
+    let directory_attempt = if observes_directory {
+        if let Ok(policy) = relay.directory_observation_policy()
+            && let Some(owner) = herdr.directory_owner(&policy)
+        {
+            relay.install_directory_owner(owner);
+        }
+        match relay.begin_directory_observation(machine) {
+            Ok(attempt) => Some(attempt),
+            Err(error) if error.is_connection() => return Err(error),
+            Err(error) => {
+                log(format!(
+                    "genuine local directory observation unavailable: {error}"
+                ));
+                None
+            }
+        }
     } else {
         None
     };
@@ -1256,7 +1421,15 @@ fn refresh_places(
         *regs = fresh;
         state.refused = refused;
     }
-    let layout = match herdr.layout(machine) {
+    let acquisition = directory_attempt.as_ref().map_or_else(
+        || directory_source::Acquisition {
+            layout: herdr.layout(machine),
+            source: None,
+        },
+        |attempt| herdr.acquire_directory(attempt),
+    );
+    let source_identity = acquisition.source;
+    let layout = match acquisition.layout {
         Ok(layout) => {
             if let Some(collector) = &mut state.fleet {
                 collector.set_herdr(fleet::health::Outcome::Ok, log);
@@ -1281,17 +1454,15 @@ fn refresh_places(
                      panes: {e}"
                 ));
             }
-            // Keep a complete last verified snapshot through its lease. If none exists,
-            // publish only canonical registrations with a verified live socket session;
-            // the atomic absent-only publish cannot replace a concurrent full snapshot.
-            if let Some(revision) = directory_revision {
-                let alive = alive_leads(herdr, regs, machine);
-                let native_current = relay.current_openshell_names()?;
-                recover_native_places(relay, regs, &native_current, machine)?;
-                let socket_only = last_verified(regs, &alive, &[], &native_current, machine);
-                if !socket_only.is_empty() {
-                    relay.publish_directory_if_absent(machine, revision, &socket_only)?;
+            if let (Some(attempt), Some(source)) = (&directory_attempt, &source_identity)
+                && let Err(error) = relay.fail_directory_observation(attempt, source)
+            {
+                if error.is_connection() {
+                    return Err(error);
                 }
+                log(format!(
+                    "owning directory failure observation unavailable: {error}"
+                ));
             }
             return Ok(HashSet::new());
         }
@@ -1319,53 +1490,125 @@ fn refresh_places(
     // Reconcile all genuine Herdr sessions, including leads with no startup record.
     // Queue identity follows the session; mutable address labels never rename queues.
     let mut resumed = HashSet::new();
+    let mut publication_candidate = None;
     if let Some(view) = &layout.view {
+        let (mut owning_metadata, refused) = decodable(
+            relay.registration_observation_inventory(machine)?,
+            &mut state.skipped_reported,
+        );
+        state.refused.extend(refused);
+        resumed = observe_declared_resumes(relay, herdr, view, &mut owning_metadata)?;
+        let resumed_metadata: Vec<_> = owning_metadata
+            .into_iter()
+            .filter(|registration| resumed.contains(&registration.name))
+            .collect();
+        for registration in &resumed_metadata {
+            if let Some(cached) = regs
+                .iter_mut()
+                .find(|cached| cached.name == registration.name)
+            {
+                *cached = registration.clone();
+            } else {
+                regs.push(registration.clone());
+            }
+        }
         match relay_ops::enrollment::registrations(view) {
             Ok(live) => {
                 for registration in &live {
-                    if view
-                        .agents
-                        .iter()
-                        .filter(|agent| agent.session_id == registration.session_id)
-                        .count()
-                        != 1
-                        || live
+                    let observation = (|| {
+                        if relay.registration_for_queue(&registration.name)?.is_none() {
+                            relay_ops::enrollment::enroll(relay, registration)?;
+                        }
+                        let current = relay.registration_for_queue(&registration.name)?;
+                        let changed_place = regs
                             .iter()
-                            .filter(|r| {
-                                r.full_address() == registration.full_address()
-                                    || r.name == registration.name
+                            .find(|cached| cached.name == registration.name)
+                            .is_none_or(|cached| {
+                                relay_core::registration::same_location_projection(
+                                    cached,
+                                    registration,
+                                ) != Ok(true)
+                            });
+                        if changed_place
+                            || current.as_ref().is_some_and(|current| {
+                                matches!(
+                                    current.binding.status,
+                                    relay_core::machine::RegistrationStatus::Pending
+                                        | relay_core::machine::RegistrationStatus::Relinking
+                                        | relay_core::machine::RegistrationStatus::Unverified
+                                )
                             })
-                            .count()
-                            != 1
-                    {
-                        continue;
+                        {
+                            relay.observe_registration_topology(registration)?;
+                        }
+                        let after = relay.registration_for_queue(&registration.name)?;
+                        if after.as_ref().is_some_and(|current| {
+                            current.binding.status
+                                == relay_core::machine::RegistrationStatus::Verified
+                        }) {
+                            relay_ops::enrollment::enroll(relay, registration)?;
+                        } else if !changed_place
+                            && current.as_ref().is_some_and(|current| {
+                                current.binding.status
+                                    == relay_core::machine::RegistrationStatus::Live
+                            })
+                        {
+                            let Some(owning) = relay.agent(&registration.name)? else {
+                                return relay_core::Result::Ok(());
+                            };
+                            relay.touch_last_seen(
+                                &registration.name,
+                                owning.last_seen_ms,
+                                now_ms(),
+                            )?;
+                        }
+                        relay_core::Result::Ok(())
+                    })();
+                    if let Err(error) = observation {
+                        if error.is_connection() {
+                            return Err(error);
+                        }
+                        log(format!(
+                            "{}: owning registration observation refused: {error}",
+                            registration.name
+                        ));
                     }
-                    if !regs.iter().any(|r| r.name == registration.name) {
-                        relay_ops::enrollment::enroll(relay, registration)?;
-                        regs.push(registration.clone());
+                    if let Some(current) = relay.current_registration(&registration.name)? {
+                        if let Some(cached) = regs
+                            .iter_mut()
+                            .find(|cached| cached.name == registration.name)
+                        {
+                            *cached = current.metadata;
+                        } else {
+                            regs.push(current.metadata);
+                        }
                     }
                 }
-                if let Some(revision) = directory_revision {
+                if let (Some(attempt), Some(source)) = (&directory_attempt, &source_identity) {
                     let native_current = relay.current_openshell_names()?;
                     recover_native_places(relay, regs, &native_current, machine)?;
-                    let kept = last_verified(regs, &protected, &live, &native_current, machine);
-                    let socket_alive = alive_leads(herdr, regs, machine);
-                    let claims: Vec<_> = regs
-                        .iter()
-                        .filter(|r| r.kind == relay_core::CLAUDE_OPERATOR_CLAIM_KIND)
-                        .filter(|r| socket_alive.contains(&r.name) && r.verified_place().is_some())
-                        .cloned()
-                        .collect();
                     let mut publication = live;
-                    publication.extend(kept);
-                    publication.retain(|r| {
-                        !claims
-                            .iter()
-                            .any(|claim| claim.full_address() == r.full_address())
+                    publication.extend(resumed_metadata);
+                    publication.extend(
+                        regs.iter()
+                            .filter(|registration| {
+                                registration.machine == *machine
+                                    && native_current.contains(&registration.name)
+                            })
+                            .cloned(),
+                    );
+                    let complete = view.agents.iter().all(|agent| {
+                        publication.iter().any(|registration| {
+                            registration.herdr_pane.as_ref() == Some(&agent.pane_id)
+                                && (agent.session_id.as_ref() == registration.session_id.as_ref()
+                                    || resumed.contains(&registration.name))
+                        })
                     });
-                    publication.extend(claims);
-                    if relay.publish_directory(machine, revision, &publication)? {
-                        resumed = retain_declared_resumes(relay, herdr, view, regs, revision)?;
+                    if complete {
+                        publication_candidate =
+                            Some((attempt.clone(), source.clone(), publication));
+                    } else {
+                        log("local topology has unqualified native associations; complete publication refused".into());
                     }
                 }
             }
@@ -1427,7 +1670,9 @@ fn refresh_places(
         else {
             continue;
         };
-        if reg.place.as_ref() == Some(place) {
+        let mut observed = reg.clone();
+        observed.place = Some(place.clone());
+        if relay_core::registration::same_location_projection(reg, &observed) == Ok(true) {
             continue;
         }
         let name = reg.name.clone();
@@ -1466,6 +1711,16 @@ fn refresh_places(
     state
         .rename_gap_reported
         .retain(|name| regs.iter().any(|r| r.name == *name));
+    if let Some((attempt, source, publication)) = publication_candidate
+        && let Err(error) = relay.publish_directory(&attempt, &source, &publication)
+    {
+        if error.is_connection() {
+            return Err(error);
+        }
+        log(format!(
+            "genuine complete directory publication unavailable: {error}"
+        ));
+    }
     // Last, with the places as just refreshed: a new holder of an address has its
     // own by now.
     state.stranded.spare(protected);
@@ -2244,7 +2499,7 @@ fn tick<H: Herdr + Deliverer>(
                     alive(herdr) && last_seen::touch(relay, &mut state.live, reg, now_ms(), now)?
                 };
             }
-            if !refreshed && old_enough_to_prune(reg.last_seen_ms) && state.prune_due(name, now) {
+            if !refreshed && state.prune_due(name, now) {
                 state.prune_checked.insert(name.clone(), now);
                 // What herdr cannot say proves nothing about a session that is alive.
                 if !(blocked && alive(herdr)) {
@@ -2558,6 +2813,13 @@ fn apply_settlements<H: Herdr + Deliverer>(
         let Ok(lead) = s.lead.parse::<AgentName>() else {
             continue;
         };
+        let route_settlements = s.route_state.map_or_else(Vec::new, |state| {
+            s.route_claims
+                .iter()
+                .cloned()
+                .map(|claim| relay_core::route::RouteAttemptSettlement { claim, state })
+                .collect()
+        });
         let result = match s.action {
             SettleAction::Ack
             | SettleAction::AckUnconfirmed
@@ -2573,7 +2835,13 @@ fn apply_settlements<H: Herdr + Deliverer>(
                     relay_core::receipts::DeliveryEvidence::SocketUnconfirmed
                 };
                 relay
-                    .ack_delivered(&lead, s.batch, Popper::Watcher, evidence)
+                    .ack_delivered_with_route_attempts(
+                        &lead,
+                        s.batch,
+                        Popper::Watcher,
+                        evidence,
+                        &route_settlements,
+                    )
                     .map(usize::from)
             }
             SettleAction::AckCodexTurn(turn) => {
@@ -2604,6 +2872,20 @@ fn apply_settlements<H: Herdr + Deliverer>(
                     )
                 })
             }
+            SettleAction::ObserveLateProof => {
+                if s.late_proof_observed && !s.route_claims.is_empty() {
+                    for claim in &s.route_claims {
+                        relay.observe_late_route_proof(s.batch, claim)?;
+                    }
+                    Ok(s.route_claims.len())
+                } else if s.late_proof_observed {
+                    Err(relay_core::Error::DeliveryPreparation(
+                        "late M19 proof has no retained route claim",
+                    ))
+                } else {
+                    Ok(0)
+                }
+            }
             SettleAction::ReleaseFleet(why) => {
                 let proof =
                     herdr
@@ -2626,14 +2908,20 @@ fn apply_settlements<H: Herdr + Deliverer>(
                     }
                 })
             }
-            SettleAction::Requeue => relay.requeue_batch(&lead, s.batch, Popper::Watcher),
+            SettleAction::Requeue => relay.requeue_batch_with_route_attempts(
+                &lead,
+                s.batch,
+                Popper::Watcher,
+                &route_settlements,
+            ),
             SettleAction::Redeliver => relay.redeliver_batch(&lead, s.batch, Popper::Watcher),
-            SettleAction::DeadLetter => relay.dead_letter_batch(
+            SettleAction::DeadLetter => relay.dead_letter_batch_with_route_attempts(
                 &lead,
                 s.batch,
                 Popper::Watcher,
                 s.dead_letter_reason
                     .unwrap_or(relay_core::receipts::DeadLetterReason::Unknown),
+                &route_settlements,
             ),
             SettleAction::Renew(lease) => {
                 if let Some(proof) = herdr.fleet_settlement(&s) {
@@ -2649,7 +2937,7 @@ fn apply_settlements<H: Herdr + Deliverer>(
                 }
             }
         };
-        // The transport forgets a decision only on a confirmed write, and returns it again
+        // The transport forgets a decision only on a confirmed M18 + M19 write, and returns it again
         // on the next tick otherwise; so a failure here loses nothing, and a connection
         // error can end the tick with the rest still owed.
         herdr.applied(
@@ -2672,7 +2960,8 @@ fn apply_settlements<H: Herdr + Deliverer>(
                         | SettleAction::AckCodexTurn(_)
                         | SettleAction::DeadLetter
                         | SettleAction::Renew(_)
-                        | SettleAction::RecordFleetAcceptance(_) => {}
+                        | SettleAction::RecordFleetAcceptance(_)
+                        | SettleAction::ObserveLateProof => {}
                     }
                 }
                 if moved > 0
@@ -2764,11 +3053,11 @@ fn episode_lines(
 #[cfg(test)]
 const PRUNE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// How long a record whose pane id this binary refuses is kept when herdr cannot
-/// confirm it: a week (see [`prune_refused`]).
+#[cfg(test)]
 const REFUSED_PANE_PRUNE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// Whether a registration last seen at `last_seen_ms` has reached [`PRUNE_AGE`].
+/// Diagnostic legacy age fixture; it never admits a production prune.
+#[cfg(test)]
 #[implements("FR-008-AC-6")]
 fn old_enough_to_prune(last_seen_ms: i64) -> bool {
     let age_ms = now_ms().saturating_sub(last_seen_ms);
@@ -2776,12 +3065,12 @@ fn old_enough_to_prune(last_seen_ms: i64) -> bool {
         .is_ok_and(|retention| age_ms >= i64::try_from(retention.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// Unbound registrations cannot be visited by the pane delivery loop. Apply the
-/// same idle TTL here, preserving live socket sessions and any retained mail.
+/// Unbound observations also reach the owning retention port. Only M16's exact
+/// Stale clock, current generation and complete custody cut may remove one.
 #[implements("FR-008-AC-6")]
 fn prune_unbound(
     relay: &mut Relay,
-    herdr: &impl Herdr,
+    _herdr: &impl Herdr,
     machine: &MachineName,
     regs: &mut Vec<relay_core::Registration>,
     log: &mut impl FnMut(String),
@@ -2791,42 +3080,6 @@ fn prune_unbound(
         .iter()
         .filter(|reg| reg.machine == *machine && reg.herdr_pane.is_none())
     {
-        if !old_enough_to_prune(reg.last_seen_ms)
-            || reg
-                .session_id
-                .as_ref()
-                .is_some_and(|session| herdr.session_alive(session))
-        {
-            continue;
-        }
-        let inbox_len = match relay.inbox_len(&reg.name) {
-            Ok(len) => len,
-            Err(error) if error.is_connection() => return Err(error),
-            Err(error) => {
-                log(format!(
-                    "{}: cannot inspect inbox while pruning an unbound registration: {error}",
-                    reg.name
-                ));
-                continue;
-            }
-        };
-        if inbox_len > 0 {
-            continue;
-        }
-        let inflight_len = match relay.inflight_len(&reg.name) {
-            Ok(len) => len,
-            Err(error) if error.is_connection() => return Err(error),
-            Err(error) => {
-                log(format!(
-                    "{}: cannot inspect in-flight mail while pruning an unbound registration: {error}",
-                    reg.name
-                ));
-                continue;
-            }
-        };
-        if inflight_len > 0 {
-            continue;
-        }
         match relay.prune_if_empty(&reg.name, reg.last_seen_ms) {
             Ok(Some(_)) => {
                 removed.insert(reg.name.clone());
@@ -2843,74 +3096,39 @@ fn prune_unbound(
     Ok(())
 }
 
-/// Whether the session in a pane is provably not the registered one: both
-/// ids known and different.
+/// Two known, distinct native sessions prove a topology mismatch; absence does
+/// not supply replacement or retention authority.
 fn positively_replaced(registered: Option<&SessionId>, live: Option<&SessionId>) -> bool {
-    matches!((registered, live), (Some(r), Some(l)) if r != l)
+    matches!((registered, live), (Some(registered), Some(live)) if registered != live)
 }
 
-/// Removes `name`'s registration once it's old enough (see [`PRUNE_AGE`])
-/// and its herdr pane no longer hosts the session it registered under
-/// (AGE-2018 PR review, finding 7) — checked live via `herdr`, the same way
-/// [`try_deliver`] already tells a genuinely stale registration apart from a
-/// live one. Only ever called with an empty inbox (`tick`'s own caller
-/// already checked): a registration whose inbox still has something queued
-/// is not pruned here, so a message queued for a lead that's been away for a
-/// while still has somewhere to land when it comes back. Mail queued for a
-/// session that has left its pane is the [`stranded`] pass's: forwarded to the
-/// session that holds the address now, or dead-lettered with the registration
-/// (FR-053).
-///
-/// A herdr failure here is logged and treated as "not stale" — the same
-/// fail-safe default every other herdr call in this process uses: an
-/// uncertain answer never deletes something that might still be live.
+/// Submit the exact observed queue to M16's retention owner. Herdr absence and
+/// diagnostic last_seen do not establish a Stale clock or final custody.
 fn maybe_prune(
     relay: &mut Relay,
-    herdr: &impl Herdr,
+    _herdr: &impl Herdr,
     name: &AgentName,
     pane: &PaneId,
-    session_id: Option<&SessionId>,
+    _session_id: Option<&SessionId>,
     last_seen_ms: i64,
 ) -> relay_core::Result<()> {
-    if !old_enough_to_prune(last_seen_ms) {
-        return Ok(());
-    }
-    let stale = match herdr.get(pane) {
-        // herdr reports nobody in the pane at all: positive evidence it is gone.
-        Ok(None) => true,
-        // Someone is there: only a *different* session id proves the
-        // registered one left. An id missing on either side proves nothing
-        // (a lead registered without one is still live), and unlike
-        // `session_matches` — where "unknown" means "do not type into it" —
-        // here "unknown" must mean "do not delete it".
-        Ok(Some(info)) => positively_replaced(session_id, info.session_id.as_ref()),
-        Err(e) => {
-            eprintln!("relay-watcher: {name}: prune liveness check failed: {e}");
-            false
-        }
-    };
-    if !stale {
-        return Ok(());
-    }
     prune_stale(relay, name, pane, last_seen_ms)
 }
 
-/// Removes the registration the caller has judged stale, and says so.
+/// Report only the actual owning retention result.
 fn prune_stale(
     relay: &mut Relay,
     name: &AgentName,
     pane: &dyn std::fmt::Display,
     last_seen_ms: i64,
 ) -> relay_core::Result<()> {
-    let age_ms = now_ms().saturating_sub(last_seen_ms);
     match relay.prune_if_empty(name, last_seen_ms) {
         Ok(None) => {
-            eprintln!("relay-watcher: {name}: registration changed since the snapshot; not pruned")
+            eprintln!("relay-watcher: {name}: owning retention did not remove the registration")
         }
         Ok(Some(_)) => {
             eprintln!(
-                "relay-watcher: pruned stale registration for {name} (pane {pane}, empty inbox, last seen {}h ago)",
-                age_ms / (60 * 60 * 1000)
+                "relay-watcher: owning M16 retention pruned registration for {name} (pane {pane})"
             );
         }
         Err(e) => per_lead(e, format_args!("{name}: prune failed"))?,
@@ -2918,67 +3136,22 @@ fn prune_stale(
     Ok(())
 }
 
-/// [`maybe_prune`] for the records this binary refuses to decode (a session,
-/// pane or machine an older binary wrote outside its type's rule): read tolerantly
-/// from the raw JSON, so a stale one is pruned as a new watcher would have pruned
-/// it before those ids were typed, not left to be reported on every read forever.
-///
-/// A pane that is not a [`PaneId`] cannot be asked of herdr: it is pruned on age
-/// alone only after [`REFUSED_PANE_PRUNE_AGE`]; a session that is not a [`SessionId`] cannot be the one herdr
-/// reports, so any live session there replaces it. A record with no pane was
-/// never this watcher's, as before.
+/// An unreadable diagnostic projection cannot authorize deletion. The owning
+/// port must independently recover its exact current generation and custody.
 fn prune_refused(
     relay: &mut Relay,
-    herdr: &impl Herdr,
+    _herdr: &impl Herdr,
     machine: &MachineName,
     state: &mut WatcherState,
 ) -> relay_core::Result<()> {
     let now = Instant::now();
     for salvage in state.refused.clone() {
         let name = &salvage.name;
-        if salvage.machine != *machine
-            || !old_enough_to_prune(salvage.last_seen_ms)
-            || !state.prune_due(name, now)
-        {
+        if salvage.machine != *machine || !state.prune_due(name, now) {
             continue;
         }
-        match relay.inbox_len(name) {
-            Ok(0) => {}
-            Ok(_) => continue,
-            Err(e) => {
-                per_lead(e, format_args!("{name}: inbox_len failed"))?;
-                continue;
-            }
-        }
         state.prune_checked.insert(name.clone(), now);
-        let stale = match &salvage.pane {
-            relay_core::Salvaged::Absent => false,
-            // herdr cannot be asked about a pane id this binary refuses, and a newer
-            // binary with a wider rule may have written one for a live lead that
-            // no watcher refreshes (FR-042 serves decodable records only): age
-            // alone prunes it only after REFUSED_PANE_PRUNE_AGE.
-            relay_core::Salvaged::Refused => {
-                now_ms().saturating_sub(salvage.last_seen_ms)
-                    >= i64::try_from(REFUSED_PANE_PRUNE_AGE.as_millis()).unwrap_or(i64::MAX)
-            }
-            relay_core::Salvaged::Valid(pane) => match herdr.get(pane) {
-                Ok(None) => true,
-                Ok(Some(info)) => match &salvage.session {
-                    relay_core::Salvaged::Refused => info.session_id.is_some(),
-                    relay_core::Salvaged::Valid(registered) => {
-                        positively_replaced(Some(registered), info.session_id.as_ref())
-                    }
-                    relay_core::Salvaged::Absent => false,
-                },
-                Err(e) => {
-                    eprintln!("relay-watcher: {name}: prune liveness check failed: {e}");
-                    false
-                }
-            },
-        };
-        if stale {
-            prune_stale(relay, name, &"unreadable", salvage.last_seen_ms)?;
-        }
+        prune_stale(relay, name, &"unreadable", salvage.last_seen_ms)?;
     }
     Ok(())
 }
@@ -3023,6 +3196,67 @@ impl RelayInbox<'_> {
 }
 
 impl Inbox for RelayInbox<'_> {
+    fn prepare_route_attempt(
+        &mut self,
+        batch: relay_core::BatchId,
+        claim: &relay_core::delivery::DeliveryClaim,
+        route: relay_core::route::RouteId,
+        delegate: Option<relay_core::route::RouteId>,
+    ) -> Result<(), DeliverError> {
+        self.relay
+            .prepare_route_attempt(self.lead, batch, claim, route, delegate)
+            .map(|_| ())
+            .map_err(|error| {
+                DeliverError::Deferred(format!("M19 route binding unavailable: {error}"))
+            })
+    }
+
+    fn submitting_route_attempt(
+        &mut self,
+        claim: &relay_core::delivery::DeliveryClaim,
+    ) -> Result<(), DeliverError> {
+        self.relay
+            .transition_route_attempt(claim, relay_core::route::RouteAttemptState::Submitting)
+            .map(|_| ())
+            .map_err(|error| {
+                DeliverError::Deferred(format!("M19 submit boundary unavailable: {error}"))
+            })
+    }
+
+    fn settle_route_attempt(
+        &mut self,
+        claim: &relay_core::delivery::DeliveryClaim,
+        state: relay_core::route::RouteAttemptState,
+    ) -> Result<(), DeliverError> {
+        self.relay
+            .transition_route_attempt(claim, state)
+            .map(|_| ())
+            .map_err(|error| DeliverError::Deferred(format!("M19 settlement unavailable: {error}")))
+    }
+
+    fn validate_recovery(
+        &mut self,
+        claims: &[relay_core::delivery::DeliveryClaim],
+    ) -> Result<bool, DeliverError> {
+        if claims.is_empty() {
+            return Ok(false);
+        }
+        for claim in claims {
+            if !self
+                .relay
+                .recovery_order_current(self.lead, claim)
+                .map_err(|error| {
+                    DeliverError::Deferred(format!(
+                        "recovery fence recheck could not complete: {error}"
+                    ))
+                })?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn reserve_fleet(
         &mut self,
         batch: relay_core::BatchId,
@@ -3172,6 +3406,22 @@ impl Inbox for RelayInbox<'_> {
         self.report_ack(batch.batch, result)
     }
 
+    fn ack_with_route_settlements(
+        &mut self,
+        batch: &PoppedBatch,
+        evidence: relay_core::receipts::DeliveryEvidence,
+        settlements: &[relay_core::route::RouteAttemptSettlement],
+    ) -> bool {
+        let result = self.relay.ack_delivered_with_route_attempts(
+            self.lead,
+            batch.batch,
+            relay_core::Popper::Watcher,
+            evidence,
+            settlements,
+        );
+        self.report_ack(batch.batch, result)
+    }
+
     fn requeue(&mut self, batch: &PoppedBatch) {
         if let Err(e) =
             self.relay
@@ -3181,6 +3431,25 @@ impl Inbox for RelayInbox<'_> {
             let text = self.record(e);
             eprintln!(
                 "relay-watcher: {}: failed to requeue batch {}: {text}; left in flight",
+                self.lead, batch.batch
+            );
+        }
+    }
+
+    fn requeue_with_route_settlements(
+        &mut self,
+        batch: &PoppedBatch,
+        settlements: &[relay_core::route::RouteAttemptSettlement],
+    ) {
+        if let Err(error) = self.relay.requeue_batch_with_route_attempts(
+            self.lead,
+            batch.batch,
+            relay_core::Popper::Watcher,
+            settlements,
+        ) {
+            let text = self.record(error);
+            eprintln!(
+                "relay-watcher: {}: failed to atomically requeue M19 batch {}: {text}; left in flight",
                 self.lead, batch.batch
             );
         }
@@ -3197,6 +3466,27 @@ impl Inbox for RelayInbox<'_> {
             let text = self.record(e);
             eprintln!(
                 "relay-watcher: {}: failed to dead-letter batch {}: {text}; left in flight",
+                self.lead, batch.batch
+            );
+        }
+    }
+
+    fn dead_letter_with_route_settlements(
+        &mut self,
+        batch: &PoppedBatch,
+        reason: relay_core::receipts::DeadLetterReason,
+        settlements: &[relay_core::route::RouteAttemptSettlement],
+    ) {
+        if let Err(error) = self.relay.dead_letter_batch_with_route_attempts(
+            self.lead,
+            batch.batch,
+            relay_core::Popper::Watcher,
+            reason,
+            settlements,
+        ) {
+            let text = self.record(error);
+            eprintln!(
+                "relay-watcher: {}: failed to atomically dead-letter M19 batch {}: {text}; left in flight",
                 self.lead, batch.batch
             );
         }
@@ -3520,6 +3810,47 @@ mod tests {
         }
     }
 
+    fn qualified_directory_view(
+        bus: &mut relay_test_support::Bus,
+        view: &relay_ops::find::MachineView,
+    ) -> relay_test_support::registration::QualifiedRegistry {
+        use relay_core::{
+            directory_observation::{SourceAssociation, SourceDomain},
+            registration::PaneLocator,
+        };
+        let owner = relay_test_support::registration::QualifiedRegistry::new(view.machine.clone());
+        bus.relay = owner.configure(bus.another_connection());
+        let places = relay_ops::find::places(view);
+        let candidates = relay_ops::enrollment::registrations(view).unwrap();
+        let mut records = Vec::new();
+        for candidate in candidates {
+            let source = view
+                .agents
+                .iter()
+                .find(|agent| agent.session_id == candidate.session_id)
+                .unwrap();
+            let place = places.get(&source.pane_id).unwrap();
+            let association = SourceAssociation {
+                domain: SourceDomain::Herdr,
+                session: source.session_id.clone().unwrap(),
+                address: place.tab_address(&view.machine),
+                pane: Some(PaneLocator {
+                    machine: view.machine.clone(),
+                    workspace: source.workspace_id.clone(),
+                    tab: source.tab_id.clone(),
+                    pane: source.pane_id.clone(),
+                }),
+            };
+            records.push(owner.admit(candidate, association, None));
+        }
+        for record in records {
+            owner.enroll(&mut bus.relay, &record);
+        }
+        let candidates = bus.relay.agents().unwrap().registrations;
+        owner.publish(&mut bus.relay, &candidates);
+        owner
+    }
+
     #[test]
     #[trace("FR-19430-AC-7")]
     fn native_openshell_place_survives_refresh_and_remains_unique_directory_recipient() {
@@ -3750,7 +4081,7 @@ mod tests {
         relay.claim_socket_placement(&displaced, &claimed).unwrap();
         let revision = relay.begin_directory_observation(&machine).unwrap();
         relay
-            .publish_directory(&machine, revision, std::slice::from_ref(&claimed))
+            .publish_directory(&revision, &revision.event, std::slice::from_ref(&claimed))
             .unwrap();
 
         relay.request_directory_refresh(&machine).unwrap();
@@ -3781,7 +4112,7 @@ mod tests {
         };
         assert_eq!(current.registration, claimed);
         assert!(
-            current.revision() > revision,
+            current.revision() > revision.generation,
             "requested refresh ran inside the normal cadence"
         );
         assert!(!relay.take_directory_refresh(&machine).unwrap());
@@ -3819,10 +4150,8 @@ mod tests {
     #[test]
     #[trace("FR-036-AC-9")]
     fn unreadable_layout_keeps_the_complete_last_verified_directory_snapshot() {
-        let Some(mut relay) = test_relay("layout-failure-directory-preserved") else {
-            eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
-            return;
-        };
+        let mut bus = relay_test_support::Bus::connect("layout-failure-directory-preserved")
+            .expect("explicit disposable Redis is required");
         let machine: MachineName = "here".parse().unwrap();
         let view = relay_ops::find::MachineView {
             machine: machine.clone(),
@@ -3863,14 +4192,8 @@ mod tests {
             ],
             dropped: 0,
         };
-        let registrations = relay_ops::enrollment::registrations(&view).unwrap();
-        for registration in &registrations {
-            relay.register(registration).unwrap();
-        }
-        let revision = relay.begin_directory_observation(&machine).unwrap();
-        relay
-            .publish_directory(&machine, revision, &registrations)
-            .unwrap();
+        let _owner = qualified_directory_view(&mut bus, &view);
+        let relay = &mut bus.relay;
         let before = relay.directory_entries(&machine).unwrap().unwrap();
         assert_eq!(before.len(), 2);
 
@@ -3880,7 +4203,7 @@ mod tests {
             ..WatcherState::default()
         };
         refresh_places(
-            &mut relay,
+            relay,
             &FailedLayoutWithLiveSocket,
             &mut regs,
             &machine,

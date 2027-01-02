@@ -1,6 +1,6 @@
 ---
 id: machine_m15_publication
-title: "M15 m15 publication typed operating model"
+title: "M15 publication operating model"
 type: state_machine
 object: state_machine
 relationships:
@@ -9,14 +9,15 @@ relationships:
   - type: consumes
     target: ix://agent-ix/ix-relay/E131
   - type: consumes
+    target: ix://agent-ix/ix-relay/E363
+  - type: consumes
     target: ix://agent-ix/ix-relay/E132
   - type: consumes
     target: ix://agent-ix/ix-relay/E133
   - type: consumes
-    target: ix://agent-ix/ix-relay/E363
-
-  - type: consumes
     target: ix://agent-ix/ix-relay/E113
+  - type: consumes
+    target: ix://agent-ix/ix-relay/E115
   - type: consumes
     target: ix://agent-ix/ix-relay/E116
   - type: consumes
@@ -25,466 +26,472 @@ relationships:
     target: ix://agent-ix/ix-relay/E119
   - type: consumes
     target: ix://agent-ix/ix-relay/E120
+  - type: raises
+    target: ix://agent-ix/ix-relay/E132
+  - type: raises
+    target: ix://agent-ix/ix-relay/E133
 operating_contract:
   owner: ix://agent-ix/ix-relay/FR-1575
   subject: ix://agent-ix/ix-relay/subject_m15_publication
   common_contract: ix://agent-ix/dev-team/FR-020
   common_revision: "aba3ce767b18eb268c1bbbb18876d9297d0da7a9"
-  initial_state: Unknown
+  initial_state: unknown
   terminal_states: []
   actors:
-    - id: actor_01
+    - id: watcher
       authority: ix://agent-ix/ix-relay/FR-1575
-    - id: actor_02
+    - id: clock
       authority: ix://agent-ix/ix-relay/FR-1575
-    - id: actor_03
-      authority: ix://agent-ix/ix-relay/FR-1575
-    - id: actor_04
+    - id: resolver
       authority: ix://agent-ix/ix-relay/FR-1575
   transitions:
-    - id: m15_publication_step_001
-      operation: m15_publication_step_001
+    - id: M15-T01_publish_initial__unknown__directory_published__watcher
+      operation: publish_initial__unknown__directory_published__watcher
       event: ix://agent-ix/ix-relay/E131
-      actor: actor_01
+      actor: watcher
+      guard_mode: clause
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_write_publication","ix://agent-ix/ix-relay/m15_effect_start_publication_lease"]
+      emitted_events: []
+    - id: M15-T02_publish_replace__fresh__directory_published__watcher
+      operation: publish_replace__fresh__directory_published__watcher
+      event: ix://agent-ix/ix-relay/E131
+      actor: watcher
+      guard_mode: clause
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_write_publication","ix://agent-ix/ix-relay/m15_effect_start_publication_lease"]
+      emitted_events: []
+    - id: M15-T03_publish_stale__fresh__directory_published__watcher
+      operation: publish_stale__fresh__directory_published__watcher
+      event: ix://agent-ix/ix-relay/E131
+      actor: watcher
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
-    - id: m15_publication_step_002
-      operation: m15_publication_step_002
+    - id: M15-T03_publish_stale__expired__directory_published__watcher
+      operation: publish_stale__expired__directory_published__watcher
       event: ix://agent-ix/ix-relay/E131
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
-    - id: m15_publication_step_003
-      operation: m15_publication_step_003
+    - id: M15-T03_publish_stale__refresh_requested__directory_published__watcher
+      operation: publish_stale__refresh_requested__directory_published__watcher
       event: ix://agent-ix/ix-relay/E131
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
-    - id: m15_publication_step_004
-      operation: m15_publication_step_004
-      event: ix://agent-ix/ix-relay/E131
-      actor: actor_01
-      guard_mode: clause
-      permitted_effects: []
-      emitted_events: []
-    - id: m15_publication_step_005
-      operation: m15_publication_step_005
-      event: ix://agent-ix/ix-relay/E131
-      actor: actor_01
-      guard_mode: clause
-      permitted_effects: []
-      emitted_events: []
-    - id: m15_publication_step_006
-      operation: m15_publication_step_006
+    - id: M15-T04_publication_expired__fresh__publication_deadline_elapsed__clock
+      operation: publication_expired__fresh__publication_deadline_elapsed__clock
       event: ix://agent-ix/ix-relay/E363
-      actor: actor_02
+      actor: clock
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_invalidate_publication"]
       emitted_events: []
-    - id: m15_publication_step_007
-      operation: m15_publication_step_007
+    - id: M15-T05_refresh_start__expired__directory_refresh_requested__resolver
+      operation: refresh_start__expired__directory_refresh_requested__resolver
       event: ix://agent-ix/ix-relay/E132
-      actor: actor_03
+      actor: resolver
       guard_mode: clause
-      permitted_effects: []
-      emitted_events: []
-    - id: m15_publication_step_008
-      operation: m15_publication_step_008
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_request_refresh","ix://agent-ix/ix-relay/m15_effect_start_refresh_deadline"]
+      emitted_events: ["ix://agent-ix/ix-relay/E132"]
+    - id: M15-T05_refresh_start__unknown__directory_refresh_requested__resolver
+      operation: refresh_start__unknown__directory_refresh_requested__resolver
       event: ix://agent-ix/ix-relay/E132
-      actor: actor_03
+      actor: resolver
       guard_mode: clause
-      permitted_effects: []
-      emitted_events: []
-    - id: m15_publication_step_009
-      operation: m15_publication_step_009
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_request_refresh","ix://agent-ix/ix-relay/m15_effect_start_refresh_deadline"]
+      emitted_events: ["ix://agent-ix/ix-relay/E132"]
+    - id: M15-T06_refresh_published__refresh_requested__directory_published__watcher
+      operation: refresh_published__refresh_requested__directory_published__watcher
       event: ix://agent-ix/ix-relay/E131
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_write_publication","ix://agent-ix/ix-relay/m15_effect_start_publication_lease","ix://agent-ix/ix-relay/m15_effect_complete_refresh"]
       emitted_events: []
-    - id: m15_publication_step_010
-      operation: m15_publication_step_010
+    - id: M15-T07_refresh_failed_previous__refresh_requested__directory_refresh_failed__watcher
+      operation: refresh_failed_previous__refresh_requested__directory_refresh_failed__watcher
+      event: ix://agent-ix/ix-relay/E133
+      actor: watcher
+      guard_mode: clause
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_finish_refresh"]
+      emitted_events: ["ix://agent-ix/ix-relay/E133"]
+    - id: M15-T07_refresh_failed_previous__refresh_requested__directory_refresh_failed__resolver
+      operation: refresh_failed_previous__refresh_requested__directory_refresh_failed__resolver
+      event: ix://agent-ix/ix-relay/E133
+      actor: resolver
+      guard_mode: clause
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_finish_refresh"]
+      emitted_events: ["ix://agent-ix/ix-relay/E133"]
+    - id: M15-T07_refresh_failed_initial__refresh_requested__directory_refresh_failed__watcher
+      operation: refresh_failed_initial__refresh_requested__directory_refresh_failed__watcher
+      event: ix://agent-ix/ix-relay/E133
+      actor: watcher
+      guard_mode: clause
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_finish_refresh"]
+      emitted_events: ["ix://agent-ix/ix-relay/E133"]
+    - id: M15-T07_refresh_failed_initial__refresh_requested__directory_refresh_failed__resolver
+      operation: refresh_failed_initial__refresh_requested__directory_refresh_failed__resolver
+      event: ix://agent-ix/ix-relay/E133
+      actor: resolver
+      guard_mode: clause
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_finish_refresh"]
+      emitted_events: ["ix://agent-ix/ix-relay/E133"]
+    - id: M15-T08_refresh_join__refresh_requested__directory_refresh_requested__resolver
+      operation: refresh_join__refresh_requested__directory_refresh_requested__resolver
       event: ix://agent-ix/ix-relay/E132
-      actor: actor_03
+      actor: resolver
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_join_refresh"]
       emitted_events: []
-    - id: m15_publication_step_011
-      operation: m15_publication_step_011
+    - id: M15-T09_refresh_failure_diagnostic__fresh__directory_refresh_failed__watcher
+      operation: refresh_failure_diagnostic__fresh__directory_refresh_failed__watcher
       event: ix://agent-ix/ix-relay/E133
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
       permitted_effects: []
       emitted_events: []
-    - id: m15_publication_step_012
-      operation: m15_publication_step_012
+    - id: M15-T09_refresh_failure_diagnostic__fresh__directory_refresh_failed__resolver
+      operation: refresh_failure_diagnostic__fresh__directory_refresh_failed__resolver
+      event: ix://agent-ix/ix-relay/E133
+      actor: resolver
+      guard_mode: clause
+      permitted_effects: []
+      emitted_events: []
+    - id: M15-T10_publish_after_expiry__expired__directory_published__watcher
+      operation: publish_after_expiry__expired__directory_published__watcher
       event: ix://agent-ix/ix-relay/E131
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_write_publication","ix://agent-ix/ix-relay/m15_effect_start_publication_lease"]
       emitted_events: []
-    - id: m15_publication_step_013
-      operation: m15_publication_step_013
-      event: ix://agent-ix/ix-relay/E133
-      actor: actor_04
-      guard_mode: clause
-      permitted_effects: []
-      emitted_events: []
-    - id: m15_publication_step_014
-      operation: m15_publication_step_014
-      event: ix://agent-ix/ix-relay/E133
-      actor: actor_04
-      guard_mode: clause
-      permitted_effects: []
-      emitted_events: []
-    - id: m15_publication_step_015
-      operation: m15_publication_step_015
+    - id: M15-T11_registration_change__unknown__registration_verified__watcher
+      operation: registration_change__unknown__registration_verified__watcher
       event: ix://agent-ix/ix-relay/E113
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_016
-      operation: m15_publication_step_016
+    - id: M15-T11_registration_change__unknown__registration_expired__watcher
+      operation: registration_change__unknown__registration_expired__watcher
+      event: ix://agent-ix/ix-relay/E115
+      actor: watcher
+      guard_mode: clause
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
+      emitted_events: []
+    - id: M15-T11_registration_change__unknown__registration_replaced__watcher
+      operation: registration_change__unknown__registration_replaced__watcher
       event: ix://agent-ix/ix-relay/E116
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_017
-      operation: m15_publication_step_017
+    - id: M15-T11_registration_change__unknown__registration_relinked__watcher
+      operation: registration_change__unknown__registration_relinked__watcher
       event: ix://agent-ix/ix-relay/E117
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_018
-      operation: m15_publication_step_018
+    - id: M15-T11_registration_change__unknown__registration_retired__watcher
+      operation: registration_change__unknown__registration_retired__watcher
       event: ix://agent-ix/ix-relay/E119
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_019
-      operation: m15_publication_step_019
+    - id: M15-T11_registration_change__unknown__registration_pruned__watcher
+      operation: registration_change__unknown__registration_pruned__watcher
       event: ix://agent-ix/ix-relay/E120
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_020
-      operation: m15_publication_step_020
+    - id: M15-T11_registration_change__fresh__registration_verified__watcher
+      operation: registration_change__fresh__registration_verified__watcher
       event: ix://agent-ix/ix-relay/E113
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_021
-      operation: m15_publication_step_021
+    - id: M15-T11_registration_change__fresh__registration_expired__watcher
+      operation: registration_change__fresh__registration_expired__watcher
+      event: ix://agent-ix/ix-relay/E115
+      actor: watcher
+      guard_mode: clause
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
+      emitted_events: []
+    - id: M15-T11_registration_change__fresh__registration_replaced__watcher
+      operation: registration_change__fresh__registration_replaced__watcher
       event: ix://agent-ix/ix-relay/E116
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_022
-      operation: m15_publication_step_022
+    - id: M15-T11_registration_change__fresh__registration_relinked__watcher
+      operation: registration_change__fresh__registration_relinked__watcher
       event: ix://agent-ix/ix-relay/E117
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_023
-      operation: m15_publication_step_023
+    - id: M15-T11_registration_change__fresh__registration_retired__watcher
+      operation: registration_change__fresh__registration_retired__watcher
       event: ix://agent-ix/ix-relay/E119
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_024
-      operation: m15_publication_step_024
+    - id: M15-T11_registration_change__fresh__registration_pruned__watcher
+      operation: registration_change__fresh__registration_pruned__watcher
       event: ix://agent-ix/ix-relay/E120
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_025
-      operation: m15_publication_step_025
+    - id: M15-T11_registration_change__expired__registration_verified__watcher
+      operation: registration_change__expired__registration_verified__watcher
       event: ix://agent-ix/ix-relay/E113
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_026
-      operation: m15_publication_step_026
+    - id: M15-T11_registration_change__expired__registration_expired__watcher
+      operation: registration_change__expired__registration_expired__watcher
+      event: ix://agent-ix/ix-relay/E115
+      actor: watcher
+      guard_mode: clause
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
+      emitted_events: []
+    - id: M15-T11_registration_change__expired__registration_replaced__watcher
+      operation: registration_change__expired__registration_replaced__watcher
       event: ix://agent-ix/ix-relay/E116
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_027
-      operation: m15_publication_step_027
+    - id: M15-T11_registration_change__expired__registration_relinked__watcher
+      operation: registration_change__expired__registration_relinked__watcher
       event: ix://agent-ix/ix-relay/E117
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_028
-      operation: m15_publication_step_028
+    - id: M15-T11_registration_change__expired__registration_retired__watcher
+      operation: registration_change__expired__registration_retired__watcher
       event: ix://agent-ix/ix-relay/E119
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_029
-      operation: m15_publication_step_029
+    - id: M15-T11_registration_change__expired__registration_pruned__watcher
+      operation: registration_change__expired__registration_pruned__watcher
       event: ix://agent-ix/ix-relay/E120
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_030
-      operation: m15_publication_step_030
+    - id: M15-T11_registration_change__refresh_requested__registration_verified__watcher
+      operation: registration_change__refresh_requested__registration_verified__watcher
       event: ix://agent-ix/ix-relay/E113
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_031
-      operation: m15_publication_step_031
+    - id: M15-T11_registration_change__refresh_requested__registration_expired__watcher
+      operation: registration_change__refresh_requested__registration_expired__watcher
+      event: ix://agent-ix/ix-relay/E115
+      actor: watcher
+      guard_mode: clause
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
+      emitted_events: []
+    - id: M15-T11_registration_change__refresh_requested__registration_replaced__watcher
+      operation: registration_change__refresh_requested__registration_replaced__watcher
       event: ix://agent-ix/ix-relay/E116
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_032
-      operation: m15_publication_step_032
+    - id: M15-T11_registration_change__refresh_requested__registration_relinked__watcher
+      operation: registration_change__refresh_requested__registration_relinked__watcher
       event: ix://agent-ix/ix-relay/E117
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_033
-      operation: m15_publication_step_033
+    - id: M15-T11_registration_change__refresh_requested__registration_retired__watcher
+      operation: registration_change__refresh_requested__registration_retired__watcher
       event: ix://agent-ix/ix-relay/E119
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
-    - id: m15_publication_step_034
-      operation: m15_publication_step_034
+    - id: M15-T11_registration_change__refresh_requested__registration_pruned__watcher
+      operation: registration_change__refresh_requested__registration_pruned__watcher
       event: ix://agent-ix/ix-relay/E120
-      actor: actor_01
+      actor: watcher
       guard_mode: clause
-      permitted_effects: []
+      permitted_effects: ["ix://agent-ix/ix-relay/m15_effect_mark_publication_dirty"]
       emitted_events: []
   guards:
-    - clause: m15_publication_guard_001
+    - clause: publish_initial_guard
       evidence:
-        - fact: ix://agent-ix/ix-relay/E131
+        - fact: ix://agent-ix/ix-relay/m15_evidence
           authority: ix://agent-ix/ix-relay/FR-1575
           freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_002
-      evidence:
+        - fact: ix://agent-ix/ix-relay/m15_policy
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
         - fact: ix://agent-ix/ix-relay/E131
           authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_003
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
+      on_unknown: refuse
+    - clause: publish_replace_guard
       evidence:
-        - fact: ix://agent-ix/ix-relay/E131
+        - fact: ix://agent-ix/ix-relay/m15_evidence
           authority: ix://agent-ix/ix-relay/FR-1575
           freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_004
-      evidence:
+        - fact: ix://agent-ix/ix-relay/m15_policy
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
         - fact: ix://agent-ix/ix-relay/E131
           authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_005
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
+      on_unknown: refuse
+    - clause: publish_stale_guard
       evidence:
-        - fact: ix://agent-ix/ix-relay/E131
+        - fact: ix://agent-ix/ix-relay/m15_evidence
           authority: ix://agent-ix/ix-relay/FR-1575
           freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_006
+        - fact: ix://agent-ix/ix-relay/m15_policy
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
+        - fact: ix://agent-ix/ix-relay/E131
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
+      on_unknown: refuse
+    - clause: publication_expired_guard
       evidence:
+        - fact: ix://agent-ix/ix-relay/m15_evidence
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
+        - fact: ix://agent-ix/ix-relay/m15_policy
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
         - fact: ix://agent-ix/ix-relay/E363
           authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_007
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
+      on_unknown: refuse
+    - clause: refresh_start_guard
       evidence:
-        - fact: ix://agent-ix/ix-relay/E132
+        - fact: ix://agent-ix/ix-relay/m15_evidence
           authority: ix://agent-ix/ix-relay/FR-1575
           freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_008
-      evidence:
+        - fact: ix://agent-ix/ix-relay/m15_policy
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
         - fact: ix://agent-ix/ix-relay/E132
           authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_009
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
+      on_unknown: refuse
+    - clause: refresh_published_guard
       evidence:
+        - fact: ix://agent-ix/ix-relay/m15_evidence
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
+        - fact: ix://agent-ix/ix-relay/m15_policy
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
         - fact: ix://agent-ix/ix-relay/E131
           authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_010
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
+      on_unknown: refuse
+    - clause: refresh_failed_previous_guard
       evidence:
+        - fact: ix://agent-ix/ix-relay/m15_evidence
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
+        - fact: ix://agent-ix/ix-relay/m15_policy
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
+        - fact: ix://agent-ix/ix-relay/E133
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
+      on_unknown: refuse
+    - clause: refresh_failed_initial_guard
+      evidence:
+        - fact: ix://agent-ix/ix-relay/m15_evidence
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
+        - fact: ix://agent-ix/ix-relay/m15_policy
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
+        - fact: ix://agent-ix/ix-relay/E133
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
+      on_unknown: refuse
+    - clause: refresh_join_guard
+      evidence:
+        - fact: ix://agent-ix/ix-relay/m15_evidence
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
+        - fact: ix://agent-ix/ix-relay/m15_policy
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
         - fact: ix://agent-ix/ix-relay/E132
           authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_011
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
+      on_unknown: refuse
+    - clause: refresh_failure_diagnostic_guard
       evidence:
-        - fact: ix://agent-ix/ix-relay/E133
+        - fact: ix://agent-ix/ix-relay/m15_evidence
           authority: ix://agent-ix/ix-relay/FR-1575
           freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_012
+        - fact: ix://agent-ix/ix-relay/m15_policy
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
+        - fact: ix://agent-ix/ix-relay/E133
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
+      on_unknown: refuse
+    - clause: publish_after_expiry_guard
       evidence:
+        - fact: ix://agent-ix/ix-relay/m15_evidence
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
+        - fact: ix://agent-ix/ix-relay/m15_policy
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
         - fact: ix://agent-ix/ix-relay/E131
           authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_013
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
+      on_unknown: refuse
+    - clause: registration_change_guard
       evidence:
-        - fact: ix://agent-ix/ix-relay/E133
+        - fact: ix://agent-ix/ix-relay/m15_evidence
           authority: ix://agent-ix/ix-relay/FR-1575
           freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_014
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E133
+        - fact: ix://agent-ix/ix-relay/m15_policy
           authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_015
-      evidence:
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
         - fact: ix://agent-ix/ix-relay/E113
           authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_016
-      evidence:
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
+        - fact: ix://agent-ix/ix-relay/E115
+          authority: ix://agent-ix/ix-relay/FR-1575
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
         - fact: ix://agent-ix/ix-relay/E116
           authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_017
-      evidence:
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
         - fact: ix://agent-ix/ix-relay/E117
           authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_018
-      evidence:
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
         - fact: ix://agent-ix/ix-relay/E119
           authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_019
-      evidence:
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
         - fact: ix://agent-ix/ix-relay/E120
           authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_020
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E113
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_021
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E116
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_022
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E117
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_023
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E119
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_024
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E120
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_025
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E113
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_026
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E116
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_027
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E117
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_028
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E119
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_029
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E120
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_030
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E113
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_031
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E116
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_032
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E117
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_033
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E119
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
-    - clause: m15_publication_guard_034
-      evidence:
-        - fact: ix://agent-ix/ix-relay/E120
-          authority: ix://agent-ix/ix-relay/FR-1575
-          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
-      on_unknown: wait-for-evidence
+          freshness_rule: ix://agent-ix/ix-relay/FR-1575-AC-1
+      on_unknown: refuse
   clocks:
     - id: publication
       authority: ix://agent-ix/ix-relay/FR-1575
@@ -492,512 +499,467 @@ operating_contract:
       expires_as: ix://agent-ix/ix-relay/E363
       duration_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
       cancel_on: ["ix://agent-ix/ix-relay/E131"]
+    - id: shared_refresh_from_request
+      authority: ix://agent-ix/ix-relay/FR-1575
+      starts_on: ix://agent-ix/ix-relay/E132
+      expires_as: ix://agent-ix/ix-relay/E133
+      duration_rule: ix://agent-ix/ix-relay/FR-1575-AC-2
+      cancel_on: ["ix://agent-ix/ix-relay/E131","ix://agent-ix/ix-relay/E133"]
 ---
-# [machine_m15_publication] M15 typed operating model
 
-This draft binds catalogue events through the merged SWM-1545 operating contract at `e8dc67c2fc852e5a40e6972e90e30474cb48d043`. The owning specification FR-1575 retains complete transition semantics, excluded branches, clocks, actor verification and outstanding effect permissions. Each guard field denotes verified evidence of the described source condition. This design still requires the owned evidence adapters and provider effect binding.
+# [machine_m15_publication] M15 publication operating model
+
+[FR-1575](FR-1575.md) owns the evidence, actors, effects and clocks. The closed executable row source is [m15-operating.json](m15-operating.json). This projection does not add permissions. Every normalized variant below retains its source-row identity; input kind names are local typed inputs, and catalogue emissions retain their declared schemas.
 
 ## Properties
 
 | Field | Type | Multiplicity | Constraints |
 |---|---|---|---|
-| evidence_001 | Boolean | 0..1 | |
-| evidence_002 | Boolean | 0..1 | |
-| evidence_003 | Boolean | 0..1 | |
-| evidence_004 | Boolean | 0..1 | |
-| evidence_005 | Boolean | 0..1 | |
-| evidence_006 | Boolean | 0..1 | |
-| evidence_007 | Boolean | 0..1 | |
-| evidence_008 | Boolean | 0..1 | |
-| evidence_009 | Boolean | 0..1 | |
-| evidence_010 | Boolean | 0..1 | |
-| evidence_011 | Boolean | 0..1 | |
-| evidence_012 | Boolean | 0..1 | |
-| evidence_013 | Boolean | 0..1 | |
-| evidence_014 | Boolean | 0..1 | |
-| evidence_015 | Boolean | 0..1 | |
-| evidence_016 | Boolean | 0..1 | |
-| evidence_017 | Boolean | 0..1 | |
-| evidence_018 | Boolean | 0..1 | |
-| evidence_019 | Boolean | 0..1 | |
-| evidence_020 | Boolean | 0..1 | |
-| evidence_021 | Boolean | 0..1 | |
-| evidence_022 | Boolean | 0..1 | |
-| evidence_023 | Boolean | 0..1 | |
-| evidence_024 | Boolean | 0..1 | |
-| evidence_025 | Boolean | 0..1 | |
-| evidence_026 | Boolean | 0..1 | |
-| evidence_027 | Boolean | 0..1 | |
-| evidence_028 | Boolean | 0..1 | |
-| evidence_029 | Boolean | 0..1 | |
-| evidence_030 | Boolean | 0..1 | |
-| evidence_031 | Boolean | 0..1 | |
-| evidence_032 | Boolean | 0..1 | |
-| evidence_033 | Boolean | 0..1 | |
-| evidence_034 | Boolean | 0..1 | |
+| subject | JsonObject | 1..1 | |
+| revision | Integer | 1..1 | |
+| event | JsonObject | 1..1 | |
+| evidence | m15_evidence | 1..1 | |
+| policy | m15_policy | 1..1 | |
+
+## Property meanings
+
+| Field | Meaning |
+|---|---|
+| subject | Exact issuer-qualified subject and generation |
+| revision | Nonnegative expected revision |
+| event | Authenticated origin and immutable original identity |
+| evidence | Attributable typed source records, not self-reported guard flags |
+| policy | Exact approved model, clock and provider bindings |
 
 ## Invariants
 
-### m15_publication_guard_001
+Selection evaluates all applicable guards with the FR-020 strong-Kleene truth algebra. Unknown or conflicting evidence grants no effect. All writes compare exact expected subject/address/custody revisions; original disposition, deadline and outbox survive restart. Predicate names below are the existing closed `fact` identifiers in the executable table, applied to the typed subject, input, attributable evidence and approved policy. Their meanings are the existing guard/effect contracts in FR-1575. These are predicate bindings, not caller-supplied Boolean fields. Quire carries the Filament clause text; structural validation does not evaluate or qualify its source records.
+
+### publish_initial_guard
+
+Source `M15-T01`, normalized variant `publish_initial`; exact source record requirements remain in [FR-1575](FR-1575.md). A missing source or policy remains unknown before any protected effect.
 
 ```filament
-self.evidence_001 = true
+actor_authorized(self.subject, self.event, self.evidence, self.policy) and
+genuine_topology(self.subject, self.event, self.evidence, self.policy) and
+newer_publication(self.subject, self.event, self.evidence, self.policy)
 ```
 
-### m15_publication_guard_002
+### publish_replace_guard
+
+Source `M15-T02`, normalized variant `publish_replace`; exact source record requirements remain in [FR-1575](FR-1575.md). A missing source or policy remains unknown before any protected effect.
 
 ```filament
-self.evidence_002 = true
+actor_authorized(self.subject, self.event, self.evidence, self.policy) and
+genuine_topology(self.subject, self.event, self.evidence, self.policy) and
+newer_publication(self.subject, self.event, self.evidence, self.policy)
 ```
 
-### m15_publication_guard_003
+### publish_stale_guard
+
+Source `M15-T03`, normalized variant `publish_stale`; exact source record requirements remain in [FR-1575](FR-1575.md). A missing source or policy remains unknown before any protected effect.
 
 ```filament
-self.evidence_003 = true
+actor_authorized(self.subject, self.event, self.evidence, self.policy) and
+known_old_publication(self.subject, self.event, self.evidence, self.policy)
 ```
 
-### m15_publication_guard_004
+### publication_expired_guard
+
+Source `M15-T04`, normalized variant `publication_expired`; exact source record requirements remain in [FR-1575](FR-1575.md). A missing source or policy remains unknown before any protected effect.
 
 ```filament
-self.evidence_004 = true
+actor_authorized(self.subject, self.event, self.evidence, self.policy) and
+publication_deadline_current(self.subject, self.event, self.evidence, self.policy) and
+deadline_elapsed(self.subject, self.event, self.evidence, self.policy)
 ```
 
-### m15_publication_guard_005
+### refresh_start_guard
+
+Source `M15-T05`, normalized variant `refresh_start`; exact source record requirements remain in [FR-1575](FR-1575.md). A missing source or policy remains unknown before any protected effect.
 
 ```filament
-self.evidence_005 = true
+actor_authorized(self.subject, self.event, self.evidence, self.policy) and
+refresh_allowed(self.subject, self.event, self.evidence, self.policy) and
+refresh_policy(self.subject, self.event, self.evidence, self.policy)
 ```
 
-### m15_publication_guard_006
+### refresh_published_guard
+
+Source `M15-T06`, normalized variant `refresh_published`; exact source record requirements remain in [FR-1575](FR-1575.md). A missing source or policy remains unknown before any protected effect.
 
 ```filament
-self.evidence_006 = true
+actor_authorized(self.subject, self.event, self.evidence, self.policy) and
+genuine_topology(self.subject, self.event, self.evidence, self.policy) and
+newer_publication(self.subject, self.event, self.evidence, self.policy)
 ```
 
-### m15_publication_guard_007
+### refresh_failed_previous_guard
+
+Source `M15-T07`, normalized variant `refresh_failed_previous`; exact source record requirements remain in [FR-1575](FR-1575.md). A missing source or policy remains unknown before any protected effect.
 
 ```filament
-self.evidence_007 = true
+actor_authorized(self.subject, self.event, self.evidence, self.policy) and
+refresh_current(self.subject, self.event, self.evidence, self.policy) and
+had_publication(self.subject, self.event, self.evidence, self.policy)
 ```
 
-### m15_publication_guard_008
+### refresh_failed_initial_guard
+
+Source `M15-T07`, normalized variant `refresh_failed_initial`; exact source record requirements remain in [FR-1575](FR-1575.md). A missing source or policy remains unknown before any protected effect.
 
 ```filament
-self.evidence_008 = true
+actor_authorized(self.subject, self.event, self.evidence, self.policy) and
+refresh_current(self.subject, self.event, self.evidence, self.policy) and
+not had_publication(self.subject, self.event, self.evidence, self.policy)
 ```
 
-### m15_publication_guard_009
+### refresh_join_guard
+
+Source `M15-T08`, normalized variant `refresh_join`; exact source record requirements remain in [FR-1575](FR-1575.md). A missing source or policy remains unknown before any protected effect.
 
 ```filament
-self.evidence_009 = true
+actor_authorized(self.subject, self.event, self.evidence, self.policy) and
+refresh_current(self.subject, self.event, self.evidence, self.policy)
 ```
 
-### m15_publication_guard_010
+### refresh_failure_diagnostic_guard
+
+Source `M15-T09`, normalized variant `refresh_failure_diagnostic`; exact source record requirements remain in [FR-1575](FR-1575.md). A missing source or policy remains unknown before any protected effect.
 
 ```filament
-self.evidence_010 = true
+actor_authorized(self.subject, self.event, self.evidence, self.policy) and
+refresh_current(self.subject, self.event, self.evidence, self.policy)
 ```
 
-### m15_publication_guard_011
+### publish_after_expiry_guard
+
+Source `M15-T10`, normalized variant `publish_after_expiry`; exact source record requirements remain in [FR-1575](FR-1575.md). A missing source or policy remains unknown before any protected effect.
 
 ```filament
-self.evidence_011 = true
+actor_authorized(self.subject, self.event, self.evidence, self.policy) and
+genuine_topology(self.subject, self.event, self.evidence, self.policy) and
+newer_publication(self.subject, self.event, self.evidence, self.policy)
 ```
 
-### m15_publication_guard_012
+### registration_change_guard
+
+Source `M15-T11`, normalized variant `registration_change`; exact source record requirements remain in [FR-1575](FR-1575.md). A missing source or policy remains unknown before any protected effect.
 
 ```filament
-self.evidence_012 = true
-```
-
-### m15_publication_guard_013
-
-```filament
-self.evidence_013 = true
-```
-
-### m15_publication_guard_014
-
-```filament
-self.evidence_014 = true
-```
-
-### m15_publication_guard_015
-
-```filament
-self.evidence_015 = true
-```
-
-### m15_publication_guard_016
-
-```filament
-self.evidence_016 = true
-```
-
-### m15_publication_guard_017
-
-```filament
-self.evidence_017 = true
-```
-
-### m15_publication_guard_018
-
-```filament
-self.evidence_018 = true
-```
-
-### m15_publication_guard_019
-
-```filament
-self.evidence_019 = true
-```
-
-### m15_publication_guard_020
-
-```filament
-self.evidence_020 = true
-```
-
-### m15_publication_guard_021
-
-```filament
-self.evidence_021 = true
-```
-
-### m15_publication_guard_022
-
-```filament
-self.evidence_022 = true
-```
-
-### m15_publication_guard_023
-
-```filament
-self.evidence_023 = true
-```
-
-### m15_publication_guard_024
-
-```filament
-self.evidence_024 = true
-```
-
-### m15_publication_guard_025
-
-```filament
-self.evidence_025 = true
-```
-
-### m15_publication_guard_026
-
-```filament
-self.evidence_026 = true
-```
-
-### m15_publication_guard_027
-
-```filament
-self.evidence_027 = true
-```
-
-### m15_publication_guard_028
-
-```filament
-self.evidence_028 = true
-```
-
-### m15_publication_guard_029
-
-```filament
-self.evidence_029 = true
-```
-
-### m15_publication_guard_030
-
-```filament
-self.evidence_030 = true
-```
-
-### m15_publication_guard_031
-
-```filament
-self.evidence_031 = true
-```
-
-### m15_publication_guard_032
-
-```filament
-self.evidence_032 = true
-```
-
-### m15_publication_guard_033
-
-```filament
-self.evidence_033 = true
-```
-
-### m15_publication_guard_034
-
-```filament
-self.evidence_034 = true
+actor_authorized(self.subject, self.event, self.evidence, self.policy) and
+registration_change_current(self.subject, self.event, self.evidence, self.policy)
 ```
 
 ## Operations
 
-### m15_publication_step_001
+Each operation below is one existing runtime row expanded for its declared source state, input kind and actor. Expansion adds no source row, guard, effect or permission. The source/variant identity remains explicit; the row's target and guard are unchanged.
 
-Source `M15-T01`. Actor Watcher. Trigger E131 `directory.published`. The applied evidence is **G1, G2**. Source effects: Write entries and lease under the generation. The owning requirements specify the permitted effect and its proof obligations.
+### publish_initial__unknown__directory_published__watcher
 
-Pre: m15_publication_guard_001
+Source `M15-T01`, variant `publish_initial`. From `unknown`; input `directory_published`; actor `watcher`; target `fresh`. Exact permitted effects: `write_publication`, `start_publication_lease`. Catalogue emissions: none.
 
-### m15_publication_step_002
+Pre: publish_initial_guard
 
-Source `M15-T02`. Actor Watcher. Trigger E131 `directory.published`. The applied evidence is **G1, G2**. Source effects: Replace entries, extend lease. The owning requirements specify the permitted effect and its proof obligations.
+### publish_replace__fresh__directory_published__watcher
 
-Pre: m15_publication_guard_002
+Source `M15-T02`, variant `publish_replace`. From `fresh`; input `directory_published`; actor `watcher`; target `fresh`. Exact permitted effects: `write_publication`, `start_publication_lease`. Catalogue emissions: none.
 
-### m15_publication_step_003
+Pre: publish_replace_guard
 
-Source `M15-T03`. Actor Watcher. Trigger E131 `directory.published`. The applied evidence is **not G2**. Source effects: None; record duplicate. The owning requirements specify the permitted effect and its proof obligations.
+### publish_stale__fresh__directory_published__watcher
 
-Pre: m15_publication_guard_003
+Source `M15-T03`, variant `publish_stale`. From `fresh`; input `directory_published`; actor `watcher`; target `fresh`. Exact permitted effects: none. Catalogue emissions: none.
 
-### m15_publication_step_004
+Pre: publish_stale_guard
 
-Source `M15-T03`. Actor Watcher. Trigger E131 `directory.published`. The applied evidence is **not G2**. Source effects: None; record duplicate. The owning requirements specify the permitted effect and its proof obligations.
+### publish_stale__expired__directory_published__watcher
 
-Pre: m15_publication_guard_004
+Source `M15-T03`, variant `publish_stale`. From `expired`; input `directory_published`; actor `watcher`; target `expired`. Exact permitted effects: none. Catalogue emissions: none.
 
-### m15_publication_step_005
+Pre: publish_stale_guard
 
-Source `M15-T03`. Actor Watcher. Trigger E131 `directory.published`. The applied evidence is **not G2**. Source effects: None; record duplicate. The owning requirements specify the permitted effect and its proof obligations.
+### publish_stale__refresh_requested__directory_published__watcher
 
-Pre: m15_publication_guard_005
+Source `M15-T03`, variant `publish_stale`. From `refresh_requested`; input `directory_published`; actor `watcher`; target `refresh_requested`. Exact permitted effects: none. Catalogue emissions: none.
 
-### m15_publication_step_006
+Pre: publish_stale_guard
 
-Source `M15-T04`. Actor Relay clock. Trigger E363 `directory.publication_expired`. The applied evidence is **G3**. Source effects: Mark entries not usable for resolution. The owning requirements specify the permitted effect and its proof obligations.
+### publication_expired__fresh__publication_deadline_elapsed__clock
 
-Pre: m15_publication_guard_006
+Source `M15-T04`, variant `publication_expired`. From `fresh`; input `publication_deadline_elapsed`; actor `clock`; target `expired`. Exact permitted effects: `invalidate_publication`. Catalogue emissions: none.
 
-### m15_publication_step_007
+Pre: publication_expired_guard
 
-Source `M15-T05`. Actor Relay resolver. Trigger E132 `directory.refresh_requested`. The applied evidence is **G4**. Source effects: Ask the host's watcher to publish; start P14. The owning requirements specify the permitted effect and its proof obligations.
+### refresh_start__expired__directory_refresh_requested__resolver
 
-Pre: m15_publication_guard_007
+Source `M15-T05`, variant `refresh_start`. From `expired`; input `directory_refresh_requested`; actor `resolver`; target `refresh_requested`. Exact permitted effects: `request_refresh`, `start_refresh_deadline`. Catalogue emissions: `directory_refresh_requested`.
 
-### m15_publication_step_008
+Pre: refresh_start_guard
 
-Source `M15-T05`. Actor Relay resolver. Trigger E132 `directory.refresh_requested`. The applied evidence is **G4**. Source effects: Ask the host's watcher to publish; start P14. The owning requirements specify the permitted effect and its proof obligations.
+### refresh_start__unknown__directory_refresh_requested__resolver
 
-Pre: m15_publication_guard_008
+Source `M15-T05`, variant `refresh_start`. From `unknown`; input `directory_refresh_requested`; actor `resolver`; target `refresh_requested`. Exact permitted effects: `request_refresh`, `start_refresh_deadline`. Catalogue emissions: `directory_refresh_requested`.
 
-### m15_publication_step_009
+Pre: refresh_start_guard
 
-Source `M15-T06`. Actor Watcher. Trigger E131 `directory.published`. The applied evidence is **G1, G2**. Source effects: As T01. The owning requirements specify the permitted effect and its proof obligations.
+### refresh_published__refresh_requested__directory_published__watcher
 
-Pre: m15_publication_guard_009
+Source `M15-T06`, variant `refresh_published`. From `refresh_requested`; input `directory_published`; actor `watcher`; target `fresh`. Exact permitted effects: `write_publication`, `start_publication_lease`, `complete_refresh`. Catalogue emissions: none.
 
-### m15_publication_step_010
+Pre: refresh_published_guard
 
-Source `M15-T08`. Actor Relay resolver. Trigger E132 `directory.refresh_requested`. The applied evidence is **none**. Source effects: None; the open request is shared. The owning requirements specify the permitted effect and its proof obligations.
+### refresh_failed_previous__refresh_requested__directory_refresh_failed__watcher
 
-Pre: m15_publication_guard_010
+Source `M15-T07`, variant `refresh_failed_previous`. From `refresh_requested`; input `directory_refresh_failed`; actor `watcher`; target `expired`. Exact permitted effects: `finish_refresh`. Catalogue emissions: `directory_refresh_failed`.
 
-### m15_publication_step_011
+Pre: refresh_failed_previous_guard
 
-Source `M15-T09`. Actor Watcher. Trigger E133 `directory.refresh_failed`. The applied evidence is **none**. Source effects: Record failure; lease keeps running. The owning requirements specify the permitted effect and its proof obligations.
+### refresh_failed_previous__refresh_requested__directory_refresh_failed__resolver
 
-Pre: m15_publication_guard_011
+Source `M15-T07`, variant `refresh_failed_previous`. From `refresh_requested`; input `directory_refresh_failed`; actor `resolver`; target `expired`. Exact permitted effects: `finish_refresh`. Catalogue emissions: `directory_refresh_failed`.
 
-### m15_publication_step_012
+Pre: refresh_failed_previous_guard
 
-Source `M15-T10`. Actor Watcher. Trigger E131 `directory.published`. The applied evidence is **G1, G2**. Source effects: As T01. The owning requirements specify the permitted effect and its proof obligations.
+### refresh_failed_initial__refresh_requested__directory_refresh_failed__watcher
 
-Pre: m15_publication_guard_012
+Source `M15-T07`, variant `refresh_failed_initial`. From `refresh_requested`; input `directory_refresh_failed`; actor `watcher`; target `unknown`. Exact permitted effects: `finish_refresh`. Catalogue emissions: `directory_refresh_failed`.
 
-### m15_publication_step_013
+Pre: refresh_failed_initial_guard
 
-Source `M15-T07`. Actor Watcher or Relay resolver. Trigger E133 `directory.refresh_failed`. Verified guard: Refresh failed for a previously published generation whose lease is no longer current. This row binds the recorded transition evidence and does not itself permit an external effect.
+### refresh_failed_initial__refresh_requested__directory_refresh_failed__resolver
 
-Pre: m15_publication_guard_013
+Source `M15-T07`, variant `refresh_failed_initial`. From `refresh_requested`; input `directory_refresh_failed`; actor `resolver`; target `unknown`. Exact permitted effects: `finish_refresh`. Catalogue emissions: `directory_refresh_failed`.
 
-### m15_publication_step_014
+Pre: refresh_failed_initial_guard
 
-Source `M15-T07`. Actor Watcher or Relay resolver. Trigger E133 `directory.refresh_failed`. Verified guard: Refresh failed before any verified publication. This row binds the recorded transition evidence and does not itself permit an external effect.
+### refresh_join__refresh_requested__directory_refresh_requested__resolver
 
-Pre: m15_publication_guard_014
+Source `M15-T08`, variant `refresh_join`. From `refresh_requested`; input `directory_refresh_requested`; actor `resolver`; target `refresh_requested`. Exact permitted effects: `join_refresh`. Catalogue emissions: none.
 
-### m15_publication_step_015
+Pre: refresh_join_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E113 `registration.verified`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### refresh_failure_diagnostic__fresh__directory_refresh_failed__watcher
 
-Pre: m15_publication_guard_015
+Source `M15-T09`, variant `refresh_failure_diagnostic`. From `fresh`; input `directory_refresh_failed`; actor `watcher`; target `fresh`. Exact permitted effects: none. Catalogue emissions: none.
 
-### m15_publication_step_016
+Pre: refresh_failure_diagnostic_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E116 `registration.replaced`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### refresh_failure_diagnostic__fresh__directory_refresh_failed__resolver
 
-Pre: m15_publication_guard_016
+Source `M15-T09`, variant `refresh_failure_diagnostic`. From `fresh`; input `directory_refresh_failed`; actor `resolver`; target `fresh`. Exact permitted effects: none. Catalogue emissions: none.
 
-### m15_publication_step_017
+Pre: refresh_failure_diagnostic_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E117 `registration.relinked`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### publish_after_expiry__expired__directory_published__watcher
 
-Pre: m15_publication_guard_017
+Source `M15-T10`, variant `publish_after_expiry`. From `expired`; input `directory_published`; actor `watcher`; target `fresh`. Exact permitted effects: `write_publication`, `start_publication_lease`. Catalogue emissions: none.
 
-### m15_publication_step_018
+Pre: publish_after_expiry_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E119 `registration.retired`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### registration_change__unknown__registration_verified__watcher
 
-Pre: m15_publication_guard_018
+Source `M15-T11`, variant `registration_change`. From `unknown`; input `registration_verified`; actor `watcher`; target `unknown`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
 
-### m15_publication_step_019
+Pre: registration_change_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E120 `registration.pruned`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### registration_change__unknown__registration_expired__watcher
 
-Pre: m15_publication_guard_019
+Source `M15-T11`, variant `registration_change`. From `unknown`; input `registration_expired`; actor `watcher`; target `unknown`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
 
-### m15_publication_step_020
+Pre: registration_change_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E113 `registration.verified`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### registration_change__unknown__registration_replaced__watcher
 
-Pre: m15_publication_guard_020
+Source `M15-T11`, variant `registration_change`. From `unknown`; input `registration_replaced`; actor `watcher`; target `unknown`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
 
-### m15_publication_step_021
+Pre: registration_change_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E116 `registration.replaced`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### registration_change__unknown__registration_relinked__watcher
 
-Pre: m15_publication_guard_021
+Source `M15-T11`, variant `registration_change`. From `unknown`; input `registration_relinked`; actor `watcher`; target `unknown`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
 
-### m15_publication_step_022
+Pre: registration_change_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E117 `registration.relinked`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### registration_change__unknown__registration_retired__watcher
 
-Pre: m15_publication_guard_022
+Source `M15-T11`, variant `registration_change`. From `unknown`; input `registration_retired`; actor `watcher`; target `unknown`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
 
-### m15_publication_step_023
+Pre: registration_change_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E119 `registration.retired`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### registration_change__unknown__registration_pruned__watcher
 
-Pre: m15_publication_guard_023
+Source `M15-T11`, variant `registration_change`. From `unknown`; input `registration_pruned`; actor `watcher`; target `unknown`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
 
-### m15_publication_step_024
+Pre: registration_change_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E120 `registration.pruned`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### registration_change__fresh__registration_verified__watcher
 
-Pre: m15_publication_guard_024
+Source `M15-T11`, variant `registration_change`. From `fresh`; input `registration_verified`; actor `watcher`; target `fresh`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
 
-### m15_publication_step_025
+Pre: registration_change_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E113 `registration.verified`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### registration_change__fresh__registration_expired__watcher
 
-Pre: m15_publication_guard_025
+Source `M15-T11`, variant `registration_change`. From `fresh`; input `registration_expired`; actor `watcher`; target `fresh`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
 
-### m15_publication_step_026
+Pre: registration_change_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E116 `registration.replaced`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### registration_change__fresh__registration_replaced__watcher
 
-Pre: m15_publication_guard_026
+Source `M15-T11`, variant `registration_change`. From `fresh`; input `registration_replaced`; actor `watcher`; target `fresh`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
 
-### m15_publication_step_027
+Pre: registration_change_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E117 `registration.relinked`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### registration_change__fresh__registration_relinked__watcher
 
-Pre: m15_publication_guard_027
+Source `M15-T11`, variant `registration_change`. From `fresh`; input `registration_relinked`; actor `watcher`; target `fresh`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
 
-### m15_publication_step_028
+Pre: registration_change_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E119 `registration.retired`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### registration_change__fresh__registration_retired__watcher
 
-Pre: m15_publication_guard_028
+Source `M15-T11`, variant `registration_change`. From `fresh`; input `registration_retired`; actor `watcher`; target `fresh`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
 
-### m15_publication_step_029
+Pre: registration_change_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E120 `registration.pruned`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### registration_change__fresh__registration_pruned__watcher
 
-Pre: m15_publication_guard_029
+Source `M15-T11`, variant `registration_change`. From `fresh`; input `registration_pruned`; actor `watcher`; target `fresh`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
 
-### m15_publication_step_030
+Pre: registration_change_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E113 `registration.verified`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### registration_change__expired__registration_verified__watcher
 
-Pre: m15_publication_guard_030
+Source `M15-T11`, variant `registration_change`. From `expired`; input `registration_verified`; actor `watcher`; target `expired`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
 
-### m15_publication_step_031
+Pre: registration_change_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E116 `registration.replaced`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### registration_change__expired__registration_expired__watcher
 
-Pre: m15_publication_guard_031
+Source `M15-T11`, variant `registration_change`. From `expired`; input `registration_expired`; actor `watcher`; target `expired`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
 
-### m15_publication_step_032
+Pre: registration_change_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E117 `registration.relinked`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### registration_change__expired__registration_replaced__watcher
 
-Pre: m15_publication_guard_032
+Source `M15-T11`, variant `registration_change`. From `expired`; input `registration_replaced`; actor `watcher`; target `expired`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
 
-### m15_publication_step_033
+Pre: registration_change_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E119 `registration.retired`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### registration_change__expired__registration_relinked__watcher
 
-Pre: m15_publication_guard_033
+Source `M15-T11`, variant `registration_change`. From `expired`; input `registration_relinked`; actor `watcher`; target `expired`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
 
-### m15_publication_step_034
+Pre: registration_change_guard
 
-Source `M15-T11`. Actor Watcher. Trigger E120 `registration.pruned`. Verified guard: Authenticated topology or registration evidence is observed; only a separate E131 changes the published generation. This row binds the recorded transition evidence and does not itself permit an external effect.
+### registration_change__expired__registration_retired__watcher
 
-Pre: m15_publication_guard_034
+Source `M15-T11`, variant `registration_change`. From `expired`; input `registration_retired`; actor `watcher`; target `expired`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
+
+Pre: registration_change_guard
+
+### registration_change__expired__registration_pruned__watcher
+
+Source `M15-T11`, variant `registration_change`. From `expired`; input `registration_pruned`; actor `watcher`; target `expired`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
+
+Pre: registration_change_guard
+
+### registration_change__refresh_requested__registration_verified__watcher
+
+Source `M15-T11`, variant `registration_change`. From `refresh_requested`; input `registration_verified`; actor `watcher`; target `refresh_requested`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
+
+Pre: registration_change_guard
+
+### registration_change__refresh_requested__registration_expired__watcher
+
+Source `M15-T11`, variant `registration_change`. From `refresh_requested`; input `registration_expired`; actor `watcher`; target `refresh_requested`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
+
+Pre: registration_change_guard
+
+### registration_change__refresh_requested__registration_replaced__watcher
+
+Source `M15-T11`, variant `registration_change`. From `refresh_requested`; input `registration_replaced`; actor `watcher`; target `refresh_requested`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
+
+Pre: registration_change_guard
+
+### registration_change__refresh_requested__registration_relinked__watcher
+
+Source `M15-T11`, variant `registration_change`. From `refresh_requested`; input `registration_relinked`; actor `watcher`; target `refresh_requested`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
+
+Pre: registration_change_guard
+
+### registration_change__refresh_requested__registration_retired__watcher
+
+Source `M15-T11`, variant `registration_change`. From `refresh_requested`; input `registration_retired`; actor `watcher`; target `refresh_requested`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
+
+Pre: registration_change_guard
+
+### registration_change__refresh_requested__registration_pruned__watcher
+
+Source `M15-T11`, variant `registration_change`. From `refresh_requested`; input `registration_pruned`; actor `watcher`; target `refresh_requested`. Exact permitted effects: `mark_publication_dirty`. Catalogue emissions: none.
+
+Pre: registration_change_guard
 
 ## States
 
 | State | Description |
 |---|---|
-| Unknown | Declared draft projection state. |
-| Fresh | Declared draft projection state. |
-| RefreshRequested | Declared draft projection state. |
-| Expired | Declared draft projection state. |
+| unknown | Declared subject state with the conditional continuations below. |
+| fresh | Declared subject state with the conditional continuations below. |
+| expired | Declared subject state with the conditional continuations below. |
+| refresh_requested | Declared subject state with the conditional continuations below. |
 
 ## Transitions
 
 | From | To | Trigger | Guard | Emits |
 |---|---|---|---|---|
-| Unknown | Fresh | m15_publication_step_001 | m15_publication_guard_001 | |
-| Fresh | Fresh | m15_publication_step_002 | m15_publication_guard_002 | |
-| Fresh | Fresh | m15_publication_step_003 | m15_publication_guard_003 | |
-| Expired | Expired | m15_publication_step_004 | m15_publication_guard_004 | |
-| RefreshRequested | RefreshRequested | m15_publication_step_005 | m15_publication_guard_005 | |
-| Fresh | Expired | m15_publication_step_006 | m15_publication_guard_006 | |
-| Expired | RefreshRequested | m15_publication_step_007 | m15_publication_guard_007 | |
-| Unknown | RefreshRequested | m15_publication_step_008 | m15_publication_guard_008 | |
-| RefreshRequested | Fresh | m15_publication_step_009 | m15_publication_guard_009 | |
-| RefreshRequested | RefreshRequested | m15_publication_step_010 | m15_publication_guard_010 | |
-| Fresh | Fresh | m15_publication_step_011 | m15_publication_guard_011 | |
-| Expired | Fresh | m15_publication_step_012 | m15_publication_guard_012 | |
-| RefreshRequested | Expired | m15_publication_step_013 | m15_publication_guard_013 | |
-| RefreshRequested | Unknown | m15_publication_step_014 | m15_publication_guard_014 | |
-| Unknown | Unknown | m15_publication_step_015 | m15_publication_guard_015 | |
-| Unknown | Unknown | m15_publication_step_016 | m15_publication_guard_016 | |
-| Unknown | Unknown | m15_publication_step_017 | m15_publication_guard_017 | |
-| Unknown | Unknown | m15_publication_step_018 | m15_publication_guard_018 | |
-| Unknown | Unknown | m15_publication_step_019 | m15_publication_guard_019 | |
-| Fresh | Fresh | m15_publication_step_020 | m15_publication_guard_020 | |
-| Fresh | Fresh | m15_publication_step_021 | m15_publication_guard_021 | |
-| Fresh | Fresh | m15_publication_step_022 | m15_publication_guard_022 | |
-| Fresh | Fresh | m15_publication_step_023 | m15_publication_guard_023 | |
-| Fresh | Fresh | m15_publication_step_024 | m15_publication_guard_024 | |
-| Expired | Expired | m15_publication_step_025 | m15_publication_guard_025 | |
-| Expired | Expired | m15_publication_step_026 | m15_publication_guard_026 | |
-| Expired | Expired | m15_publication_step_027 | m15_publication_guard_027 | |
-| Expired | Expired | m15_publication_step_028 | m15_publication_guard_028 | |
-| Expired | Expired | m15_publication_step_029 | m15_publication_guard_029 | |
-| RefreshRequested | RefreshRequested | m15_publication_step_030 | m15_publication_guard_030 | |
-| RefreshRequested | RefreshRequested | m15_publication_step_031 | m15_publication_guard_031 | |
-| RefreshRequested | RefreshRequested | m15_publication_step_032 | m15_publication_guard_032 | |
-| RefreshRequested | RefreshRequested | m15_publication_step_033 | m15_publication_guard_033 | |
-| RefreshRequested | RefreshRequested | m15_publication_step_034 | m15_publication_guard_034 | |
+| unknown | fresh | publish_initial__unknown__directory_published__watcher | publish_initial_guard |  |
+| fresh | fresh | publish_replace__fresh__directory_published__watcher | publish_replace_guard |  |
+| fresh | fresh | publish_stale__fresh__directory_published__watcher | publish_stale_guard |  |
+| expired | expired | publish_stale__expired__directory_published__watcher | publish_stale_guard |  |
+| refresh_requested | refresh_requested | publish_stale__refresh_requested__directory_published__watcher | publish_stale_guard |  |
+| fresh | expired | publication_expired__fresh__publication_deadline_elapsed__clock | publication_expired_guard |  |
+| expired | refresh_requested | refresh_start__expired__directory_refresh_requested__resolver | refresh_start_guard | E132 |
+| unknown | refresh_requested | refresh_start__unknown__directory_refresh_requested__resolver | refresh_start_guard | E132 |
+| refresh_requested | fresh | refresh_published__refresh_requested__directory_published__watcher | refresh_published_guard |  |
+| refresh_requested | expired | refresh_failed_previous__refresh_requested__directory_refresh_failed__watcher | refresh_failed_previous_guard | E133 |
+| refresh_requested | expired | refresh_failed_previous__refresh_requested__directory_refresh_failed__resolver | refresh_failed_previous_guard | E133 |
+| refresh_requested | unknown | refresh_failed_initial__refresh_requested__directory_refresh_failed__watcher | refresh_failed_initial_guard | E133 |
+| refresh_requested | unknown | refresh_failed_initial__refresh_requested__directory_refresh_failed__resolver | refresh_failed_initial_guard | E133 |
+| refresh_requested | refresh_requested | refresh_join__refresh_requested__directory_refresh_requested__resolver | refresh_join_guard |  |
+| fresh | fresh | refresh_failure_diagnostic__fresh__directory_refresh_failed__watcher | refresh_failure_diagnostic_guard |  |
+| fresh | fresh | refresh_failure_diagnostic__fresh__directory_refresh_failed__resolver | refresh_failure_diagnostic_guard |  |
+| expired | fresh | publish_after_expiry__expired__directory_published__watcher | publish_after_expiry_guard |  |
+| unknown | unknown | registration_change__unknown__registration_verified__watcher | registration_change_guard |  |
+| unknown | unknown | registration_change__unknown__registration_expired__watcher | registration_change_guard |  |
+| unknown | unknown | registration_change__unknown__registration_replaced__watcher | registration_change_guard |  |
+| unknown | unknown | registration_change__unknown__registration_relinked__watcher | registration_change_guard |  |
+| unknown | unknown | registration_change__unknown__registration_retired__watcher | registration_change_guard |  |
+| unknown | unknown | registration_change__unknown__registration_pruned__watcher | registration_change_guard |  |
+| fresh | fresh | registration_change__fresh__registration_verified__watcher | registration_change_guard |  |
+| fresh | fresh | registration_change__fresh__registration_expired__watcher | registration_change_guard |  |
+| fresh | fresh | registration_change__fresh__registration_replaced__watcher | registration_change_guard |  |
+| fresh | fresh | registration_change__fresh__registration_relinked__watcher | registration_change_guard |  |
+| fresh | fresh | registration_change__fresh__registration_retired__watcher | registration_change_guard |  |
+| fresh | fresh | registration_change__fresh__registration_pruned__watcher | registration_change_guard |  |
+| expired | expired | registration_change__expired__registration_verified__watcher | registration_change_guard |  |
+| expired | expired | registration_change__expired__registration_expired__watcher | registration_change_guard |  |
+| expired | expired | registration_change__expired__registration_replaced__watcher | registration_change_guard |  |
+| expired | expired | registration_change__expired__registration_relinked__watcher | registration_change_guard |  |
+| expired | expired | registration_change__expired__registration_retired__watcher | registration_change_guard |  |
+| expired | expired | registration_change__expired__registration_pruned__watcher | registration_change_guard |  |
+| refresh_requested | refresh_requested | registration_change__refresh_requested__registration_verified__watcher | registration_change_guard |  |
+| refresh_requested | refresh_requested | registration_change__refresh_requested__registration_expired__watcher | registration_change_guard |  |
+| refresh_requested | refresh_requested | registration_change__refresh_requested__registration_replaced__watcher | registration_change_guard |  |
+| refresh_requested | refresh_requested | registration_change__refresh_requested__registration_relinked__watcher | registration_change_guard |  |
+| refresh_requested | refresh_requested | registration_change__refresh_requested__registration_retired__watcher | registration_change_guard |  |
+| refresh_requested | refresh_requested | registration_change__refresh_requested__registration_pruned__watcher | registration_change_guard |  |
 
-## Unbound source rows
+## Clock binding scope
 
-| Source row | Disposition |
-|---|---|
-| — | All candidate source rows in this projection are linked. |
+Clock entries name the existing source and consuming input; they create neither an event nor a policy approval. Cancellation is conditional on the selected exact generation/purpose effect, not receipt of a kind alone. Retries, joins, old generations, failed commits and restart retain the original clock identity and start. P13 starts only for committed new complete publication generations; an equal/older input cannot restart it. The shared P14 refresh belongs to the exact host/publication scope and requires an actual approved policy. E133 timeout consumes that original refresh; a watcher failure and a resolver timeout retain their distinct authority.
+
+## Source completeness
+
+This projection binds all 12 existing normalized variants in its M15 publication radius to 41 exact state/input/actor table entries. The source table, accepted owning requirement and actual typed evidence determine authority; this document and its structural validation supply no runtime, provider, policy-approval or coverage evidence.

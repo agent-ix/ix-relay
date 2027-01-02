@@ -54,7 +54,7 @@ impl Relay {
     ///
     /// # Errors
     /// An identity is invalid or relay state is unavailable.
-    #[implements("FR-078-AC-5")]
+    #[implements("FR-078-AC-5", "FR-1575-AC-2", "FR-1576-AC-2")]
     pub fn renew_scoped_codex_wake(
         &mut self,
         program: &str,
@@ -68,28 +68,31 @@ impl Relay {
             return Ok(false);
         }
         let ready = Keys::new(program_prefix).codex_wake_ready_key(&address);
+        let Some(proof) = self.codex_wake_session_cut(coordinator)? else {
+            return Ok(false);
+        };
         let keys = [
-            self.keys.agents_key(),
+            self.keys.machine_authority_key(),
             self.keys.program_doc_key(program),
-            self.keys.directory_key(&coordinator.machine),
         ];
         self.watched_handoff(&keys, |relay| {
             if relay
                 .codex_wake_program_revision(program, &address, coordinator)?
                 .is_none()
-                || !relay.codex_wake_session_current(coordinator)?
+                || !relay.codex_wake_session_at_cut(coordinator, &proof)?
             {
                 return Ok(false);
             }
-            let committed: Option<(String,)> = redis::pipe()
+            let mut transaction = redis::pipe();
+            transaction
                 .atomic()
                 .cmd("SET")
                 .arg(&ready)
                 .arg(scoped_owner(coordinator))
                 .arg("PX")
                 .arg(READY_MS)
-                .query(&mut relay.conn)?;
-            Ok(committed.is_some())
+                .ignore();
+            relay.commit_codex_wake_commands(&transaction, &proof.fences)
         })
     }
 

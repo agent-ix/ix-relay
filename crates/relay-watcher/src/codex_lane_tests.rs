@@ -16,10 +16,12 @@ use std::{
 
 use ix_trace_rs::trace;
 use relay_core::delivery_observation::{DeliveryObservation, DeliveryObserver};
+use relay_core::directory_observation::{SourceAssociation, SourceDomain};
 use relay_core::{
     AgentName, BatchId, HerdrPlaceIds, LaneScope, MachineName, Message, PaneId, Place,
     Registration, Relay, ScopeRef, ScopeRefKind, SessionId, Target,
 };
+use relay_test_support::registration::{NativeRecord, QualifiedRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -554,6 +556,7 @@ fn impatient(panes: Panes, home: &Path) -> Routed<Panes> {
 
 struct Fleet {
     relay: Relay,
+    native: Vec<NativeRecord>,
     herdr: Routed<Panes>,
     daemon: Shared,
     state: WatcherState,
@@ -564,6 +567,13 @@ struct Fleet {
     prefix: String,
     observations: Arc<Mutex<Vec<DeliveryObservation>>>,
     hook_output: Vec<String>,
+}
+
+/// Recipient metadata is fixed before its independently qualified admission.
+enum InitialHome {
+    Own,
+    External(PathBuf),
+    Unknown,
 }
 
 struct EnrollmentTopology<'a>(&'a [Registration]);
@@ -609,11 +619,33 @@ impl Fleet {
 
     /// Lanes registered with their Codex home, or without one.
     fn registered(test: &str, runs: &[Runs], homes: bool) -> Option<Self> {
+        Self::registered_home(
+            test,
+            runs,
+            if homes {
+                InitialHome::Own
+            } else {
+                InitialHome::Unknown
+            },
+            true,
+        )
+    }
+
+    fn registered_home(
+        test: &str,
+        runs: &[Runs],
+        recipient_home: InitialHome,
+        explicit: bool,
+    ) -> Option<Self> {
         let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
             eprintln!("skipping: IX_RELAY_TEST_URL unset (run `make test-redis`)");
             return None;
         };
-        let prefix = format!("test:{}:codex-{test}:", std::process::id());
+        let prefix = format!(
+            "test:{}:codex-{test}:{}:",
+            std::process::id(),
+            Uuid::new_v4()
+        );
         let mut relay = Relay::connect(&url, Duration::from_secs(2))
             .unwrap()
             .with_prefix(&prefix);
@@ -626,7 +658,18 @@ impl Fleet {
                 .parse()
                 .unwrap();
             let pane: PaneId = format!("w1:p{serial}").parse().unwrap();
-            Registration {
+            let association = SourceAssociation {
+                domain: SourceDomain::Herdr,
+                session: session.clone(),
+                address: format!("fixture:work:{tab}").parse().unwrap(),
+                pane: Some(relay_core::registration::PaneLocator {
+                    machine: machine.clone(),
+                    workspace: "w1".parse().unwrap(),
+                    tab: format!("w1:t-{tab}").parse().unwrap(),
+                    pane: pane.clone(),
+                }),
+            };
+            let registration = Registration {
                 name: AgentName::for_session(&machine, &session),
                 machine: machine.clone(),
                 kind: "codex".into(),
@@ -646,12 +689,26 @@ impl Fleet {
                     }),
                 }),
                 last_seen_ms: now,
-            }
+            };
+            (registration, association)
         };
-        let mut lanes: Vec<Registration> = (0..runs.len())
+        let source_facts: Vec<_> = (0..runs.len())
             .map(|at| register(&format!("code-{at}"), at))
             .collect();
-        if homes {
+        let mut lanes: Vec<_> = source_facts
+            .iter()
+            .map(|(registration, _)| registration.clone())
+            .collect();
+        let chosen_home = match recipient_home {
+            InitialHome::Own => Some(home.path().canonicalize().unwrap()),
+            InitialHome::External(path) => Some(path.canonicalize().unwrap()),
+            InitialHome::Unknown => None,
+        };
+        if let Some(chosen_home) = &chosen_home {
+            let user = tempfile::tempdir().unwrap();
+            if !explicit {
+                std::os::unix::fs::symlink(chosen_home, user.path().join(".codex")).unwrap();
+            }
             let topology = relay_ops::find::RealFindHerdr::with_runner(EnrollmentTopology(&lanes));
             lanes = lanes
                 .iter()
@@ -661,18 +718,37 @@ impl Fleet {
                         &machine,
                         lane.session_id.as_ref().unwrap(),
                         Duration::from_secs(2),
-                        Some(home.path().as_os_str().to_owned()),
-                        None,
+                        explicit.then(|| chosen_home.as_os_str().to_owned()),
+                        (!explicit).then(|| user.path().as_os_str().to_owned()),
                     )
                     .unwrap()
                 })
                 .collect();
         }
-        for lane in &lanes {
-            relay_ops::enrollment::enroll(&mut relay, lane).unwrap();
+        let registry = QualifiedRegistry::new(machine.clone());
+        relay = registry.configure(relay);
+        // Native generations and source associations are held independently
+        // before any normal T01/T03/T05 call or directory acquisition.
+        let native: Vec<_> = lanes
+            .iter()
+            .zip(source_facts.into_iter().map(|(_, association)| association))
+            .map(|(lane, association)| {
+                if let Some(home) = &chosen_home {
+                    registry.admit_with_home(
+                        lane.clone(),
+                        association,
+                        None,
+                        home.to_str().unwrap().to_owned(),
+                    )
+                } else {
+                    registry.admit(lane.clone(), association, None)
+                }
+            })
+            .collect();
+        for record in &native {
+            registry.enroll(&mut relay, record);
         }
-        let revision = relay.begin_directory_observation(&machine).unwrap();
-        assert!(relay.publish_directory(&machine, revision, &lanes).unwrap());
+        registry.publish(&mut relay, &lanes);
         for (lane, runs) in lanes.iter().zip(runs) {
             let session = lane.session_id.clone().unwrap();
             daemon.lock().unwrap().threads.insert(
@@ -699,6 +775,7 @@ impl Fleet {
             ));
         Some(Self {
             relay,
+            native,
             herdr,
             daemon,
             state: WatcherState::default(),

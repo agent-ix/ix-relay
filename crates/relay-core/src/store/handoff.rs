@@ -565,6 +565,7 @@ impl Relay {
             entry["_relay"] = serde_json::json!({
                 "original":original,
                 "recipient":recipient.registration.name,
+                "registration_binding":encode(recipient.proof.binding.as_ref().ok_or(Error::HandoffRejected("unique recipient lacks M16 binding"))?),
                 "ticket_handoff":true,
             });
             let event = ReceiptEvent {
@@ -609,7 +610,12 @@ impl Relay {
             if let Some(grant) = grant {
                 grant.record(&mut transaction, &event.event_id, now)?;
             }
-            relay.execute_ticket_handoff(&transaction, grant)?;
+            let mut fences = sender.fences.clone();
+            fences.extend(recipient.fences.clone());
+            relay.execute_machine_handoff(&transaction, &fences).map_err(|error| match grant {
+                Some(grant) if error.is_connection() => grant.outcome_unknown(error),
+                _ => error,
+            })?;
             Ok(original)
         })
     }
@@ -758,7 +764,12 @@ impl Relay {
             if let Some(grant) = grant {
                 grant.record(&mut transaction, &delivery.event_id, now)?;
             }
-            relay.execute_ticket_handoff(&transaction, grant)?;
+            relay
+                .execute_machine_handoff(&transaction, &recipient.fences)
+                .map_err(|error| match grant {
+                    Some(grant) if error.is_connection() => grant.outcome_unknown(error),
+                    _ => error,
+                })?;
             Ok(delivery)
         })
     }
@@ -837,7 +848,7 @@ impl Relay {
 
     pub(super) fn handoff_keys(&self) -> Vec<String> {
         vec![
-            self.keys.agents_key(),
+            self.keys.machine_authority_key(),
             self.keys.lane_scope_key(),
             self.keys.scope_versions_key(),
             self.keys.receipt_stream_key(),
@@ -861,15 +872,7 @@ impl Relay {
     }
 
     pub(super) fn require_delivery_session(&mut self, observed: &DirectoryRecipient) -> Result<()> {
-        let stored: Option<String> = self.conn.get(self.keys.directory_key(&observed.machine))?;
-        let registered = self.agent(&observed.registration.name)?;
-        if stored.as_deref() != Some(&observed.publication)
-            || !registered.is_some_and(|r| {
-                r.session_id == observed.registration.session_id
-                    && r.herdr_pane == observed.registration.herdr_pane
-                    && r.full_address() == observed.registration.full_address()
-            })
-        {
+        if self.directory_proof_times(observed)?.is_none() {
             return Err(Error::HandoffRejected(
                 "session registration changed or expired",
             ));

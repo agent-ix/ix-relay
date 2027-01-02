@@ -8,23 +8,126 @@
     reason = "test code: a failed unwrap/expect is the failure signal"
 )]
 
-use std::{collections::HashSet, num::NonZeroUsize, thread, time::Duration};
-
-use ix_trace_rs::trace;
-use relay_core::{
-    AgentName, CLAUDE_OPERATOR_CLAIM_KIND, CLAUDE_OPERATOR_DISPLACED_KIND, Claim, DirectoryRead,
-    Error, Escalation, EscalationFiling, EscalationStatus, HerdrPlaceIds, HookHealthEntry,
-    IdentityCommit, MachineName, Message, PaneId, PaneRef, Place, PlaceRefresh, Popper,
-    Registration, Relay, SessionId, Target,
+use std::{
+    collections::{BTreeMap, HashSet},
+    num::NonZeroUsize,
+    ops::{Deref, DerefMut},
+    thread,
+    time::Duration,
 };
 
-fn relay(test: &str) -> Option<Relay> {
+use ix_trace_rs::trace;
+use redis::Commands;
+use relay_core::{
+    AgentName, CLAUDE_OPERATOR_CLAIM_KIND, Claim, Error, Escalation, EscalationFiling,
+    EscalationStatus, HerdrPlaceIds, HookHealthEntry, IdentityCommit, MachineName, Message, PaneId,
+    PaneRef, Place, PlaceRefresh, Popper, Registration, Relay, SessionId, Target,
+    directory_observation::{SourceAssociation, SourceDomain},
+};
+use relay_test_support::registration::{NativeRecord, QualifiedRegistry, policies};
+
+struct Store {
+    relay: Relay,
+    url: String,
+    prefix: String,
+    owners: BTreeMap<MachineName, QualifiedRegistry>,
+    records: BTreeMap<AgentName, NativeRecord>,
+}
+impl Store {
+    fn connect(url: &str, prefix: String) -> Self {
+        Self {
+            relay: Relay::connect(url, Duration::from_secs(2))
+                .unwrap()
+                .with_prefix(prefix.clone())
+                .with_machine_policies(policies()),
+            url: url.into(),
+            prefix,
+            owners: BTreeMap::new(),
+            records: BTreeMap::new(),
+        }
+    }
+    fn enroll(&mut self, registration: Registration, source: SourceAssociation) -> NativeRecord {
+        self.enroll_source(registration, source, None)
+    }
+    fn enroll_with_home(
+        &mut self,
+        registration: Registration,
+        source: SourceAssociation,
+        home: &str,
+    ) -> NativeRecord {
+        self.enroll_source(registration, source, Some(home))
+    }
+    fn enroll_source(
+        &mut self,
+        registration: Registration,
+        source: SourceAssociation,
+        home: Option<&str>,
+    ) -> NativeRecord {
+        let owner = self
+            .owners
+            .entry(registration.machine.clone())
+            .or_insert_with(|| QualifiedRegistry::new(registration.machine.clone()));
+        self.relay = owner.configure(
+            Relay::connect(&self.url, Duration::from_secs(2))
+                .unwrap()
+                .with_prefix(self.prefix.clone()),
+        );
+        let record = match home {
+            Some(home) => owner.admit_with_home(registration, source, None, home.into()),
+            None => owner.admit(registration, source, None),
+        };
+        owner.enroll(&mut self.relay, &record);
+        self.records
+            .insert(record.registration.name.clone(), record.clone());
+        let candidates: Vec<_> = self
+            .records
+            .values()
+            .filter(|candidate| candidate.registration.machine == record.registration.machine)
+            .map(|candidate| candidate.registration.clone())
+            .collect();
+        owner.publish(&mut self.relay, &candidates);
+        record
+    }
+    fn relocate(&mut self, registration: Registration, source: SourceAssociation) {
+        let owner = self.owners.get(&registration.machine).unwrap();
+        let record = owner.relocate(&mut self.relay, registration, source);
+        self.records
+            .insert(record.registration.name.clone(), record);
+    }
+}
+impl Deref for Store {
+    type Target = Relay;
+    fn deref(&self) -> &Relay {
+        &self.relay
+    }
+}
+impl DerefMut for Store {
+    fn deref_mut(&mut self) -> &mut Relay {
+        &mut self.relay
+    }
+}
+
+fn relay(test: &str) -> Option<Store> {
     let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
         eprintln!("skipping {test}: IX_RELAY_TEST_URL unset (run `make test-redis`)");
         return None;
     };
-    let relay = Relay::connect(&url, Duration::from_secs(2)).expect("connect to test redis");
-    Some(relay.with_prefix(format!("test:{}:{test}:", std::process::id())))
+    Some(Store::connect(
+        &url,
+        format!("test:{}:{test}:", std::process::id()),
+    ))
+}
+
+fn retain_dead_letter_rounds(store: &mut Store, rounds: usize) {
+    for _ in 0..rounds {
+        let mut cursor = 0;
+        loop {
+            cursor = store.retain_dead_letters(cursor).unwrap();
+            if cursor == 0 {
+                break;
+            }
+        }
+    }
 }
 
 /// A hook's claim: what these pops are for; nothing here waits for a lease.
@@ -33,33 +136,354 @@ fn hook() -> Claim {
 }
 
 fn name(s: &str) -> AgentName {
-    s.parse().unwrap()
+    if s.starts_with("session/") {
+        return s.parse().unwrap();
+    }
+    AgentName::for_session(
+        &"node-a".parse().unwrap(),
+        &format!("sid-{s}").parse().unwrap(),
+    )
 }
 
-fn register(relay: &mut Relay, n: &str) {
-    relay
-        .register(&Registration {
-            name: name(n),
-            machine: "node-a".parse().unwrap(),
-            kind: "claude".into(),
-            session_id: Some(format!("sid-{n}").parse().unwrap()),
-            cwd: Some("/work".into()),
-            codex_home: None,
-            herdr_pane: Some(format!("w1:p-{n}").parse().unwrap()),
-            place: None,
-            last_seen_ms: 1,
-        })
-        .unwrap();
+fn register(relay: &mut Store, n: &str) {
+    let registration = reg_at(n, &format!("sid-{n}"), &format!("w1:p-{n}"));
+    relay.enroll(
+        registration,
+        source(
+            "node-a",
+            &format!("sid-{n}"),
+            &format!("w1:p-{n}"),
+            "store",
+            n,
+        ),
+    );
+}
+
+fn source(
+    machine: &str,
+    session: &str,
+    pane: &str,
+    workspace: &str,
+    tab: &str,
+) -> SourceAssociation {
+    SourceAssociation {
+        domain: SourceDomain::Herdr,
+        session: session.parse().unwrap(),
+        address: format!("{machine}:{workspace}:{tab}").parse().unwrap(),
+        pane: Some(relay_core::registration::PaneLocator {
+            machine: machine.parse().unwrap(),
+            workspace: "w1".parse().unwrap(),
+            tab: format!("w1:t-{pane}").parse().unwrap(),
+            pane: pane.parse().unwrap(),
+        }),
+    }
 }
 
 fn eid(s: &str) -> relay_core::EscalationId {
     s.parse().unwrap()
 }
 
+fn m22_purge_script() -> String {
+    [
+        include_str!("../src/store/lua/common.lua"),
+        include_str!("../src/store/lua/receipt_core.lua"),
+        include_str!("../src/store/lua/receipts.lua"),
+        include_str!("../src/store/lua/m22_purge_reported.lua"),
+    ]
+    .join("\n")
+}
+
+fn eval_m22_purge(
+    raw: &mut redis::Connection,
+    script: &str,
+    dead: &str,
+    meta: &str,
+    stream: &str,
+    entry: &str,
+    id: &str,
+    now_ms: i64,
+) -> i64 {
+    redis::cmd("EVAL")
+        .arg(script)
+        .arg(2)
+        .arg(dead)
+        .arg(meta)
+        .arg(entry)
+        .arg(id)
+        .arg(now_ms)
+        .arg(30 * 24 * 60 * 60 * 1_000_i64)
+        .arg(relay_core::DEAD_LETTER_CAP)
+        .arg(serde_json::json!({"event_type":"E140 retention.expired"}).to_string())
+        .arg("sender")
+        .arg("recipient")
+        .arg("recipient")
+        .arg(0)
+        .arg(stream)
+        .arg(meta)
+        .query(raw)
+        .unwrap()
+}
+
+#[test]
+#[trace("FR-1585-M22-T10", "FR-1585-M22-T11")]
+fn m22_report_cursor_resumes_after_restart_across_multiple_pages() {
+    let Some(mut store) = relay("m22-report-cursor-restart") else {
+        return;
+    };
+    let recipient = name("m22-report-cursor");
+    let dead = format!("{}deadletter:{recipient}", store.prefix);
+    let meta = format!("{}receipt-meta", store.prefix);
+    let mut raw = redis::Client::open(store.url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let _: usize = raw.rpush(&dead, vec![b'x'; 512 * 1024 + 1]).unwrap();
+    let _: usize = raw.rpush(&dead, vec![b'y'; 512 * 1024 + 1]).unwrap();
+    let mut rows = redis::pipe();
+    for index in 0..130 {
+        rows.cmd("RPUSH")
+            .arg(&dead)
+            .arg(format!("corrupt-m22-row-{index}"))
+            .ignore();
+    }
+    rows.query::<()>(&mut raw).unwrap();
+
+    retain_dead_letter_rounds(&mut store, 1);
+    let report_keys: Vec<String> = raw.hkeys(&meta).unwrap();
+    assert_eq!(
+        report_keys
+            .iter()
+            .filter(|key| {
+                key.starts_with("m22:report:undecodable:")
+                    || key.starts_with("m22:report:oversized:")
+            })
+            .count(),
+        1,
+        "one oversized corrupt row is isolated in its own bounded page"
+    );
+    assert_eq!(
+        report_keys
+            .iter()
+            .filter(|key| key.starts_with("m22:report:oversized:"))
+            .count(),
+        1,
+        "oversized data uses its fail-closed marker namespace"
+    );
+    let _: usize = raw.rpush(&dead, "appended-during-report-a").unwrap();
+
+    let url = store.url.clone();
+    let prefix = store.prefix.clone();
+    drop(store);
+    let mut restarted = Store::connect(&url, prefix);
+    retain_dead_letter_rounds(&mut restarted, 1);
+    let report_keys: Vec<String> = raw.hkeys(&meta).unwrap();
+    assert_eq!(
+        report_keys
+            .iter()
+            .filter(|key| {
+                key.starts_with("m22:report:undecodable:")
+                    || key.starts_with("m22:report:oversized:")
+            })
+            .count(),
+        2,
+        "the second oversized row advances by one and does not starve later rows"
+    );
+    let _: usize = raw.rpush(&dead, "appended-during-report-b").unwrap();
+    retain_dead_letter_rounds(&mut restarted, 1);
+    let report_keys: Vec<String> = raw.hkeys(&meta).unwrap();
+    assert_eq!(
+        report_keys
+            .iter()
+            .filter(|key| {
+                key.starts_with("m22:report:undecodable:")
+                    || key.starts_with("m22:report:oversized:")
+            })
+            .count(),
+        130,
+        "the report pass advances through its captured high-water mark"
+    );
+    retain_dead_letter_rounds(&mut restarted, 1);
+    let report_keys: Vec<String> = raw.hkeys(&meta).unwrap();
+    assert_eq!(
+        report_keys
+            .iter()
+            .filter(|key| {
+                key.starts_with("m22:report:undecodable:")
+                    || key.starts_with("m22:report:oversized:")
+            })
+            .count(),
+        132,
+        "appends wait until the next report pass"
+    );
+    retain_dead_letter_rounds(&mut restarted, 2);
+    retain_dead_letter_rounds(&mut restarted, 2);
+    retain_dead_letter_rounds(&mut restarted, 4);
+    let report_keys: Vec<String> = raw.hkeys(&meta).unwrap();
+    assert_eq!(
+        report_keys
+            .iter()
+            .filter(|key| {
+                key.starts_with("m22:report:undecodable:")
+                    || key.starts_with("m22:report:oversized:")
+            })
+            .count(),
+        134,
+        "the next high-water pass observes arrivals that followed the prior snapshot"
+    );
+}
+
+#[test]
+#[trace("FR-1585-M22-T12")]
+fn m22_purge_cursor_revisits_rows_shifted_by_removal() {
+    let Some(mut store) = relay("m22-purge-cursor-shift") else {
+        return;
+    };
+    let recipient = name("m22-purge-cursor");
+    let sender = name("m22-purge-sender");
+    let dead = format!("{}deadletter:{recipient}", store.prefix);
+    let meta = format!("{}receipt-meta", store.prefix);
+    let cursor_key = format!("m22:cursor:{recipient}");
+    let mut raw = redis::Client::open(store.url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let mut setup = redis::pipe();
+    for index in 0..relay_core::DEAD_LETTER_CAP {
+        setup
+            .cmd("RPUSH")
+            .arg(&dead)
+            .arg(format!("corrupt-shift-row-{index}"))
+            .ignore();
+    }
+    for id in ["m22-shift-one", "m22-shift-two"] {
+        let entry = serde_json::json!({
+            "from": sender.to_string(),
+            "to": {"Agent": recipient.to_string()},
+            "text": id,
+            "sent_at_ms": 1,
+            "forwarded": false,
+            "_relay": {"original": id, "recipient": recipient.to_string()}
+        })
+        .to_string();
+        setup.cmd("RPUSH").arg(&dead).arg(entry).ignore();
+        setup
+            .cmd("HSET")
+            .arg(&meta)
+            .arg(format!("m22:report:{id}"))
+            .arg(
+                serde_json::json!({
+                    "event_type":"M22-T11 sender_unreachable",
+                    "state":"sender_unreachable",
+                    "original_id":id,
+                    "sender":sender.to_string(),
+                    "recipient":recipient.to_string(),
+                    "reason":"test",
+                    "retained_at_ms":0,
+                    "reported_at_ms":0,
+                    "notification_id":null
+                })
+                .to_string(),
+            )
+            .ignore();
+    }
+    setup
+        .cmd("HSET")
+        .arg(&meta)
+        .arg(&cursor_key)
+        .arg(format!(
+            "{{\"phase\":\"purge\",\"offset\":0,\"purge_remaining\":{}}}",
+            relay_core::DEAD_LETTER_CAP + 2
+        ))
+        .ignore();
+    setup.query::<()>(&mut raw).unwrap();
+
+    retain_dead_letter_rounds(&mut store, 1);
+    for id in ["m22-shift-one", "m22-shift-two"] {
+        assert!(
+            raw.hexists::<_, _, bool>(&meta, format!("m22:tombstone:{id}"))
+                .unwrap()
+        );
+    }
+    let first: Vec<u8> = redis::cmd("LINDEX")
+        .arg(&dead)
+        .arg(0)
+        .query(&mut raw)
+        .unwrap();
+    assert_eq!(first, b"corrupt-shift-row-0");
+    let cursor: String = raw.hget(&meta, &cursor_key).unwrap();
+    let cursor: serde_json::Value = serde_json::from_str(&cursor).unwrap();
+    assert_eq!(cursor["phase"], "purge");
+    assert_eq!(
+        cursor["offset"], 0,
+        "removal keeps the next scan at shifted rows"
+    );
+    assert_eq!(
+        cursor["purge_remaining"],
+        relay_core::DEAD_LETTER_CAP - 126,
+        "the fixed snapshot decreases by every row scanned in the reverse page"
+    );
+}
+
+#[test]
+#[trace("FR-1585-M22-T12")]
+fn m22_purge_cursor_finishes_snapshot_under_appends() {
+    let Some(mut store) = relay("m22-purge-cursor-appends") else {
+        return;
+    };
+    let recipient = name("m22-purge-cursor-appends");
+    let dead = format!("{}deadletter:{recipient}", store.prefix);
+    let meta = format!("{}receipt-meta", store.prefix);
+    let cursor_key = format!("m22:cursor:{recipient}");
+    let mut raw = redis::Client::open(store.url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let mut setup = redis::pipe();
+    for index in 0..129 {
+        setup
+            .cmd("RPUSH")
+            .arg(&dead)
+            .arg(format!("purge-snapshot-row-{index}"))
+            .ignore();
+    }
+    setup
+        .cmd("HSET")
+        .arg(&meta)
+        .arg(&cursor_key)
+        .arg(r#"{"phase":"purge","offset":0,"purge_remaining":129}"#)
+        .ignore();
+    setup.query::<()>(&mut raw).unwrap();
+
+    retain_dead_letter_rounds(&mut store, 1);
+    let cursor: String = raw.hget(&meta, &cursor_key).unwrap();
+    let cursor: serde_json::Value = serde_json::from_str(&cursor).unwrap();
+    assert_eq!(cursor["phase"], "purge");
+    assert_eq!(cursor["purge_remaining"], 1);
+
+    let mut arrivals = redis::pipe();
+    for index in 0..128 {
+        arrivals
+            .cmd("RPUSH")
+            .arg(&dead)
+            .arg(format!("purge-arrival-{index}"))
+            .ignore();
+    }
+    arrivals.query::<()>(&mut raw).unwrap();
+    retain_dead_letter_rounds(&mut store, 1);
+    let cursor: String = raw.hget(&meta, &cursor_key).unwrap();
+    let cursor: serde_json::Value = serde_json::from_str(&cursor).unwrap();
+    assert_eq!(cursor["phase"], "report");
+    assert_eq!(cursor["report_end"], 257);
+}
+
 fn msg(from: &str, to: &str, text: &str, at: i64) -> Message {
     Message {
         from: name(from),
-        to: to.parse().unwrap(),
+        to: if to == "all" {
+            Target::All
+        } else {
+            Target::Agent(name(to))
+        },
         text: text.into(),
         sent_at_ms: at,
         forwarded: false,
@@ -93,6 +517,391 @@ fn a_sent_message_is_popped_exactly_once_in_order() {
             .unwrap()
             .messages
             .is_empty()
+    );
+}
+
+#[test]
+#[trace(
+    "FR-1585-AC-4",
+    "FR-1585-M22-T10",
+    "FR-1585-M22-T12",
+    "FR-1585-M22-T13"
+)]
+fn ordinary_replay_request_is_durable_but_does_not_mint_authority_or_enqueue() {
+    let Some(mut store) = relay("m22-replay-request") else {
+        return;
+    };
+    let sender = reg_at("sender", "sid-m22-sender", "w1:p-m22-sender");
+    let recipient = reg_at("recipient", "sid-m22-recipient", "w1:p-m22-recipient");
+    store.enroll(
+        sender.clone(),
+        source(
+            "node-a",
+            "sid-m22-sender",
+            "w1:p-m22-sender",
+            "store",
+            "sender",
+        ),
+    );
+    store.enroll(
+        recipient.clone(),
+        source(
+            "node-a",
+            "sid-m22-recipient",
+            "w1:p-m22-recipient",
+            "store",
+            "recipient",
+        ),
+    );
+    let sender_address = sender.full_address().unwrap();
+    store
+        .send_once(
+            &Message {
+                from: sender_address.to_string().parse().unwrap(),
+                to: Target::Agent(recipient.name.clone()),
+                text: "retained original".into(),
+                sent_at_ms: 1,
+                forwarded: false,
+                assignment: None,
+            },
+            "m22-send-once-original",
+        )
+        .unwrap();
+    let original_id = store.log_tail_id().unwrap();
+    let popped = store
+        .pop_inbox_budget(
+            &recipient.name,
+            NonZeroUsize::new(1).unwrap(),
+            10_000,
+            hook(),
+        )
+        .unwrap();
+    let batch = popped.batch.unwrap();
+    assert_eq!(
+        store
+            .dead_letter_batch(
+                &recipient.name,
+                batch,
+                Popper::Hook,
+                relay_core::receipts::DeadLetterReason::DeliveryUnconfirmed,
+            )
+            .unwrap(),
+        1
+    );
+
+    assert!(
+        store
+            .request_ordinary_replay(&sender.name, &original_id)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .request_ordinary_replay(&sender.name, &original_id)
+            .unwrap()
+    );
+    assert_eq!(store.inbox_len(&recipient.name).unwrap(), 0);
+    let mut raw = redis::Client::open(store.url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let stored: String = raw
+        .hget(
+            format!("{}receipt-meta", store.prefix),
+            format!("m22:replay-request:{original_id}"),
+        )
+        .unwrap();
+    let request: relay_core::ReplayRequest = serde_json::from_str(&stored).unwrap();
+    assert_eq!(request.original_id, original_id);
+    assert_eq!(request.requester, sender_address);
+    assert_eq!(request.recipient, recipient.full_address().unwrap());
+    assert_eq!(
+        request.valid_for_ms,
+        relay_core::validity::DEFAULT_VALIDITY_MS
+    );
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&stored)
+            .unwrap()
+            .get("retained_message")
+            .is_none()
+    );
+
+    retain_dead_letter_rounds(&mut store, 32);
+    assert_eq!(store.publish_validity_notices().unwrap(), 1);
+    let notices = store
+        .peek_inbox(&sender.name, NonZeroUsize::new(10).unwrap())
+        .unwrap();
+    assert_eq!(notices.messages.len(), 1);
+    assert!(notices.messages[0].text.contains(&original_id));
+    assert_eq!(
+        store
+            .dead_letters(&recipient.name, NonZeroUsize::new(10).unwrap())
+            .unwrap()
+            .messages
+            .len(),
+        1,
+        "a freshly reported row is younger than P12"
+    );
+
+    let report_key = format!("m22:report:{original_id}/1");
+    let report_raw: String = raw
+        .hget(format!("{}receipt-meta", store.prefix), &report_key)
+        .unwrap();
+    let mut report: serde_json::Value = serde_json::from_str(&report_raw).unwrap();
+    report["retained_at_ms"] = serde_json::json!(0);
+    let _: usize = raw
+        .hset(
+            format!("{}receipt-meta", store.prefix),
+            &report_key,
+            serde_json::to_string(&report).unwrap(),
+        )
+        .unwrap();
+    retain_dead_letter_rounds(&mut store, 32);
+    assert_eq!(
+        store
+            .dead_letters(&recipient.name, NonZeroUsize::new(10).unwrap())
+            .unwrap()
+            .messages
+            .len(),
+        1,
+        "age alone cannot evict one of the newest 10,000 rows"
+    );
+    let retained_entry: Vec<u8> = redis::cmd("LINDEX")
+        .arg(format!("{}deadletter:{}", store.prefix, recipient.name))
+        .arg(0)
+        .query(&mut raw)
+        .unwrap();
+    let (seconds, micros): (i64, i64) = redis::cmd("TIME").query(&mut raw).unwrap();
+    report["retained_at_ms"] = serde_json::json!(seconds * 1_000 + micros / 1_000);
+    let recent_report = serde_json::to_string(&report).unwrap();
+    let _: usize = raw
+        .hset(
+            format!("{}receipt-meta", store.prefix),
+            &report_key,
+            &recent_report,
+        )
+        .unwrap();
+    let _: usize = raw
+        .lpush(
+            format!("{}deadletter:{}", store.prefix, recipient.name),
+            "undecodable retained row",
+        )
+        .unwrap();
+    let mut over_count = redis::pipe();
+    for _ in 0..relay_core::DEAD_LETTER_CAP {
+        over_count
+            .cmd("RPUSH")
+            .arg(format!("{}deadletter:{}", store.prefix, recipient.name))
+            .arg("undecodable retained record")
+            .ignore();
+    }
+    over_count.query::<()>(&mut raw).unwrap();
+    retain_dead_letter_rounds(&mut store, 32);
+    let dead_count: usize = raw
+        .llen(format!("{}deadletter:{}", store.prefix, recipient.name))
+        .unwrap();
+    assert_eq!(dead_count, relay_core::DEAD_LETTER_CAP + 2);
+    let still_retained: Vec<u8> = redis::cmd("LINDEX")
+        .arg(format!("{}deadletter:{}", store.prefix, recipient.name))
+        .arg(1)
+        .query(&mut raw)
+        .unwrap();
+    assert_eq!(still_retained, retained_entry, "count alone does not purge");
+    let _: usize = raw
+        .hdel(format!("{}receipt-meta", store.prefix), &report_key)
+        .unwrap();
+    retain_dead_letter_rounds(&mut store, 32);
+    let still_unreported: Vec<u8> = redis::cmd("LINDEX")
+        .arg(format!("{}deadletter:{}", store.prefix, recipient.name))
+        .arg(1)
+        .query(&mut raw)
+        .unwrap();
+    assert_eq!(still_unreported, retained_entry, "no report means no purge");
+    report["retained_at_ms"] = serde_json::json!(0);
+    let _: usize = raw
+        .hset(
+            format!("{}receipt-meta", store.prefix),
+            &report_key,
+            serde_json::to_string(&report).unwrap(),
+        )
+        .unwrap();
+    retain_dead_letter_rounds(&mut store, 32);
+    let dead_count: usize = raw
+        .llen(format!("{}deadletter:{}", store.prefix, recipient.name))
+        .unwrap();
+    assert_eq!(dead_count, relay_core::DEAD_LETTER_CAP + 1);
+    let first: Vec<u8> = redis::cmd("LINDEX")
+        .arg(format!("{}deadletter:{}", store.prefix, recipient.name))
+        .arg(0)
+        .query(&mut raw)
+        .unwrap();
+    assert_eq!(first, b"undecodable retained row");
+    let tombstone: String = raw
+        .hget(
+            format!("{}receipt-meta", store.prefix),
+            format!("m22:tombstone:{original_id}/1"),
+        )
+        .unwrap();
+    let tombstone: serde_json::Value = serde_json::from_str(&tombstone).unwrap();
+    assert_eq!(tombstone["event_type"], "E140 retention.expired");
+    let original_history: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
+        .arg(format!("{}log", store.prefix))
+        .arg(&original_id)
+        .arg(&original_id)
+        .query(&mut raw)
+        .unwrap();
+    assert_eq!(original_history.ids.len(), 1, "history is preserved");
+}
+
+#[test]
+#[trace("FR-1585-AC-4", "FR-1585-M22-T12")]
+fn m22_purge_requires_report_age_and_count_with_inclusive_age_boundary() {
+    let Some(store) = relay("m22-purge-boundaries") else {
+        return;
+    };
+    let mut raw = redis::Client::open(store.url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let dead = format!("{}deadletter:recipient", store.prefix);
+    let meta = format!("{}receipt-meta", store.prefix);
+    let stream = format!("{}receipt-stream", store.prefix);
+    let script = m22_purge_script();
+    let age = 30 * 24 * 60 * 60 * 1_000_i64;
+    let old = 1_000_i64;
+    let boundary = old + age;
+    let _: String = redis::cmd("XADD")
+        .arg(&stream)
+        .arg("*")
+        .arg("event")
+        .arg("{}")
+        .query(&mut raw)
+        .unwrap();
+
+    let marker = |id: &str, state: &str, retained_at_ms: i64| {
+        serde_json::json!({
+            "event_type":"M22-T11 sender_reported",
+            "state":state,
+            "original_id":id,
+            "sender":"sender",
+            "recipient":"recipient",
+            "reason":"test",
+            "retained_at_ms":retained_at_ms,
+            "reported_at_ms":1,
+            "notification_id":null
+        })
+        .to_string()
+    };
+    let push_filler = |raw: &mut redis::Connection, count: usize, label: &str| {
+        let mut pipe = redis::pipe();
+        for index in 0..count {
+            pipe.cmd("RPUSH")
+                .arg(&dead)
+                .arg(format!("{label}-{index}"))
+                .ignore();
+        }
+        pipe.query::<()>(raw).unwrap();
+    };
+
+    let equality_id = "m22-boundary/equality";
+    let equality_entry = "equality-original";
+    let _: usize = raw
+        .hset(
+            &meta,
+            format!("m22:report:{equality_id}"),
+            marker(equality_id, "reported", old),
+        )
+        .unwrap();
+    let _: usize = raw.rpush(&dead, equality_entry).unwrap();
+    push_filler(&mut raw, relay_core::DEAD_LETTER_CAP, "equal-filler");
+    assert_eq!(
+        eval_m22_purge(
+            &mut raw,
+            &script,
+            &dead,
+            &meta,
+            &stream,
+            equality_entry,
+            equality_id,
+            boundary - 1
+        ),
+        0,
+        "one millisecond before P12 is retained even above the count threshold"
+    );
+    assert_eq!(
+        eval_m22_purge(
+            &mut raw,
+            &script,
+            &dead,
+            &meta,
+            &stream,
+            equality_entry,
+            equality_id,
+            boundary
+        ),
+        1,
+        "the age boundary is inclusive once the count boundary is also crossed"
+    );
+
+    let count_id = "m22-boundary/count-only";
+    let count_entry = "count-only-original";
+    let _: usize = redis::cmd("DEL").arg(&dead).query(&mut raw).unwrap();
+    let _: usize = raw
+        .hset(
+            &meta,
+            format!("m22:report:{count_id}"),
+            marker(count_id, "reported", old),
+        )
+        .unwrap();
+    let _: usize = raw.rpush(&dead, count_entry).unwrap();
+    push_filler(&mut raw, relay_core::DEAD_LETTER_CAP - 1, "count-filler");
+    assert_eq!(
+        eval_m22_purge(
+            &mut raw,
+            &script,
+            &dead,
+            &meta,
+            &stream,
+            count_entry,
+            count_id,
+            boundary
+        ),
+        0,
+        "age alone cannot purge at exactly the newest-row cap"
+    );
+    let _: usize = raw.rpush(&dead, "count-threshold-crossed").unwrap();
+    assert_eq!(
+        eval_m22_purge(
+            &mut raw,
+            &script,
+            &dead,
+            &meta,
+            &stream,
+            count_entry,
+            count_id,
+            boundary
+        ),
+        1,
+        "both age and count permit purge"
+    );
+
+    let unreported_id = "m22-boundary/not-reported";
+    let unreported_entry = "unreported-original";
+    let _: usize = redis::cmd("DEL").arg(&dead).query(&mut raw).unwrap();
+    let _: usize = raw.rpush(&dead, unreported_entry).unwrap();
+    push_filler(&mut raw, relay_core::DEAD_LETTER_CAP, "unreported-filler");
+    assert_eq!(
+        eval_m22_purge(
+            &mut raw,
+            &script,
+            &dead,
+            &meta,
+            &stream,
+            unreported_entry,
+            unreported_id,
+            boundary
+        ),
+        0,
+        "age and count do not permit purge without the report marker"
     );
 }
 
@@ -248,8 +1057,12 @@ fn pop_inbox_returns_good_messages_and_reports_bad_ones() {
     let url = std::env::var("IX_RELAY_TEST_URL").unwrap();
     let prefix = format!("test:{}:badentry:", std::process::id());
     let mut raw = redis::Client::open(url).unwrap().get_connection().unwrap();
-    let _: () =
-        redis::Commands::rpush(&mut raw, format!("{prefix}inbox:tl-lead"), "not json").unwrap();
+    let _: () = redis::Commands::rpush(
+        &mut raw,
+        format!("{prefix}inbox:{}", name("tl-lead")),
+        "not json",
+    )
+    .unwrap();
 
     r.send(&msg("qsl-lead", "tl-lead", "also-good", 2)).unwrap();
 
@@ -265,6 +1078,27 @@ fn pop_inbox_returns_good_messages_and_reports_bad_ones() {
     );
     assert_eq!(popped.rejected.len(), 1);
     assert!(matches!(&popped.rejected[0], Error::Decode { .. }));
+    assert_eq!(r.inflight_len(&name("tl-lead")).unwrap(), 2);
+    let dead = r
+        .dead_letters(&name("tl-lead"), NonZeroUsize::new(10).unwrap())
+        .unwrap();
+    assert!(dead.messages.is_empty());
+    assert_eq!(
+        dead.rejected.len(),
+        1,
+        "raw corrupt entry stays inspectable"
+    );
+    let mut redis_conn = redis::Client::open(r.url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let raw: Vec<Vec<u8>> = redis::cmd("LRANGE")
+        .arg(format!("{prefix}deadletter:{}", name("tl-lead")))
+        .arg(0)
+        .arg(-1)
+        .query(&mut redis_conn)
+        .unwrap();
+    assert_eq!(raw, [b"not json".to_vec()]);
 }
 
 #[test]
@@ -448,19 +1282,25 @@ fn send_refuses_text_over_the_byte_cap() {
 }
 
 #[test]
-fn registering_twice_replaces_the_entry() {
+#[trace("FR-1576-AC-4")]
+fn a_changed_session_cannot_replace_an_admitted_immutable_queue() {
     let Some(mut r) = relay("who") else { return };
     register(&mut r, "tl-lead");
     register(&mut r, "qsl-lead");
-    let mut again = r.agents().unwrap().registrations.remove(1);
+    let original = r.agents().unwrap().registrations;
+    let mut again = r
+        .records
+        .get(&name("tl-lead"))
+        .unwrap()
+        .registration
+        .clone();
     again.session_id = Some("new".parse().unwrap());
-    r.register(&again).unwrap();
-    let who = r.agents().unwrap().registrations;
-    assert_eq!(
-        who.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
-        ["qsl-lead", "tl-lead"]
+    assert!(
+        matches!(r.register(&again), Err(Error::Machine(ref refusal))
+        if refusal.code == relay_core::machine::RejectionCode::EvidenceUnknown)
     );
-    assert_eq!(who[1].session_id.as_ref().map(|v| v.as_str()), Some("new"));
+    assert_eq!(r.agents().unwrap().registrations, original);
+    assert_eq!(r.inbox_len(&name("tl-lead")).unwrap(), 0);
 }
 
 #[test]
@@ -489,7 +1329,10 @@ fn session_name_round_trips_through_commit_identity() {
     remember_session(&mut r, "sid-1", "qsl-lead");
     assert_eq!(
         r.probe_session(&"sid-1".parse().unwrap()).unwrap().name,
-        Some(name("qsl-lead"))
+        Some(AgentName::for_session(
+            &"node-a".parse().unwrap(),
+            &"sid-1".parse().unwrap()
+        ))
     );
     // A different, never-remembered session id is still unknown.
     assert_eq!(
@@ -500,7 +1343,7 @@ fn session_name_round_trips_through_commit_identity() {
 
 #[trace("FR-074-AC-1")]
 #[test]
-fn operator_socket_claim_replaces_address_owner_and_keeps_the_old_queue_record() {
+fn unqualified_operator_socket_claim_preserves_the_original_owner_and_custody() {
     let Some(mut r) = relay("operator-socket-claim") else {
         return;
     };
@@ -539,50 +1382,81 @@ fn operator_socket_claim_replaces_address_owner_and_keeps_the_old_queue_record()
         place: old.place.clone(),
         last_seen_ms: 20,
     };
-    r.commit_identity(&IdentityCommit {
-        registration: Some(old.clone()),
-        session_name: Some((old.session_id.clone().unwrap(), old.name.clone())),
-        ..Default::default()
+    let mut default = Relay::connect(&r.url, Duration::from_secs(2))
+        .unwrap()
+        .with_prefix(r.prefix.clone());
+    assert!(
+        matches!(default.claim_socket_placement(&old, &claimed), Err(Error::Machine(ref refusal))
+        if refusal.code == relay_core::machine::RejectionCode::EvidenceUnknown)
+    );
+    let old = reg_at("code", "launcher-session", "w1:p1");
+    r.enroll(
+        old.clone(),
+        source("node-a", "launcher-session", "w1:p1", "store", "code"),
+    );
+    let state = r.registration_for_queue(&old.name).unwrap().unwrap();
+    let old_queue = old.name.clone();
+    r.send(&Message {
+        from: name("sender"),
+        to: Target::Agent(old_queue.clone()),
+        text: "original custody".into(),
+        sent_at_ms: 1,
+        forwarded: false,
+        assignment: None,
     })
     .unwrap();
-    r.claim_socket_placement(&old, &claimed).unwrap();
-    let revision = r.begin_directory_observation(&old.machine).unwrap();
-    r.publish_directory(&old.machine, revision, std::slice::from_ref(&claimed))
+    let before = r.peek_inbox(&old_queue, MAX).unwrap();
+    let mut raw = redis::Client::open(r.url.as_str())
+        .unwrap()
+        .get_connection()
         .unwrap();
-    let list = r.agents().unwrap().registrations;
-    let prior = list.iter().find(|entry| entry.name == old.name).unwrap();
-    assert_eq!(prior.kind, CLAUDE_OPERATOR_DISPLACED_KIND);
-    assert!(list.contains(&claimed));
+    let inbox = format!("{}inbox:{old_queue}", r.prefix);
+    let original_bytes: Vec<Vec<u8>> = redis::Commands::lrange(&mut raw, &inbox, 0, -1).unwrap();
+    let mut proposed = reg_at("code", "job-session", "w1:p1");
+    proposed.kind = CLAUDE_OPERATOR_CLAIM_KIND.into();
+    assert!(
+        matches!(r.claim_socket_placement(&old, &proposed), Err(Error::Machine(ref refusal))
+        if refusal.code == relay_core::machine::RejectionCode::EvidenceUnknown)
+    );
+    assert_eq!(r.registration_for_queue(&old.name).unwrap(), Some(state));
     assert_eq!(
-        r.probe_session(&"launcher-session".parse().unwrap())
-            .unwrap()
-            .name,
-        None
+        r.peek_inbox(&old_queue, MAX).unwrap().messages,
+        before.messages
+    );
+    assert_eq!(
+        redis::Commands::lrange::<_, Vec<Vec<u8>>>(&mut raw, &inbox, 0, -1).unwrap(),
+        original_bytes
     );
     assert_eq!(
         r.probe_session(&"job-session".parse().unwrap())
             .unwrap()
             .name,
-        Some(claimed.name.clone())
+        None
     );
-    let routed = r
-        .directory_recipient(&"node-a:dev:code".parse().unwrap())
-        .unwrap();
-    assert!(
-        matches!(routed, DirectoryRead::Unique(recipient) if recipient.registration.name == claimed.name)
-    );
+    assert_eq!(r.inbox_len(&old_queue).unwrap(), 1);
+    assert!(r.agent(&proposed.name).unwrap().is_none());
 }
 
 #[test]
-fn remembering_a_session_again_overwrites_the_previous_name() {
+#[trace("FR-1576-AC-4", "FR-008-AC-7")]
+fn a_session_cache_retry_keeps_its_admitted_queue_and_refuses_a_foreign_queue() {
     let Some(mut r) = relay("session-name-overwrite") else {
         return;
     };
     remember_session(&mut r, "sid-1", "qsl-lead");
-    remember_session(&mut r, "sid-1", "qsl-t2");
+    let queue = AgentName::for_session(&"node-a".parse().unwrap(), &"sid-1".parse().unwrap());
+    r.commit_identity(&IdentityCommit {
+        session_name: Some(("sid-1".parse().unwrap(), queue.clone())),
+        ..IdentityCommit::default()
+    })
+    .unwrap();
+    register(&mut r, "qsl-t2");
+    assert!(
+        matches!(r.commit_identity(&IdentityCommit { session_name: Some(("sid-1".parse().unwrap(), name("qsl-t2"))), ..IdentityCommit::default() }), Err(Error::Machine(ref refusal)) if refusal.code == relay_core::machine::RejectionCode::InvalidIdentity)
+    );
     assert_eq!(
         r.probe_session(&"sid-1".parse().unwrap()).unwrap().name,
-        Some(name("qsl-t2"))
+        Some(queue)
     );
 }
 
@@ -771,9 +1645,7 @@ fn resolve_sets_decision_and_status_from_waiting() {
     let resolved = r.resolve(&esc.id, "go with noeviction").unwrap();
     assert_eq!(resolved.status, EscalationStatus::Resolved);
     assert_eq!(resolved.decision.as_deref(), Some("go with noeviction"));
-
-    let fetched = r.get(&esc.id).unwrap();
-    assert_eq!(fetched, resolved);
+    assert_eq!(r.get(&esc.id).unwrap(), resolved);
 }
 
 #[test]
@@ -799,7 +1671,6 @@ fn resolving_an_already_resolved_escalation_is_refused() {
         matches!(&err, Error::EscalationAlreadyResolved(id) if id == esc.id.as_str()),
         "{err}"
     );
-    // The first decision is untouched.
     assert_eq!(
         r.get(&esc.id).unwrap().decision.as_deref(),
         Some("first decision")
@@ -832,12 +1703,7 @@ fn resolve_unknown_id_is_not_found() {
     );
 }
 
-/// Two concurrent `resolve` calls on the same escalation: the transition runs
-/// as one Redis Lua script, so exactly one of them observes `Waiting` and
-/// wins; the other observes the already-`resolved` status the winner just
-/// wrote and gets [`Error::EscalationAlreadyResolved`]. Guards against a
-/// non-atomic get-then-set implementation, where both could read `Waiting`
-/// before either writes and both would appear to succeed.
+/// Exactly one of two concurrent resolves succeeds; the other gets already-resolved.
 #[test]
 fn two_concurrent_resolves_exactly_one_wins() {
     let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
@@ -873,12 +1739,7 @@ fn two_concurrent_resolves_exactly_one_wins() {
     let errs: Vec<_> = results.iter().filter_map(|r| r.as_ref().err()).collect();
     assert_eq!(oks.len(), 1, "exactly one resolve should win: {results:?}");
     assert_eq!(errs.len(), 1, "the other should be refused: {results:?}");
-    assert!(
-        matches!(errs[0], Error::EscalationAlreadyResolved(id) if id == esc.id.as_str()),
-        "{:?}",
-        errs[0]
-    );
-
+    assert!(matches!(errs[0], Error::EscalationAlreadyResolved(id) if id == esc.id.as_str()));
     let stored = setup.get(&esc.id).unwrap();
     assert_eq!(stored.status, EscalationStatus::Resolved);
     assert!(
@@ -1027,29 +1888,34 @@ fn refresh_place_updates_only_the_place_and_reports_whether_it_changed() {
     let Some(mut r) = relay("refresh-place") else {
         return;
     };
-    let mut reg = reg_at("ea-code", "sid-1", "wB:p1");
-    reg.place = Some(place("EA", "2", 3));
-    r.register(&reg).unwrap();
-
-    assert!(
-        r.refresh_place(&name("ea-code"), &place("EA", "code", 3), 5, true)
-            .unwrap()
-            != PlaceRefresh::Unchanged
+    let reg = reg_at("ea-code", "sid-1", "wB:p1");
+    r.enroll(
+        reg.clone(),
+        source("node-a", "sid-1", "wB:p1", "store", "ea-code"),
     );
-    let after = r.agent(&name("ea-code")).unwrap().unwrap();
-    assert_eq!(after.place, Some(place("EA", "code", 3)));
+    let original = r.registration_for_queue(&reg.name).unwrap().unwrap();
+    let mut moved = reg.clone();
+    moved.place.as_mut().unwrap().tab = "code".into();
+    r.relocate(
+        moved.clone(),
+        source("node-a", "sid-1", "wB:p1", "store", "code"),
+    );
+    let after = r.agent(&reg.name).unwrap().unwrap();
+    assert_eq!(after.place, moved.place);
+    let mut normalized = after.clone();
+    normalized.place = reg.place.clone();
+    normalized.last_seen_ms = reg.last_seen_ms;
     assert_eq!(
-        Registration {
-            place: reg.place.clone(),
-            ..after
-        },
-        reg,
-        "nothing but the place changed"
+        normalized, reg,
+        "placement changes preserve native metadata"
     );
+    let linked = r.registration_for_queue(&reg.name).unwrap().unwrap();
+    assert_eq!(linked.binding.native, original.binding.native);
+    assert_eq!(linked.admission, original.admission);
 
     // Already current, and an unregistered name: nothing to do.
     assert!(
-        r.refresh_place(&name("ea-code"), &place("EA", "code", 3), 6, true)
+        r.refresh_place(&reg.name, moved.place.as_ref().unwrap(), 6, true)
             .unwrap()
             == PlaceRefresh::Unchanged
     );
@@ -1067,16 +1933,21 @@ fn commit_identity_writes_registration_cache_and_suppression_together() {
     let Some(mut r) = relay("commit-all") else {
         return;
     };
+    let reg = reg_at("qsl", "sid-1", "w1:p1");
+    r.enroll(
+        reg.clone(),
+        source("node-a", "sid-1", "w1:p1", "store", "qsl"),
+    );
     r.commit_identity(&IdentityCommit {
-        registration: Some(reg_at("qsl", "sid-1", "w1:p1")),
-        session_name: Some(("sid-1".parse().unwrap(), name("qsl"))),
+        registration: Some(reg.clone()),
+        session_name: Some(("sid-1".parse().unwrap(), reg.name.clone())),
         suppress_session: Some("sid-fork".parse().unwrap()),
     })
     .unwrap();
-    assert!(r.agent(&name("qsl")).unwrap().is_some());
+    assert!(r.agent(&reg.name).unwrap().is_some());
     assert_eq!(
         r.probe_session(&"sid-1".parse().unwrap()).unwrap().name,
-        Some(name("qsl"))
+        Some(reg.name)
     );
     assert!(
         r.probe_session(&"sid-fork".parse().unwrap())
@@ -1104,11 +1975,16 @@ fn commit_identity_retry_preserves_codex_home_for_the_same_session() {
         kind: "codex".into(),
         session_id: Some(session.clone()),
         cwd: None,
-        codex_home: Some(std::path::PathBuf::from("/verified/codex-home")),
-        herdr_pane: None,
-        place: None,
+        codex_home: Some(std::path::PathBuf::from("/controlled/component/home")),
+        herdr_pane: Some("w1:p1".parse().unwrap()),
+        place: reg_at("code", "codex-session", "w1:p1").place,
         last_seen_ms: 1,
     };
+    r.enroll_with_home(
+        first.clone(),
+        source("node-a", "codex-session", "w1:p1", "store", "code"),
+        "/controlled/component/home",
+    );
     r.commit_identity(&IdentityCommit {
         registration: Some(first.clone()),
         session_name: Some((session.clone(), name.clone())),
@@ -1116,18 +1992,26 @@ fn commit_identity_retry_preserves_codex_home_for_the_same_session() {
     })
     .unwrap();
 
+    let original = r.registration_for_queue(&name).unwrap();
     first.codex_home = None;
     first.last_seen_ms = 2;
     r.commit_identity(&IdentityCommit {
-        registration: Some(first),
+        registration: Some(first.clone()),
         session_name: Some((session, name.clone())),
         ..IdentityCommit::default()
     })
     .unwrap();
+    assert_eq!(r.registration_for_queue(&name).unwrap(), original);
+    first.codex_home = Some("/caller/cross-home".into());
+    assert!(
+        matches!(r.commit_identity(&IdentityCommit { registration: Some(first), ..IdentityCommit::default() }),
+        Err(Error::Machine(ref refusal)) if refusal.code == relay_core::machine::RejectionCode::EvidenceUnknown)
+    );
+    assert_eq!(r.registration_for_queue(&name).unwrap(), original);
 
     assert_eq!(
         r.agent(&name).unwrap().unwrap().codex_home,
-        Some(std::path::PathBuf::from("/verified/codex-home"))
+        Some(std::path::PathBuf::from("/controlled/component/home"))
     );
 }
 
@@ -1146,10 +2030,14 @@ fn commit_identity_does_not_copy_malformed_stored_codex_homes() {
         session_id: Some(session.clone()),
         cwd: None,
         codex_home: None,
-        herdr_pane: None,
-        place: None,
+        herdr_pane: Some("w1:p1".parse().unwrap()),
+        place: reg_at("code", "codex-session", "w1:p1").place,
         last_seen_ms: 2,
     };
+    r.enroll(
+        retry.clone(),
+        source("node-a", "codex-session", "w1:p1", "store", "code"),
+    );
     let url = std::env::var("IX_RELAY_TEST_URL").unwrap();
     let mut raw = redis::Client::open(url).unwrap().get_connection().unwrap();
     let key = format!(
@@ -1188,7 +2076,15 @@ fn commit_identity_does_not_copy_malformed_stored_codex_homes() {
             ..IdentityCommit::default()
         })
         .unwrap();
-        assert_eq!(r.agent(&name).unwrap().unwrap().codex_home, None);
+        assert_eq!(
+            r.agent(&name).unwrap().unwrap().codex_home,
+            Some("/controlled/component/home".into())
+        );
+        assert_eq!(
+            redis::Commands::hget::<_, _, String>(&mut raw, &key, name.as_str()).unwrap(),
+            *previous,
+            "malformed legacy diagnostics are never copied into owning native authority"
+        );
     }
 }
 
@@ -1206,15 +2102,20 @@ fn probe_session_reads_the_suppression_and_queue_together() {
         r.probe_session(&"sid-none".parse().unwrap()).unwrap(),
         relay_core::SessionProbe::default()
     );
+    let reg = reg_at("qsl", "sid-1", "w1:p1");
+    r.enroll(
+        reg.clone(),
+        source("node-a", "sid-1", "w1:p1", "store", "qsl"),
+    );
     r.commit_identity(&IdentityCommit {
-        session_name: Some(("sid-1".parse().unwrap(), name("qsl"))),
+        session_name: Some(("sid-1".parse().unwrap(), reg.name.clone())),
         suppress_session: Some("sid-fork".parse().unwrap()),
         registration: None,
     })
     .unwrap();
 
     let named = r.probe_session(&"sid-1".parse().unwrap()).unwrap();
-    assert_eq!(named.name, Some(name("qsl")));
+    assert_eq!(named.name, Some(reg.name));
     assert!(!named.suppressed);
     let fork = r.probe_session(&"sid-fork".parse().unwrap()).unwrap();
     assert!(fork.suppressed && fork.name.is_none());
@@ -1242,11 +2143,14 @@ fn session_and_suppression_keys_expire_after_thirty_days() {
         return;
     };
     let prefix = format!("test:{}:commit-ttl:", std::process::id());
-    let mut r = Relay::connect(&url, Duration::from_secs(2))
-        .unwrap()
-        .with_prefix(prefix.clone());
+    let mut r = Store::connect(&url, prefix.clone());
+    let reg = reg_at("qsl", "sid-1", "w1:p1");
+    r.enroll(
+        reg.clone(),
+        source("node-a", "sid-1", "w1:p1", "store", "qsl"),
+    );
     r.commit_identity(&IdentityCommit {
-        session_name: Some(("sid-1".parse().unwrap(), name("qsl"))),
+        session_name: Some(("sid-1".parse().unwrap(), reg.name)),
         suppress_session: Some("sid-fork".parse().unwrap()),
         registration: None,
     })
@@ -1265,14 +2169,11 @@ fn session_and_suppression_keys_expire_after_thirty_days() {
     }
 }
 
-/// A reader that checks, atomically, that a registered lead always has its
-/// session cached sees no half-applied commit while another connection
-/// commits identities one after another. A commit made of separate commands
-/// (registration first, cache second) is caught by this with high
-/// probability; Redis cannot roll a script back, so a forced mid-script
-/// failure is not a usable test.
+/// The admitted M16 generation is independent of cache hints. Cache and
+/// suppression changes from one commit still form one observable transaction.
 #[test]
-fn commit_identity_is_never_observed_half_applied() {
+#[trace("FR-008-AC-7")]
+fn commit_identity_cache_and_suppression_are_never_observed_half_applied() {
     let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
         eprintln!(
             "skipping commit_identity_is_never_observed_half_applied: IX_RELAY_TEST_URL unset"
@@ -1280,28 +2181,52 @@ fn commit_identity_is_never_observed_half_applied() {
         return;
     };
     let prefix = format!("test:{}:commit-atomic:", std::process::id());
-    let mut writer = Relay::connect(&url, Duration::from_secs(2))
+    let mut writer = Store::connect(&url, prefix.clone());
+    let reg = reg_at("code", "sid-1", "w1:p1");
+    writer.enroll(
+        reg.clone(),
+        source("node-a", "sid-1", "w1:p1", "store", "code"),
+    );
+    let original = writer.registration_for_queue(&reg.name).unwrap();
+    let mut raw = redis::Client::open(url.as_str())
         .unwrap()
-        .with_prefix(prefix.clone());
+        .get_connection()
+        .unwrap();
+    let keys = [
+        format!("{prefix}session:sid-1"),
+        format!("{prefix}suppressed:sid-fork"),
+    ];
+    let _: usize = redis::Commands::del(&mut raw, &keys).unwrap();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
     let reader = {
         let stop = std::sync::Arc::clone(&stop);
         let url = url.clone();
         let prefix = prefix.clone();
+        let ready = ready.clone();
         thread::spawn(move || {
             let mut raw = redis::Client::open(url).unwrap().get_connection().unwrap();
             let mut torn = 0u32;
             let mut checks = 0u32;
+            let first: (bool, bool) = redis::pipe()
+                .atomic()
+                .exists(format!("{prefix}session:sid-1"))
+                .exists(format!("{prefix}suppressed:sid-fork"))
+                .query(&mut raw)
+                .unwrap();
+            assert_eq!(first, (false, false));
+            checks += 1;
+            ready.wait();
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                for i in 0..200 {
-                    let (registered, cached): (bool, bool) = redis::pipe()
+                for _ in 0..200 {
+                    let (cached, suppressed): (bool, bool) = redis::pipe()
                         .atomic()
-                        .hexists(format!("{prefix}agents"), format!("lead-{i}"))
-                        .exists(format!("{prefix}session:sid-{i}"))
+                        .exists(format!("{prefix}session:sid-1"))
+                        .exists(format!("{prefix}suppressed:sid-fork"))
                         .query(&mut raw)
                         .unwrap();
                     checks += 1;
-                    if registered != cached {
+                    if cached != suppressed {
                         torn += 1;
                     }
                 }
@@ -1309,21 +2234,34 @@ fn commit_identity_is_never_observed_half_applied() {
             (torn, checks)
         })
     };
-    for i in 0..200 {
+    ready.wait();
+    for _ in 0..200 {
+        let _: usize = redis::Commands::del(&mut raw, &keys).unwrap();
         writer
             .commit_identity(&IdentityCommit {
-                registration: Some(reg_at(&format!("lead-{i}"), &format!("sid-{i}"), "w1:p1")),
-                session_name: Some((
-                    format!("sid-{i}").parse().unwrap(),
-                    name(&format!("lead-{i}")),
-                )),
-                ..IdentityCommit::default()
+                registration: None,
+                session_name: Some(("sid-1".parse().unwrap(), reg.name.clone())),
+                suppress_session: Some("sid-fork".parse().unwrap()),
             })
             .unwrap();
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let (torn, checks) = reader.join().unwrap();
     assert!(checks > 0);
+    assert_eq!(writer.registration_for_queue(&reg.name).unwrap(), original);
+    assert_eq!(
+        writer
+            .probe_session(&"sid-1".parse().unwrap())
+            .unwrap()
+            .name,
+        Some(reg.name)
+    );
+    assert!(
+        writer
+            .probe_session(&"sid-fork".parse().unwrap())
+            .unwrap()
+            .suppressed
+    );
     assert_eq!(
         torn, 0,
         "{torn} of {checks} reads saw a half-applied commit"
@@ -1518,18 +2456,16 @@ fn registrations_for_pane_returns_the_most_recently_seen_first() {
     let Some(mut r) = relay("regs-for-pane") else {
         return;
     };
-    r.register(&Registration {
-        place: None,
-        last_seen_ms: 10,
-        ..reg_at("older", "sid-old", "w1:p1")
-    })
-    .unwrap();
-    r.register(&Registration {
-        place: None,
-        last_seen_ms: 20,
-        ..reg_at("newer", "sid-new", "w1:p1")
-    })
-    .unwrap();
+    let older = reg_at("older", "sid-old", "w1:p1");
+    let newer = reg_at("newer", "sid-new", "w1:p1");
+    r.enroll(
+        older.clone(),
+        source("node-a", "sid-old", "w1:p1", "store", "older"),
+    );
+    r.enroll(
+        newer.clone(),
+        source("node-a", "sid-new", "w1:p1", "store", "newer"),
+    );
     let regs = r
         .registrations_for_pane(&PaneRef::new(
             "node-a".parse().unwrap(),
@@ -1537,8 +2473,9 @@ fn registrations_for_pane_returns_the_most_recently_seen_first() {
         ))
         .unwrap();
     assert_eq!(regs.len(), 2);
-    assert_eq!(regs[0].name, name("newer"));
-    assert_eq!(regs[1].name, name("older"));
+    assert_eq!(regs[0].name, newer.name);
+    assert_eq!(regs[1].name, older.name);
+    assert!(regs[0].last_seen_ms >= regs[1].last_seen_ms);
 }
 
 #[test]
@@ -1564,16 +2501,18 @@ fn registrations_for_pane_is_scoped_to_the_machine() {
     let Some(mut r) = relay("regs-for-pane-machine") else {
         return;
     };
-    r.register(&Registration {
-        machine: "hub".parse().unwrap(),
-        ..reg_at("hub-lead", "sid-l", "w1:p1")
-    })
-    .unwrap();
-    r.register(&Registration {
-        machine: "node-a".parse().unwrap(),
-        ..reg_at("node-a-lead", "sid-t", "w1:p1")
-    })
-    .unwrap();
+    let mut hub = reg_at("hub-lead", "sid-l", "w1:p1");
+    hub.machine = "hub".parse().unwrap();
+    hub.name = AgentName::for_session(&hub.machine, hub.session_id.as_ref().unwrap());
+    let node = reg_at("node-a-lead", "sid-t", "w1:p1");
+    r.enroll(
+        hub.clone(),
+        source("hub", "sid-l", "w1:p1", "store", "hub-lead"),
+    );
+    r.enroll(
+        node.clone(),
+        source("node-a", "sid-t", "w1:p1", "store", "node-a-lead"),
+    );
     let names = |regs: Vec<Registration>| regs.into_iter().map(|r| r.name).collect::<Vec<_>>();
     assert_eq!(
         names(
@@ -1583,7 +2522,7 @@ fn registrations_for_pane_is_scoped_to_the_machine() {
             ))
             .unwrap()
         ),
-        [name("hub-lead")]
+        [hub.name]
     );
     assert_eq!(
         names(
@@ -1593,7 +2532,7 @@ fn registrations_for_pane_is_scoped_to_the_machine() {
             ))
             .unwrap()
         ),
-        [name("node-a-lead")]
+        [node.name]
     );
     assert!(
         r.registrations_for_pane(&PaneRef::new(
@@ -1610,45 +2549,45 @@ fn registrations_for_pane_is_scoped_to_the_machine() {
 /// A record with a field this binary does not know still decodes, and a
 /// corrupt record is reported instead of failing the whole listing.
 #[test]
+#[trace("FR-008-AC-4", "FR-008-AC-7")]
 fn agents_returns_the_decodable_registrations_and_reports_the_rest() {
     let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
         eprintln!("skipping agents_returns_the_decodable_registrations: IX_RELAY_TEST_URL unset");
         return;
     };
     let prefix = format!("test:{}:agents-skip:", std::process::id());
-    let mut r = Relay::connect(&url, Duration::from_secs(2))
-        .unwrap()
-        .with_prefix(prefix.clone());
+    let mut r = Store::connect(&url, prefix.clone());
     register(&mut r, "plain-lead");
+    register(&mut r, "newer-lead");
+    register(&mut r, "broken-lead");
 
     let mut raw = redis::Client::open(url).unwrap().get_connection().unwrap();
-    let mut put = |field: &str, json: &str| {
-        let _: () = redis::cmd("HSET")
-            .arg(format!("{prefix}agents"))
-            .arg(field)
-            .arg(json)
-            .query(&mut raw)
-            .unwrap();
+    let key = format!("{prefix}machine-authority:v2");
+    let field = |record: &NativeRecord| {
+        format!(
+            "metadata/{}",
+            serde_json::to_string(&record.subject).unwrap()
+        )
     };
-    put(
-        "newer-lead",
-        r#"{"name":"newer-lead","machine":"hub","kind":"claude","session_id":null,
-            "cwd":null,"last_seen_ms":1,"from_the_future":true,
-            "place":{"workspace":"EA","tab":"1","tabs_in_workspace":1,"pinned":true}}"#,
-    );
-    put("broken-lead", "{not json");
+    let newer_field = field(&r.records[&name("newer-lead")]);
+    let broken_field = field(&r.records[&name("broken-lead")]);
+    let previous: String = redis::Commands::hget(&mut raw, &key, &newer_field).unwrap();
+    let mut newer: serde_json::Value = serde_json::from_str(&previous).unwrap();
+    newer["value"]["from_the_future"] = true.into();
+    let _: () = redis::Commands::hset(&mut raw, &key, &newer_field, newer.to_string()).unwrap();
+    let _: () = redis::Commands::hset(&mut raw, &key, &broken_field, "{not json").unwrap();
 
     let listed = r.agents().unwrap();
     assert_eq!(
         listed
             .registrations
             .iter()
-            .map(|a| a.name.as_str())
+            .map(|a| a.name.clone())
             .collect::<Vec<_>>(),
-        ["newer-lead", "plain-lead"]
+        [name("newer-lead"), name("plain-lead")]
     );
     assert_eq!(listed.skipped.len(), 1);
-    assert_eq!(listed.skipped[0].field, "broken-lead");
+    assert_eq!(listed.skipped[0].field, broken_field);
     assert!(matches!(listed.skipped[0].error, Error::Decode { .. }));
     // Lookups by pane read through the same tolerant path.
     assert!(
@@ -1741,10 +2680,12 @@ fn refresh_place_keeps_registration_members_this_binary_does_not_know() {
         tab: "code".into(),
         herdr_ids: None,
     };
-    assert!(
+    let before: String =
+        redis::Commands::hget(&mut raw, format!("{prefix}agents"), "newer-lead").unwrap();
+    assert_eq!(
         r.refresh_place(&name("newer-lead"), &place, 5, true)
-            .unwrap()
-            != PlaceRefresh::Unchanged
+            .unwrap(),
+        PlaceRefresh::Unchanged
     );
 
     let stored: String = redis::cmd("HGET")
@@ -1754,11 +2695,11 @@ fn refresh_place_keeps_registration_members_this_binary_does_not_know() {
         .unwrap();
     let value: serde_json::Value = serde_json::from_str(&stored).unwrap();
     assert_eq!(value["from_the_future"], serde_json::json!({"a": [1, 2]}));
-    assert_eq!(value["place"]["workspace"], "EA");
     assert_eq!(
-        r.agent(&name("newer-lead")).unwrap().unwrap().place,
-        Some(place)
+        stored, before,
+        "unqualified legacy diagnostics retain exact unknown bytes"
     );
+    assert!(r.agent(&name("newer-lead")).unwrap().is_none());
 }
 
 // ---- prune (AGE-2018 PR review, finding 7) -------------------------------
@@ -1842,8 +2783,9 @@ fn inbox_lens_answers_every_lead_in_one_request_and_isolates_a_bad_key() {
     let mut raw = redis::Client::open(url).unwrap().get_connection().unwrap();
     let () = redis::cmd("SET")
         .arg(format!(
-            "test:{}:inbox-lens:inbox:lens-c",
-            std::process::id()
+            "test:{}:inbox-lens:inbox:{}",
+            std::process::id(),
+            name("lens-c")
         ))
         .arg("not a list")
         .query(&mut raw)
@@ -1878,7 +2820,8 @@ fn wait_for_log_returns_for_a_send_after_the_tail_and_not_otherwise() {
     let sender = thread::spawn(move || {
         let mut other = Relay::connect(&url, Duration::from_secs(2))
             .unwrap()
-            .with_prefix(prefix);
+            .with_prefix(prefix)
+            .with_machine_policies(policies());
         other
             .send(&msg("wait-lead", "wait-lead", "new", 2))
             .unwrap();
@@ -1934,22 +2877,39 @@ fn a_requeue_wakes_the_log_and_is_not_a_message() {
 // ---- the demotion compares the machine (AGE-2027 PR review, finding 4) ------
 
 fn reg_at(name_str: &str, session_id: &str, pane: &str) -> Registration {
+    let machine = "node-a".parse().unwrap();
+    let session = session_id.parse().unwrap();
     Registration {
-        name: name(name_str),
-        machine: "node-a".parse().unwrap(),
+        name: AgentName::for_session(&machine, &session),
+        machine,
         kind: "claude".into(),
-        session_id: Some(session_id.parse().unwrap()),
+        session_id: Some(session.clone()),
         cwd: None,
         codex_home: None,
         herdr_pane: Some(pane.parse().unwrap()),
-        place: None,
+        place: Some(Place {
+            workspace: "store".into(),
+            tab: name_str.into(),
+            herdr_ids: Some(HerdrPlaceIds {
+                workspace: "w1".parse().unwrap(),
+                tab: format!("w1:t-{pane}").parse().unwrap(),
+                pane: pane.parse().unwrap(),
+                session_id: session,
+                verified_at_ms: 1,
+            }),
+        }),
         last_seen_ms: 1,
     }
 }
 
-fn remember_session(r: &mut Relay, session_id: &str, n: &str) {
+fn remember_session(r: &mut Store, session_id: &str, n: &str) {
+    let reg = reg_at(n, session_id, &format!("w1:p-{n}"));
+    r.enroll(
+        reg.clone(),
+        source("node-a", session_id, &format!("w1:p-{n}"), "store", n),
+    );
     r.commit_identity(&IdentityCommit {
-        session_name: Some((session_id.parse().unwrap(), name(n))),
+        session_name: Some((session_id.parse().unwrap(), reg.name)),
         ..IdentityCommit::default()
     })
     .unwrap();

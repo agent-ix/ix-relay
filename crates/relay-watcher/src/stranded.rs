@@ -28,13 +28,10 @@ use std::{
 };
 
 use ix_trace_rs::implements;
-use relay_core::{
-    Address, AgentName, Buried, CLAUDE_OPERATOR_DISPLACED_KIND, MachineName, Registration, Relay,
-};
+use relay_core::{Address, AgentName, Buried, MachineName, Registration, Relay};
 
 use crate::{
     herdr::Layout,
-    old_enough_to_prune,
     relink::{Verdict, judge, pane_has_current_location},
 };
 
@@ -74,9 +71,6 @@ enum Left {
 /// for a session that is home and for everything herdr's answer leaves unknown.
 #[implements("FR-074-AC-1")]
 fn left(reg: &Registration, layout: &Layout) -> Option<Left> {
-    if reg.kind == CLAUDE_OPERATOR_DISPLACED_KIND {
-        return (!layout.sessions.is_empty()).then_some(Left::Replaced);
-    }
     let (session, pane) = (reg.session_id.as_ref()?, reg.herdr_pane.as_ref()?);
     // herdr listed no agent at all (it is restarting): everything is unknown.
     if layout.sessions.is_empty() {
@@ -248,16 +242,6 @@ pub fn pass(
     let lens = relay.inbox_lens(&names)?;
     let mut pruned = Vec::new();
     for ((reg, how), len) in candidates.iter().zip(lens) {
-        // A displaced queue owner is retained only until both queued and in-flight mail
-        // have moved. An unreadable inbox is not empty, so leave it for the next pass.
-        if matches!(len, Ok(0)) && reg.kind == CLAUDE_OPERATOR_DISPLACED_KIND {
-            if relay.inflight_len(&reg.name)? == 0
-                && relay.prune(&reg.name, reg.last_seen_ms)?.is_some()
-            {
-                pruned.push(reg.name.clone());
-            }
-            continue;
-        }
         if !matches!(len, Ok(n) if n > 0) {
             continue;
         }
@@ -267,8 +251,7 @@ pub fn pass(
             Some(Holder::Unresolved) => continue,
             // Nobody has the address, or it is no longer known: the mail waits only
             // as long as the pruning rule makes a registration wait.
-            Some(Holder::None) | None if old_enough_to_prune(reg.last_seen_ms) => Move::Bury,
-            Some(Holder::None) | None => continue,
+            Some(Holder::None) | None => Move::Bury,
         };
         let done = match verdict {
             Move::Forward(to) => forward(relay, reg, to, *how, log),
@@ -357,814 +340,1278 @@ fn bury(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{cell::RefCell, num::NonZeroUsize, time::Duration};
-
-    use ix_trace_rs::trace;
-    use redis::Commands;
-    use relay_core::{
-        Claim, HerdrPlaceIds, Message, Now, PaneId, Place, Popper, SessionId, Target,
-    };
-    use relay_test_support::Bus;
-
+pub(crate) mod tests {
     use super::*;
-    use crate::{
-        WatcherState,
-        deliver::{DeliverError, Deliverer},
-        herdr::{AgentGet, AgentStatus, Herdr, ProcessError},
-        now_ms,
+    use ix_trace_rs::trace;
+    use relay_core::{
+        Claim, Message, Popper, Target,
+        machine::{Output, RegistrationStatus as Status},
+        registration::{EffectKind as F, EmissionKind as O},
     };
+    use std::{collections::BTreeMap, num::NonZeroUsize};
 
-    const HOUR_MS: i64 = 60 * 60 * 1000;
-
-    fn name(s: &str) -> AgentName {
-        s.parse().unwrap()
-    }
-
-    fn hub() -> MachineName {
-        "hub".parse().unwrap()
-    }
-
-    fn sid(s: &str) -> SessionId {
-        s.parse().unwrap()
-    }
-
-    fn pane(s: &str) -> PaneId {
-        s.parse().unwrap()
-    }
-
-    /// A registration on `machine`, in `pane` at `workspace:tab`, whose place is
-    /// verified for its own session.
-    fn reg_on(
-        machine: &str,
-        n: &str,
-        session: &str,
-        pane_id: &str,
-        tab: &str,
-        age_ms: i64,
-    ) -> Registration {
-        Registration {
-            name: name(n),
-            machine: machine.parse().unwrap(),
-            kind: "claude".into(),
-            session_id: Some(sid(session)),
-            cwd: None,
-            codex_home: None,
-            herdr_pane: Some(pane(pane_id)),
-            place: Some(place_of(pane_id, session, tab)),
-            last_seen_ms: now_ms() - age_ms,
+    /// Shared synthetic owner-port component evidence, not native-platform proof.
+    pub(crate) mod fixture {
+        use redis::Commands;
+        use relay_core::{
+            AgentName, IdentityCommit, Registration, Relay,
+            config::MachinePolicies,
+            directory,
+            machine::{
+                Actor, AuthorityEvidence, DurationPolicy, EvidenceGap, EvidenceRef, GenerationRef,
+                IdentityRef, OutboxRecord, Output, RegistrationStatus as Status, SPEC_REVISION,
+            },
+            native_start::{
+                RegistrationAdmission, RegistrationObservation,
+                RegistrationObservationKind as Purpose, RegistrationOwnerPort,
+            },
+            registration::{
+                BusinessRequest, Coverage, EffectKind as F, Event, Evidence, HeartbeatEvidence,
+                Holder, HomeEvidence, Kind, NativeEvidence, Policy, ReplacementObservationEvidence,
+                ReplacementRequest, RoleOwner, StartEvidence, State, TopologyEvidence,
+            },
+        };
+        use relay_test_support::Bus;
+        use std::{
+            collections::BTreeMap,
+            sync::{Arc, Mutex},
+            time::Duration,
+        };
+        use uuid::Uuid;
+        pub(crate) fn id(kind: &str, issuer: &str, value: &str) -> IdentityRef {
+            IdentityRef {
+                kind: kind.into(),
+                issuer: issuer.into(),
+                id: value.into(),
+            }
+        }
+        pub(crate) fn owner(name: &str) -> IdentityRef {
+            id("authority", "synthetic-watcher-root", name)
+        }
+        fn duration(name: &str) -> DurationPolicy {
+            DurationPolicy {
+                identity: id("duration", "policy-owner", name),
+                approval: id("approval", "policy-owner", name),
+                model_revision: SPEC_REVISION.into(),
+                duration_ms: 60_000,
+            }
+        }
+        pub(crate) fn policies() -> MachinePolicies {
+            MachinePolicies {
+                registration: Some(Policy {
+                    model_revision: SPEC_REVISION.into(),
+                    scope: id("scope", "relay-owner", "qualified-watcher"),
+                    roles: [
+                        Actor::NativeHook,
+                        Actor::NativeOwner,
+                        Actor::Watcher,
+                        Actor::Clock,
+                    ]
+                    .into_iter()
+                    .map(|role| RoleOwner {
+                        role,
+                        identity: owner(&format!("{role:?}-authority")),
+                    })
+                    .collect(),
+                    native_owner: Some(owner("native-owner")),
+                    start_owner: Some(owner("start-owner")),
+                    launcher_owner: Some(owner("launcher-owner")),
+                    topology_owner: Some(owner("topology-owner")),
+                    home_owner: Some(owner("home-owner")),
+                    home_qualifications: vec![id(
+                        "qualification",
+                        "policy-owner",
+                        "synthetic-home",
+                    )],
+                    registration_owner: Some(owner("relay-owner")),
+                    operator_owner: Some(owner("operator-owner")),
+                    custody_owner: Some(owner("custody-owner")),
+                    lane_owner: Some(owner("lane-owner")),
+                    clock_authority: Some(owner("redis-clock")),
+                    clock_domain: Some("qualified-watcher-clock".into()),
+                    policy_owner: Some(owner("policy-owner")),
+                    verification: Some(duration("P17")),
+                    relink: Some(duration("P17-relink")),
+                    heartbeat: Some(duration("P15")),
+                    stale: Some(duration("P16")),
+                    displaced: Some(duration("displaced")),
+                }),
+                directory: Some(directory::Policy {
+                    model_revision: Some(SPEC_REVISION.into()),
+                    watcher: Some(owner("directory-watcher")),
+                    resolver: Some(owner("directory-resolver")),
+                    clock: Some(owner("redis-clock")),
+                    clock_domain: Some("qualified-watcher-clock".into()),
+                    registration_authority: Some(owner("relay-owner")),
+                    topology_owner: Some(owner("topology-owner")),
+                    policy_owner: Some(owner("policy-owner")),
+                    publication_lease: Some(duration("P13")),
+                    refresh: Some(duration("P14")),
+                }),
+            }
+        }
+        #[derive(Clone)]
+        pub(crate) struct NativeRecord {
+            pub(crate) metadata: Registration,
+            pub(crate) subject: IdentityRef,
+            pub(crate) native: GenerationRef,
+            pub(crate) request: BusinessRequest,
+            pub(crate) process: IdentityRef,
+            pub(crate) thread: IdentityRef,
+        }
+        impl NativeRecord {
+            /// Metadata supplies independently observed session/pane/place;
+            /// generation and original record identities are issued separately.
+            pub(crate) fn new(mut metadata: Registration) -> Self {
+                let session = metadata
+                    .session_id
+                    .as_ref()
+                    .expect("qualified fixture requires a native session");
+                metadata.name = AgentName::for_session(&metadata.machine, session);
+                if metadata.kind == "codex" {
+                    metadata.codex_home = Some("/synthetic/qualified-watcher/home".into());
+                }
+                let native = GenerationRef {
+                    subject: id("native_session", "native-owner", session.as_str()),
+                    generation: id(
+                        "native_generation",
+                        "native-owner",
+                        &Uuid::new_v4().to_string(),
+                    ),
+                };
+                Self {
+                    subject: id("registration", "relay-owner", &Uuid::new_v4().to_string()),
+                    request: BusinessRequest {
+                        original: id(
+                            "original_request",
+                            "native-owner",
+                            &Uuid::new_v4().to_string(),
+                        ),
+                        scope: policies().registration.expect("synthetic policy").scope,
+                        address: metadata.full_address().expect("qualified observed place"),
+                        native: native.clone(),
+                        declared_home: "/synthetic/qualified-watcher/home".into(),
+                        correlation: id(
+                            "native_start",
+                            "native-owner",
+                            &Uuid::new_v4().to_string(),
+                        ),
+                        topology: id("topology", "topology-owner", &Uuid::new_v4().to_string()),
+                    },
+                    metadata,
+                    native,
+                    process: id("process", "native-owner", &Uuid::new_v4().to_string()),
+                    thread: id("thread", "native-owner", &Uuid::new_v4().to_string()),
+                }
+            }
+        }
+        #[derive(Clone)]
+        struct ReplacementSource {
+            request: ReplacementRequest,
+            native: NativeEvidence,
+            topology: TopologyEvidence,
+        }
+        #[derive(Default)]
+        pub(crate) struct Owner {
+            records: Mutex<BTreeMap<String, NativeRecord>>,
+            replacements: Mutex<BTreeMap<IdentityRef, ReplacementSource>>,
+            calls: Mutex<Vec<Purpose>>,
+        }
+        impl Owner {
+            pub(crate) fn set_source(&self, record: &NativeRecord) {
+                self.records
+                    .lock()
+                    .expect("independent native source")
+                    .insert(record.native.subject.id.clone(), record.clone());
+            }
+            pub(crate) fn calls(&self) -> Vec<Purpose> {
+                self.calls.lock().expect("actual owner calls").clone()
+            }
+        }
+        fn same_metadata(source: &Registration, observed: &Registration) -> bool {
+            let normalize = |metadata: &Registration| {
+                let mut metadata = metadata.clone();
+                metadata.last_seen_ms = 0;
+                if let Some(ids) = metadata
+                    .place
+                    .as_mut()
+                    .and_then(|place| place.herdr_ids.as_mut())
+                {
+                    ids.verified_at_ms = 0;
+                }
+                metadata
+            };
+            // Diagnostic capture times cannot qualify native identity or location.
+            normalize(source) == normalize(observed)
+        }
+        impl RegistrationOwnerPort for Owner {
+            fn qualify(
+                &self,
+                observation: &RegistrationObservation,
+                current: Option<&State>,
+            ) -> Result<RegistrationAdmission, EvidenceGap> {
+                self.calls
+                    .lock()
+                    .expect("actual owner calls")
+                    .push(observation.purpose);
+                let gap = |cause: &str| EvidenceGap {
+                    cause: cause.into(),
+                    owner: "qualified synthetic watcher owner".into(),
+                    subject: current.map(|state| state.binding.identity.clone()),
+                };
+                let records = self.records.lock().expect("independent native sources");
+                let record = observation
+                    .registration
+                    .session_id
+                    .as_ref()
+                    .and_then(|session| records.get(session.as_str()))
+                    .filter(|record| same_metadata(&record.metadata, &observation.registration))
+                    .ok_or_else(|| gap("native_metadata_not_qualified"))?;
+                if current.is_some_and(|state| {
+                    state.binding.identity != record.subject
+                        || state.binding.native != record.native
+                }) {
+                    return Err(gap("native_generation_changed"));
+                }
+                let replacement = self
+                    .replacements
+                    .lock()
+                    .expect("independent replacement observation")
+                    .get(&record.subject)
+                    .cloned();
+                let moved = current.is_some_and(|state| {
+                    record.metadata.full_address().as_ref() != Some(&state.binding.address)
+                        || relay_core::registration::pane_projection(&record.metadata)
+                            .ok()
+                            .as_ref()
+                            != Some(&state.pane)
+                });
+                let (kind, actor) = match (
+                    observation.purpose,
+                    current.map(|state| state.binding.status),
+                ) {
+                    (Purpose::NativeStart, None) => {
+                        (Kind::RegistrationRequested, Actor::NativeHook)
+                    }
+                    (Purpose::NativeStart, Some(Status::Verified)) => {
+                        (Kind::NativeSessionStarted, Actor::NativeOwner)
+                    }
+                    (Purpose::Topology, Some(Status::Pending)) => {
+                        (Kind::RegistrationVerified, Actor::Watcher)
+                    }
+                    (Purpose::Topology, Some(Status::Live | Status::Unverified))
+                        if replacement.is_some() =>
+                    {
+                        (Kind::ReplacementObserved, Actor::Watcher)
+                    }
+                    (Purpose::Topology, Some(Status::Live)) if moved => {
+                        (Kind::DirectoryPublished, Actor::Watcher)
+                    }
+                    (Purpose::Topology, Some(Status::Relinking)) if moved => {
+                        (Kind::RegistrationRelinked, Actor::Watcher)
+                    }
+                    (Purpose::NativePresence, Some(Status::Live)) => {
+                        (Kind::RegistrationRenewed, Actor::Watcher)
+                    }
+                    (Purpose::Prune, _) => {
+                        return Err(gap("retention_custody_qualification_unavailable"));
+                    }
+                    _ => return Err(gap("independent_topology_or_native_source_unavailable")),
+                };
+                let revision = current.map_or(0, |state| state.binding.revision);
+                let reference = |issuer: &str| EvidenceRef {
+                    identity: id("evidence", issuer, &observation.identity.id),
+                    subject: record.subject.clone(),
+                    revision,
+                    generation: Some(record.native.clone()),
+                };
+                let actor_identity = id(
+                    "actor",
+                    "synthetic-authentication",
+                    &observation.identity.issuer,
+                );
+                let event = Event {
+                    identity: observation.identity.clone(),
+                    subject: record.subject.clone(),
+                    expected_revision: revision,
+                    model_revision: SPEC_REVISION.into(),
+                    kind,
+                    actor,
+                    actor_identity: actor_identity.clone(),
+                    native: record.native.clone(),
+                    request: (kind == Kind::RegistrationRequested).then(|| record.request.clone()),
+                    deadline: None,
+                    resolution: None,
+                    replacement: (kind == Kind::ReplacementObserved).then(|| {
+                        replacement
+                            .as_ref()
+                            .expect("qualified replacement source")
+                            .request
+                            .clone()
+                    }),
+                };
+                let mut evidence = Evidence {
+                    pane: relay_core::registration::pane_projection(&record.metadata)
+                        .map_err(|_| gap("independent_pane_source_partial"))?
+                        .map(
+                            |current_pane| relay_core::registration::PaneLocationEvidence {
+                                reference: reference("topology-owner"),
+                                native: record.native.clone(),
+                                process: record.process.clone(),
+                                thread: record.thread.clone(),
+                                previous: current.and_then(|state| state.pane.clone()),
+                                current: current_pane,
+                            },
+                        ),
+                    authority: Some(AuthorityEvidence {
+                        reference: reference(&format!("{actor:?}-authority")),
+                        actor: actor_identity,
+                        role: actor,
+                        scope: record.request.scope.clone(),
+                    }),
+                    native: Some(NativeEvidence {
+                        reference: reference("native-owner"),
+                        current: record.native.clone(),
+                        superseded: Vec::new(),
+                        process: record.process.clone(),
+                        thread: record.thread.clone(),
+                        ended: None,
+                    }),
+                    start: (kind == Kind::RegistrationRequested).then(|| StartEvidence {
+                        reference: reference("start-owner"),
+                        request: record.request.clone(),
+                        process: record.process.clone(),
+                        thread: record.thread.clone(),
+                    }),
+                    topology: matches!(
+                        kind,
+                        Kind::RegistrationVerified
+                            | Kind::DirectoryPublished
+                            | Kind::RegistrationRelinked
+                    )
+                    .then(|| TopologyEvidence {
+                        reference: reference("topology-owner"),
+                        coverage: Coverage::Complete,
+                        holders: vec![Holder {
+                            native: record.native.clone(),
+                            process: record.process.clone(),
+                            thread: record.thread.clone(),
+                            address: record
+                                .metadata
+                                .full_address()
+                                .expect("independently observed place"),
+                        }],
+                    }),
+                    home: (kind == Kind::RegistrationVerified).then(|| HomeEvidence {
+                        reference: reference("home-owner"),
+                        qualification: id("qualification", "policy-owner", "synthetic-home"),
+                        process: record.process.clone(),
+                        thread: record.thread.clone(),
+                        declared: record.request.declared_home.clone(),
+                        canonical: record.request.declared_home.clone(),
+                    }),
+                    heartbeat: matches!(
+                        kind,
+                        Kind::NativeSessionStarted
+                            | Kind::RegistrationRenewed
+                            | Kind::RegistrationRelinked
+                    )
+                    .then(|| HeartbeatEvidence {
+                        reference: reference(&format!("{actor:?}-authority")),
+                        event: event.identity.clone(),
+                    }),
+                    ..Evidence::default()
+                };
+                if kind == Kind::ReplacementObserved {
+                    let source = replacement.expect("independent current candidate proof");
+                    evidence.replacement_observation = Some(ReplacementObservationEvidence {
+                        reference: reference("relay-owner"),
+                        request: source.request,
+                        native: source.native,
+                        topology: source.topology,
+                    });
+                }
+                Ok(RegistrationAdmission { event, evidence })
+            }
+        }
+        pub(crate) struct QualifiedBus {
+            pub(crate) bus: Bus,
+            pub(crate) owner: Arc<Owner>,
+            pub(crate) directory: Arc<relay_test_support::directory::DirectorySource>,
+        }
+        impl QualifiedBus {
+            pub(crate) fn new(label: &str) -> Self {
+                std::env::var("IX_RELAY_TEST_URL").expect(
+                    "qualified watcher tests require explicit disposable IX_RELAY_TEST_URL",
+                );
+                let mut bus =
+                    Bus::connect(label).expect("explicit test Redis; no skipped contract");
+                bus.prefix = format!("test:qualified-watcher:{label}:{}:", Uuid::new_v4());
+                let owner = Arc::new(Owner::default());
+                let directory = Arc::new(relay_test_support::directory::DirectorySource::new(
+                    relay_core::directory_observation::LocalWatcherBinding {
+                        host: "hub".parse().unwrap(),
+                        watcher: self::owner("directory-watcher"),
+                        topology_owner: self::owner("topology-owner"),
+                        source_instance: id(
+                            "source_instance",
+                            "topology-owner",
+                            &Uuid::new_v4().to_string(),
+                        ),
+                    },
+                    self::owner("native-owner"),
+                ));
+                bus.relay = Relay::connect(&bus.url, Duration::from_secs(3))
+                    .expect("test Relay")
+                    .with_prefix(bus.prefix.clone())
+                    .with_machine_policies(policies())
+                    .with_registration_owner(owner.clone())
+                    .with_directory_owner(directory.clone());
+                Self {
+                    bus,
+                    owner,
+                    directory,
+                }
+            }
+            pub(crate) fn set_source(&self, record: &NativeRecord) {
+                self.owner.set_source(record);
+                let session = record.native.subject.id.parse().unwrap();
+                let (Ok(pane), Some(address)) = (
+                    relay_core::registration::pane_projection(&record.metadata),
+                    record.metadata.full_address(),
+                ) else {
+                    self.directory.unresolved(
+                        session,
+                        EvidenceGap {
+                            cause: "independent_source_location_unknown".into(),
+                            owner: "controlled watcher source".into(),
+                            subject: Some(record.subject.clone()),
+                        },
+                    );
+                    return;
+                };
+                self.directory
+                    .observe(relay_core::directory_observation::SourceAssociation {
+                        domain: if pane.is_some() {
+                            relay_core::directory_observation::SourceDomain::Herdr
+                        } else {
+                            relay_core::directory_observation::SourceDomain::Native
+                        },
+                        session,
+                        address,
+                        pane,
+                    });
+            }
+            pub(crate) fn state(&mut self, record: &NativeRecord) -> State {
+                self.bus
+                    .relay
+                    .registration_state(&record.subject)
+                    .expect("owning M16 read")
+                    .expect("actual committed registration")
+            }
+            pub(crate) fn hash(&mut self) -> BTreeMap<String, String> {
+                self.bus
+                    .raw
+                    .hgetall(self.bus.key("machine-authority:v2"))
+                    .expect("actual machine authority")
+            }
+            pub(crate) fn outboxes(&mut self) -> Vec<OutboxRecord> {
+                self.hash()
+                    .iter()
+                    .filter(|(field, _)| field.starts_with("outbox/"))
+                    .map(|(_, raw)| {
+                        let stored: serde_json::Value =
+                            serde_json::from_str(raw).expect("stored schema");
+                        serde_json::from_value(stored["value"].clone())
+                            .expect("shared actual outbox")
+                    })
+                    .collect()
+            }
+            pub(crate) fn transition(
+                &mut self,
+                state: &State,
+            ) -> relay_core::registration::Transition {
+                let original = self
+                    .bus
+                    .relay
+                    .registration_revision_original(&state.binding.identity, state.binding.revision)
+                    .unwrap()
+                    .unwrap();
+                let field = format!(
+                    "event/{}",
+                    serde_json::to_string(&original.event.identity).unwrap()
+                );
+                let raw = self
+                    .hash()
+                    .remove(&field)
+                    .expect("actual canonical original receipt");
+                let receipt: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                let transition: relay_core::registration::Transition =
+                    serde_json::from_value(receipt["value"]["committed"]["result"]["Ok"].clone())
+                        .unwrap();
+                assert_eq!(transition.disposition, original.disposition);
+                transition
+            }
+            pub(crate) fn verified(&mut self, record: &NativeRecord) -> State {
+                self.set_source(record);
+                self.bus
+                    .relay
+                    .register(&record.metadata)
+                    .expect("normal Pending producer");
+                let pending = self.state(record);
+                assert_eq!(pending.binding.status, Status::Pending);
+                assert_eq!(pending.binding.revision, 1);
+                assert_eq!(pending.deadlines().count(), 1);
+                let original_deadline = pending.clocks.verification.clone().unwrap();
+                self.bus
+                    .relay
+                    .observe_registration_topology(&record.metadata)
+                    .expect("normal topology producer qualifies native/home/source records");
+                let verified = self.state(record);
+                assert_eq!(verified.binding.status, Status::Verified);
+                assert_eq!(verified.binding.revision, 2);
+                assert!(verified.clocks.verification.is_none());
+                let original = self
+                    .bus
+                    .relay
+                    .registration_revision_original(
+                        &verified.binding.identity,
+                        verified.binding.revision,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let cause = &original.event.identity;
+                let outputs: Vec<_> = self
+                    .outboxes()
+                    .into_iter()
+                    .filter(|item| item.causation == *cause)
+                    .collect();
+                assert_eq!(outputs.len(), 3);
+                for kind in [F::BindRegistration, F::CancelVerificationDeadline] {
+                    assert_eq!(outputs.iter().filter(|item| matches!(&item.output, Output::RegistrationEffect(effect) if effect.kind == kind && effect.binding == verified.binding)).count(), 1);
+                }
+                let mut closed = original_deadline;
+                closed.ended_by = Some(cause.clone());
+                assert_eq!(outputs.iter().filter(|item| matches!(&item.output, Output::RegistrationEffect(effect) if effect.kind == F::CancelVerificationDeadline && effect.deadline.as_ref() == Some(&closed))).count(), 1);
+                assert_eq!(outputs.iter().filter(|item| matches!(&item.output, Output::RegistrationEvent(event) if event.kind == relay_core::registration::EmissionKind::RegistrationVerified && event.binding == verified.binding)).count(), 1);
+                verified
+            }
+            pub(crate) fn admit_live(&mut self, record: &NativeRecord) -> State {
+                let verified = self.state(record);
+                assert_eq!(verified.binding.status, Status::Verified);
+                self.bus
+                    .relay
+                    .commit_identity(&IdentityCommit {
+                        registration: Some(record.metadata.clone()),
+                        ..Default::default()
+                    })
+                    .expect("normal T05 first presence");
+                let live = self.state(record);
+                assert_eq!(live.binding.status, Status::Live);
+                assert_eq!(live.binding.revision, 3);
+                assert_eq!(live.binding.native, record.native);
+                assert_eq!(live.admission, verified.admission);
+                assert_eq!(live.clocks, verified.clocks);
+                let original = self
+                    .bus
+                    .relay
+                    .registration_revision_original(&live.binding.identity, live.binding.revision)
+                    .unwrap()
+                    .unwrap();
+                let cause = &original.event.identity;
+                let outputs: Vec<_> = self
+                    .outboxes()
+                    .into_iter()
+                    .filter(|item| item.causation == *cause)
+                    .collect();
+                assert_eq!(outputs.len(), 3);
+                for kind in [
+                    F::AdmitLive,
+                    F::RenewRegistrationLease,
+                    F::MarkPublicationDirty,
+                ] {
+                    assert_eq!(outputs.iter().filter(|item| matches!(&item.output, Output::RegistrationEffect(effect) if effect.kind == kind && effect.binding == live.binding)).count(), 1);
+                }
+                live
+            }
+            pub(crate) fn live(&mut self, record: &NativeRecord) -> State {
+                self.verified(record);
+                self.admit_live(record)
+            }
+            pub(crate) fn replacement(
+                &self,
+                old: &State,
+                candidate: &State,
+                record: &NativeRecord,
+            ) -> ReplacementRequest {
+                assert_eq!(old.binding.status, Status::Live);
+                assert_eq!(candidate.binding.status, Status::Verified);
+                assert_eq!(candidate.binding.native, record.native);
+                let cause = id(
+                    "native_replacement",
+                    "native-owner",
+                    &Uuid::new_v4().to_string(),
+                );
+                let request = ReplacementRequest {
+                    identity: id("replacement", "relay-owner", &Uuid::new_v4().to_string()),
+                    cause: cause.clone(),
+                    old: old.binding.clone(),
+                    successor: candidate.binding.clone(),
+                };
+                let reference = |issuer: &str| EvidenceRef {
+                    identity: id("evidence", issuer, &cause.id),
+                    subject: candidate.binding.identity.clone(),
+                    revision: candidate.binding.revision,
+                    generation: Some(record.native.clone()),
+                };
+                self.owner
+                    .replacements
+                    .lock()
+                    .expect("independent replacement source")
+                    .insert(
+                        old.binding.identity.clone(),
+                        ReplacementSource {
+                            request: request.clone(),
+                            native: NativeEvidence {
+                                reference: reference("native-owner"),
+                                current: record.native.clone(),
+                                superseded: Vec::new(),
+                                process: record.process.clone(),
+                                thread: record.thread.clone(),
+                                ended: None,
+                            },
+                            topology: TopologyEvidence {
+                                reference: reference("topology-owner"),
+                                coverage: Coverage::Complete,
+                                holders: vec![Holder {
+                                    native: record.native.clone(),
+                                    process: record.process.clone(),
+                                    thread: record.thread.clone(),
+                                    address: record
+                                        .metadata
+                                        .full_address()
+                                        .expect("observed candidate address"),
+                                }],
+                            },
+                        },
+                    );
+                request
+            }
+            pub(crate) fn restart(&mut self) {
+                self.bus.relay = Relay::connect(&self.bus.url, Duration::from_secs(3))
+                    .expect("new qualified client")
+                    .with_prefix(self.bus.prefix.clone())
+                    .with_machine_policies(policies())
+                    .with_registration_owner(self.owner.clone())
+                    .with_directory_owner(self.directory.clone());
+            }
+            pub(crate) fn native_v1(&mut self) {
+                self.bus.relay = Relay::connect(&self.bus.url, Duration::from_secs(3))
+                    .expect("native v1 client")
+                    .with_prefix(self.bus.prefix.clone())
+                    .with_machine_policies(policies());
+            }
         }
     }
+    use fixture::{NativeRecord, QualifiedBus};
 
-    fn reg(n: &str, session: &str, pane_id: &str, tab: &str, age_ms: i64) -> Registration {
-        reg_on("hub", n, session, pane_id, tab, age_ms)
+    fn hub() -> MachineName {
+        "hub".parse().expect("fixture host")
     }
-
-    fn place_of(pane_id: &str, session: &str, tab: &str) -> Place {
-        Place {
+    fn pane(value: &str) -> relay_core::PaneId {
+        value.parse().expect("fixture pane")
+    }
+    fn session(value: &str) -> relay_core::SessionId {
+        value.parse().expect("fixture session")
+    }
+    fn place(pane_id: &str, native: &str, tab: &str) -> relay_core::Place {
+        relay_core::Place {
             workspace: "EA".into(),
             tab: tab.into(),
-            herdr_ids: Some(HerdrPlaceIds {
-                workspace: "w1".parse().unwrap(),
-                tab: "w1:t1".parse().unwrap(),
+            herdr_ids: Some(relay_core::HerdrPlaceIds {
+                workspace: "w1".parse().expect("workspace"),
+                tab: "w1:t1".parse().expect("tab"),
                 pane: pane(pane_id),
-                session_id: sid(session),
+                session_id: session(native),
                 verified_at_ms: 1,
             }),
         }
     }
-
-    /// What herdr lists: each `(pane, session, tab)`, with `None` for an agent whose
-    /// harness has not reported a session.
+    fn metadata(machine: &str, native: &str, pane_id: &str, tab: &str, at: i64) -> Registration {
+        let machine: MachineName = machine.parse().expect("fixture host");
+        Registration {
+            name: AgentName::for_session(&machine, &session(native)),
+            machine,
+            kind: relay_core::CLAUDE_KIND.into(),
+            session_id: Some(session(native)),
+            cwd: None,
+            codex_home: None,
+            herdr_pane: Some(pane(pane_id)),
+            place: Some(place(pane_id, native, tab)),
+            last_seen_ms: at,
+        }
+    }
     fn layout(rows: &[(&str, Option<&str>, &str)]) -> Layout {
         let mut layout = Layout::default();
-        for (p, session, tab) in rows {
-            layout.sessions.insert(pane(p), session.map(sid));
-            if let Some(session) = session {
-                layout.places.insert(pane(p), place_of(p, session, tab));
+        for (pane_id, native, tab) in rows {
+            layout.sessions.insert(pane(pane_id), native.map(session));
+            if let Some(native) = native {
+                layout
+                    .places
+                    .insert(pane(pane_id), place(pane_id, native, tab));
             }
         }
         layout
     }
-
-    fn put(bus: &mut Bus, regs: &[&Registration]) {
-        for r in regs {
-            bus.relay.register(r).unwrap();
-        }
+    fn record(
+        bus: &mut QualifiedBus,
+        machine: &str,
+        native: &str,
+        pane_id: &str,
+        tab: &str,
+    ) -> NativeRecord {
+        NativeRecord::new(metadata(
+            machine,
+            native,
+            pane_id,
+            tab,
+            bus.bus.relay.relay_now_ms().expect("actual Redis TIME"),
+        ))
     }
-
-    fn send(bus: &mut Bus, to: &str, texts: &[&str]) {
-        for text in texts {
-            bus.relay
-                .send(&Message {
-                    from: name("hub:EA:sender"),
-                    to: Target::Agent(name(to)),
+    fn queue(bus: &mut QualifiedBus, record: &NativeRecord, texts: &[&str], in_flight: bool) {
+        let entries: Vec<_> = texts
+            .iter()
+            .map(|text| {
+                let message = Message {
+                    from: "hub:EA:sender".parse().expect("sender address"),
+                    to: Target::Agent(record.metadata.name.clone()),
                     text: (*text).into(),
                     sent_at_ms: 1_700_000_000_000,
                     forwarded: false,
                     assignment: None,
-                })
-                .unwrap();
+                };
+                let raw = serde_json::to_vec(&message).expect("shared original codec");
+                relay_core::receipts::InboxEntry::try_from(raw.as_slice())
+                    .expect("shared original entry")
+            })
+            .collect();
+        bus.bus
+            .relay
+            .requeue_front(&record.metadata.name, &entries)
+            .expect("actual original queue producer");
+        if in_flight {
+            let popped = bus
+                .bus
+                .relay
+                .pop_inbox_budget(
+                    &record.metadata.name,
+                    NonZeroUsize::MIN,
+                    16 * 1024,
+                    Claim::new(Popper::Watcher),
+                )
+                .expect("actual original claim producer");
+            assert_eq!(popped.messages.len(), 1);
         }
     }
-
-    fn queued(bus: &mut Bus, lead: &str) -> Vec<String> {
-        let key = bus.key(&format!("inbox:{lead}"));
-        let entries: Vec<String> = bus.raw.lrange(key, 0, -1).unwrap();
-        entries
-            .iter()
-            .map(|e| {
-                relay_core::receipts::InboxEntry::try_from(e.as_bytes())
-                    .unwrap()
-                    .message
-                    .text
+    fn custody(bus: &mut QualifiedBus) -> BTreeMap<String, Vec<u8>> {
+        let keys = bus.bus.keys();
+        let observation_sequence = bus.bus.key("directory-sequence:");
+        keys.into_iter()
+            .filter(|key| {
+                !key.ends_with("machine-authority:v2") && !key.starts_with(&observation_sequence)
+            })
+            .map(|key| {
+                let value = relay_test_support::canonical_dump(&mut bus.bus.raw, &key);
+                (key, value)
             })
             .collect()
     }
-
-    fn dead(bus: &mut Bus, lead: &str) -> Vec<String> {
-        let key = bus.key(&format!("deadletter:{lead}"));
-        bus.raw.lrange(key, 0, -1).unwrap()
-    }
-
-    fn stored(bus: &mut Bus, lead: &str) -> Vec<String> {
-        let key = bus.key(&format!("inbox:{lead}"));
-        bus.raw.lrange(key, 0, -1).unwrap()
-    }
-
-    fn registered(bus: &mut Bus, lead: &str) -> bool {
-        bus.relay.agent(&name(lead)).unwrap().is_some()
-    }
-
-    /// One pass as the refresh runs it: the addresses are remembered from the
-    /// registrations as they were while their sessions were home (`before`), then
-    /// the pass sees `regs` and `layout`. Returns the log.
-    fn pass_after(
-        bus: &mut Bus,
-        before: &[&Registration],
-        regs: &mut Vec<Registration>,
-        layout: &Layout,
-    ) -> Vec<String> {
-        let mut state = Stranded::default();
-        state.observe(&before.iter().copied().cloned().collect::<Vec<_>>(), &hub());
-        let mut log = Vec::new();
-        pass(&mut state, &mut bus.relay, layout, regs, &hub(), &mut |l| {
-            log.push(l);
-        })
-        .unwrap();
-        log
-    }
-
-    /// The replaced registration `old` (session `s1`, pane `w1:p1`), the one that
-    /// holds its address now `new` (session `s2`, the same pane and tab), and what
-    /// herdr lists: `s2` in that pane.
-    fn replaced_world() -> (Registration, Registration, Layout) {
-        (
-            reg("old-lead", "s1", "w1:p1", "code", HOUR_MS),
-            reg("new-lead", "s2", "w1:p1", "code", 0),
-            layout(&[("w1:p1", Some("s2"), "code")]),
-        )
-    }
-
-    /// Tracing: TC-053-01
-    /// ACs: FR-053-AC-1
-    #[test]
-    fn tc_053_01_a_pass_hands_the_old_inbox_to_the_one_session_holding_the_address() {
-        let Some(mut bus) = Bus::connect("stranded-pass-1") else {
-            return;
-        };
-        let (old, new, layout) = replaced_world();
-        put(&mut bus, &[&old, &new]);
-        send(&mut bus, "old-lead", &["one", "two", "three"]);
-        send(&mut bus, "new-lead", &["own"]);
-
-        // The refresh dropped the old place before the pass; the address was remembered.
-        let mut dropped = old.clone();
-        dropped.place = None;
-        put(&mut bus, &[&dropped]);
-        let mut regs = vec![dropped, new.clone()];
-        let log = pass_after(&mut bus, &[&old, &new], &mut regs, &layout);
-
-        assert!(queued(&mut bus, "old-lead").is_empty());
-        assert_eq!(
-            queued(&mut bus, "new-lead"),
-            ["one", "two", "three", "own"],
-            "in order, before the new session's own mail"
-        );
-        assert!(registered(&mut bus, "old-lead"), "left in place");
-        assert_eq!(log.len(), 1, "{log:?}");
-        assert!(
-            log[0].contains("old-lead")
-                && log[0].contains("new-lead")
-                && log[0].contains("forwarded 3"),
-            "{log:?}"
-        );
-        // A pass that does nothing logs nothing.
-        let again = pass_after(&mut bus, &[&old, &new], &mut regs, &layout);
-        assert!(again.is_empty(), "{again:?}");
-    }
-
-    /// Runs one pass with `state` as it is (a restarted watcher has none of the addresses
-    /// it saw before), over registrations as the refresh left them.
-    fn pass_with(
+    fn run(
         state: &mut Stranded,
-        bus: &mut Bus,
+        bus: &mut QualifiedBus,
         regs: &mut Vec<Registration>,
-        layout: &Layout,
+        listed: &Layout,
     ) -> Vec<String> {
-        let mut log = Vec::new();
-        pass(state, &mut bus.relay, layout, regs, &hub(), &mut |l| {
-            log.push(l);
-        })
-        .unwrap();
-        log
-    }
-
-    /// Tracing: TC-053-14
-    /// ACs: FR-053-AC-14
-    ///
-    /// A session that is gone from its pane, with exactly one verified registration
-    /// holding its address, has its mail forwarded in order; with two holders, or one
-    /// herdr does not verify, nothing moves.
-    #[test]
-    fn tc_053_14_a_gone_session_with_one_verified_holder_is_forwarded() {
-        let Some(mut bus) = Bus::connect("stranded-gone-holder") else {
-            return;
-        };
-        let (old, new, listed) = gone_world();
-        put(&mut bus, &[&old, &new]);
-        send(&mut bus, "old-lead", &["one", "two"]);
-        // Two registrations hold the address: ambiguous, nothing moves.
-        let twin = reg("twin-lead", "s3", "w1:p3", "code", 0);
-        put(&mut bus, &[&twin]);
-        let mut regs = vec![old.clone(), new.clone(), twin];
-        let log = pass_after(&mut bus, &[&old, &new], &mut regs, &listed);
-        assert!(log.is_empty(), "{log:?}");
-        assert_eq!(queued(&mut bus, "old-lead"), ["one", "two"]);
-        // One holder, but herdr does not list its session in its pane: nothing moves.
-        let mut regs = vec![old.clone(), new.clone()];
-        let wrong = layout(&[("w1:p2", Some("s9"), "code")]);
-        let log = pass_after(&mut bus, &[&old, &new], &mut regs, &wrong);
-        assert!(log.is_empty(), "{log:?}");
-        assert_eq!(queued(&mut bus, "old-lead"), ["one", "two"]);
-        // One verified holder: forwarded, the old registration left in place.
-        let log = pass_after(&mut bus, &[&old, &new], &mut regs, &listed);
-        assert!(log.iter().any(|l| l.contains("forwarded 2")), "{log:?}");
-        assert!(queued(&mut bus, "old-lead").is_empty());
-        assert_eq!(queued(&mut bus, "new-lead"), ["one", "two"]);
-        assert!(registered(&mut bus, "old-lead"));
-    }
-
-    #[trace("FR-074-AC-1", "FR-074-AC-2")]
-    #[test]
-    fn operator_claim_receives_mail_from_the_displaced_launcher_queue() {
-        let Some(mut bus) = Bus::connect("stranded-operator-claim") else {
-            return;
-        };
-        let mut old = reg("old-launcher", "launcher", "w1:p1", "code", 0);
-        old.kind = CLAUDE_OPERATOR_DISPLACED_KIND.into();
-        let mut claimed = reg("background-job", "job-session", "w1:p1", "code", 0);
-        claimed.name = relay_core::AgentName::for_session(&hub(), &sid("job-session"));
-        claimed.kind = relay_core::CLAUDE_OPERATOR_CLAIM_KIND.into();
-        claimed.place = Some(place_of("w1:p1", "launcher", "code"));
-        put(&mut bus, &[&old, &claimed]);
-        send(&mut bus, old.name.as_str(), &["queued before claim"]);
-        let mut regs = vec![old.clone(), claimed.clone()];
-        let mut state = Stranded::default();
-        state.observe(&regs, &hub());
         let mut log = Vec::new();
         pass(
-            &mut state,
-            &mut bus.relay,
-            &layout(&[("w1:p1", Some("launcher"), "code")]),
-            &mut regs,
+            state,
+            &mut bus.bus.relay,
+            listed,
+            regs,
             &hub(),
             &mut |line| log.push(line),
         )
-        .unwrap();
-        let popped = bus
-            .relay
-            .pop_inbox(&claimed.name, NonZeroUsize::new(8).unwrap())
-            .unwrap();
-        assert_eq!(popped.messages.len(), 1);
-        assert!(popped.messages[0].forwarded);
-        assert!(log.iter().any(|line| line.contains("forwarded 1")));
+        .expect("watcher pass handles per-lead refusals");
+        log
+    }
+    fn world(
+        label: &str,
+    ) -> (
+        QualifiedBus,
+        NativeRecord,
+        NativeRecord,
+        relay_core::registration::State,
+        relay_core::registration::State,
+        Layout,
+    ) {
+        let mut bus = QualifiedBus::new(label);
+        let old = record(&mut bus, "hub", "old-native", "w1:p1", "code");
+        let old_live = bus.live(&old);
+        let candidate = record(&mut bus, "hub", "new-native", "w1:p1", "code");
+        let candidate_verified = bus.verified(&candidate);
+        let listed = layout(&[("w1:p1", Some("new-native"), "code")]);
+        (bus, old, candidate, old_live, candidate_verified, listed)
     }
 
-    /// Tracing: TC-053-15
-    /// ACs: FR-053-AC-15
-    ///
-    /// A watcher that restarted after the registration lost its place (or one that never
-    /// saw the address, as on the deploy of this requirement) still forwards when the
-    /// session was replaced: the address is the one herdr lists for the pane now.
     #[test]
-    fn tc_053_15_a_restarted_watcher_forwards_for_a_replaced_session() {
-        let Some(mut bus) = Bus::connect("stranded-restart-replaced") else {
-            return;
+    #[trace("FR-053-AC-4", "FR-053-AC-5")]
+    fn topology_classification_preserves_unknown_alive_moved_and_ambiguous_evidence() {
+        let old = metadata("hub", "s1", "w1:p1", "code", 1);
+        for listed in [
+            Layout::default(),
+            layout(&[("w1:p1", None, "code")]),
+            layout(&[("w1:p1", Some("s1"), "code")]),
+            layout(&[("w1:p2", Some("s1"), "code")]),
+            layout(&[("w1:p2", Some("s1"), "code"), ("w1:p3", Some("s1"), "code")]),
+        ] {
+            assert_eq!(left(&old, &listed), None);
+        }
+        assert_eq!(
+            left(&old, &layout(&[("w1:p1", Some("s2"), "code")])),
+            Some(Left::Replaced)
+        );
+        assert_eq!(
+            left(&old, &layout(&[("w1:p2", Some("s2"), "other")])),
+            Some(Left::Gone)
+        );
+        let mut no_session = old.clone();
+        no_session.session_id = None;
+        let mut no_pane = old.clone();
+        no_pane.herdr_pane = None;
+        for incomplete in [no_session, no_pane] {
+            assert_eq!(
+                left(&incomplete, &layout(&[("w1:p1", Some("s2"), "code")])),
+                None
+            );
+        }
+    }
+
+    #[test]
+    #[trace("FR-053-AC-5", "FR-053-AC-14")]
+    fn holder_selection_requires_one_exact_local_verified_session_without_granting_custody() {
+        let old = metadata("hub", "s1", "w1:p1", "code", 1);
+        let candidate = metadata("hub", "s2", "w1:p2", "code", 1);
+        let twin = metadata("hub", "s3", "w1:p3", "code", 1);
+        let foreign = metadata("elsewhere", "s4", "w1:p2", "code", 1);
+        let address = old.full_address().expect("original address");
+        let verified = layout(&[("w1:p2", Some("s2"), "code")]);
+        assert!(matches!(
+            holder(&old, &address, &[old.clone(), foreign], &verified),
+            Holder::None
+        ));
+        assert!(matches!(
+            holder(
+                &old,
+                &address,
+                &[old.clone(), candidate.clone(), twin],
+                &verified
+            ),
+            Holder::Unresolved
+        ));
+        assert!(matches!(
+            holder(
+                &old,
+                &address,
+                std::slice::from_ref(&candidate),
+                &layout(&[("w1:p2", Some("s9"), "code")])
+            ),
+            Holder::Unresolved
+        ));
+        let candidates = [candidate.clone()];
+        let Holder::Verified(selected) = holder(&old, &address, &candidates, &verified) else {
+            panic!("exact one current native location")
         };
-        let (old, new, listed) = replaced_world();
-        let mut dropped = old.clone();
-        dropped.place = None;
-        put(&mut bus, &[&dropped, &new]);
-        send(&mut bus, "old-lead", &["one", "two"]);
-        let mut regs = vec![dropped, new];
-        let mut restarted = Stranded::default();
-        let log = pass_with(&mut restarted, &mut bus, &mut regs, &listed);
-        assert!(log.iter().any(|l| l.contains("forwarded 2")), "{log:?}");
-        assert!(queued(&mut bus, "old-lead").is_empty());
-        assert_eq!(queued(&mut bus, "new-lead"), ["one", "two"]);
+        assert_eq!(selected, &candidate);
     }
 
-    /// The registration of a session that left its pane for good (`w1:p1` lists nothing
-    /// now) and one that took over its address in `w1:p2`.
-    fn gone_world() -> (Registration, Registration, Layout) {
-        (
-            reg("old-lead", "s1", "w1:p1", "code", HOUR_MS),
-            reg("new-lead", "s2", "w1:p2", "code", 0),
-            layout(&[("w1:p2", Some("s2"), "code")]),
-        )
-    }
-
-    /// Tracing: TC-053-16
-    /// ACs: FR-053-AC-15
-    ///
-    /// A session that is gone from its pane, with exactly one verified registration
-    /// holding its address, has its mail forwarded; a watcher restarted after the place
-    /// was dropped does the same because it kept the last verified address in its file.
     #[test]
-    fn tc_053_16_a_gone_session_with_one_verified_holder_is_forwarded_across_a_restart() {
-        let Some(mut bus) = Bus::connect("stranded-restart-gone") else {
-            return;
-        };
-        let dir = tempfile::tempdir().unwrap();
+    #[trace("FR-053-AC-15")]
+    fn persisted_addresses_remain_bounded_and_recover_gone_address_without_movement_authority() {
+        let dir = tempfile::tempdir().expect("fixture directory");
         let file = dir.path().join(FILE_NAME);
-        let (old, new, listed) = gone_world();
-        assert_eq!(left(&old, &listed), Some(Left::Gone));
-        put(&mut bus, &[&old, &new]);
-        send(&mut bus, "old-lead", &["one", "two"]);
-
-        // While the session was home the watcher saw the address and kept it.
-        let mut before = Stranded::persisted(file.clone());
-        before.observe(&[old.clone(), new.clone()], &hub());
-        drop(before);
-
-        // The refresh dropped the place; the watcher restarted.
-        let mut dropped = old.clone();
-        dropped.place = None;
-        put(&mut bus, &[&dropped]);
-        let mut regs = vec![dropped.clone(), new.clone()];
-
-        // Without the file the address is unknown and nothing moves yet.
-        let mut forgetful = Stranded::default();
-        let log = pass_with(&mut forgetful, &mut bus, &mut regs, &listed);
-        assert!(log.is_empty(), "{log:?}");
-        assert_eq!(queued(&mut bus, "old-lead"), ["one", "two"]);
-
-        let mut restarted = Stranded::persisted(file);
-        let log = pass_with(&mut restarted, &mut bus, &mut regs, &listed);
-        assert!(log.iter().any(|l| l.contains("forwarded 2")), "{log:?}");
-        assert!(log.iter().any(|l| l.contains("is gone from")), "{log:?}");
-        assert!(queued(&mut bus, "old-lead").is_empty());
-        assert_eq!(queued(&mut bus, "new-lead"), ["one", "two"]);
-        assert!(registered(&mut bus, "old-lead"), "left in place");
-    }
-
-    /// Tracing: TC-053-17
-    /// ACs: FR-053-AC-15
-    ///
-    /// The file holds at most one address per registered lead: a lead that is no longer
-    /// registered is forgotten, and an unreadable file is the same as none.
-    #[test]
-    fn tc_053_17_the_kept_addresses_are_bounded_by_the_registry() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join(FILE_NAME);
-        let (old, new, _) = gone_world();
+        let old = metadata("hub", "s1", "w1:p1", "code", 1);
+        let next = metadata("hub", "s2", "w1:p2", "next", 1);
         let mut state = Stranded::persisted(file.clone());
-        state.observe(&[old.clone(), new.clone()], &hub());
-        let kept = |file: &PathBuf| -> HashMap<String, String> {
-            serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
-        };
-        assert_eq!(kept(&file).len(), 2);
-        state.observe(&[new], &hub());
-        assert_eq!(kept(&file).keys().collect::<Vec<_>>(), ["new-lead"]);
-        fs::write(&file, b"not json").unwrap();
+        state.observe(&[old.clone(), next.clone()], &hub());
+        let restarted = Stranded::persisted(file.clone());
+        assert_eq!(restarted.addresses.len(), 2);
+        let gone = layout(&[("w1:p2", Some("s2"), "next")]);
+        let mut dropped = old.clone();
+        dropped.place = None;
+        assert_eq!(
+            address_of(&dropped, Left::Gone, &gone, &restarted.addresses),
+            old.full_address()
+        );
+        let replaced = layout(&[("w1:p1", Some("s9"), "observed-now")]);
+        assert_eq!(
+            address_of(&dropped, Left::Replaced, &replaced, &restarted.addresses),
+            Some("hub:EA:observed-now".parse().expect("listed address"))
+        );
+        state.observe(std::slice::from_ref(&next), &hub());
+        let kept: HashMap<String, String> =
+            serde_json::from_slice(&fs::read(&file).expect("saved addresses"))
+                .expect("address codec");
+        assert_eq!(kept.len(), 1);
+        assert!(kept.contains_key(next.name.as_str()));
+        fs::write(&file, b"not json").expect("unreadable fixture");
         assert!(Stranded::persisted(file).addresses.is_empty());
     }
 
-    /// Tracing: TC-053-04
-    /// ACs: FR-053-AC-4
     #[test]
-    fn tc_053_04_a_pane_that_hosts_its_session_never_loses_mail_whatever_the_age() {
-        let Some(mut bus) = Bus::connect("stranded-pass-4") else {
-            return;
-        };
-        let (old, new, _) = replaced_world();
-        put(&mut bus, &[&old, &new]);
-        send(&mut bus, "old-lead", &["one", "two"]);
-        // Years old, its pane hosts its session (and so does another pane). The stored
-        // record is this one, so a pass that wrongly acted would not be turned away by
-        // the compare-and-set.
-        let mut ancient = old.clone();
-        ancient.last_seen_ms = 1;
-        put(&mut bus, &[&ancient]);
-        let alive = layout(&[("w1:p1", Some("s1"), "code"), ("w1:p2", Some("s2"), "code")]);
-        // Anything herdr could answer that is not positive: nothing listed, no
-        // session named for the pane, a different pane elsewhere.
-        let unknown = [
+    #[trace(
+        "FR-1576-AC-2",
+        "FR-1576-AC-4",
+        "FR-053-AC-6",
+        "FR-053-AC-11",
+        "FR-053-AC-15"
+    )]
+    fn qualified_replacement_fences_once_but_m22_unknown_preserves_every_original_across_restart() {
+        let (mut bus, old, candidate, live, verified, listed) =
+            world("stranded-qualified-replacement");
+        let request = bus.replacement(&live, &verified, &candidate);
+        queue(&mut bus, &old, &["one", "two", "three"], true);
+        queue(&mut bus, &candidate, &["candidate's own original"], false);
+        let originals = custody(&mut bus);
+        let dir = tempfile::tempdir().expect("address file fixture");
+        let file = dir.path().join(FILE_NAME);
+        let mut state = Stranded::persisted(file.clone());
+        let mut regs = vec![old.metadata.clone(), candidate.metadata.clone()];
+        state.observe(&regs, &hub());
+        let log = run(&mut state, &mut bus, &mut regs, &listed);
+        assert_eq!(log.len(), 1, "unconfirmed M22 outcome is reported once");
+        assert!(
+            !log[0].contains("forwarded ")
+                && !log[0].contains("dead-lettered ")
+                && !log[0].contains("registration pruned")
+        );
+        let held = bus.state(&old);
+        let mut expected = live.binding.clone();
+        expected.status = Status::Unverified;
+        expected.revision = 4;
+        assert_eq!(held.binding, expected);
+        assert_eq!(held.admission, live.admission);
+        assert_eq!(held.clocks, live.clocks);
+        let intent = held.replacement.as_ref().expect("actual produced hold");
+        assert_eq!(intent.request, request);
+        assert_eq!(
+            intent.phase,
+            relay_core::registration::ReplacementPhase::Held
+        );
+        assert_eq!(held.fence.as_ref(), Some(&intent.fence));
+        assert_eq!(bus.state(&candidate), verified);
+        let original = bus
+            .bus
+            .relay
+            .registration_revision_original(&held.binding.identity, held.binding.revision)
+            .unwrap()
+            .unwrap();
+        let cause = &original.event.identity;
+        let outputs: Vec<_> = bus
+            .outboxes()
+            .into_iter()
+            .filter(|item| item.causation == *cause)
+            .collect();
+        assert_eq!(outputs.len(), 4);
+        for kind in [
+            F::FenceGeneration,
+            F::HoldNewAttempts,
+            F::ReserveReplacementAdmission,
+            F::CancelRelinkDeadline,
+        ] {
+            assert_eq!(outputs.iter().filter(|item| matches!(&item.output, Output::RegistrationEffect(effect) if effect.kind == kind && effect.binding == held.binding)).count(), 1);
+        }
+        assert!(
+            bus.bus
+                .relay
+                .current_registration(&old.metadata.name)
+                .expect("fenced readback")
+                .is_none()
+        );
+        assert!(
+            bus.bus
+                .relay
+                .current_registration(&candidate.metadata.name)
+                .expect("candidate not yet Live")
+                .is_none()
+        );
+        assert_eq!(custody(&mut bus), originals);
+        assert_eq!(regs, [old.metadata.clone(), candidate.metadata.clone()]);
+        let outboxes = bus.outboxes();
+        assert!(
+            run(&mut state, &mut bus, &mut regs, &listed).is_empty(),
+            "one diagnostic per unresolved episode"
+        );
+        assert_eq!(bus.state(&old), held);
+        assert_eq!(bus.outboxes(), outboxes);
+        bus.restart();
+        let mut restarted = Stranded::persisted(file);
+        assert_eq!(run(&mut restarted, &mut bus, &mut regs, &listed).len(), 1);
+        assert_eq!(bus.state(&old), held);
+        assert_eq!(bus.outboxes(), outboxes);
+        assert_eq!(custody(&mut bus), originals);
+        assert!(!outboxes.iter().any(|item| matches!(&item.output, Output::RegistrationEvent(event) if event.kind == O::RegistrationReplaced)));
+    }
+
+    #[test]
+    #[trace("FR-053-AC-6", "FR-053-AC-11", "FR-1576-AC-4")]
+    fn native_v1_unknown_never_forwards_from_a_qualified_original_or_settles_its_open_claim() {
+        let (mut bus, old, candidate, live, verified, listed) = world("stranded-native-v1");
+        queue(&mut bus, &old, &["one", "two"], true);
+        let originals = custody(&mut bus);
+        let outputs = bus.outboxes();
+        bus.native_v1();
+        assert!(
+            matches!(bus.bus.relay.forward_stranded(&old.metadata, &candidate.metadata), Err(relay_core::Error::Machine(ref refusal)) if refusal.code == relay_core::machine::RejectionCode::EvidenceUnknown)
+        );
+        let mut state = Stranded::default();
+        let mut regs = vec![old.metadata.clone(), candidate.metadata.clone()];
+        state.observe(&regs, &hub());
+        assert_eq!(run(&mut state, &mut bus, &mut regs, &listed).len(), 1);
+        assert_eq!(bus.state(&old), live);
+        assert_eq!(bus.state(&candidate), verified);
+        assert_eq!(bus.outboxes(), outputs);
+        assert_eq!(custody(&mut bus), originals);
+    }
+
+    #[test]
+    #[trace("FR-053-AC-10", "FR-053-AC-13", "FR-1576-AC-2", "FR-1576-AC-4")]
+    fn ancient_last_seen_and_missing_holder_cannot_authorize_burial_or_prune() {
+        let mut bus = QualifiedBus::new("stranded-age-is-not-retention");
+        let mut observed = metadata("hub", "old-native", "w1:p1", "code", 1);
+        observed.last_seen_ms = 1;
+        let old = NativeRecord::new(observed);
+        let live = bus.live(&old);
+        assert!(
+            live.binding
+                .lease
+                .as_ref()
+                .expect("actual P15 clock")
+                .started
+                .now_ms
+                > old.metadata.last_seen_ms
+        );
+        queue(&mut bus, &old, &["queued", "open claim"], true);
+        let originals = custody(&mut bus);
+        let outputs = bus.outboxes();
+        let refusal = bus
+            .bus
+            .relay
+            .dead_letter_stranded(&old.metadata)
+            .expect_err("retention/current complete custody proof is missing");
+        assert!(
+            matches!(refusal, relay_core::Error::Machine(ref refusal) if refusal.code == relay_core::machine::RejectionCode::EvidenceUnknown && refusal.gaps.iter().any(|gap| gap.cause == "retention_custody_qualification_unavailable"))
+        );
+        let mut regs = vec![old.metadata.clone()];
+        let mut state = Stranded::default();
+        state.observe(&regs, &hub());
+        let gone = layout(&[("w1:p9", Some("another-native"), "other")]);
+        assert_eq!(left(&old.metadata, &gone), Some(Left::Gone));
+        assert_eq!(run(&mut state, &mut bus, &mut regs, &gone).len(), 1);
+        assert!(run(&mut state, &mut bus, &mut regs, &gone).is_empty());
+        assert_eq!(regs.as_slice(), std::slice::from_ref(&old.metadata));
+        assert_eq!(bus.state(&old), live);
+        assert_eq!(bus.outboxes(), outputs);
+        assert_eq!(custody(&mut bus), originals);
+    }
+
+    #[test]
+    #[trace("FR-053-AC-4", "FR-053-AC-5", "FR-1576-AC-4")]
+    fn alive_or_unknown_layout_never_invokes_owner_or_changes_qualified_custody() {
+        let mut bus = QualifiedBus::new("stranded-layout-refusal");
+        let old = record(&mut bus, "hub", "s1", "w1:p1", "code");
+        let live = bus.live(&old);
+        queue(&mut bus, &old, &["one", "two"], true);
+        let originals = custody(&mut bus);
+        let machine = bus.hash();
+        let calls = bus.owner.calls();
+        for listed in [
             Layout::default(),
             layout(&[("w1:p1", None, "code")]),
-            layout(&[("w1:p1", None, "code"), ("w1:p5", Some("s1"), "code")]),
-        ];
-        for listed in std::iter::once(&alive).chain(&unknown) {
-            assert_eq!(left(&ancient, listed), None);
-            let mut regs = vec![ancient.clone(), new.clone()];
-            let log = pass_after(&mut bus, &[&ancient, &new], &mut regs, listed);
-            assert!(log.is_empty(), "{log:?}");
-            assert_eq!(regs.len(), 2);
-            assert_eq!(queued(&mut bus, "old-lead"), ["one", "two"]);
-            assert!(queued(&mut bus, "new-lead").is_empty());
-            assert!(dead(&mut bus, "old-lead").is_empty());
-            assert!(registered(&mut bus, "old-lead"));
-        }
-    }
-
-    /// Tracing: TC-053-05
-    /// ACs: FR-053-AC-5
-    #[test]
-    fn tc_053_05_an_address_held_by_none_or_by_two_forwards_nothing() {
-        let Some(mut bus) = Bus::connect("stranded-pass-5") else {
-            return;
-        };
-        let (old, new, listed) = replaced_world();
-        // Held by none (the new occupant never registered): the mail waits.
-        put(&mut bus, &[&old]);
-        send(&mut bus, "old-lead", &["one"]);
-        let mut regs = vec![old.clone()];
-        let log = pass_after(&mut bus, &[&old], &mut regs, &listed);
-        assert!(log.is_empty(), "{log:?}");
-        assert_eq!(queued(&mut bus, "old-lead"), ["one"]);
-
-        // Held by two, one of which is its verified session: still ambiguous, and even
-        // when the registration is old enough to be pruned, the mail waits.
-        let twin = reg("twin-lead", "s3", "w1:p2", "code", 0);
-        put(&mut bus, &[&new, &twin]);
-        let mut ancient = old.clone();
-        ancient.last_seen_ms = now_ms() - 30 * HOUR_MS;
-        put(&mut bus, &[&ancient]);
-        assert_eq!(left(&ancient, &listed), Some(Left::Replaced));
-        let address = ancient.full_address().unwrap();
-        let mut regs = vec![ancient.clone(), new.clone(), twin.clone()];
-        assert!(matches!(
-            holder(&ancient, &address, &regs, &listed),
-            Holder::Unresolved
-        ));
-        let log = pass_after(&mut bus, &[&ancient, &new, &twin], &mut regs, &listed);
-        assert!(log.is_empty(), "{log:?}");
-        assert_eq!(queued(&mut bus, "old-lead"), ["one"]);
-        assert!(
-            queued(&mut bus, "new-lead").is_empty() && queued(&mut bus, "twin-lead").is_empty()
-        );
-        assert!(registered(&mut bus, "old-lead"));
-
-        // Held by one whose session herdr does not verify in its pane: not forwarded to.
-        let wrong = layout(&[("w1:p1", Some("s9"), "code")]);
-        let mut regs = vec![old.clone(), new.clone()];
-        bus.relay
-            .prune(&name("twin-lead"), twin.last_seen_ms)
-            .unwrap();
-        let log = pass_after(&mut bus, &[&old, &new], &mut regs, &wrong);
-        assert!(log.is_empty(), "{log:?}");
-        assert_eq!(queued(&mut bus, "old-lead"), ["one"]);
-    }
-
-    /// Tracing: TC-053-05
-    /// ACs: FR-053-AC-5
-    ///
-    /// A herdr that cannot be asked or answers in a shape that cannot be read gives
-    /// the refresh no layout: it moves, forwards and prunes nothing.
-    #[test]
-    fn tc_053_05_a_herdr_that_fails_moves_nothing() {
-        let Some(mut bus) = Bus::connect("stranded-herdr-fails") else {
-            return;
-        };
-        let (old, new, _) = replaced_world();
-        put(&mut bus, &[&old, &new]);
-        send(&mut bus, "old-lead", &["one"]);
-        let mut ancient = old.clone();
-        ancient.last_seen_ms = now_ms() - 30 * HOUR_MS;
-        put(&mut bus, &[&ancient]);
-        let herdr = ScriptedHerdr::failing();
-        let mut state = WatcherState::default();
-        let mut regs = vec![ancient, new];
-        let mut log = |_: String| {};
-        crate::refresh_places(
-            &mut bus.relay,
-            &herdr,
-            &mut regs,
-            &hub(),
-            &mut state,
-            &mut log,
-        )
-        .unwrap();
-        assert_eq!(queued(&mut bus, "old-lead"), ["one"]);
-        assert!(registered(&mut bus, "old-lead"));
-        assert_eq!(regs.len(), 2);
-    }
-
-    /// Tracing: TC-053-07
-    /// ACs: FR-053-AC-7
-    #[test]
-    fn tc_053_07_a_registration_changed_since_the_pass_read_it_is_left_alone() {
-        let Some(mut bus) = Bus::connect("stranded-pass-7") else {
-            return;
-        };
-        let (old, new, listed) = replaced_world();
-        put(&mut bus, &[&old, &new]);
-        send(&mut bus, "old-lead", &["one"]);
-        let mut regs = vec![old.clone(), new.clone()];
-        // Both registered again between the read and the pass.
-        let mut again = old.clone();
-        again.last_seen_ms += 1;
-        put(&mut bus, &[&again]);
-        let log = pass_after(&mut bus, &[&old, &new], &mut regs, &listed);
-        assert!(log.is_empty(), "{log:?}");
-        assert_eq!(queued(&mut bus, "old-lead"), ["one"]);
-
-        // And pruned between the read and the pass.
-        bus.relay
-            .prune(&name("old-lead"), again.last_seen_ms)
-            .unwrap();
-        let log = pass_after(&mut bus, &[&old, &new], &mut regs, &listed);
-        assert!(log.is_empty(), "{log:?}");
-        assert!(queued(&mut bus, "new-lead").is_empty());
-    }
-
-    /// Tracing: TC-053-09
-    /// ACs: FR-053-AC-9
-    #[test]
-    fn tc_053_09_another_machines_registration_is_never_touched() {
-        let Some(mut bus) = Bus::connect("stranded-pass-9") else {
-            return;
-        };
-        // The same pane id and session on `elsewhere`, in every state a pass acts on.
-        let old = reg_on("elsewhere", "far-lead", "s1", "w1:p1", "code", 30 * HOUR_MS);
-        let new = reg_on("elsewhere", "far-new", "s2", "w1:p1", "code", 0);
-        put(&mut bus, &[&old, &new]);
-        send(&mut bus, "far-lead", &["one"]);
-        for listed in [
-            layout(&[("w1:p1", Some("s2"), "code")]),
-            layout(&[("w1:p9", Some("s7"), "code")]),
+            layout(&[("w1:p1", Some("s1"), "code")]),
+            layout(&[("w1:p2", Some("s1"), "code")]),
         ] {
-            let mut regs = vec![old.clone(), new.clone()];
             let mut state = Stranded::default();
-            state.observe(&regs, &"elsewhere".parse().unwrap());
-            let mut log = Vec::new();
-            pass(
-                &mut state,
-                &mut bus.relay,
-                &listed,
-                &mut regs,
-                &hub(),
-                &mut |l| {
-                    log.push(l);
-                },
-            )
-            .unwrap();
-            assert!(log.is_empty(), "{log:?}");
-            assert_eq!(queued(&mut bus, "far-lead"), ["one"]);
-            assert!(dead(&mut bus, "far-lead").is_empty());
-            assert!(registered(&mut bus, "far-lead"));
-            assert_eq!(regs.len(), 2);
+            let mut regs = vec![old.metadata.clone()];
+            state.observe(&regs, &hub());
+            assert!(run(&mut state, &mut bus, &mut regs, &listed).is_empty());
+            assert_eq!(bus.state(&old), live);
+            assert_eq!(custody(&mut bus), originals);
+            assert_eq!(bus.hash(), machine);
+            assert_eq!(bus.owner.calls(), calls);
         }
     }
 
-    /// Tracing: TC-053-10
-    /// ACs: FR-053-AC-10
     #[test]
-    fn tc_053_10_a_gone_registration_old_enough_is_dead_lettered_then_pruned() {
-        let Some(mut bus) = Bus::connect("stranded-pass-10") else {
-            return;
-        };
-        let nothing_there = layout(&[("w1:p7", Some("s7"), "other")]);
-        let old = reg("old-lead", "s1", "w1:p1", "code", 25 * HOUR_MS);
-        put(&mut bus, &[&old]);
-        send(&mut bus, "old-lead", &["one", "t\"w\\o"]);
-        let before = stored(&mut bus, "old-lead");
+    #[trace("FR-053-AC-7", "FR-1576-AC-4")]
+    fn changed_snapshot_cannot_become_a_new_owner_observation() {
+        let (mut bus, old, candidate, live, verified, listed) = world("stranded-stale-metadata");
+        queue(&mut bus, &old, &["one", "two"], true);
+        let originals = custody(&mut bus);
+        let machine = bus.hash();
+        let calls = bus.owner.calls();
+        let mut stale = old.metadata.clone();
+        stale.last_seen_ms -= 1;
+        let mut regs = vec![stale, candidate.metadata.clone()];
+        let mut state = Stranded::default();
+        state.observe(&regs, &hub());
+        assert!(run(&mut state, &mut bus, &mut regs, &listed).is_empty());
+        assert_eq!(bus.state(&old), live);
+        assert_eq!(bus.state(&candidate), verified);
+        assert_eq!(custody(&mut bus), originals);
+        assert_eq!(bus.hash(), machine);
+        assert_eq!(bus.owner.calls(), calls);
+    }
 
-        // 23 hours: nothing moves.
-        let young = reg("young-lead", "s4", "w1:p4", "tab4", 23 * HOUR_MS);
-        put(&mut bus, &[&young]);
-        send(&mut bus, "young-lead", &["y"]);
-        let mut regs = vec![old.clone(), young.clone()];
-        let log = pass_after(&mut bus, &[&old, &young], &mut regs, &nothing_there);
+    #[test]
+    #[trace("FR-053-AC-9", "FR-1576-AC-4")]
+    fn another_machine_is_not_observed_even_when_its_pane_and_session_match() {
+        let mut bus = QualifiedBus::new("stranded-other-machine");
+        let old = record(&mut bus, "elsewhere", "s1", "w1:p1", "code");
+        let live = bus.live(&old);
+        queue(&mut bus, &old, &["one", "two"], true);
+        let originals = custody(&mut bus);
+        let machine = bus.hash();
+        let calls = bus.owner.calls();
+        let mut regs = vec![old.metadata.clone()];
+        let mut state = Stranded::default();
+        state.observe(&regs, &old.metadata.machine);
+        let listed = layout(&[("w1:p1", Some("replacement"), "code")]);
+        assert!(run(&mut state, &mut bus, &mut regs, &listed).is_empty());
+        assert_eq!(bus.state(&old), live);
+        assert_eq!(custody(&mut bus), originals);
+        assert_eq!(bus.hash(), machine);
+        assert_eq!(bus.owner.calls(), calls);
+    }
+
+    #[test]
+    #[trace("FR-053-AC-11", "FR-1576-AC-4")]
+    fn an_open_claim_without_queued_mail_is_not_replayed_by_the_stranded_pass() {
+        let (mut bus, old, candidate, live, verified, listed) = world("stranded-open-only");
+        queue(&mut bus, &old, &["only open original"], true);
         assert_eq!(
-            regs.len(),
-            1,
-            "only the pruned one left the snapshot: {log:?}"
+            bus.bus
+                .relay
+                .inbox_len(&old.metadata.name)
+                .expect("queued count"),
+            0
         );
-        assert_eq!(queued(&mut bus, "young-lead"), ["y"]);
-        assert!(registered(&mut bus, "young-lead"));
-
-        // 25 hours: both messages are dead letters byte for byte, the registration pruned.
-        assert_eq!(dead(&mut bus, "old-lead"), before);
-        assert!(stored(&mut bus, "old-lead").is_empty());
-        assert!(!registered(&mut bus, "old-lead"));
-        assert!(
-            log.iter()
-                .any(|l| l.contains("dead-lettered 2") && l.contains("recipient-pruned"))
-        );
-        assert!(log.iter().any(|l| l.contains("pruned")), "{log:?}");
-    }
-
-    /// Tracing: TC-053-10
-    /// ACs: FR-053-AC-10
-    #[test]
-    fn tc_053_10_when_dead_lettering_fails_nothing_is_pruned_and_the_mail_stays() {
-        let Some(mut bus) = Bus::connect("stranded-pass-10-fails") else {
-            return;
-        };
-        let old = reg("old-lead", "s1", "w1:p1", "code", 25 * HOUR_MS);
-        put(&mut bus, &[&old]);
-        send(&mut bus, "old-lead", &["one", "two"]);
-        let () = bus.raw.set(bus.key("deadletter:old-lead"), "oops").unwrap();
-        let nothing_there = layout(&[("w1:p7", Some("s7"), "other")]);
-        let mut regs = vec![old.clone()];
-        let log = pass_after(&mut bus, &[&old], &mut regs, &nothing_there);
-        assert_eq!(queued(&mut bus, "old-lead"), ["one", "two"]);
-        assert!(registered(&mut bus, "old-lead"));
-        assert_eq!(regs.len(), 1);
-        assert_eq!(log.len(), 1, "one line for the failure: {log:?}");
-    }
-
-    /// Tracing: TC-053-11
-    /// ACs: FR-053-AC-11
-    #[test]
-    fn tc_053_11_a_leased_batch_waits_for_its_lease_and_the_next_pass_moves_it() {
-        let Some(mut bus) = Bus::connect("stranded-pass-11") else {
-            return;
-        };
-        let (old, new, listed) = replaced_world();
-        put(&mut bus, &[&old, &new]);
-        send(&mut bus, "old-lead", &["one", "two"]);
-        let claim = Claim::new(Popper::Watcher)
-            .with_lease(Duration::from_secs(60))
-            .at(Now::AtMs(1_000));
-        let popped = bus
-            .relay
-            .pop_inbox_budget(
-                &name("old-lead"),
-                NonZeroUsize::MIN.saturating_add(1),
-                usize::MAX,
-                claim,
-            )
-            .unwrap();
-        assert_eq!(popped.messages.len(), 2);
-
-        let mut regs = vec![old.clone(), new.clone()];
-        let log = pass_after(&mut bus, &[&old, &new], &mut regs, &listed);
-        assert!(
-            log.is_empty(),
-            "nothing is queued, so nothing moves: {log:?}"
-        );
-        assert!(queued(&mut bus, "new-lead").is_empty());
-        assert_eq!(bus.relay.inflight_len(&name("old-lead")).unwrap(), 2);
-
-        bus.relay
-            .reap_expired(&name("old-lead"), Now::AtMs(1_000 + 61_000))
-            .unwrap();
-        let log = pass_after(&mut bus, &[&old, &new], &mut regs, &listed);
-        assert_eq!(log.len(), 1, "{log:?}");
-        assert_eq!(queued(&mut bus, "new-lead"), ["one", "two"]);
-    }
-
-    /// Tracing: TC-053-13
-    /// ACs: FR-053-AC-13
-    #[test]
-    fn tc_053_13_a_replaced_pane_whose_new_occupant_never_registers_is_dead_lettered_at_the_prune_age()
-     {
-        let Some(mut bus) = Bus::connect("stranded-pass-13") else {
-            return;
-        };
-        // The pane hosts `s9`, which is no registration.
-        let listed = layout(&[("w1:p1", Some("s9"), "code")]);
-        let at_25h = reg("old-lead", "s1", "w1:p1", "code", 25 * HOUR_MS);
-        let at_23h = reg("young-lead", "s2", "w1:p2", "tab2", 23 * HOUR_MS);
-        let listed = {
-            let mut l = listed;
-            l.sessions.insert(pane("w1:p2"), Some(sid("s8")));
-            l
-        };
-        put(&mut bus, &[&at_25h, &at_23h]);
-        send(&mut bus, "old-lead", &["one", "two"]);
-        send(&mut bus, "young-lead", &["y"]);
-        let before = stored(&mut bus, "old-lead");
-
-        let mut regs = vec![at_25h.clone(), at_23h.clone()];
-        let log = pass_after(&mut bus, &[&at_25h, &at_23h], &mut regs, &listed);
-
-        assert_eq!(dead(&mut bus, "old-lead"), before);
-        assert!(!registered(&mut bus, "old-lead"));
         assert_eq!(
-            queued(&mut bus, "young-lead"),
-            ["y"],
-            "23 hours is too young"
+            bus.bus
+                .relay
+                .inflight_len(&old.metadata.name)
+                .expect("original open count"),
+            1
         );
-        assert!(registered(&mut bus, "young-lead"));
-        assert!(
-            log.iter().any(|l| l.contains("recipient-pruned")),
-            "{log:?}"
-        );
+        let originals = custody(&mut bus);
+        let machine = bus.hash();
+        let calls = bus.owner.calls();
+        let mut regs = vec![old.metadata.clone(), candidate.metadata.clone()];
+        let mut state = Stranded::default();
+        state.observe(&regs, &hub());
+        assert!(run(&mut state, &mut bus, &mut regs, &listed).is_empty());
+        assert_eq!(bus.state(&old), live);
+        assert_eq!(bus.state(&candidate), verified);
+        assert_eq!(custody(&mut bus), originals);
+        assert_eq!(bus.hash(), machine);
+        assert_eq!(bus.owner.calls(), calls);
     }
 
-    /// A herdr that lists `layout` (or fails), says each listed agent is idle, and
-    /// records what is typed into it.
-    struct ScriptedHerdr {
-        layout: Option<Layout>,
-        prompts: RefCell<Vec<String>>,
-    }
-
-    impl ScriptedHerdr {
-        fn listing(layout: Layout) -> Self {
-            Self {
-                layout: Some(layout),
-                prompts: RefCell::default(),
-            }
+    struct UnavailableHerdr;
+    impl crate::herdr::Herdr for UnavailableHerdr {
+        fn directory_observations(&self) -> bool {
+            true
         }
-
-        fn failing() -> Self {
-            Self {
-                layout: None,
-                prompts: RefCell::default(),
-            }
+        fn get(
+            &self,
+            _: &relay_core::PaneId,
+        ) -> Result<Option<crate::herdr::AgentGet>, crate::herdr::ProcessError> {
+            panic!("a failed layout cannot authorize a pane read or delivery")
         }
-    }
-
-    impl Herdr for ScriptedHerdr {
-        fn get(&self, p: &PaneId) -> Result<Option<AgentGet>, ProcessError> {
-            Ok(self
-                .layout
-                .as_ref()
-                .and_then(|l| l.sessions.get(p))
-                .map(|session| AgentGet {
-                    status: AgentStatus::Idle,
-                    state_change_seq: 1,
-                    session_id: session.clone(),
-                }))
-        }
-
-        fn notify(&self, _title: &str, _body: &str) -> Result<(), ProcessError> {
+        fn notify(&self, _: &str, _: &str) -> Result<(), crate::herdr::ProcessError> {
             Ok(())
         }
-
-        fn layout(&self, _machine: &MachineName) -> Result<Layout, ProcessError> {
-            self.layout.clone().ok_or(ProcessError::Timeout {
+        fn layout(&self, _: &MachineName) -> Result<Layout, crate::herdr::ProcessError> {
+            Err(crate::herdr::ProcessError::Timeout {
                 program: "herdr".into(),
                 secs: 10,
             })
         }
     }
 
-    impl Deliverer for ScriptedHerdr {
-        fn deliver(&self, _pane: &PaneId, text: &str) -> Result<(), DeliverError> {
-            self.prompts.borrow_mut().push(text.to_owned());
-            Ok(())
+    #[test]
+    #[trace("FR-053-AC-5", "FR-1576-AC-4")]
+    fn failed_herdr_refresh_preserves_qualified_state_and_original_custody() {
+        let mut bus = QualifiedBus::new("stranded-herdr-failure");
+        let old = record(&mut bus, "hub", "s1", "w1:p1", "code");
+        let live = bus.live(&old);
+        queue(&mut bus, &old, &["one", "two"], true);
+        let originals = custody(&mut bus);
+        let calls = bus.owner.calls();
+        let mut regs = vec![old.metadata.clone()];
+        let mut watcher = crate::WatcherState::default();
+        let mut log = Vec::new();
+        for _ in 0..2 {
+            assert!(
+                crate::refresh_places(
+                    &mut bus.bus.relay,
+                    &UnavailableHerdr,
+                    &mut regs,
+                    &hub(),
+                    &mut watcher,
+                    &mut |line| log.push(line)
+                )
+                .expect("layout failure is an observation gap")
+                .is_empty()
+            );
         }
+        assert_eq!(
+            log.len(),
+            1,
+            "one failure episode, no forwarding or burial completion"
+        );
+        assert_eq!(bus.state(&old), live);
+        assert_eq!(custody(&mut bus), originals);
+        assert_eq!(bus.owner.calls(), calls);
+        assert_eq!(regs.as_slice(), std::slice::from_ref(&old.metadata));
     }
 
-    /// Tracing: TC-053-02
-    /// ACs: FR-053-AC-2
-    ///
-    /// A whole tick, as the watcher runs it: the refresh moves the old session's
-    /// mail, and the same tick types it into the new session's pane with the notice on
-    /// each message's signed line, naming the original sender and send time. The
-    /// socket delivers the same rendered batch (`PoppedBatch::rendered`).
     #[test]
-    fn tc_053_02_the_watcher_prompt_carries_the_notice() {
-        let Some(mut bus) = Bus::connect("stranded-tick") else {
-            return;
-        };
-        let (old, new, listed) = replaced_world();
-        put(&mut bus, &[&old, &new]);
-        send(&mut bus, "old-lead", &["one", "two\nsecond line"]);
-        let herdr = ScriptedHerdr::listing(listed);
-        let mut state = WatcherState::default();
-        // The refresh remembers where the old session sat while it was home.
-        state.stranded.observe(std::slice::from_ref(&old), &hub());
-        let mut dropped = old.clone();
-        dropped.place = None;
-        bus.relay.register(&dropped).unwrap();
-
-        crate::tick(&mut bus.relay, &herdr, &hub(), &mut state, &mut |_| {}).unwrap();
-
-        let prompts = herdr.prompts.borrow();
-        assert_eq!(prompts.len(), 1, "{prompts:?}");
-        let notice = "(sent 2023-11-14T22:13:20Z to a prior session of this address)";
-        assert_eq!(
-            prompts[0],
-            format!(
-                "[ix-relay] from hub:EA:sender {notice}: one\n\
-                 [ix-relay] from hub:EA:sender {notice}: two\n    second line"
-            )
-        );
+    #[trace("FR-053-AC-5", "FR-053-AC-14", "FR-1576-AC-4")]
+    fn ambiguous_holders_leave_actual_qualified_originals_and_binding_untouched() {
+        let (mut bus, old, candidate, live, verified, _) = world("stranded-ambiguous");
+        let twin = record(&mut bus, "hub", "third-native", "w1:p2", "code");
+        let twin_verified = bus.verified(&twin);
+        queue(&mut bus, &old, &["one", "two"], true);
+        let originals = custody(&mut bus);
+        let machine = bus.hash();
+        let calls = bus.owner.calls();
+        let listed = layout(&[
+            ("w1:p1", Some("new-native"), "code"),
+            ("w1:p2", Some("third-native"), "code"),
+        ]);
+        let mut regs = vec![
+            old.metadata.clone(),
+            candidate.metadata.clone(),
+            twin.metadata.clone(),
+        ];
+        let mut state = Stranded::default();
+        state.observe(&regs, &hub());
+        assert!(run(&mut state, &mut bus, &mut regs, &listed).is_empty());
+        assert_eq!(bus.state(&old), live);
+        assert_eq!(bus.state(&candidate), verified);
+        assert_eq!(bus.state(&twin), twin_verified);
+        assert_eq!(custody(&mut bus), originals);
+        assert_eq!(bus.hash(), machine);
+        assert_eq!(bus.owner.calls(), calls);
     }
 }

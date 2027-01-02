@@ -48,9 +48,42 @@ impl Relay {
         let holding = self.keys.codex_fleet_key(agent);
         let unresolved = self.keys.codex_fleet_unresolved_key(agent, session);
         let owner = fleet_owner(batch, claims);
+        if let Some(prior) = self.conn.get::<_, Option<String>>(&unresolved)? {
+            if prior != owner {
+                return Err(INVALID_CLAIM);
+            }
+            for claim in claims {
+                let saved = self
+                    .codex_fleet_receipt(agent, claim)?
+                    .ok_or(INVALID_CLAIM)?;
+                require_receipt(&saved, batch, session)?;
+                let held = self
+                    .held_fleet_row(agent, batch, session, claim)?
+                    .ok_or(INVALID_CLAIM)?;
+                held_body(&held, agent, batch, claim)?;
+            }
+            return Ok(());
+        }
+        let current = self.current_registration(agent)?.ok_or(INVALID_CLAIM)?;
+        let crate::DirectoryRead::Unique(directory) =
+            self.directory_recipient(&current.binding.address)?
+        else {
+            return Err(INVALID_CLAIM);
+        };
+        if directory.registration.name != *agent
+            || directory.registration.session_id.as_ref() != Some(session)
+        {
+            return Err(INVALID_CLAIM);
+        }
         let mut keys = self.fleet_receipt_keys(agent, claims);
-        keys.extend([inflight.clone(), holding.clone(), unresolved.clone()]);
+        keys.extend([
+            inflight.clone(),
+            holding.clone(),
+            unresolved.clone(),
+            self.keys.machine_authority_key(),
+        ]);
         self.watched_handoff(&keys, |relay| {
+            relay.require_delivery_session(&directory)?;
             let prior: Option<String> = relay.conn.get(&unresolved)?;
             if prior.as_ref().is_some_and(|prior| prior != &owner) {
                 return Err(INVALID_CLAIM);
@@ -100,6 +133,19 @@ impl Relay {
                     return Err(INVALID_CLAIM);
                 }
                 let row_managed = relay.check_fleet_body(agent, session, body)?;
+                let (_, metadata) =
+                    super::receipts::decode_delivery_entry(body).map_err(|_| INVALID_CLAIM)?;
+                let admitted_binding = metadata
+                    .ok_or(INVALID_CLAIM)?
+                    .binding()?
+                    .ok_or(INVALID_CLAIM)?;
+                if directory.proof.binding.as_ref().is_none_or(|current| {
+                    admitted_binding.identity != current.identity
+                        || admitted_binding.native != current.native
+                        || admitted_binding.queue != current.queue
+                }) {
+                    return Err(INVALID_CLAIM);
+                }
                 managed |= row_managed;
                 let held = HeldFleetRow {
                     binding: binding(batch, session, claim),
@@ -133,7 +179,7 @@ impl Relay {
                 return Err(INVALID_CLAIM);
             }
             txn.set(&unresolved, &owner).ignore();
-            relay.execute_handoff(&txn)
+            relay.execute_machine_handoff(&txn, &directory.fences)
         })
     }
 
@@ -159,9 +205,42 @@ impl Relay {
         }
         let unresolved = self.keys.codex_fleet_unresolved_key(agent, session);
         let owner = fleet_owner(batch, claims);
+        let mut complete = true;
+        for claim in claims {
+            let saved = self
+                .codex_fleet_receipt(agent, claim)?
+                .ok_or(INVALID_CLAIM)?;
+            require_receipt(&saved, batch, session)?;
+            if let Some(previous) = &saved.submission {
+                if previous != submission {
+                    return Err(INVALID_CLAIM);
+                }
+            } else {
+                complete = false;
+            }
+        }
+        if complete {
+            return Ok(());
+        }
+        let current = self.current_registration(agent)?.ok_or(INVALID_CLAIM)?;
+        let crate::DirectoryRead::Unique(directory) =
+            self.directory_recipient(&current.binding.address)?
+        else {
+            return Err(INVALID_CLAIM);
+        };
+        if directory.registration.name != *agent
+            || directory.registration.session_id.as_ref() != Some(session)
+        {
+            return Err(INVALID_CLAIM);
+        }
         let mut keys = self.fleet_receipt_keys(agent, claims);
-        keys.extend([unresolved.clone(), self.keys.codex_fleet_key(agent)]);
+        keys.extend([
+            unresolved.clone(),
+            self.keys.codex_fleet_key(agent),
+            self.keys.machine_authority_key(),
+        ]);
         self.watched_handoff(&keys, |relay| {
+            relay.require_delivery_session(&directory)?;
             let current: Option<String> = relay.conn.get(&unresolved)?;
             if current.as_ref() != Some(&owner) {
                 return Err(INVALID_CLAIM);
@@ -197,6 +276,19 @@ impl Relay {
                     .held_fleet_row(agent, batch, session, claim)?
                     .ok_or(INVALID_CLAIM)?;
                 let body = held_body(&held, agent, batch, claim)?;
+                let (_, metadata) =
+                    super::receipts::decode_delivery_entry(body).map_err(|_| INVALID_CLAIM)?;
+                let admitted = metadata
+                    .ok_or(INVALID_CLAIM)?
+                    .binding()?
+                    .ok_or(INVALID_CLAIM)?;
+                if directory.proof.binding.as_ref().is_none_or(|current| {
+                    current.identity != admitted.identity
+                        || current.native != admitted.native
+                        || current.queue != admitted.queue
+                }) {
+                    return Err(INVALID_CLAIM);
+                }
                 relay.watch_assignment_proofs([body])?;
                 if relay.check_fleet_body(agent, session, body)? && record.managed.is_none() {
                     return Err(INVALID_CLAIM);
@@ -204,7 +296,7 @@ impl Relay {
                 record.submission = Some(submission.clone());
                 relay.write_fleet_receipt(&mut txn, &record)?;
             }
-            relay.execute_handoff(&txn)
+            relay.execute_machine_handoff(&txn, &directory.fences)
         })
     }
 
@@ -687,9 +779,6 @@ impl Relay {
             }
             if changed > 0 {
                 txn.del(&unresolved).ignore();
-                let cap =
-                    i64::try_from(super::inflight::DEAD_LETTER_CAP).map_err(|_| INVALID_CLAIM)?;
-                txn.cmd("LTRIM").arg(&dead).arg(-cap).arg(-1).ignore();
             }
             if !ordinary.is_empty() {
                 ordinary.reverse();

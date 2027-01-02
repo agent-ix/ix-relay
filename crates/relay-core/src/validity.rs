@@ -14,6 +14,13 @@ pub const DEFAULT_VALIDITY_MS: i64 = 12 * 60 * 60 * 1_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValidFor(i64);
 
+impl ValidFor {
+    /// Requested validity duration in milliseconds for durable idempotency checks.
+    pub(crate) const fn duration_ms(self) -> i64 {
+        self.0
+    }
+}
+
 /// Why a sender validity request was refused before enqueue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ValidityError {
@@ -103,6 +110,8 @@ pub(crate) struct ExpiryNotice {
     pub(crate) sender_queue: Option<crate::AgentName>,
     pub(crate) target: crate::AgentName,
     pub(crate) expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +119,7 @@ pub(crate) struct ExpiryNotice {
 pub(crate) enum ExpiryNoticeReason {
     OrdinaryValidity,
     ManagedNotConsumed,
+    DeadLetter,
 }
 
 #[cfg(test)]

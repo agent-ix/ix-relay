@@ -42,6 +42,24 @@ const TICK: Duration = Duration::from_secs(1);
 const MESSAGE_LIMIT: NonZeroUsize = NonZeroUsize::MIN;
 const RECOVERY_SENDER: &str = "ix-board-recovery";
 
+fn scoped_wake_route(
+    snapshot: &relay_core::delivery::DeliverySnapshot,
+) -> relay_core::route::RouteDecision {
+    relay_core::route::select_route(relay_core::route::RouteFacts {
+        message: relay_core::route::MessageRouteKind::ScopedWake,
+        recipient: relay_core::route::RecipientRouteKind::Other,
+        harness: relay_core::route::HarnessRouteKind::Codex,
+        socket_connected: false,
+        codex_app_server_reachable: true,
+        codex_home_resolved: true,
+        r04_qualified: false,
+        opencode_plugin_receipt: false,
+        forced_herdr: false,
+        pane_ready: false,
+        managed_authority: relay_core::route::managed_authority(&snapshot.states),
+    })
+}
+
 struct Coordinator {
     binding: WorkBinding,
     start_time: String,
@@ -424,6 +442,35 @@ fn poll_lane(
         let snapshot = queue
             .prepare_delivery(&lead, batch, Popper::Watcher)
             .map_err(|error| crate::deliver::DeliverError::NotSent(error.to_string()))?;
+        if base
+            .scoped_codex_wake_recipient(program, &label, coordinator)
+            .map_err(|error| crate::deliver::DeliverError::Deferred(error.to_string()))?
+            .as_ref()
+            != Some(&recipient)
+        {
+            return Err(crate::deliver::DeliverError::NotSent(
+                "scoped wake authority changed after final preparation".into(),
+            ));
+        }
+        let decision = scoped_wake_route(&snapshot);
+        match decision {
+            relay_core::route::RouteDecision::Select(relay_core::route::RouteId::R14) => {}
+            relay_core::route::RouteDecision::Hold(why) => {
+                return Err(crate::deliver::DeliverError::Deferred(format!(
+                    "scoped wake route held after final preparation: {why:?}"
+                )));
+            }
+            relay_core::route::RouteDecision::Refuse(why) => {
+                return Err(crate::deliver::DeliverError::NotSent(format!(
+                    "scoped wake route refused after final preparation: {why:?}"
+                )));
+            }
+            other => {
+                return Err(crate::deliver::DeliverError::Deferred(format!(
+                    "scoped wake adapter cannot carry route decision {other:?}"
+                )));
+            }
+        }
         let text =
             (!snapshot.messages.is_empty()).then(|| snapshot.render(&AddressBook::default()));
         prepared = Some(snapshot);
@@ -584,5 +631,29 @@ mod tests {
         assert!(lock(Uuid::new_v5(&namespace, b"another program")).is_ok());
         drop(current);
         assert!(lock(namespace).is_ok());
+    }
+
+    #[test]
+    #[trace("FR-1582-AC-4", "FR-078-AC-6")]
+    fn scoped_wake_adapter_uses_r14_only_for_known_current_preparation() {
+        use relay_core::delivery::AssignmentState as A;
+        use relay_core::route::{RouteDecision as D, RouteHold as H, RouteId, RouteRefusal as R};
+
+        let rows = [
+            (vec![A::Unmanaged], D::Select(RouteId::R14)),
+            (
+                vec![A::AuthorityUncertain],
+                D::Hold(H::ManagedAuthorityUnknown),
+            ),
+            (vec![A::Superseded], D::Refuse(R::ManagedScopeMismatch)),
+            (vec![], D::Hold(H::ManagedAuthorityUnknown)),
+        ];
+        for (states, expected) in rows {
+            let snapshot = relay_core::delivery::DeliverySnapshot {
+                states,
+                ..Default::default()
+            };
+            assert_eq!(scoped_wake_route(&snapshot), expected);
+        }
     }
 }

@@ -41,13 +41,14 @@ pub(super) struct StatusReplyArgs {
 
 /// Opens a request, snapshots its recipients, then enqueues one notice per lane.
 #[implements("FR-056-AC-1")]
-pub(super) fn request(
+pub(super) fn request<R: herdr_cli::ProcessRunner>(
     lanes: String,
     relay: &mut relay_core::Relay,
     machine: &MachineName,
     out: &mut impl Write,
+    source: &crate::identity::CallerSource<R>,
 ) -> Result<(), BoxError> {
-    let requester = lead_name(relay, machine)?;
+    let requester = lead_name(relay, machine, source)?;
     let registrations = relay.agents()?.into_registrations_reporting(|skipped| {
         eprintln!("agent-msg status-request: skipped {skipped}");
     });
@@ -136,11 +137,12 @@ pub(super) fn request(
 }
 
 /// Stores one lane's first response for a status request.
-pub(super) fn reply(
+pub(super) fn reply<R: herdr_cli::ProcessRunner>(
     args: StatusReplyArgs,
     relay: &mut relay_core::Relay,
     machine: &MachineName,
     out: &mut impl Write,
+    source: &crate::identity::CallerSource<R>,
 ) -> Result<(), BoxError> {
     let StatusReplyArgs {
         request_id,
@@ -152,7 +154,7 @@ pub(super) fn reply(
         owner_decisions,
     } = args;
     let id: StatusRequestId = request_id.parse()?;
-    let agent = lead_name(relay, machine)?;
+    let agent = lead_name(relay, machine, source)?;
     let lane_state = match state.as_str() {
         "active" => LaneState::Active,
         "idle" => LaneState::Idle,
@@ -314,6 +316,7 @@ pub(super) fn clear_capacity(
 }
 
 /// Groups registrations by server and joins explicit capacity records.
+#[implements("FR-058-AC-3")]
 pub(super) fn server_list(
     relay: &mut relay_core::Relay,
     out: &mut impl Write,
@@ -326,12 +329,11 @@ pub(super) fn server_list(
         .into_iter()
         .map(|capacity| (capacity.machine.clone(), capacity))
         .collect::<BTreeMap<_, _>>();
-    let mut lanes = BTreeMap::<MachineName, Vec<AgentName>>::new();
+    let mut lanes = BTreeMap::<MachineName, Vec<relay_core::Address>>::new();
     for registration in registrations {
-        lanes
-            .entry(registration.machine)
-            .or_default()
-            .push(registration.name);
+        if let Some(address) = registration.full_address() {
+            lanes.entry(registration.machine).or_default().push(address);
+        }
     }
     let servers = lanes
         .keys()
@@ -345,7 +347,7 @@ pub(super) fn server_list(
         } else {
             names
                 .iter()
-                .map(AgentName::as_str)
+                .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -376,8 +378,12 @@ pub(super) fn server_list(
     Ok(())
 }
 
-fn lead_name(relay: &mut relay_core::Relay, machine: &MachineName) -> Result<AgentName, BoxError> {
-    Ok(crate::identity::derive(relay, machine)?
+fn lead_name<R: herdr_cli::ProcessRunner>(
+    relay: &mut relay_core::Relay,
+    machine: &MachineName,
+    source: &crate::identity::CallerSource<R>,
+) -> Result<AgentName, BoxError> {
+    Ok(crate::identity::derive_with_source(relay, machine, source)?
         .ok_or("no verified lead location; run this session in Herdr")?
         .name)
 }

@@ -31,6 +31,7 @@ pub(super) fn before_hand_over<H: Herdr + Deliverer>(
     pane: &PaneId,
     (session, home): (Option<&SessionId>, &LaneHome),
     inbox: &mut impl Inbox,
+    app_server_reachable: &mut bool,
 ) -> Option<Outcome> {
     let session = session?;
     let path = home.path.as_deref();
@@ -42,7 +43,10 @@ pub(super) fn before_hand_over<H: Herdr + Deliverer>(
         why: "the lane is in a turn".into(),
     };
     let turn = match readiness {
-        Readiness::Ready => return None,
+        Readiness::Ready => {
+            *app_server_reachable = true;
+            return None;
+        }
         Readiness::Unreachable(why) => {
             return Some(Outcome::CodexWaiting {
                 why: format!("the Codex daemon did not answer: {why}"),
@@ -163,6 +167,7 @@ fn into_turn<H: Herdr + Deliverer>(
         &target,
         &batch,
         result,
+        &[],
     ))
 }
 

@@ -41,12 +41,13 @@ A declared local code lead can have an established native Codex thread before
 Herdr reports its session. Its pinned launcher's one-use challenge ties the
 actual native shell and protected completed command to the exact role, pane,
 thread, protected program and live kernel process incarnation. The supplemental
-evidence can retain a canonical registration for the current scoped lease. The
-restored place and supplemental directory entry commit together against the
-live lease, registry and current directory revision. A competing OpenShell
-owner or an entry already present in that directory refuses the operation. The
-supplement cannot enroll a new session, replace a contrary Herdr report or
-authorize ordinary inbox delivery. Under the supported stock Herdr/Codex launch, a native session report
+evidence is an authorized M16 request/verification input for the current scoped lease.
+M16 checks the exact current native generation, home, role and provider proof; its
+committed change reaches M15 through watcher-owned publication. The launcher and
+work-recovery writer never mutate a directory entry. A competing OpenShell owner,
+contrary Herdr report, missing approved policy or unverified identity refuses or
+holds that original request. The supplement cannot independently enroll a Live
+session or authorize ordinary inbox delivery. Under the supported stock Herdr/Codex launch, a native session report
 for this process supplies the concrete thread ID. The native attachment persists
 through ordinary agent state transitions in that process. A changed native ID
 refuses the supplemental association. A scoped consumer names the exact
@@ -109,12 +110,30 @@ bytes before the effect commits.
 | FR-078-AC-6 | Commit a scoped wake and its receipt to the separate queue using the existing recovery claim, identity and stale-message fences. The shared watcher continues to own every regular inbox. Defer a valid wake at the head of the scoped queue while ordinary mail is queued or in flight. Remove a stale or malformed wake with an observable removal receipt and no delivery claim. The scoped consumer uses the verified recipient's native Codex queue and its durable attempt and acknowledgement protocol. Readiness and delivery evidence omit message content. | Test |
 | FR-078-AC-7 | With the existing shared watcher and the scoped consumer both running, record an accepted waiting Stop for a short build and for a build that finishes beyond the Stop readback window. For each build, verify the receiving pane stays idle until the build finishes, the scoped queue records delivery and acknowledgement, and the original Codex thread starts a new turn and reads the result. | Demonstration |
 | FR-078-AC-8 | Rebind a live declared scoped wait only from the exact current lease to a different verified Codex process of the same machine, lane, pane and thread, with the same coordinator, scoped readiness, scope revision and ticket epoch. Compare those sources and commit the recipient replacement atomically. Preserve the lease ID, attempt, delivery claim and expiration. Reject a stale lease, changed authority or scope, missing assignment epoch, and an intervening update. | Test |
-| FR-078-AC-9 | When the local declared lead has no Herdr session report, require its short-lived, single-use native shell challenge, exact successful completion in the protected native history, and current kernel process and role placement. While the original scoped lease remains current, permit the work snapshot and directory to retain only its existing canonical session. Refuse competing placement and recheck native identity and scoped authority before delivery. | Test and demonstration |
+| FR-078-AC-9 | When the local declared lead has no Herdr session report, require its short-lived, single-use native shell challenge, exact successful completion in the protected native history, and current kernel process and role placement. While the original scoped lease remains current, submit its exact existing canonical session proof to M16, with M15 publication performed only by the owning watcher; the work snapshot cannot write a supplemental directory entry. Refuse competing placement and recheck native identity and scoped authority before delivery. | Test and demonstration |
 | FR-078-AC-10 | Renew the exact live scoped lease with current coordinator, recipient and assignment authority and an unspent claim. Require a fresh observation of the same running attempt for v1 or the same accepted queued, admitted or running request for v2. Preserve the lease ID, assignment, native ownership, claim and, once bound, the admission pair. Refuse an expired lease and authority changing before commit. | Test |
 | FR-078-AC-11 | Register v2 from an accepted nonterminal provider record for the exact case, raw request ID, provider host and store, ticket, native thread and assignment epoch. Repeated observations retain one registration in the lane slot. While a v1 wait is live, retain its original registration and claim and refuse v2 registration. Release the exact settled scoped registration only after its claim is spent and the scoped mailbox for its recipient drains. | Test |
 | FR-078-AC-12 | Bind both job and attempt handles atomically after Board proves admission for the exact request. Preserve the first compatible evidence, lease ID, expiry and delivery claim. Refuse partial or conflicting handles, changed authority and stale expected records. | Test |
 | FR-078-AC-13 | Enqueue at most one scoped wake for the exact v2 request with Board's proof of the original accepted Stop and the terminal event's ordering in the same provider log. Require the bound pair after admission or explicit proof of pre-admission cancellation or refusal and an empty pair. Compare expiry, current recipient, scope and readiness at enqueue. A result correction grants no additional claim. Keep the route scoped for a verified same-thread successor awaiting PID rebind, and include the exact lease selector in the wake. | Test |
 | FR-078-AC-14 | A guarded scoped Codex wake accepts the bounded Board paired version-2 frame with opaque calls and repairs, without interpreting pending or recovered outcomes. Unsupported, malformed or wrong-parent frames and a child-journal or current-assignment change before commit leave the lease, claim and queue unchanged. The effect compares the exact qualified journal bytes; a write-and-restore conflict cannot authorize it. | Test |
+
+## Identity ownership
+
+[FR-1576](../machines/FR-1576.md) owns registration and [FR-1575](../machines/FR-1575.md) owns directory publication. Native challenge, scoped lease and kernel readbacks remain required evidence; none substitutes for M26-issued generation or approved clock/home policy. Work recovery does not own a second registration writer.
+
+For AC-9, submitting the exact existing canonical proof at an unchanged location
+is a read-only qualification, not a new registration move or heartbeat. Require
+the exact current eligible M16 revision, native subject/generation, address,
+pane and qualified home; independently qualify current native process/thread
+and complete topology through the owning source. Reuse M16's existing actor,
+generation, topology and pane guards. Compare the exact state, metadata, sole
+ownership and original unexpired lease at the final watched/CAS cut, using the
+actual Relay clock. Missing, foreign, stale or changed proof refuses. An
+unchanged qualification creates no row, event, effect, eligibility, deadline
+renewal or publication authority; a generic NoApplicable result is not success.
+Moved or unverified observations still use the existing T11/T12/T08 producers.
+Only the owning watcher may subsequently publish the independently acquired
+complete M15 source cut; protected wake/delivery reads still require that proof.
 
 ## Dependencies
 

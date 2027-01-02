@@ -278,4 +278,29 @@ mod tests {
             report.rejected[0]
         );
     }
+
+    #[test]
+    #[trace("FR-049-AC-1")]
+    fn compact_json_keeps_field_order_literal_unicode_escaping_and_one_newline() {
+        let messages = entries(msg(
+            "host-a:qsl:code",
+            "host-c:tl:code",
+            "line\n\"quoted\" λ",
+        ));
+        let report = InboxReport::from_parts_at(
+            &messages,
+            &[],
+            &AddressBook::default(),
+            Some(SENT_AT + 1_000),
+        );
+        let mut bytes = Vec::new();
+        crate::json::write_line(&mut bytes, &report).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            concat!(
+                r#"{"messages":[{"from":"host-a:qsl:code","to":"host-c:tl:code","text":"line\n\"quoted\" λ","sent_at_ms":1700000000000,"rendered":"[ix-relay] from host-a:qsl:code (sent 2023-11-14T22:13:20Z; age 1s; checked at 2023-11-14T22:13:21Z): line\n    \"quoted\" λ"}],"rejected":[]}"#,
+                "\n"
+            )
+        );
+    }
 }

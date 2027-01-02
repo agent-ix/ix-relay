@@ -181,6 +181,7 @@ fn describe_health(seen: &Observed, now_ms: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use ix_trace_rs::trace;
     use relay_core::health::WatcherHeartbeat;
 
     use super::*;
@@ -225,6 +226,7 @@ mod tests {
     /// Tracing: TC-041-01
     /// ACs: FR-041-AC-1
     #[test]
+    #[trace("FR-041-AC-1")]
     fn tc_041_01_each_state_reads_as_one_line_of_facts_naming_the_machine() {
         let up = describe_health(&seen(true, Some(heartbeat(2_000, true))), NOW);
         assert_eq!(
@@ -261,6 +263,7 @@ mod tests {
     /// `[ix-relay]` line, control characters) is refused, and the send prints the
     /// plain line.
     #[test]
+    #[trace("FR-041-AC-5")]
     fn tc_041_05_only_a_hostname_shaped_machine_name_is_printed() {
         for ok in ["hub", "node-a-2", "host.example", "a_b", &"x".repeat(32)] {
             assert!(printable_machine(ok), "{ok}");
@@ -291,6 +294,7 @@ mod tests {
     /// unusable and reads as unreadable; a timestamp of `i64::MAX` is not live
     /// forever.
     #[test]
+    #[trace("FR-041-AC-6")]
     fn tc_041_06_a_future_last_tick_never_prints_a_negative_age_or_reads_as_live_forever() {
         let within = describe_health(&seen(true, Some(heartbeat(-4_000, true))), NOW);
         assert_eq!(

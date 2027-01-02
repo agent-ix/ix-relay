@@ -12,6 +12,13 @@ relationships:
 
 ## Description
 
+Fresh unique recipient authority is the exact current M15 result and Live M16
+generation, address index, fence and original approved P15 lease from
+[FR-1575](../machines/FR-1575.md) and [FR-1576](../machines/FR-1576.md).
+Assignment and replenishment compare that owning cut and Relay clock before
+writing scope or mail. A legacy registration or independent fixed age check
+cannot authorize the write.
+
 The relay SHALL publish bounded, redacted hints for deterministic coordination and provide atomic consumption of planner-approved ticket lists. The trusted ix-board orchestrator validates its own identity, process, policy, inventory and eligibility against current tracker evidence before submitting a change.
 
 ## Acceptance Criteria

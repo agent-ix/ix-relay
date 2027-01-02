@@ -11,6 +11,7 @@
     reason = "test code: a failed unwrap/expect is the failure signal"
 )]
 
+use ix_trace_rs::trace;
 use relay_core::{
     Message, PaneId, Place, Registration,
     health::{
@@ -87,6 +88,7 @@ fn registration_min() -> Registration {
 /// Tracing: TC-008-07
 /// ACs: FR-008-AC-7
 #[test]
+#[trace("FR-008-AC-7")]
 fn a_registration_is_byte_identical_to_main() {
     assert_wire(&registration_full(), REGISTRATION_FULL);
     assert_wire(&registration_min(), REGISTRATION_MIN);
@@ -95,6 +97,7 @@ fn a_registration_is_byte_identical_to_main() {
 /// Tracing: TC-008-07
 /// ACs: FR-008-AC-7
 #[test]
+#[trace("FR-008-AC-7")]
 fn a_message_is_byte_identical_to_main() {
     let broadcast = Message {
         from: "qsl-lead".parse().unwrap(),
@@ -150,6 +153,7 @@ fn heartbeat_full() -> WatcherHeartbeat {
 /// Tracing: TC-008-07
 /// ACs: FR-008-AC-7
 #[test]
+#[trace("FR-008-AC-7")]
 fn a_heartbeat_and_the_watcher_file_are_byte_identical_to_main() {
     assert_wire(&heartbeat_full(), HEARTBEAT_FULL);
     let min = WatcherHeartbeat {
@@ -198,17 +202,33 @@ fn a_heartbeat_and_the_watcher_file_are_byte_identical_to_main() {
 /// The bytes Redis holds, not just the serde form: a registration, a heartbeat,
 /// a health-stream entry and the session cache, read back raw.
 #[test]
+#[trace("FR-008-AC-7")]
 fn what_redis_holds_is_byte_identical_to_main() {
-    let Some(mut bus) = Bus::connect("wire-golden") else {
-        return;
-    };
-    bus.relay.register(&registration_full()).unwrap();
+    let mut bus = Bus::connect("wire-golden")
+        .expect("wire contract requires explicit IX_RELAY_TEST_URL and reachable test Redis");
+    // This historical diagnostic projection is not an owning registration record.
+    let _: () = redis::cmd("HSET")
+        .arg(bus.key("agents"))
+        .arg("qsl-lead")
+        .arg(REGISTRATION_FULL)
+        .query(&mut bus.raw)
+        .unwrap();
     let stored: String = redis::cmd("HGET")
         .arg(bus.key("agents"))
         .arg("qsl-lead")
         .query(&mut bus.raw)
         .unwrap();
     assert_eq!(stored, REGISTRATION_FULL);
+    assert_eq!(
+        serde_json::from_str::<Registration>(&stored).unwrap(),
+        registration_full()
+    );
+    assert!(
+        bus.relay
+            .agent(&registration_full().name)
+            .unwrap()
+            .is_none()
+    );
 
     bus.relay
         .write_heartbeat(&heartbeat_full(), std::time::Duration::from_secs(60))
@@ -261,12 +281,41 @@ fn what_redis_holds_is_byte_identical_to_main() {
         suppress_session: Some("sid-2".parse().unwrap()),
         ..relay_core::IdentityCommit::default()
     };
-    bus.relay.commit_identity(&commit).unwrap();
+    assert!(matches!(
+        bus.relay.commit_identity(&commit),
+        Err(relay_core::Error::Machine(ref refusal))
+            if refusal.code == relay_core::machine::RejectionCode::EvidenceUnknown
+    ));
+    assert!(
+        !redis::cmd("EXISTS")
+            .arg(bus.key("session:sid-1"))
+            .query::<bool>(&mut bus.raw)
+            .unwrap()
+    );
+    // Retained historical bytes remain decodable but cannot create M16 identity.
+    let _: () = redis::cmd("SET")
+        .arg(bus.key("session:sid-1"))
+        .arg("qsl-lead")
+        .query(&mut bus.raw)
+        .unwrap();
     let name: String = redis::cmd("GET")
         .arg(bus.key("session:sid-1"))
         .query(&mut bus.raw)
         .unwrap();
     assert_eq!(name, "qsl-lead");
+    assert!(
+        bus.relay
+            .probe_session(&"sid-1".parse().unwrap())
+            .unwrap()
+            .name
+            .is_none()
+    );
+    bus.relay
+        .commit_identity(&relay_core::IdentityCommit {
+            suppress_session: commit.suppress_session,
+            ..Default::default()
+        })
+        .unwrap();
     let suppressed: String = redis::cmd("GET")
         .arg(bus.key("suppressed:sid-2"))
         .query(&mut bus.raw)
