@@ -2,7 +2,8 @@
 -- ARGV: max count, max bytes, weight slack, popper letter, lease ms, now override,
 --       max redeliveries, dead letter cap, max in-flight batches, max in-flight bytes,
 --       in-flight row overhead, forwarded notice bytes, native queue identity,
---       optional scoped Codex wake filter, receipt stream, receipt metadata
+--       optional scoped Codex wake filter, M19 batch-index prefix, receipt stream,
+--       receipt metadata
 -- Returns {status, pending, batch id (0 for none), {entries}, {redelivery counts},
 --          stuck, evicted}. Status 0 took what it returned (maybe nothing: an empty
 -- inbox), 1 took nothing because the in-flight caps would be exceeded, -1 took
@@ -17,7 +18,8 @@ local function unreadable()
 end
 if unreadable() or not receipt_ready() then return { -1, 0, 0, {}, {}, 0, 0 } end
 local now = now_ms(ARGV[6])
-local reaped = reap(KEYS[1], KEYS[2], KEYS[3], now, tonumber(ARGV[7]), tonumber(ARGV[8]))
+local reaped = reap(
+    KEYS[1], KEYS[2], KEYS[3], now, tonumber(ARGV[7]), tonumber(ARGV[8]), ARGV[#ARGV - 2])
 local stuck, evicted = reaped[3], reaped[4]
 
 -- Nothing waiting: nothing to take and no cap to report.
@@ -68,7 +70,7 @@ if bytes > 0 and bytes + stored > tonumber(ARGV[10]) then
 end
 
 -- Destination first (the in-flight rows), the source (the inbox) last.
-local scoped = #ARGV == 16 and ARGV[14] == 'scoped_codex_wake'
+local scoped = #ARGV == 17 and ARGV[14] == 'scoped_codex_wake'
 local id = scoped and 0 or redis.call('INCR', KEYS[4])
 local deadline = now + tonumber(ARGV[5])
 local consumed = 0

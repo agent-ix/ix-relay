@@ -520,6 +520,7 @@ impl Relay {
         if claim.scoped_codex_wake {
             command.arg("scoped_codex_wake");
         }
+        command.arg(self.keys.route_attempt_batch_prefix());
         let (status, pending, id, raw, counts, stuck, evicted): PopReply = command
             .arg(self.keys.receipt_stream_key())
             .arg(self.keys.receipt_meta_key())

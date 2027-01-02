@@ -593,6 +593,18 @@ fn m18_reaper_keeps_expired_claim_with_possible_effect_route_in_custody() {
         .unwrap();
     assert_eq!(reaped.requeued, 0);
     assert_eq!(reaped.stuck, 1);
+    let pop_after_expiry = bus
+        .relay
+        .pop_inbox_budget(
+            &receiver.name,
+            NonZeroUsize::new(20).unwrap(),
+            16 * 1024,
+            Claim::new(Popper::Watcher)
+                .with_lease(relay_core::WATCHER_LEASE)
+                .at(relay_core::Now::AtMs(due)),
+        )
+        .unwrap();
+    assert!(pop_after_expiry.batch.is_none());
     assert_eq!(bus.relay.inflight_len(&receiver.name).unwrap(), 1);
     assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 0);
     assert_eq!(
