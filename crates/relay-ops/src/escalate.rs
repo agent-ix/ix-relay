@@ -557,17 +557,55 @@ fn render_linear_comment(esc: &Escalation, decision: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, time::Duration};
+    use std::{
+        cell::RefCell,
+        collections::BTreeMap,
+        ops::{Deref, DerefMut},
+        time::Duration,
+    };
 
-    use relay_core::{Registration, TabId};
+    use relay_core::{
+        HerdrPlaceIds, MachineName, PaneId, Place, Registration, Relay, TabId,
+        directory_observation::{SourceAssociation, SourceDomain},
+        registration::PaneLocator,
+    };
+    use relay_test_support::registration::QualifiedRegistry;
 
     use super::*;
     use crate::herdr::{CreatedTab, ProcessError};
 
-    fn relay(test: &str) -> Option<Relay> {
+    struct OpsHarness {
+        relay: Relay,
+        url: String,
+        prefix: String,
+        owners: BTreeMap<MachineName, QualifiedRegistry>,
+        registrations: BTreeMap<MachineName, Vec<Registration>>,
+    }
+
+    impl Deref for OpsHarness {
+        type Target = Relay;
+        fn deref(&self) -> &Self::Target {
+            &self.relay
+        }
+    }
+
+    impl DerefMut for OpsHarness {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.relay
+        }
+    }
+
+    fn relay(test: &str) -> Option<OpsHarness> {
         let url = std::env::var("IX_RELAY_TEST_URL").ok()?;
+        let prefix = format!("test:agent-msg:{}:{test}:", std::process::id());
         let relay = Relay::connect(&url, Duration::from_secs(2)).expect("connect to test redis");
-        Some(relay.with_prefix(format!("test:agent-msg:{}:{test}:", std::process::id())))
+        Some(OpsHarness {
+            relay: relay.with_prefix(prefix.clone()),
+            url,
+            prefix,
+            owners: BTreeMap::new(),
+            registrations: BTreeMap::new(),
+        })
     }
 
     fn name(s: &str) -> AgentName {
@@ -575,25 +613,82 @@ mod tests {
     }
 
     fn register(
-        relay: &mut Relay,
+        relay: &mut OpsHarness,
         n: &str,
         machine: &str,
         session_id: Option<&str>,
         cwd: Option<&str>,
-    ) {
-        relay
-            .register(&Registration {
-                name: name(n),
-                machine: machine.parse().unwrap(),
-                kind: "claude".into(),
-                session_id: session_id.map(|s| s.parse().unwrap()),
-                cwd: cwd.map(str::to_owned),
-                codex_home: None,
-                herdr_pane: Some("w1:p1".parse().unwrap()),
-                place: None,
-                last_seen_ms: 1,
-            })
-            .unwrap();
+    ) -> AgentName {
+        register_kind(relay, n, machine, session_id, cwd, "claude")
+    }
+
+    fn register_kind(
+        relay: &mut OpsHarness,
+        n: &str,
+        machine: &str,
+        session_id: Option<&str>,
+        cwd: Option<&str>,
+        kind: &str,
+    ) -> AgentName {
+        let machine: MachineName = machine.parse().unwrap();
+        let session_id = session_id.map(|s| s.parse().unwrap());
+        let queue = session_id
+            .as_ref()
+            .map_or_else(|| name(n), |session| AgentName::for_session(&machine, session));
+        let pane: PaneId = format!("w1:p-{n}").parse().unwrap();
+        let tab: TabId = format!("w1:t-{n}").parse().unwrap();
+        let registration = Registration {
+            name: queue.clone(),
+            machine: machine.clone(),
+            kind: kind.into(),
+            session_id: session_id.clone(),
+            cwd: cwd.map(str::to_owned),
+            codex_home: None,
+            herdr_pane: Some(pane.clone()),
+            place: Some(Place {
+                workspace: "work".into(),
+                tab: n.into(),
+                herdr_ids: Some(HerdrPlaceIds {
+                    workspace: "w1".parse().unwrap(),
+                    tab: tab.clone(),
+                    pane: pane.clone(),
+                    session_id: session_id.clone().unwrap_or_else(|| "sid-missing".parse().unwrap()),
+                    verified_at_ms: 1,
+                }),
+            }),
+            last_seen_ms: 1,
+        };
+        let owner = relay
+            .owners
+            .entry(machine.clone())
+            .or_insert_with(|| QualifiedRegistry::new(machine.clone()));
+        relay.relay = owner.configure(
+            Relay::connect(&relay.url, Duration::from_secs(2))
+                .unwrap()
+                .with_prefix(relay.prefix.clone()),
+        );
+        if let Some(session) = session_id {
+            let association = SourceAssociation {
+                domain: SourceDomain::Herdr,
+                session,
+                address: format!("{machine}:work:{n}").parse().unwrap(),
+                pane: Some(PaneLocator {
+                    machine: machine.clone(),
+                    workspace: "w1".parse().unwrap(),
+                    tab,
+                    pane,
+                }),
+            };
+            let record = owner.admit(registration.clone(), association, None);
+            owner.enroll(&mut relay.relay, &record);
+            let candidates = relay.registrations.entry(machine.clone()).or_default();
+            candidates.push(registration);
+            owner.publish(&mut relay.relay, candidates);
+        } else {
+            // Missing-session cases intentionally exercise the real M16 refusal.
+            relay.relay.register(&registration).unwrap();
+        }
+        queue
     }
 
     fn escalate_args() -> EscalateArgs {
@@ -918,26 +1013,15 @@ mod tests {
     }
 
     fn escalate_for_investigate(
-        r: &mut Relay,
+        r: &mut OpsHarness,
         lead: &str,
         machine: &str,
         kind: &str,
     ) -> Escalation {
-        r.register(&Registration {
-            name: name(lead),
-            machine: machine.parse().unwrap(),
-            kind: kind.into(),
-            session_id: Some("sid-fork".parse().unwrap()),
-            cwd: Some("/work/lead".into()),
-            codex_home: None,
-            herdr_pane: Some("w1:p1".parse().unwrap()),
-            place: None,
-            last_seen_ms: 1,
-        })
-        .unwrap();
+        let lead = register_kind(r, lead, machine, Some("sid-fork"), Some("/work/lead"), kind);
         r.escalate(EscalationFiling {
             ticket: "AGE-2014".parse().unwrap(),
-            lead: name(lead),
+            lead,
             machine: machine.parse().unwrap(),
             session_id: "sid-fork".parse().unwrap(),
             cwd: Some("/work/lead".into()),
@@ -1227,11 +1311,11 @@ mod tests {
         }
     }
 
-    fn escalate_for_resolve(r: &mut Relay) -> Escalation {
-        register(r, "qsl-lead", "node-a", Some("sid-1"), Some("/work"));
+    fn escalate_for_resolve(r: &mut OpsHarness) -> Escalation {
+        let lead = register(r, "qsl-lead", "node-a", Some("sid-1"), Some("/work"));
         r.escalate(EscalationFiling {
             ticket: "AGE-2014".parse().unwrap(),
-            lead: name("qsl-lead"),
+            lead,
             machine: "node-a".parse().unwrap(),
             session_id: "sid-1".parse().unwrap(),
             cwd: Some("/work".into()),
@@ -1260,7 +1344,7 @@ mod tests {
 
         assert_eq!(r.get(&esc.id).unwrap().status, EscalationStatus::Resolved);
         let popped = r
-            .pop_inbox(&name("qsl-lead"), std::num::NonZeroUsize::new(10).unwrap())
+            .pop_inbox(&esc.filing.lead, std::num::NonZeroUsize::new(10).unwrap())
             .unwrap();
         assert_eq!(popped.messages.len(), 1);
         assert_eq!(popped.messages[0].from, name("operator"));
@@ -1292,7 +1376,7 @@ mod tests {
 
         assert_eq!(r.get(&esc.id).unwrap().status, EscalationStatus::Resolved);
         let popped = r
-            .pop_inbox(&name("qsl-lead"), std::num::NonZeroUsize::new(10).unwrap())
+            .pop_inbox(&esc.filing.lead, std::num::NonZeroUsize::new(10).unwrap())
             .unwrap();
         assert_eq!(
             popped.messages.len(),
@@ -1353,7 +1437,7 @@ mod tests {
             calls: RefCell::default(),
         };
         run_resolve(&mut r, &linear, &esc.id, "first", "operator", 2).unwrap();
-        r.pop_inbox(&name("qsl-lead"), std::num::NonZeroUsize::new(10).unwrap())
+        r.pop_inbox(&esc.filing.lead, std::num::NonZeroUsize::new(10).unwrap())
             .unwrap();
 
         let err = run_resolve(&mut r, &linear, &esc.id, "second", "operator", 3).unwrap_err();
@@ -1363,7 +1447,7 @@ mod tests {
         );
         assert_eq!(linear.calls.borrow().len(), 1, "no second Linear post");
         assert!(
-            r.pop_inbox(&name("qsl-lead"), std::num::NonZeroUsize::new(10).unwrap())
+            r.pop_inbox(&esc.filing.lead, std::num::NonZeroUsize::new(10).unwrap())
                 .unwrap()
                 .messages
                 .is_empty(),
@@ -1387,14 +1471,14 @@ mod tests {
         let oversized = "x".repeat(relay_core::MAX_MESSAGE_BYTES + 1);
         let err = run_resolve(&mut r, &linear, &esc.id, &oversized, "operator", 2).unwrap_err();
         assert!(
-            matches!(&err, OpsError::DecisionTooLong { bytes, lead } if *bytes > relay_core::MAX_MESSAGE_BYTES && lead.as_str() == "qsl-lead"),
+            matches!(&err, OpsError::DecisionTooLong { bytes, lead } if *bytes > relay_core::MAX_MESSAGE_BYTES && lead == &esc.filing.lead),
             "{err:?}"
         );
 
         assert_eq!(r.get(&esc.id).unwrap().status, EscalationStatus::Waiting);
         assert!(linear.calls.borrow().is_empty());
         assert!(
-            r.pop_inbox(&name("qsl-lead"), std::num::NonZeroUsize::new(10).unwrap())
+            r.pop_inbox(&esc.filing.lead, std::num::NonZeroUsize::new(10).unwrap())
                 .unwrap()
                 .messages
                 .is_empty()
