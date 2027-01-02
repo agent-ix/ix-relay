@@ -238,6 +238,7 @@ fn m22_report_cursor_resumes_after_restart_across_multiple_pages() {
         .get_connection()
         .unwrap();
     let _: usize = raw.rpush(&dead, vec![b'x'; 512 * 1024 + 1]).unwrap();
+    let _: usize = raw.rpush(&dead, vec![b'y'; 512 * 1024 + 1]).unwrap();
     let mut rows = redis::pipe();
     for index in 0..130 {
         rows.cmd("RPUSH")
@@ -257,6 +258,7 @@ fn m22_report_cursor_resumes_after_restart_across_multiple_pages() {
         1,
         "one oversized corrupt row is isolated in its own bounded page"
     );
+    let _: usize = raw.rpush(&dead, "appended-during-report-a").unwrap();
 
     let url = store.url.clone();
     let prefix = store.prefix.clone();
@@ -269,8 +271,19 @@ fn m22_report_cursor_resumes_after_restart_across_multiple_pages() {
             .iter()
             .filter(|key| key.starts_with("m22:report:undecodable:"))
             .count(),
-        129,
-        "restart resumes at the next bounded page"
+        2,
+        "the second oversized row advances by one and does not starve later rows"
+    );
+    let _: usize = raw.rpush(&dead, "appended-during-report-b").unwrap();
+    retain_dead_letter_rounds(&mut restarted, 1);
+    let report_keys: Vec<String> = raw.hkeys(&meta).unwrap();
+    assert_eq!(
+        report_keys
+            .iter()
+            .filter(|key| key.starts_with("m22:report:undecodable:"))
+            .count(),
+        130,
+        "the cursor advances past a full page while new rows arrive"
     );
     retain_dead_letter_rounds(&mut restarted, 1);
     let report_keys: Vec<String> = raw.hkeys(&meta).unwrap();
@@ -279,8 +292,8 @@ fn m22_report_cursor_resumes_after_restart_across_multiple_pages() {
             .iter()
             .filter(|key| key.starts_with("m22:report:undecodable:"))
             .count(),
-        131,
-        "the final page is retained for the next call"
+        134,
+        "the final appended rows are reported"
     );
 }
 

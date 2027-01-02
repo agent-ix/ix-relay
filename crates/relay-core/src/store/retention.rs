@@ -46,7 +46,10 @@ local version = redis.call('HGET', KEYS[2], ARGV[8]) or '0'
 if mode == 'report' then
     if version ~= ARGV[9] then
         selected = ARGV[11]
-    elseif redis.call('LLEN', KEYS[1]) <= boundary then
+    elseif redis.call('LLEN', KEYS[1]) > boundary then
+        -- Appended rows extend this pass; keep the cursor at the page boundary.
+        selected = ARGV[4]
+    else
         selected = ARGV[7]
     end
 elseif mode == 'purge' then
@@ -321,11 +324,12 @@ impl Relay {
             let version_after = version_after.unwrap_or_else(|| "0".to_owned());
             let initial_version = version.parse::<u64>().unwrap_or(0);
             let current_version = version_after.parse::<u64>().unwrap_or(u64::MAX);
-            let external_change = current_version > initial_version.saturating_add(removed as u64);
-            let changed = removed > 0 || after_len != dead_len;
-            let next_offset = if external_change {
+            let external_change = current_version != initial_version.saturating_add(removed as u64);
+            let shifted_before_page = after_len < dead_len && removed == 0;
+            let changed = removed > 0 || external_change || shifted_before_page;
+            let next_offset = if external_change || shifted_before_page {
                 0
-            } else if changed {
+            } else if removed > 0 {
                 offset
             } else {
                 offset.saturating_add(page_len)
