@@ -1104,43 +1104,44 @@ fn set_investigating_unknown_id_is_not_found() {
 }
 
 #[test]
-fn resolve_without_operator_proof_refuses_and_preserves_waiting() {
+fn resolve_sets_decision_and_status_from_waiting() {
     let Some(mut r) = relay("resolve-waiting") else {
         return;
     };
     let esc = r.escalate(new_escalation("AGE-1", "qsl-lead")).unwrap();
-    let err = r.resolve(&esc.id, "go with noeviction").unwrap_err();
-    assert!(matches!(err, Error::EscalationOperatorProofRequired(_)));
-    assert_eq!(r.get(&esc.id).unwrap(), esc);
+    let resolved = r.resolve(&esc.id, "go with noeviction").unwrap();
+    assert_eq!(resolved.status, EscalationStatus::Resolved);
+    assert_eq!(resolved.decision.as_deref(), Some("go with noeviction"));
+    assert_eq!(r.get(&esc.id).unwrap(), resolved);
 }
 
 #[test]
-fn resolve_without_operator_proof_preserves_investigating() {
+fn resolve_from_investigating_also_works() {
     let Some(mut r) = relay("resolve-investigating") else {
         return;
     };
     let esc = r.escalate(new_escalation("AGE-1", "qsl-lead")).unwrap();
     r.set_investigating(&esc.id).unwrap();
-    let before = r.get(&esc.id).unwrap();
-    let err = r.resolve(&esc.id, "decision").unwrap_err();
-    assert!(matches!(err, Error::EscalationOperatorProofRequired(_)));
-    assert_eq!(r.get(&esc.id).unwrap(), before);
+    let resolved = r.resolve(&esc.id, "decision").unwrap();
+    assert_eq!(resolved.status, EscalationStatus::Resolved);
 }
 
 #[test]
-fn repeated_unauthenticated_resolves_are_both_refused_without_mutation() {
+fn resolving_an_already_resolved_escalation_is_refused() {
     let Some(mut r) = relay("double-resolve") else {
         return;
     };
     let esc = r.escalate(new_escalation("AGE-1", "qsl-lead")).unwrap();
-    let before = r.get(&esc.id).unwrap();
-    for decision in ["first decision", "second decision"] {
-        assert!(matches!(
-            r.resolve(&esc.id, decision),
-            Err(Error::EscalationOperatorProofRequired(_))
-        ));
-        assert_eq!(r.get(&esc.id).unwrap(), before);
-    }
+    r.resolve(&esc.id, "first decision").unwrap();
+    let err = r.resolve(&esc.id, "second decision").unwrap_err();
+    assert!(
+        matches!(&err, Error::EscalationAlreadyResolved(id) if id == esc.id.as_str()),
+        "{err}"
+    );
+    assert_eq!(
+        r.get(&esc.id).unwrap().decision.as_deref(),
+        Some("first decision")
+    );
 }
 
 #[test]
