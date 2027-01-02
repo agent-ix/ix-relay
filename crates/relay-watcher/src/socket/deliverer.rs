@@ -769,6 +769,9 @@ impl SocketDeliverer {
                 .values_mut()
                 .find(|p| p.lead == o.lead && p.batch == batch)
             {
+                if !o.route_claims.is_empty() {
+                    p.route_claims = o.route_claims;
+                }
                 p.resolution = Some(resolution);
                 continue;
             }
@@ -779,7 +782,7 @@ impl SocketDeliverer {
                     session: String::new(),
                     version: String::new(),
                     batch,
-                    route_claims: Vec::new(),
+                    route_claims: o.route_claims,
                     msg_id: format!("owed-{}", o.batch),
                     at: Instant::now(),
                     held_since: None,
@@ -2126,6 +2129,7 @@ impl SocketDeliverer {
                         .to_owned(),
                         reason: r.reason.map(str::to_owned),
                         since_ms: ms_ago(now, p.at),
+                        route_claims: p.route_claims.clone(),
                     })
                 })
                 .collect(),

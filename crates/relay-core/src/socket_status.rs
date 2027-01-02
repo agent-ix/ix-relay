@@ -181,6 +181,9 @@ pub struct OwedSettlement {
     pub reason: Option<String>,
     /// When the decision was made, Unix milliseconds.
     pub since_ms: i64,
+    /// Exact M19 claims required to settle this adapter decision with custody.
+    #[serde(default)]
+    pub route_claims: Vec<crate::delivery::DeliveryClaim>,
 }
 
 /// A batch the watcher dead-lettered on its own account, and why: a dead letter is
@@ -679,6 +682,7 @@ mod tests {
                 action: "ack".into(),
                 reason: None,
                 since_ms: 7,
+                route_claims: Vec::new(),
             }],
             dead_lettered: vec![DeadLetterNote {
                 lead: "b".into(),

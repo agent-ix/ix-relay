@@ -429,7 +429,7 @@ pub enum ResolutionStatus {
 
 /// Shared E134 version-2 payload, read and written through this one type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, try_from = "ResolvedWire")]
 pub struct Resolved {
     /// Original individual lookup.
     pub lookup: IdentityRef,
@@ -454,6 +454,57 @@ pub struct Resolved {
     pub candidates: Vec<RegistrationBindingRef>,
     /// Attributable evidence retained with the result.
     pub evidence: Vec<EvidenceRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolvedWire {
+    lookup: IdentityRef,
+    address: Address,
+    status: ResolutionStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    cardinality: usize,
+    coverage: Coverage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publication: Option<PublicationSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binding: Option<RegistrationBindingRef>,
+    candidates: Vec<RegistrationBindingRef>,
+    evidence: Vec<EvidenceRef>,
+}
+
+impl TryFrom<ResolvedWire> for Resolved {
+    type Error = &'static str;
+
+    fn try_from(wire: ResolvedWire) -> Result<Self, Self::Error> {
+        if wire.cardinality != wire.candidates.len() {
+            return Err("E134 cardinality must equal candidate count");
+        }
+        let status_valid = match wire.status {
+            ResolutionStatus::Absent => wire.cardinality == 0 && wire.binding.is_none(),
+            ResolutionStatus::Unique => {
+                wire.cardinality == 1 && wire.binding.as_ref() == wire.candidates.first()
+            }
+            ResolutionStatus::Ambiguous => wire.cardinality >= 2 && wire.binding.is_none(),
+            ResolutionStatus::Unavailable => wire.binding.is_none(),
+        };
+        if !status_valid {
+            return Err("E134 status, cardinality, candidates, and binding disagree");
+        }
+        Ok(Self {
+            lookup: wire.lookup,
+            address: wire.address,
+            status: wire.status,
+            reason: wire.reason,
+            cardinality: wire.cardinality,
+            coverage: wire.coverage,
+            publication: wire.publication,
+            binding: wire.binding,
+            candidates: wire.candidates,
+            evidence: wire.evidence,
+        })
+    }
 }
 
 /// A selected effect carries its exact original subject and payload.

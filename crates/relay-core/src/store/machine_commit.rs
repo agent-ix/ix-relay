@@ -30,7 +30,44 @@ for i = 1, count do
   if expected ~= '' and not readable(command[2], expected) then return redis.error_reply('protected custody key type') end
   commands[i] = command
 end
+local guard_count = tonumber(ARGV[cursor])
+if not guard_count or guard_count < 0 or guard_count > 1 then
+  return redis.error_reply('protected guard shape')
+end
+cursor = cursor + 1
+local guard
+if guard_count == 1 then
+  local guard_key = tonumber(ARGV[cursor])
+  if not guard_key or guard_key < 2 or guard_key > #KEYS then
+    return redis.error_reply('protected M18 key index')
+  end
+  guard = { key = KEYS[guard_key], batch = tonumber(ARGV[cursor+1]),
+    popper = ARGV[cursor+2], original = ARGV[cursor+3], attempt = ARGV[cursor+4] }
+  cursor = cursor + 5
+  if not guard.batch or guard.key == '' or guard.popper == ''
+    or guard.original == '' or guard.attempt == '' then
+    return redis.error_reply('protected M18 guard shape')
+  end
+end
 if cursor ~= #ARGV + 1 then return redis.error_reply('protected trailing input') end
+if guard then
+  if not readable(guard.key, 'list') then return 0 end
+  local now = now_ms('')
+  local exact = 0
+  for _, row in ipairs(redis.call('LRANGE', guard.key, 0, -1)) do
+    local id, who, deadline, entry = parse(row)
+    if id == guard.batch and who == guard.popper and deadline and entry then
+      local ok, message = pcall(cjson.decode, entry)
+      if ok and type(message) == 'table' and type(message._relay) == 'table'
+        and message._relay.original == guard.original
+        and message._relay.attempt == guard.attempt then
+        if deadline <= now then return 0 end
+        exact = exact + 1
+      end
+    end
+  end
+  if exact ~= 1 then return 0 end
+end
 for _, command in ipairs(commands) do redis.call(unpack(command)) end
 return 1
 ",
@@ -45,6 +82,34 @@ impl Relay {
         &mut self,
         transaction: &Pipeline,
         fences: &[(String, PublicationFence)],
+    ) -> Result<()> {
+        self.execute_machine_handoff_guarded(transaction, fences, None)
+    }
+
+    /// Same protected command commit, with the M18 claim checked against Redis
+    /// time in the mutating script immediately before commands are applied.
+    pub(super) fn execute_machine_handoff_with_claim(
+        &mut self,
+        transaction: &Pipeline,
+        fences: &[(String, PublicationFence)],
+        key: &str,
+        batch: u64,
+        popper: char,
+        original: &str,
+        attempt: &str,
+    ) -> Result<()> {
+        self.execute_machine_handoff_guarded(
+            transaction,
+            fences,
+            Some((key, batch, popper, original, attempt)),
+        )
+    }
+
+    fn execute_machine_handoff_guarded(
+        &mut self,
+        transaction: &Pipeline,
+        fences: &[(String, PublicationFence)],
+        claim: Option<(&str, u64, char, &str, &str)>,
     ) -> Result<()> {
         if fences.is_empty() {
             return Err(Error::HandoffRejected("owning machine cut unavailable"));
@@ -99,12 +164,21 @@ impl Relay {
             }
             commands.push((kind, args));
         }
+        if let Some((key, ..)) = claim {
+            if !self.keys.owns(key) {
+                return Err(Error::HandoffRejected(
+                    "protected M18 key is outside its namespace",
+                ));
+            }
+            keys.insert(key.to_owned());
+        }
+        let data_keys: Vec<_> = keys.into_iter().collect();
         let mut command = redis::cmd("EVAL");
         command
             .arg(COMMIT.as_str())
-            .arg(keys.len() + 1)
+            .arg(data_keys.len() + 1)
             .arg(self.keys.machine_authority_key());
-        for key in keys {
+        for key in &data_keys {
             command.arg(key);
         }
         command.arg(encode(&fences)).arg(commands.len());
@@ -113,6 +187,28 @@ impl Relay {
             for arg in args {
                 command.arg(arg);
             }
+        }
+        let guard_key_index = claim
+            .map(|(key, ..)| {
+                data_keys
+                    .iter()
+                    .position(|candidate| candidate == key)
+                    .map(|index| index + 2)
+                    .ok_or(Error::HandoffRejected("protected M18 key is not declared"))
+            })
+            .transpose()?;
+        if let Some((_key, batch, popper, original, attempt)) = claim {
+            command
+                .arg(1)
+                .arg(guard_key_index.ok_or(Error::HandoffRejected(
+                    "protected M18 key index unavailable",
+                ))?)
+                .arg(batch)
+                .arg(popper.to_string())
+                .arg(original)
+                .arg(attempt);
+        } else {
+            command.arg(0);
         }
         let mut protected = redis::pipe();
         protected.atomic().add_command(command);

@@ -233,6 +233,15 @@ impl Keys {
         format!("{}route-attempts:v1", self.prefix)
     }
 
+    /// Bounded-by-batch lookup used by the M18 reaper to retain possible-effect custody.
+    pub(super) fn route_attempt_batch_key(&self, batch: u64) -> String {
+        format!("{}route-attempts:batch:v1:{batch}", self.prefix)
+    }
+
+    pub(super) fn route_attempt_batch_prefix(&self) -> String {
+        format!("{}route-attempts:batch:v1:", self.prefix)
+    }
+
     pub(super) fn validity_notices_key(&self) -> String {
         format!("{}validity-notices", self.prefix)
     }

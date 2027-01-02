@@ -4974,6 +4974,10 @@ fn tc_044_13_owed_decisions_from_a_status_file_are_validated() {
             action: action.into(),
             reason: reason.map(str::to_owned),
             since_ms,
+            route_claims: vec![relay_core::delivery::DeliveryClaim {
+                original_id: format!("original-{batch}"),
+                attempt_id: format!("attempt-{batch}"),
+            }],
         }
     };
     let pid = 999_999;
@@ -4998,6 +5002,13 @@ fn tc_044_13_owed_decisions_from_a_status_file_are_validated() {
     let got = d.settle();
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].batch, BatchId::new(1));
+    assert_eq!(
+        got[0].route_claims,
+        [relay_core::delivery::DeliveryClaim {
+            original_id: "original-1".into(),
+            attempt_id: "attempt-1".into(),
+        }]
+    );
 }
 
 /// Tracing: TC-044-13
@@ -5030,6 +5041,7 @@ fn tc_044_13_an_owed_ack_or_requeue_never_touches_the_hooks_batch() {
                 action: action.into(),
                 reason: reason.map(str::to_owned),
                 since_ms: wall_ms() - 10,
+                route_claims: Vec::new(),
             }],
             ..SocketStatus::default()
         }

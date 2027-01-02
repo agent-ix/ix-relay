@@ -472,6 +472,140 @@ fn m19_retained_history_does_not_permanently_block_new_route_attempts() {
 }
 
 #[test]
+#[trace("FR-1582-AC-4")]
+fn m19_rejects_late_denial_without_dropping_ambiguous_original_custody() {
+    let Some((mut bus, receiver, _sender, _authority)) =
+        setup_session_with_authority("m19-late-denial", "recipient")
+    else {
+        return;
+    };
+    bus.relay
+        .send(&message(&receiver.name, "late denial"))
+        .unwrap();
+    let popped = claim(&mut bus, &receiver);
+    let batch = popped.batch.unwrap();
+    let snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, batch, Popper::Watcher)
+        .unwrap();
+    let route_claim = snapshot.claims[0].clone().unwrap();
+    bus.relay
+        .prepare_route_attempt(
+            &receiver.name,
+            batch,
+            &route_claim,
+            relay_core::route::RouteId::R01,
+            None,
+        )
+        .unwrap();
+    bus.relay
+        .transition_route_attempt(
+            &route_claim,
+            relay_core::route::RouteAttemptState::Submitting,
+        )
+        .unwrap();
+    bus.relay
+        .transition_route_attempt(
+            &route_claim,
+            relay_core::route::RouteAttemptState::Ambiguous,
+        )
+        .unwrap();
+    assert!(
+        bus.relay
+            .dead_letter_batch_with_route_attempts(
+                &receiver.name,
+                batch,
+                Popper::Watcher,
+                relay_core::receipts::DeadLetterReason::ReceiverDenied,
+                &[relay_core::route::RouteAttemptSettlement {
+                    claim: route_claim.clone(),
+                    state: relay_core::route::RouteAttemptState::Denied,
+                }],
+            )
+            .is_err()
+    );
+    assert_eq!(bus.relay.inflight_len(&receiver.name).unwrap(), 1);
+    assert!(
+        bus.relay
+            .dead_letters(&receiver.name, NonZeroUsize::new(1).unwrap())
+            .unwrap()
+            .messages
+            .is_empty()
+    );
+    assert_eq!(
+        bus.relay
+            .route_attempt(&route_claim)
+            .unwrap()
+            .unwrap()
+            .state,
+        relay_core::route::RouteAttemptState::Ambiguous
+    );
+}
+
+#[test]
+#[trace("FR-1582-AC-2", "FR-1582-AC-4")]
+fn m18_reaper_keeps_expired_claim_with_possible_effect_route_in_custody() {
+    let Some((mut bus, receiver, _sender, _authority)) =
+        setup_session_with_authority("m19-reaper-possible-effect", "recipient")
+    else {
+        return;
+    };
+    bus.relay
+        .send(&message(&receiver.name, "possible effect route"))
+        .unwrap();
+    let started = 1_800_000_000_000_i64;
+    let due = started + i64::try_from(relay_core::WATCHER_LEASE.as_millis()).unwrap();
+    let popped = bus
+        .relay
+        .pop_inbox_budget(
+            &receiver.name,
+            NonZeroUsize::new(20).unwrap(),
+            16 * 1024,
+            Claim::new(Popper::Watcher)
+                .with_lease(relay_core::WATCHER_LEASE)
+                .at(relay_core::Now::AtMs(started)),
+        )
+        .unwrap();
+    let batch = popped.batch.unwrap();
+    let snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, batch, Popper::Watcher)
+        .unwrap();
+    let route_claim = snapshot.claims[0].clone().unwrap();
+    bus.relay
+        .prepare_route_attempt(
+            &receiver.name,
+            batch,
+            &route_claim,
+            relay_core::route::RouteId::R01,
+            None,
+        )
+        .unwrap();
+    bus.relay
+        .transition_route_attempt(
+            &route_claim,
+            relay_core::route::RouteAttemptState::Submitting,
+        )
+        .unwrap();
+    let reaped = bus
+        .relay
+        .reap_expired(&receiver.name, relay_core::Now::AtMs(due))
+        .unwrap();
+    assert_eq!(reaped.requeued, 0);
+    assert_eq!(reaped.stuck, 1);
+    assert_eq!(bus.relay.inflight_len(&receiver.name).unwrap(), 1);
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 0);
+    assert_eq!(
+        bus.relay
+            .route_attempt(&route_claim)
+            .unwrap()
+            .unwrap()
+            .state,
+        relay_core::route::RouteAttemptState::Submitting
+    );
+}
+
+#[test]
 #[trace("FR-1582-AC-4", "FR-075-AC-14")]
 fn m19_route_expiry_requeue_and_late_observation_preserve_custody() {
     let Some((mut bus, receiver, _sender, _authority)) =

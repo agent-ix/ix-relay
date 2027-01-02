@@ -2921,12 +2921,13 @@ fn apply_settlements<H: Herdr + Deliverer>(
                 &route_settlements,
             ),
             SettleAction::Redeliver => relay.redeliver_batch(&lead, s.batch, Popper::Watcher),
-            SettleAction::DeadLetter => relay.dead_letter_batch(
+            SettleAction::DeadLetter => relay.dead_letter_batch_with_route_attempts(
                 &lead,
                 s.batch,
                 Popper::Watcher,
                 s.dead_letter_reason
                     .unwrap_or(relay_core::receipts::DeadLetterReason::Unknown),
+                &route_settlements,
             ),
             SettleAction::Renew(lease) => {
                 if let Some(proof) = herdr.fleet_settlement(&s) {

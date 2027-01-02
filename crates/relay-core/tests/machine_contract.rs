@@ -1001,6 +1001,9 @@ fn assert_resolution(
         assert_eq!(resolved.publication.as_ref(), record.publication.as_ref());
     }
     let payload = serde_json::to_value(resolved).expect("E134 payload");
+    let mut impossible = payload.clone();
+    impossible["cardinality"] = serde_json::json!(resolved.candidates.len() + 1);
+    assert!(serde_json::from_value::<directory::Resolved>(impossible).is_err());
     assert_eq!(
         payload.get("binding").is_some(),
         status == ResolutionStatus::Unique

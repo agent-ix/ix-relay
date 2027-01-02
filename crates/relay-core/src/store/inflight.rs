@@ -926,6 +926,7 @@ impl Relay {
         cmd.arg(now.arg())
             .arg(MAX_REDELIVERIES)
             .arg(DEAD_LETTER_CAP)
+            .arg(self.keys.route_attempt_batch_prefix())
             .arg(self.keys.receipt_stream_key())
             .arg(self.keys.receipt_meta_key());
         cmd

@@ -112,6 +112,7 @@ impl Relay {
             return Err(INVALID);
         }
         let key = self.keys.route_attempts_key();
+        let batch_index = self.keys.route_attempt_batch_key(batch.get());
         let field = claim_key(claim);
         let now = self.relay_now_ms()?;
         let proposed = RouteAttempt {
@@ -157,6 +158,7 @@ impl Relay {
             let mut txn = redis::pipe();
             txn.atomic();
             txn.hset(&key, &field, encode(&proposed)).ignore();
+            txn.hset(&batch_index, &field, "prepared").ignore();
             relay.execute_machine_handoff(&txn, &all_fences)?;
             Ok(proposed)
         })
@@ -171,6 +173,7 @@ impl Relay {
         let key = self.keys.route_attempts_key();
         let field = claim_key(claim);
         let hint = self.route_attempt(claim)?.ok_or(INVALID)?;
+        let batch_index = self.keys.route_attempt_batch_key(hint.batch);
         let inflight = (next == RouteAttemptState::Submitting)
             .then(|| self.keys.inflight_key(&hint.destination.queue));
         let mut watched = vec![key.clone()];
@@ -186,18 +189,13 @@ impl Relay {
                 return Err(INVALID);
             }
             if attempt.state == next {
-                if next == RouteAttemptState::Submitting
-                    && !live_claim_row(relay, inflight.as_deref().ok_or(INVALID)?, &attempt)?
-                {
+                if next == RouteAttemptState::Submitting {
                     return Err(INVALID);
                 }
                 return Ok(attempt);
             }
             let mut machine_fences = Vec::new();
             if next == RouteAttemptState::Submitting {
-                if !live_claim_row(relay, inflight.as_deref().ok_or(INVALID)?, &attempt)? {
-                    return Err(INVALID);
-                }
                 let current = relay
                     .current_registration_with_fences(&attempt.destination.queue)?
                     .ok_or(INVALID)?;
@@ -222,7 +220,18 @@ impl Relay {
             let mut txn = redis::pipe();
             txn.atomic();
             txn.hset(&key, &field, encode(&attempt)).ignore();
-            if machine_fences.is_empty() {
+            if next == RouteAttemptState::Submitting {
+                txn.hset(&batch_index, &field, "possible-effect").ignore();
+                relay.execute_machine_handoff_with_claim(
+                    &txn,
+                    &machine_fences,
+                    inflight.as_deref().ok_or(INVALID)?,
+                    attempt.batch,
+                    Popper::Watcher.letter(),
+                    &attempt.claim.original_id,
+                    &attempt.claim.attempt_id,
+                )?;
+            } else if machine_fences.is_empty() {
                 relay.execute_handoff(&txn)?;
             } else {
                 relay.execute_machine_handoff(&txn, &machine_fences)?;
@@ -271,42 +280,4 @@ impl Relay {
             Ok(attempt)
         })
     }
-}
-
-/// The provider-entry decision must still own the exact live M18 row. WATCH on
-/// the in-flight list makes a requeue/reap conflict with the M19 Submitting write.
-fn live_claim_row(relay: &mut Relay, key: &str, attempt: &RouteAttempt) -> Result<bool> {
-    let rows: Vec<Vec<u8>> = relay.conn.lrange(key, 0, -1)?;
-    let batch = attempt.batch.to_string();
-    let popper = Popper::Watcher.letter().to_string();
-    let now = relay.relay_now_ms()?;
-    let mut exact = 0;
-    for row in rows {
-        let mut parts = row.splitn(4, |byte| *byte == b' ');
-        if parts.next() != Some(batch.as_bytes()) || parts.next() != Some(popper.as_bytes()) {
-            continue;
-        }
-        let (Some(deadline), Some(body)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let Some(deadline) = std::str::from_utf8(deadline)
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-        else {
-            continue;
-        };
-        let Ok(entry) = serde_json::from_slice::<serde_json::Value>(body) else {
-            continue;
-        };
-        if entry["_relay"]["original"].as_str() != Some(attempt.claim.original_id.as_str())
-            || entry["_relay"]["attempt"].as_str() != Some(attempt.claim.attempt_id.as_str())
-        {
-            continue;
-        }
-        if deadline <= now {
-            return Ok(false);
-        }
-        exact += 1;
-    }
-    Ok(exact == 1)
 }
