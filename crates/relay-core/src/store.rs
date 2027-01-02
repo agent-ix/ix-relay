@@ -1067,6 +1067,35 @@ return added
         idempotency_key: &str,
         valid_for: crate::validity::ValidFor,
     ) -> Result<(String, bool)> {
+        self.send_once_with_expected_binding(msg, idempotency_key, None, valid_for)
+    }
+
+    /// Queues or reads back one direct message only for the exact M16
+    /// generation observed by the owner lookup. The expected binding is
+    /// compared with the persisted original on retries and with the current
+    /// M16 read used to build the atomic enqueue fences.
+    pub fn send_once_with_binding(
+        &mut self,
+        msg: &Message,
+        idempotency_key: &str,
+        expected_binding: &crate::machine::RegistrationBindingRef,
+        valid_for: crate::validity::ValidFor,
+    ) -> Result<(String, bool)> {
+        self.send_once_with_expected_binding(
+            msg,
+            idempotency_key,
+            Some(expected_binding),
+            valid_for,
+        )
+    }
+
+    fn send_once_with_expected_binding(
+        &mut self,
+        msg: &Message,
+        idempotency_key: &str,
+        expected_binding: Option<&crate::machine::RegistrationBindingRef>,
+        valid_for: crate::validity::ValidFor,
+    ) -> Result<(String, bool)> {
         Self::validate_external_message(msg)?;
         Self::validate_message(msg)?;
         if idempotency_key.is_empty()
@@ -1086,18 +1115,28 @@ return added
         let sender_identity = encode(&sender.binding.identity);
         let operation_key = Self::scoped_send_key(idempotency_key, &sender_identity);
         if let Some(original_id) = self.send_request_original(&operation_key)? {
-            self.validate_send_request_original(
+            let original_binding = self.validate_send_request_original(
                 &original_id,
                 msg,
                 name,
                 &operation_key,
                 valid_for,
             )?;
+            if expected_binding.is_some_and(|expected| expected != &original_binding) {
+                return Err(Error::DeliveryPreparation(
+                    "send retry expected a different M16 recipient generation",
+                ));
+            }
             return Ok((original_id, false));
         }
         let current = self
             .current_registration(name)?
             .ok_or_else(|| Error::UnknownAgent(name.clone()))?;
+        if expected_binding.is_some_and(|expected| expected != &current.binding) {
+            return Err(Error::DeliveryPreparation(
+                "send expected M16 recipient generation is no longer current",
+            ));
+        }
         let DirectoryRead::Unique(recipient) =
             self.directory_recipient(&current.binding.address)?
         else {
@@ -1125,13 +1164,18 @@ return added
             return Err(Error::DirectoryChanged);
         };
         if !queued {
-            self.validate_send_request_original(
+            let original_binding = self.validate_send_request_original(
                 &original_id,
                 msg,
                 name,
                 &operation_key,
                 valid_for,
             )?;
+            if expected_binding.is_some_and(|expected| expected != &original_binding) {
+                return Err(Error::DeliveryPreparation(
+                    "send retry expected a different M16 recipient generation",
+                ));
+            }
         }
         Ok((original_id, queued))
     }
@@ -1164,7 +1208,7 @@ return added
         recipient: &AgentName,
         operation_key: &str,
         valid_for: crate::validity::ValidFor,
-    ) -> Result<()> {
+    ) -> Result<crate::machine::RegistrationBindingRef> {
         let rows: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
             .arg(self.keys.log_key())
             .arg(original_id)
@@ -1235,7 +1279,7 @@ return added
                 "send idempotency recipient binding changed since the original enqueue",
             ));
         }
-        Ok(())
+        Ok(pinned)
     }
 
     fn current_send_sender(
@@ -2063,6 +2107,31 @@ return added
         )
     }
 
+    /// Resolves an escalation only if its status still matches the caller's
+    /// exact observation. This is the compare-and-set entry point for a
+    /// Panel answer carrying `expected_status`; the status check and decision
+    /// write remain one Redis operation. Existing operator authorization is
+    /// still enforced by the caller before this method is reached.
+    pub fn resolve_if_status(
+        &mut self,
+        id: &EscalationId,
+        expected_status: EscalationStatus,
+        decision: &str,
+    ) -> Result<Escalation> {
+        if decision.trim().is_empty() {
+            return Err(Error::EmptyDecision { id: id.to_string() });
+        }
+        if expected_status == EscalationStatus::Resolved {
+            return Err(Error::EscalationAlreadyResolved(id.to_string()));
+        }
+        self.transition(
+            id,
+            &[expected_status],
+            EscalationStatus::Resolved,
+            Some(("decision", decision)),
+        )
+    }
+
     /// The one atomic status transition both `set_investigating` and
     /// `resolve` build on: refuses unless the escalation's current status is
     /// in `allowed`, then sets `status` to `to` and, when `extra` is given,
@@ -2110,12 +2179,21 @@ return added
             // loudly instead of silently mis-reported.
             other => {
                 let blocked_status = other.strip_prefix("blocked:").unwrap_or(other);
-                if blocked_status == EscalationStatus::Resolved.as_str() {
+                if blocked_status == EscalationStatus::Resolved.as_str()
+                    && allowed.contains(&EscalationStatus::Waiting)
+                    && allowed.contains(&EscalationStatus::Investigating)
+                {
                     Err(Error::EscalationAlreadyResolved(id.to_string()))
                 } else {
-                    Err(Error::CorruptEscalation {
+                    let expected = allowed
+                        .iter()
+                        .map(|status| status.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" or ");
+                    Err(Error::EscalationStatusChanged {
                         id: id.to_string(),
-                        reason: format!("unexpected transition script reply {other:?}"),
+                        expected,
+                        actual: blocked_status.to_owned(),
                     })
                 }
             }

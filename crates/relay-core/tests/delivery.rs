@@ -1734,6 +1734,56 @@ fn m17_direct_send_replays_one_atomic_original_and_rejects_key_reuse_for_changed
 }
 
 #[test]
+#[trace("FR-1580-AC-4", "FR-1575-AC-2")]
+fn m17_generation_qualified_send_replays_only_the_original_binding() {
+    let Some((mut bus, receiver, _sender, _authority)) =
+        setup_session_with_authority("m17-generation-binding", "recipient")
+    else {
+        return;
+    };
+    let binding = bus
+        .relay
+        .current_registration(&receiver.name)
+        .unwrap()
+        .unwrap()
+        .binding;
+    let original = message(&receiver.name, "generation-bound send");
+    let first = bus
+        .relay
+        .send_once_with_binding(
+            &original,
+            "m17-generation-operation",
+            &binding,
+            relay_core::validity::ValidFor::default(),
+        )
+        .unwrap();
+    assert!(first.1);
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+    let replay = bus
+        .relay
+        .send_once_with_binding(
+            &original,
+            "m17-generation-operation",
+            &binding,
+            relay_core::validity::ValidFor::default(),
+        )
+        .unwrap();
+    assert_eq!(replay, (first.0.clone(), false));
+    let mut stale = binding;
+    stale.revision += 1;
+    assert!(matches!(
+        bus.relay.send_once_with_binding(
+            &original,
+            "m17-generation-operation",
+            &stale,
+            relay_core::validity::ValidFor::default(),
+        ),
+        Err(Error::DeliveryPreparation(_))
+    ));
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+}
+
+#[test]
 #[trace("FR-1580-AC-4", "FR-081-AC-2")]
 fn m17_broadcast_send_replays_each_recipient_original_independently() {
     let Some((mut bus, receiver, sender, authority)) =

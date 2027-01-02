@@ -1660,6 +1660,41 @@ fn resolve_from_investigating_also_works() {
 }
 
 #[test]
+fn resolve_if_status_commits_only_against_the_exact_observed_status() {
+    let Some(mut r) = relay("resolve-if-status") else {
+        return;
+    };
+    let esc = r.escalate(new_escalation("AGE-1", "qsl-lead")).unwrap();
+    let resolved = r
+        .resolve_if_status(&esc.id, EscalationStatus::Waiting, "approved")
+        .unwrap();
+    assert_eq!(resolved.status, EscalationStatus::Resolved);
+    assert_eq!(resolved.decision.as_deref(), Some("approved"));
+    assert!(matches!(
+        r.resolve_if_status(&esc.id, EscalationStatus::Investigating, "stale answer"),
+        Err(Error::EscalationAlreadyResolved(_))
+    ));
+    assert_eq!(r.get(&esc.id).unwrap(), resolved);
+}
+
+#[test]
+fn resolve_if_status_refuses_a_stale_nonterminal_observation() {
+    let Some(mut r) = relay("resolve-if-status-stale") else {
+        return;
+    };
+    let esc = r.escalate(new_escalation("AGE-1", "qsl-lead")).unwrap();
+    r.set_investigating(&esc.id).unwrap();
+    let err = r
+        .resolve_if_status(&esc.id, EscalationStatus::Waiting, "stale answer")
+        .unwrap_err();
+    assert!(matches!(err, Error::EscalationStatusChanged { .. }));
+    assert_eq!(
+        r.get(&esc.id).unwrap().status,
+        EscalationStatus::Investigating
+    );
+}
+
+#[test]
 fn resolving_an_already_resolved_escalation_is_refused() {
     let Some(mut r) = relay("double-resolve") else {
         return;
