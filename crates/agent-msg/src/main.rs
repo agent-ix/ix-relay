@@ -1568,12 +1568,13 @@ fn dispatch<R: herdr_cli::ProcessRunner>(
             // expectation. A stale resolution cannot win between display and
             // the store transition, while the existing operator command and
             // notification/Linear effects remain the same.
-            let expected_status = relay.get(&id)?.status;
+            let snapshot = relay.get(&id)?;
             let outcome = escalate::run_resolve_if_status(
                 &mut relay,
                 &RealLinear::new(),
                 &id,
-                expected_status,
+                snapshot.status,
+                snapshot.revision,
                 &decision,
                 &settings.human.value,
                 now_ms(),

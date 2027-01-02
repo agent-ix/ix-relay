@@ -481,15 +481,15 @@ pub fn run_resolve(
     run_resolve_with_expected_status(relay, linear, id, None, decision, human, now_ms)
 }
 
-/// Resolves an escalation from an owner command carrying Panel's exact status
-/// observation. Existing callers must continue to perform operator
-/// authorization before entering this function; `expected_status` is a
-/// concurrency fence, not an identity proof.
+/// Resolves an escalation from the exact status/revision snapshot captured by
+/// the trusted operator caller. Authorization remains at that caller;
+/// expected fields are a concurrency fence, not identity proof.
 pub fn run_resolve_if_status(
     relay: &mut Relay,
     linear: &impl Linear,
     id: &EscalationId,
     expected_status: relay_core::EscalationStatus,
+    expected_revision: u64,
     decision: &str,
     human: &str,
     now_ms: i64,
@@ -498,7 +498,7 @@ pub fn run_resolve_if_status(
         relay,
         linear,
         id,
-        Some(expected_status),
+        Some((expected_status, expected_revision)),
         decision,
         human,
         now_ms,
@@ -509,7 +509,7 @@ fn run_resolve_with_expected_status(
     relay: &mut Relay,
     linear: &impl Linear,
     id: &EscalationId,
-    expected_status: Option<relay_core::EscalationStatus>,
+    expected_snapshot: Option<(relay_core::EscalationStatus, u64)>,
     decision: &str,
     human: &str,
     now_ms: i64,
@@ -537,8 +537,8 @@ fn run_resolve_with_expected_status(
         .into());
     }
 
-    let esc = match expected_status {
-        Some(expected) => relay.resolve_if_status(id, expected, decision)?,
+    let esc = match expected_snapshot {
+        Some((status, revision)) => relay.resolve_if_status(id, status, revision, decision)?,
         None => relay.resolve(id, decision)?,
     };
     let notify = Message {
@@ -1413,6 +1413,7 @@ mod tests {
             &linear,
             &esc.id,
             EscalationStatus::Waiting,
+            esc.revision,
             "go with a",
             "operator",
             2,
@@ -1428,6 +1429,7 @@ mod tests {
                 &linear,
                 &esc.id,
                 EscalationStatus::Waiting,
+                esc.revision,
                 "late answer",
                 "operator",
                 3,
@@ -1437,6 +1439,49 @@ mod tests {
             ))
         ));
         assert_eq!(linear.calls.borrow().len(), 1);
+    }
+
+    #[test]
+    #[trace("FR-1586-AC-4")]
+    fn owner_snapshot_refuses_stale_revision_without_notification_or_linear_effect() {
+        let Some(mut r) = relay("resolve-owner-stale-revision") else {
+            return;
+        };
+        let esc = escalate_for_resolve(&mut r);
+        let observed = r.set_investigating(&esc.id).unwrap();
+        let current = r.set_investigating(&esc.id).unwrap();
+        assert_eq!(current.status, observed.status);
+        assert_ne!(current.revision, observed.revision);
+        let linear = FakeLinear {
+            fail: false,
+            calls: RefCell::default(),
+        };
+
+        let err = run_resolve_if_status(
+            &mut r,
+            &linear,
+            &esc.id,
+            observed.status,
+            observed.revision,
+            "stale answer",
+            "operator",
+            3,
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            OpsError::Relay(relay_core::Error::EscalationRevisionChanged { expected, actual, .. })
+                if expected == observed.revision && actual == current.revision
+        ));
+        assert_eq!(r.get(&esc.id).unwrap(), current);
+        assert!(linear.calls.borrow().is_empty());
+        assert!(
+            r.pop_inbox(&esc.filing.lead, std::num::NonZeroUsize::new(10).unwrap())
+                .unwrap()
+                .messages
+                .is_empty()
+        );
     }
 
     #[test]

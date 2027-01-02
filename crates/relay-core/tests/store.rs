@@ -1668,12 +1668,17 @@ fn resolve_if_status_commits_only_against_the_exact_observed_status() {
         .expect("IX_RELAY_TEST_URL must point to a disposable Redis fixture");
     let esc = r.escalate(new_escalation("AGE-1", "qsl-lead")).unwrap();
     let resolved = r
-        .resolve_if_status(&esc.id, EscalationStatus::Waiting, "approved")
+        .resolve_if_status(&esc.id, EscalationStatus::Waiting, esc.revision, "approved")
         .unwrap();
     assert_eq!(resolved.status, EscalationStatus::Resolved);
     assert_eq!(resolved.decision.as_deref(), Some("approved"));
     assert!(matches!(
-        r.resolve_if_status(&esc.id, EscalationStatus::Investigating, "stale answer"),
+        r.resolve_if_status(
+            &esc.id,
+            EscalationStatus::Investigating,
+            resolved.revision,
+            "stale answer",
+        ),
         Err(Error::EscalationAlreadyResolved(_))
     ));
     assert_eq!(r.get(&esc.id).unwrap(), resolved);
@@ -1687,13 +1692,39 @@ fn resolve_if_status_refuses_a_stale_nonterminal_observation() {
     let esc = r.escalate(new_escalation("AGE-1", "qsl-lead")).unwrap();
     r.set_investigating(&esc.id).unwrap();
     let err = r
-        .resolve_if_status(&esc.id, EscalationStatus::Waiting, "stale answer")
+        .resolve_if_status(
+            &esc.id,
+            EscalationStatus::Waiting,
+            esc.revision,
+            "stale answer",
+        )
         .unwrap_err();
     assert!(matches!(err, Error::EscalationStatusChanged { .. }));
     assert_eq!(
         r.get(&esc.id).unwrap().status,
         EscalationStatus::Investigating
     );
+}
+
+#[test]
+fn resolve_if_status_refuses_a_stale_revision_when_status_is_unchanged() {
+    let Some(mut r) = relay("resolve-if-status-stale-revision") else {
+        return;
+    };
+    let esc = r.escalate(new_escalation("AGE-1", "qsl-lead")).unwrap();
+    let observed = r.set_investigating(&esc.id).unwrap();
+    let current = r.set_investigating(&esc.id).unwrap();
+    assert_eq!(current.status, observed.status);
+    assert_ne!(current.revision, observed.revision);
+    let err = r
+        .resolve_if_status(&esc.id, observed.status, observed.revision, "stale answer")
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::EscalationRevisionChanged { expected, actual, .. }
+            if expected == observed.revision && actual == current.revision
+    ));
+    assert_eq!(r.get(&esc.id).unwrap(), current);
 }
 
 #[test]
