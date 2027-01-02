@@ -278,6 +278,11 @@ impl Keys {
         format!("{}esc:index", self.prefix)
     }
 
+    /// Exact M65 owner-command readback keyed by Panel's stable lookup.
+    pub(super) fn m65_owner_lookup_key(&self, lookup: uuid::Uuid) -> String {
+        format!("{}m65:owner:lookup:{lookup}", self.prefix)
+    }
+
     pub(super) fn session_key(&self, session_id: &SessionId) -> String {
         format!("{}session:{session_id}", self.prefix)
     }
@@ -471,6 +476,10 @@ mod tests {
             ("esc_attempts_key", relay.esc_attempts_key(&id)),
             ("esc_seq_key", relay.esc_seq_key()),
             ("esc_index_key", relay.esc_index_key()),
+            (
+                "m65_owner_lookup_key",
+                relay.m65_owner_lookup_key(uuid::Uuid::nil()),
+            ),
             ("session_key", relay.session_key(&sid)),
             ("suppressed_key", relay.suppressed_key(&sid)),
             ("herdr_failed_key", relay.herdr_failed_key(&sid)),
@@ -546,6 +555,10 @@ mod tests {
             ("esc_attempts_key", "p:esc:e1:attempts"),
             ("esc_seq_key", "p:esc:seq"),
             ("esc_index_key", "p:esc:index"),
+            (
+                "m65_owner_lookup_key",
+                "p:m65:owner:lookup:00000000-0000-0000-0000-000000000000",
+            ),
             ("session_key", "p:session:sid-1"),
             ("suppressed_key", "p:suppressed:sid-1"),
             ("herdr_failed_key", "p:herdr-failed:sid-1"),

@@ -221,6 +221,12 @@ pub enum Error {
         /// The current status returned by the atomic transition.
         actual: String,
     },
+    /// The escalation's revision reached the largest signed Redis hash integer.
+    #[error("M23 revision is exhausted for escalation {0}")]
+    EscalationRevisionExhausted(String),
+    /// A stable M65 lookup was replayed with a different original or command.
+    #[error("M65 owner lookup {0} is already bound to a different command")]
+    M65OwnerLookupConflict(String),
     /// `resolve` was given an empty or whitespace-only decision. Refused because a resolved
     /// escalation always records a non-empty decision (FR-024-AC-2): an empty
     /// one is stored as no decision at all, which would leave an escalation
@@ -403,6 +409,8 @@ impl Error {
             | Self::EscalationNotFound(_)
             | Self::EscalationAlreadyResolved(_)
             | Self::EscalationStatusChanged { .. }
+            | Self::EscalationRevisionExhausted(_)
+            | Self::M65OwnerLookupConflict(_)
             | Self::EmptyDecision { .. }
             | Self::CorruptEscalation { .. }
             | Self::InvalidSessionId { .. }

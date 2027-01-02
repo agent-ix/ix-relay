@@ -13,7 +13,7 @@
 //! | `<prefix>log` | stream, capped | every sent [`Message`] JSON under field `msg` |
 //! | `<prefix>coord-events` | stream, capped | redacted coordination invalidations (FR-079) |
 //! | `<prefix>esc:seq` | integer | counter [`Relay::escalate`] draws ids from |
-//! | `<prefix>esc:<id>` | hash | one [`Escalation`]: `meta` (JSON), plus plain `status`/`decision` fields a transition script mutates without touching the JSON |
+//! | `<prefix>esc:<id>` | hash | one [`Escalation`]: `meta` (JSON), plus plain `status`/`decision`/`revision` fields a transition script mutates without touching the JSON |
 //! | `<prefix>esc:index` | sorted set | escalation id → `created_at_ms`, for [`Relay::list`] |
 //! | `<prefix>health:watcher:<machine>` | string with expiry | the machine's [`crate::health::WatcherHeartbeat`] JSON; absent means no watcher has ticked there recently |
 //! | `<prefix>health:moves` | stream, capped | one [`crate::moves::MoveEvent`] per relink or rename, written by the script that changes the registration: fields `machine`, `lead`, `rec` (FR-043) |
@@ -46,6 +46,10 @@ use crate::{
         EscalationStatus,
     },
     ids::{MachineName, PaneId, PaneRef, SessionId},
+    m65_owner::{
+        M65Cause, M65Command, M65Owner, M65OwnerCommand, M65OwnerCommit, M65OwnerReadback,
+        M65Reason, M65Reference,
+    },
     message::{Message, Registration},
     name::{AgentName, Target},
 };
@@ -148,6 +152,8 @@ mod inflight_fault_tests;
 mod keys;
 mod lane;
 mod m24_wake;
+#[cfg(test)]
+mod m65_owner_tests;
 pub use m24_wake::{
     AuthenticatedM24ProviderAcceptance, AuthenticatedRuntimeM24Due, AuthenticatedRuntimeM24T15,
     M24ResumeOutcome, M24WakeCustody, M24WakeRequest, RuntimeM24DueSource, RuntimeM24Resume,
@@ -223,6 +229,49 @@ pub struct Relay {
 }
 
 impl Relay {
+    /// Fail closed at the public Panel handoff because Relay has no
+    /// authenticated M65 invocation source in this build. The stable lookup
+    /// still reserves and returns the exact refusal, so an uncertain caller
+    /// can read back the original disposition and changed content conflicts.
+    #[implements("FR-1580-AC-4", "FR-1586-AC-4")]
+    pub fn forward_panel_owner_command(
+        &mut self,
+        command: M65OwnerCommand,
+    ) -> Result<M65OwnerReadback> {
+        let lookup_key = self.keys.m65_owner_lookup_key(command.lookup.0);
+        let binding = encode(&command);
+        let owner = match &command.command {
+            M65Command::Message { .. } => M65Owner::M17,
+            M65Command::Answer { .. } => M65Owner::M23,
+        };
+        const SCRIPT: &str = r#"
+            if redis.call('EXISTS', KEYS[1]) == 1 then
+                if redis.call('HGET', KEYS[1], 'binding') ~= ARGV[1] then
+                    return 'conflict'
+                end
+                return 'replay'
+            end
+            redis.call('HSET', KEYS[1], 'binding', ARGV[1], 'state', 'refused',
+                'reason', ARGV[2])
+            return 'refused'
+        "#;
+        let reason = encode(&M65Reason {
+            cause: M65Cause::MissingAuthority,
+            owner,
+            retry_at: None,
+        });
+        let result: String = redis::Script::new(SCRIPT)
+            .key(&lookup_key)
+            .arg(&binding)
+            .arg(reason)
+            .invoke(&mut self.conn)?;
+        if result == "conflict" {
+            return Err(Error::M65OwnerLookupConflict(command.lookup.0.to_string()));
+        }
+        let fields: HashMap<String, String> = self.conn.hgetall(&lookup_key)?;
+        decode_m65_owner_readback(&command, &fields)
+    }
+
     /// Install the actual local acquisition owner; configuration never supplies a frame.
     pub fn with_directory_owner(
         mut self,
@@ -1922,10 +1971,11 @@ return added
         };
         let created_at_ms = meta.filing.created_at_ms;
         let meta_json = encode(&meta);
-        let fields: [(&str, &str); 3] = [
+        let fields: [(&str, &str); 4] = [
             ("meta", meta_json.as_str()),
             ("status", EscalationStatus::Waiting.as_str()),
             ("decision", ""),
+            ("revision", "1"),
         ];
         let mut pipe = redis::pipe();
         pipe.atomic();
@@ -1933,7 +1983,7 @@ return added
         pipe.zadd(self.keys.esc_index_key(), id.as_str(), created_at_ms)
             .ignore();
         let () = pipe.query(&mut self.conn)?;
-        Ok(meta.into_escalation(EscalationStatus::Waiting, None))
+        Ok(meta.into_escalation(EscalationStatus::Waiting, None, 1))
     }
 
     /// Looks up one escalation by id.
@@ -2142,11 +2192,159 @@ return added
         )
     }
 
+    /// Apply or read back one exact M65 owner command by its stable lookup.
+    ///
+    /// This internal owner operation is not an authentication boundary. Only
+    /// an authenticated Panel handoff may call it; no such ingress currently
+    /// exists in Relay, so the method is crate-private and the M17 `Message`
+    /// command records a refusal until M16 sender/recipient evidence is
+    /// available. M23 answers atomically compare the exact subject revision
+    /// and expected status while storing the terminal owner readback.
+    #[implements("FR-1586-AC-4")]
+    #[allow(
+        dead_code,
+        reason = "positive M65 owner operation stays internal until authenticated Panel ingress exists"
+    )]
+    pub(crate) fn apply_m65_owner_command(
+        &mut self,
+        command: M65OwnerCommand,
+    ) -> Result<M65OwnerCommit> {
+        if command.original.owner != M65Owner::Panel {
+            return Err(Error::M65OwnerLookupConflict(command.lookup.0.to_string()));
+        }
+        let binding = encode(&command);
+        let lookup_key = self.keys.m65_owner_lookup_key(command.lookup.0);
+
+        let is_answer = matches!(&command.command, M65Command::Answer { .. });
+        let answer = match &command.command {
+            M65Command::Message { recipient, .. } => {
+                if recipient.owner != M65Owner::M16 || recipient.revision == 0 {
+                    return Err(Error::M65OwnerLookupConflict(command.lookup.0.to_string()));
+                }
+                None
+            }
+            M65Command::Answer {
+                escalation,
+                expected_status,
+                decision,
+            } => {
+                if escalation.owner != M65Owner::M23 {
+                    return Err(Error::M65OwnerLookupConflict(command.lookup.0.to_string()));
+                }
+                let id: EscalationId = escalation.id.parse()?;
+                if decision.trim().is_empty() {
+                    return Err(Error::EmptyDecision { id: id.to_string() });
+                }
+                crate::escalation::validate_safe_text("decision", decision)?;
+                Some((
+                    id,
+                    expected_status.as_str(),
+                    decision.as_str(),
+                    escalation.revision,
+                ))
+            }
+        };
+        let (escalation_key, expected_revision, expected_status, decision) = match answer {
+            Some((id, status, decision, revision)) => (
+                self.keys.esc_key(&id),
+                revision.to_string(),
+                status.to_owned(),
+                decision.to_owned(),
+            ),
+            None => (String::new(), String::new(), String::new(), String::new()),
+        };
+
+        // The lookup reservation, exact command bytes, refusal or M23 CAS and
+        // applied receipt are one Redis script. A retry with identical bytes
+        // returns the stored readback; changing any M65 coordinate conflicts.
+        const SCRIPT: &str = r#"
+            if redis.call('EXISTS', KEYS[1]) == 1 then
+                if redis.call('HGET', KEYS[1], 'binding') ~= ARGV[1] then
+                    return 'conflict'
+                end
+                return 'replay'
+            end
+            if ARGV[5] == 'message' then
+                redis.call('HSET', KEYS[1], 'binding', ARGV[1], 'state', 'refused',
+                    'reason', '{\"cause\":\"unknown_evidence\",\"owner\":\"m17\",\"retry_at\":null}')
+                return 'refused'
+            end
+            if redis.call('EXISTS', KEYS[2]) == 0 then
+                redis.call('HSET', KEYS[1], 'binding', ARGV[1], 'state', 'refused',
+                    'reason', '{\"cause\":\"absent\",\"owner\":\"m23\",\"retry_at\":null}')
+                return 'refused'
+            end
+            local revision = redis.call('HGET', KEYS[2], 'revision')
+            local status = redis.call('HGET', KEYS[2], 'status')
+            local max_revision = '9223372036854775807'
+            local function valid_revision(value)
+                if not value or not string.match(value, '^[1-9][0-9]*$') then return false end
+                if #value > #max_revision then return false end
+                if #value == #max_revision and value > max_revision then return false end
+                return true
+            end
+            if not valid_revision(revision) or not valid_revision(ARGV[2]) then
+                redis.call('HSET', KEYS[1], 'binding', ARGV[1], 'state', 'refused',
+                    'reason', '{\"cause\":\"unknown_evidence\",\"owner\":\"m23\",\"retry_at\":null}')
+                return 'refused'
+            end
+            if revision ~= ARGV[2] then
+                redis.call('HSET', KEYS[1], 'binding', ARGV[1], 'state', 'refused',
+                    'reason', '{\"cause\":\"wrong_binding\",\"owner\":\"m23\",\"retry_at\":null}')
+                return 'refused'
+            end
+            if status ~= ARGV[3] or (status ~= 'waiting' and status ~= 'investigating') then
+                redis.call('HSET', KEYS[1], 'binding', ARGV[1], 'state', 'refused',
+                    'reason', '{\"cause\":\"wrong_binding\",\"owner\":\"m23\",\"retry_at\":null}')
+                return 'refused'
+            end
+            if revision == max_revision then
+                redis.call('HSET', KEYS[1], 'binding', ARGV[1], 'state', 'refused',
+                    'reason', '{\"cause\":\"unknown_evidence\",\"owner\":\"m23\",\"retry_at\":null}')
+                return 'refused'
+            end
+            local index = #revision
+            while index > 0 and string.byte(revision, index) == 57 do index = index - 1 end
+            local next_revision
+            if index == 0 then
+                next_revision = '1' .. string.rep('0', #revision)
+            else
+                next_revision = string.sub(revision, 1, index - 1) ..
+                    string.char(string.byte(revision, index) + 1) ..
+                    string.rep('0', #revision - index)
+            end
+            redis.call('HSET', KEYS[2], 'status', 'resolved', 'decision', ARGV[4], 'revision', next_revision)
+            redis.call('HSET', KEYS[1], 'binding', ARGV[1], 'state', 'applied',
+                'receipt_revision', next_revision)
+            return 'applied'
+        "#;
+        let kind = if is_answer { "answer" } else { "message" };
+        let result: String = redis::Script::new(SCRIPT)
+            .key(&lookup_key)
+            .key(&escalation_key)
+            .arg(&binding)
+            .arg(&expected_revision)
+            .arg(&expected_status)
+            .arg(&decision)
+            .arg(kind)
+            .invoke(&mut self.conn)?;
+        if result == "conflict" {
+            return Err(Error::M65OwnerLookupConflict(command.lookup.0.to_string()));
+        }
+        let fields: HashMap<String, String> = self.conn.hgetall(&lookup_key)?;
+        let readback = decode_m65_owner_readback(&command, &fields)?;
+        Ok(M65OwnerCommit {
+            readback,
+            committed_now: result == "applied",
+        })
+    }
+
     /// The one atomic status transition both `set_investigating` and
     /// `resolve` build on: refuses unless the escalation's current status is
     /// in `allowed`, then sets `status` to `to` and, when `extra` is given,
     /// one more hash field — all in a single Lua script, so no other caller
     /// can observe or race past the check.
+    #[implements("FR-1586-AC-1")]
     fn transition(
         &mut self,
         id: &EscalationId,
@@ -2162,8 +2360,31 @@ return added
             local allowed = {}
             for s in string.gmatch(ARGV[1], '[^,]+') do allowed[s] = true end
             if not allowed[status] then return 'blocked:' .. status end
-            redis.call('HSET', KEYS[1], 'status', ARGV[2])
-            if ARGV[3] ~= '' then redis.call('HSET', KEYS[1], ARGV[3], ARGV[4]) end
+            local revision = redis.call('HGET', KEYS[1], 'revision')
+            local max_revision = '9223372036854775807'
+            if not revision then
+                revision = '0'
+            elseif not string.match(revision, '^[1-9][0-9]*$') or
+                #revision > #max_revision or
+                (#revision == #max_revision and revision > max_revision) then
+                return 'invalid_revision'
+            end
+            if revision == max_revision then return 'revision_exhausted' end
+            local index = #revision
+            while index > 0 and string.byte(revision, index) == 57 do index = index - 1 end
+            local next_revision
+            if index == 0 then
+                next_revision = '1' .. string.rep('0', #revision)
+            else
+                next_revision = string.sub(revision, 1, index - 1) ..
+                    string.char(string.byte(revision, index) + 1) ..
+                    string.rep('0', #revision - index)
+            end
+            if ARGV[3] ~= '' then
+                redis.call('HSET', KEYS[1], 'status', ARGV[2], ARGV[3], ARGV[4], 'revision', next_revision)
+            else
+                redis.call('HSET', KEYS[1], 'status', ARGV[2], 'revision', next_revision)
+            end
             return 'ok'
         ";
         let key = self.keys.esc_key(id);
@@ -2184,6 +2405,11 @@ return added
             "ok" => self.get(id),
             "not_found" => Err(Error::EscalationNotFound(id.to_string())),
             "already_resolved" => Err(Error::EscalationAlreadyResolved(id.to_string())),
+            "invalid_revision" => Err(Error::CorruptEscalation {
+                id: id.to_string(),
+                reason: "missing or malformed M23 revision".to_owned(),
+            }),
+            "revision_exhausted" => Err(Error::EscalationRevisionExhausted(id.to_string())),
             // Only `resolved` is ever excluded from `allowed` today (both
             // callers allow Waiting and Investigating), so this is always a
             // double resolve/investigate; kept as a match on the prefix
@@ -2220,6 +2446,7 @@ return added
 
 /// Decodes one escalation hash (`meta` JSON plus plain `status`/`decision`
 /// fields) into an [`Escalation`].
+#[implements("FR-1586-AC-1")]
 fn decode_escalation(id: &EscalationId, fields: &HashMap<String, String>) -> Result<Escalation> {
     let meta_json = fields.get("meta").ok_or_else(|| Error::CorruptEscalation {
         id: id.to_string(),
@@ -2234,8 +2461,81 @@ fn decode_escalation(id: &EscalationId, fields: &HashMap<String, String>) -> Res
             reason: "missing status field".to_owned(),
         })?;
     let status: EscalationStatus = status_raw.parse()?;
+    let revision = fields
+        .get("revision")
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|revision| *revision > 0)
+        .unwrap_or(0);
     let decision = fields.get("decision").filter(|d| !d.is_empty()).cloned();
-    Ok(meta.into_escalation(status, decision))
+    Ok(meta.into_escalation(status, decision, revision))
+}
+
+fn decode_m65_owner_readback(
+    command: &M65OwnerCommand,
+    fields: &HashMap<String, String>,
+) -> Result<M65OwnerReadback> {
+    let state = fields
+        .get("state")
+        .ok_or_else(|| Error::CorruptEscalation {
+            id: command.lookup.0.to_string(),
+            reason: "M65 lookup has no terminal state".to_owned(),
+        })?;
+    let readback = match state.as_str() {
+        "applied" => {
+            let id = match &command.command {
+                M65Command::Answer { escalation, .. } => escalation.id.clone(),
+                M65Command::Message { .. } => {
+                    return Err(Error::CorruptEscalation {
+                        id: command.lookup.0.to_string(),
+                        reason: "M17 message has an applied receipt without sender binding"
+                            .to_owned(),
+                    });
+                }
+            };
+            let revision = fields
+                .get("receipt_revision")
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .filter(|revision| *revision > 0)
+                .ok_or_else(|| Error::CorruptEscalation {
+                    id: command.lookup.0.to_string(),
+                    reason: "M65 applied receipt has no valid revision".to_owned(),
+                })?;
+            M65OwnerReadback::Command {
+                lookup: command.lookup,
+                original: command.original,
+                command: command.command.clone(),
+                receipt: M65Reference {
+                    owner: M65Owner::M23,
+                    id,
+                    revision,
+                },
+            }
+        }
+        "refused" => {
+            let raw = fields
+                .get("reason")
+                .ok_or_else(|| Error::CorruptEscalation {
+                    id: command.lookup.0.to_string(),
+                    reason: "M65 refusal has no reason".to_owned(),
+                })?;
+            let reason: M65Reason = serde_json::from_str(raw).map_err(|source| Error::Decode {
+                key: format!("m65-owner:{}", command.lookup.0),
+                source,
+            })?;
+            M65OwnerReadback::Refused {
+                lookup: command.lookup,
+                original: command.original,
+                reason,
+            }
+        }
+        other => {
+            return Err(Error::CorruptEscalation {
+                id: command.lookup.0.to_string(),
+                reason: format!("unexpected M65 lookup state {other:?}"),
+            });
+        }
+    };
+    Ok(readback)
 }
 
 /// What [`Relay::agents`] found: the registrations that decoded, and the

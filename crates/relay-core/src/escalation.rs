@@ -201,6 +201,9 @@ pub struct Escalation {
     pub status: EscalationStatus,
     /// The decision, once resolved.
     pub decision: Option<String>,
+    /// Monotonic M23 subject revision. Zero means a pre-revision stored record;
+    /// M65 exact-reference commands refuse that record until it is qualified.
+    pub revision: u64,
 }
 
 /// What a lead files, and what [`crate::Relay::escalate`] needs to file a new
@@ -259,8 +262,8 @@ impl EscalationFiling {
 /// `status` or `decision`, which [`crate::Relay`]'s transition script mutates
 /// in place as separate hash fields. Stored as one JSON blob under the hash
 /// field `meta` so it can be encoded/decoded in one shot, while
-/// `status`/`decision` stay plain hash fields a Lua script can read and write
-/// without touching JSON at all (see `store.rs`'s transition script).
+/// `status`/`decision`/`revision` stay plain hash fields a Lua script can read
+/// and write without touching JSON at all (see `store.rs`'s transition script).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct EscalationMeta {
     pub id: EscalationId,
@@ -273,12 +276,14 @@ impl EscalationMeta {
         self,
         status: EscalationStatus,
         decision: Option<String>,
+        revision: u64,
     ) -> Escalation {
         Escalation {
             id: self.id,
             filing: self.filing,
             status,
             decision,
+            revision,
         }
     }
 }

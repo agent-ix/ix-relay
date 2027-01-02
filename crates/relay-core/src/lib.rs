@@ -25,6 +25,7 @@ pub mod health;
 pub mod hook_skips;
 mod ids;
 pub mod lane_registry;
+mod m65_owner;
 pub mod machine;
 mod message;
 pub mod moves;
@@ -65,6 +66,10 @@ pub use escalation::{
 pub use ids::{MAX_ID_BYTES, MachineName, PaneId, PaneRef, SessionId, TabId, WorkspaceId};
 pub use lane_registry::{
     LaneError, LanePause, LaneWriter, PauseEnd, ServerCapacity, ServerCapacityError,
+};
+pub use m65_owner::{
+    M65Cause, M65Command, M65LookupKey, M65Occurrence, M65Owner, M65OwnerCommand, M65OwnerReadback,
+    M65Reason, M65Reference, M65Time,
 };
 pub use message::{
     CLAUDE_KIND, CLAUDE_OPERATOR_CLAIM_KIND, CLAUDE_OPERATOR_DISPLACED_KIND, EventKind, Message,
