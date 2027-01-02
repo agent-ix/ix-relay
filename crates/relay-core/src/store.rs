@@ -147,6 +147,10 @@ mod inflight;
 mod inflight_fault_tests;
 mod keys;
 mod lane;
+mod m24_wake;
+pub use m24_wake::{
+    M24ResumeOutcome, M24WakeCustody, M24WakeRequest, RuntimeM24DueSource, RuntimeM24Resume,
+};
 mod machine_commit;
 mod moves;
 mod native_credentials;
@@ -2184,6 +2188,11 @@ return added
                     && allowed.contains(&EscalationStatus::Investigating)
                 {
                     Err(Error::EscalationAlreadyResolved(id.to_string()))
+                } else if blocked_status.parse::<EscalationStatus>().is_err() {
+                    Err(Error::CorruptEscalation {
+                        id: id.to_string(),
+                        reason: format!("unexpected transition script reply {other:?}"),
+                    })
                 } else {
                     let expected = allowed
                         .iter()

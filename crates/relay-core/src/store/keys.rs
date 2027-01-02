@@ -7,6 +7,7 @@
 //! here and a row to `KEY_TABLE`, which the tests hold to the builders.
 
 use ix_trace_rs::implements;
+use sha2::{Digest, Sha256};
 
 use crate::{
     address::Address,
@@ -334,6 +335,25 @@ impl Keys {
         format!("{}ready:{}", self.prefix, lane.to_string().to_lowercase())
     }
 
+    /// Durable M24 wait/claim/delivery custody for one issuer-qualified Runtime wait.
+    pub(super) fn m24_wake_key(&self, wait: &crate::machine::IdentityRef) -> String {
+        let mut digest = Sha256::new();
+        for part in [
+            wait.kind.as_bytes(),
+            wait.issuer.as_bytes(),
+            wait.id.as_bytes(),
+        ] {
+            digest.update(part.len().to_be_bytes());
+            digest.update(part);
+        }
+        let mut suffix = String::with_capacity(64);
+        for byte in digest.finalize() {
+            use std::fmt::Write as _;
+            let _ = write!(suffix, "{byte:02x}");
+        }
+        format!("{}m24-wake:v1:{suffix}", self.prefix)
+    }
+
     /// What every [`Keys::health_watcher_key`] starts with, for the key scan.
     pub(super) fn health_watcher_stem(&self) -> String {
         format!("{}health:watcher:", self.prefix)
@@ -389,6 +409,11 @@ mod tests {
         let id: EscalationId = "e1".parse().unwrap();
         let sid: SessionId = "sid-1".parse().unwrap();
         let machine: MachineName = "node-a".parse().unwrap();
+        let m24_wait = crate::machine::IdentityRef {
+            kind: "wait".into(),
+            issuer: "ix://agent-ix/ix-runtime/M24".into(),
+            id: "w1".into(),
+        };
         let request: StatusRequestId = "r1".parse().unwrap();
         let lane = Address::new("node-a", "EA", Some("code"));
         vec![
@@ -457,6 +482,7 @@ mod tests {
             ("health_watcher_key", relay.health_watcher_key(&machine)),
             ("recovery_watcher_key", relay.recovery_watcher_key(&machine)),
             ("codex_wake_key", relay.codex_wake_key("node-a:ea:code")),
+            ("m24_wake_key", relay.m24_wake_key(&m24_wait)),
             (
                 "scoped_codex_wake_prefix",
                 relay.scoped_codex_wake_prefix("QSL"),
@@ -531,6 +557,10 @@ mod tests {
             ("health_watcher_key", "p:health:watcher:node-a"),
             ("recovery_watcher_key", "p:recovery-v1:node-a"),
             ("codex_wake_key", "p:codex-wake:node-a:ea:code"),
+            (
+                "m24_wake_key",
+                "p:m24-wake:v1:13b4aa92d376621fb5c45feb306ae7709ad9f1e865c24ee01d0d8b0669689957",
+            ),
             ("scoped_codex_wake_prefix", "p:codex-build-wake:QSL:"),
             ("codex_wake_ready_key", "p:ready:node-a:ea:code"),
             ("health_watcher_stem", "p:health:watcher:"),
