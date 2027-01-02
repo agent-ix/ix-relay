@@ -317,6 +317,7 @@ fn m22_report_cursor_resumes_after_restart_across_multiple_pages() {
     );
     retain_dead_letter_rounds(&mut restarted, 2);
     retain_dead_letter_rounds(&mut restarted, 2);
+    retain_dead_letter_rounds(&mut restarted, 4);
     let report_keys: Vec<String> = raw.hkeys(&meta).unwrap();
     assert_eq!(
         report_keys
