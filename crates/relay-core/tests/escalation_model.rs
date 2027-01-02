@@ -1,5 +1,6 @@
 //! Evidence for escalations: id and ticket grammars (FR-023), the status
-//! state machine (FR-024) and escalation text safety (FR-025's store half).
+//! state machine (FR-024), escalation text safety (FR-025's store half), and
+//! fail-closed operator-proof handling (M23).
 //!
 //! The state machine is small, so it is checked *exhaustively*: every
 //! sequence of up to five operations from a four-operation alphabet, against
@@ -262,34 +263,21 @@ const EVENTS: [Event; 5] = [
     Event::Resolve(" \n\t"),
 ];
 
-/// The requirement's table (FR-024): what `state` does on `event`, as the
-/// next state and decision, or `None` for a refusal.
-///
-/// waiting -> investigating; investigating -> investigating; waiting ->
-/// resolved and investigating -> resolved (each with a non-empty decision);
-/// every transition out of resolved is refused.
-fn table(
-    state: EscalationStatus,
-    decision: Option<&str>,
-    event: Event,
-) -> Result<(EscalationStatus, Option<String>), Refusal> {
+/// The accepted public-store table: investigation is allowed from waiting or
+/// investigating; resolution always refuses until exact operator proof exists.
+fn table(state: EscalationStatus, event: Event) -> Result<EscalationStatus, Refusal> {
     use EscalationStatus::{Investigating, Resolved, Waiting};
     match (state, event) {
-        // An empty decision is refused whatever the state: the argument is
-        // validated before the status is consulted.
-        (_, Event::Resolve(d)) if d.trim().is_empty() => Err(Refusal::EmptyDecision),
-        (Resolved, _) => Err(Refusal::AlreadyResolved),
-        (Waiting | Investigating, Event::Investigate) => {
-            Ok((Investigating, decision.map(str::to_owned)))
-        }
-        (Waiting | Investigating, Event::Resolve(d)) => Ok((Resolved, Some(d.to_owned()))),
+        (Resolved, Event::Investigate) => Err(Refusal::AlreadyResolved),
+        (Waiting | Investigating, Event::Investigate) => Ok(Investigating),
+        (_, Event::Resolve(_)) => Err(Refusal::OperatorProofRequired),
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
     AlreadyResolved,
-    EmptyDecision,
+    OperatorProofRequired,
 }
 
 /// Every sequence of at most `depth` events.
@@ -311,11 +299,8 @@ fn sequences(depth: usize) -> Vec<Vec<Event>> {
 ///
 /// Exhaustive over all 3,906 event sequences of length 0 to 5 from the
 /// alphabet {investigate, resolve "first", resolve "second", resolve "", resolve " \n\t"} on a
-/// fresh escalation each, against the real Lua transition script. After every
-/// event the store's answer and the stored status and decision equal the
-/// requirement's table, so: `resolved` is terminal, `waiting` is never
-/// re-entered, the decision is non-empty exactly when the status is
-/// `resolved`, and it never changes after the first resolve.
+/// fresh escalation each. Every resolve refuses without proof; investigation
+/// continues to follow its table and no refusal mutates stored state.
 ///
 /// This is a complete check of the machine up to depth 5 (every state and
 /// event pair is reached, and the machine has no memory beyond its state and
@@ -331,7 +316,6 @@ fn tc_024_01_every_event_sequence_up_to_depth_five_follows_the_transition_table(
             .escalate(new_escalation("sid-1", "ctx"))
             .expect("file");
         let mut state = EscalationStatus::Waiting;
-        let mut decision: Option<String> = None;
         assert_eq!(filed.status, state);
         assert_eq!(filed.decision, None, "a filed escalation has no decision");
         for (i, event) in sequence.iter().enumerate() {
@@ -339,19 +323,14 @@ fn tc_024_01_every_event_sequence_up_to_depth_five_follows_the_transition_table(
                 Event::Investigate => bus.relay.set_investigating(&filed.id),
                 Event::Resolve(d) => bus.relay.resolve(&filed.id, d),
             };
-            let expected = table(state, decision.as_deref(), *event);
+            let expected = table(state, *event);
             let context = format!("{sequence:?} at {i}");
             match (expected, got) {
-                (Ok((next, next_decision)), Ok(escalation)) => {
+                (Ok(next), Ok(escalation)) => {
                     state = next;
-                    decision = next_decision;
                     assert_eq!(escalation.status, state, "{context}");
-                    assert_eq!(escalation.decision, decision, "{context}");
                 }
-                (Err(Refusal::AlreadyResolved), Err(Error::EscalationAlreadyResolved(id))) => {
-                    assert_eq!(id, filed.id.to_string(), "{context}");
-                }
-                (Err(Refusal::EmptyDecision), Err(Error::EmptyDecision { id })) => {
+                (Err(Refusal::OperatorProofRequired), Err(Error::EscalationOperatorProofRequired(id))) => {
                     assert_eq!(id, filed.id.to_string(), "{context}");
                 }
                 (expected, got) => panic!("{context}: table says {expected:?}, store says {got:?}"),
@@ -359,12 +338,7 @@ fn tc_024_01_every_event_sequence_up_to_depth_five_follows_the_transition_table(
             // The stored record agrees with the answer, and obeys AC-2.
             let stored = bus.relay.get(&filed.id).expect("get");
             assert_eq!(stored.status, state, "{context}");
-            assert_eq!(stored.decision, decision, "{context}");
-            assert_eq!(
-                stored.decision.as_deref().is_some_and(|d| !d.is_empty()),
-                state == EscalationStatus::Resolved,
-                "decision non-empty iff resolved: {context}"
-            );
+            assert_eq!(stored.decision, None, "no unauthenticated decision persisted: {context}");
         }
     }
 }
@@ -372,8 +346,8 @@ fn tc_024_01_every_event_sequence_up_to_depth_five_follows_the_transition_table(
 /// Tracing: TC-024-04
 /// ACs: FR-024-AC-4
 ///
-/// An escalation that does not exist: investigate and resolve report
-/// not-found and create no key.
+/// An escalation that does not exist: investigate reports not-found, while
+/// resolve refuses without proof and creates no key.
 #[test]
 fn tc_024_04_an_unknown_id_is_not_found_and_creates_nothing() {
     let Some(mut bus) = Bus::connect("not-found") else {
@@ -386,7 +360,7 @@ fn tc_024_04_an_unknown_id_is_not_found_and_creates_nothing() {
     ));
     assert!(matches!(
         bus.relay.resolve(&id, "d"),
-        Err(Error::EscalationNotFound(_))
+        Err(Error::EscalationOperatorProofRequired(_))
     ));
     assert!(matches!(
         bus.relay.get(&id),
@@ -402,12 +376,10 @@ fn tc_024_04_an_unknown_id_is_not_found_and_creates_nothing() {
 /// Tracing: TC-024-03
 /// ACs: FR-024-AC-3
 ///
-/// Two, three and four consumers resolving one escalation at the same instant
-/// (a barrier releases them together) with different decisions, over many
-/// fresh escalations: exactly one succeeds, the rest get already-resolved, and
-/// the stored decision is the winner's.
+/// Two, three and four unauthenticated consumers resolving one escalation at
+/// the same instant: every request refuses and stored state remains unchanged.
 #[test]
-fn tc_024_03_concurrent_resolves_have_exactly_one_winner_and_its_decision_is_stored() {
+fn tc_024_03_concurrent_unauthenticated_resolves_all_refuse_without_mutation() {
     let Some(mut bus) = Bus::connect("race") else {
         return;
     };
@@ -432,21 +404,10 @@ fn tc_024_03_concurrent_resolves_have_exactly_one_winner_and_its_decision_is_sto
                 .into_iter()
                 .map(|h| h.join().expect("thread"))
                 .collect();
-            let winners: Vec<usize> = results
-                .iter()
-                .filter(|(_, r)| r.is_ok())
-                .map(|(i, _)| *i)
-                .collect();
-            assert_eq!(winners.len(), 1, "{results:?}");
-            for (_, r) in results.iter().filter(|(_, r)| r.is_err()) {
-                assert!(
-                    matches!(r, Err(Error::EscalationAlreadyResolved(_))),
-                    "{r:?}"
-                );
-            }
+            assert!(results.iter().all(|(_, r)| matches!(r, Err(Error::EscalationOperatorProofRequired(_)))), "{results:?}");
             let stored = bus.relay.get(&filed.id).expect("get");
-            assert_eq!(stored.decision, Some(format!("decision-{}", winners[0])));
-            assert_eq!(stored.status, EscalationStatus::Resolved);
+            assert_eq!(stored.decision, None);
+            assert_eq!(stored.status, EscalationStatus::Waiting);
         }
     }
 }
@@ -454,10 +415,8 @@ fn tc_024_03_concurrent_resolves_have_exactly_one_winner_and_its_decision_is_sto
 /// Tracing: TC-024-06
 /// ACs: FR-024-AC-6
 ///
-/// A decision that is empty or only Unicode whitespace (`str::trim`'s notion:
-/// including U+00A0 and U+2003) is refused with the empty-decision error, on a
-/// waiting, an investigating, a resolved and an unknown escalation alike, and
-/// changes nothing: the empty decision is checked before existence and status.
+/// Empty, whitespace and ordinary decisions alike refuse without operator
+/// proof on waiting, investigating and unknown ids, with no mutation.
 #[test]
 fn tc_024_06_an_empty_or_whitespace_decision_is_refused_in_every_state_and_changes_nothing() {
     let Some(mut bus) = Bus::connect("empty-decision") else {
@@ -476,23 +435,18 @@ fn tc_024_06_an_empty_or_whitespace_decision_is_refused_in_every_state_and_chang
         bus.relay
             .set_investigating(&investigating.id)
             .expect("investigate");
-        let resolved = bus
-            .relay
-            .escalate(new_escalation("sid-1", "ctx"))
-            .expect("file");
-        bus.relay.resolve(&resolved.id, "real").expect("resolve");
-        let before: Vec<_> = [&waiting.id, &investigating.id, &resolved.id]
+        let before: Vec<_> = [&waiting.id, &investigating.id]
             .iter()
             .map(|id| bus.relay.get(id).expect("get"))
             .collect();
-        for id in [&waiting.id, &investigating.id, &resolved.id, &unknown] {
+        for id in [&waiting.id, &investigating.id, &unknown] {
             let got = bus.relay.resolve(id, decision);
             assert!(
-                matches!(got, Err(Error::EmptyDecision { .. })),
+                matches!(got, Err(Error::EscalationOperatorProofRequired(_))),
                 "{decision:?} on {id}: {got:?}"
             );
         }
-        let after: Vec<_> = [&waiting.id, &investigating.id, &resolved.id]
+        let after: Vec<_> = [&waiting.id, &investigating.id]
             .iter()
             .map(|id| bus.relay.get(id).expect("get"))
             .collect();
@@ -502,10 +456,10 @@ fn tc_024_06_an_empty_or_whitespace_decision_is_refused_in_every_state_and_chang
         matches!(bus.relay.get(&unknown), Err(Error::EscalationNotFound(_))),
         "the unknown id must not have been created"
     );
-    // A decision with any non-whitespace character is not refused.
+    // A non-empty decision is still refused without proof.
     let filed = bus
         .relay
         .escalate(new_escalation("sid-1", "ctx"))
         .expect("file");
-    assert!(bus.relay.resolve(&filed.id, " go ").is_ok());
+    assert!(matches!(bus.relay.resolve(&filed.id, " go "), Err(Error::EscalationOperatorProofRequired(_))));
 }

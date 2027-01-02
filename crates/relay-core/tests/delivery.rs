@@ -1042,6 +1042,124 @@ fn all_external_message_ingresses_refuse_copied_and_fabricated_stamps_before_any
 }
 
 #[test]
+#[trace("FR-1580-AC-4", "FR-081-AC-2")]
+fn m17_direct_send_replays_one_atomic_original_and_rejects_key_reuse_for_changed_content() {
+    let Some((mut bus, receiver, _sender)) = setup("m17-send-original") else {
+        return;
+    };
+    let original = message(&receiver.name, "one direct send");
+    let before = namespace(&mut bus);
+    let first = bus
+        .relay
+        .send_once_with_validity(
+            &original,
+            "m17-operation-001",
+            relay_core::validity::ValidFor::default(),
+        )
+        .unwrap();
+    assert!(first.1);
+    assert_eq!(
+        bus.relay.latest_receipt_outcome(&first.0).unwrap(),
+        Some(relay_core::receipts::ReceiptOutcome::Queued)
+    );
+    assert_eq!(
+        bus.relay.inbox_len(&receiver.name).unwrap(),
+        1,
+        "the first operation creates one inbox copy"
+    );
+    let after_first = namespace(&mut bus);
+    assert_ne!(after_first, before);
+
+    let mut retry_request = original.clone();
+    retry_request.sent_at_ms += 1;
+    let replay = bus
+        .relay
+        .send_once_with_validity(
+            &retry_request,
+            "m17-operation-001",
+            relay_core::validity::ValidFor::default(),
+        )
+        .unwrap();
+    assert!(!replay.1);
+    assert_eq!(
+        replay.0, first.0,
+        "same key returns the original enqueue ID"
+    );
+    assert_eq!(namespace(&mut bus), after_first, "replay writes nothing");
+
+    let mut conflicting = original;
+    conflicting.text = "different content under the same key".into();
+    assert!(matches!(
+        bus.relay.send_once_with_validity(
+            &conflicting,
+            "m17-operation-001",
+            relay_core::validity::ValidFor::default(),
+        ),
+        Err(Error::DeliveryPreparation(_))
+    ));
+    assert_eq!(namespace(&mut bus), after_first, "conflict writes nothing");
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+}
+
+#[test]
+#[trace("FR-1580-AC-4", "FR-081-AC-2")]
+fn m17_broadcast_send_replays_each_recipient_original_independently() {
+    let Some((mut bus, receiver, _sender)) = setup("m17-broadcast-original") else {
+        return;
+    };
+    let mut original = message(&receiver.name, "one broadcast send");
+    original.to = Target::All;
+    let first = bus
+        .relay
+        .send_broadcast_once_with_validity(
+            &original,
+            "m17-broadcast-operation-001",
+            relay_core::validity::ValidFor::default(),
+        )
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].2);
+    let after_first = namespace(&mut bus);
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+
+    let replay = bus
+        .relay
+        .send_broadcast_once_with_validity(
+            &original,
+            "m17-broadcast-operation-001",
+            relay_core::validity::ValidFor::default(),
+        )
+        .unwrap();
+    assert_eq!(replay.len(), 1);
+    assert!(!replay[0].2);
+    assert_eq!(replay[0].1, first[0].1);
+    assert_eq!(namespace(&mut bus), after_first);
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+}
+
+#[test]
+#[trace("FR-1580-AC-4", "FR-081-AC-2")]
+fn m17_direct_send_refuses_unknown_or_non_address_senders_before_writing() {
+    let Some((mut bus, receiver, _sender)) = setup("m17-sender-guard") else {
+        return;
+    };
+    let before = namespace(&mut bus);
+    for sender in ["synthetic", "fixture:work:missing"] {
+        let mut requested = message(&receiver.name, "unverified sender");
+        requested.from = sender.parse().unwrap();
+        assert!(matches!(
+            bus.relay.send_once_with_validity(
+                &requested,
+                &format!("m17-sender-guard-{sender}"),
+                relay_core::validity::ValidFor::default(),
+            ),
+            Err(Error::DeliveryPreparation(_))
+        ));
+        assert_eq!(namespace(&mut bus), before);
+    }
+}
+
+#[test]
 #[trace("FR-081-AC-2", "FR-081-AC-3", "FR-081-AC-4", "FR-081-AC-5")]
 fn final_preparation_removes_only_old_managed_assignments_and_preserves_receipt_truth() {
     let Some((mut bus, receiver, _)) = setup("managed-final") else {

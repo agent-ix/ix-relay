@@ -130,6 +130,11 @@ pub(crate) fn read_layout(
 
 /// The herdr operations `relay-watcher` needs.
 pub trait Herdr {
+    /// Whether the operator explicitly disabled inbox sockets for this watcher.
+    /// This is route evidence, not a substitute for session ownership.
+    fn forced_herdr_delivery(&self) -> bool {
+        false
+    }
     /// Actual local source capability, absent for layout-only adapters.
     fn directory_owner(
         &self,

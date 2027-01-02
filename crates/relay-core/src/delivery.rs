@@ -81,6 +81,8 @@ pub struct DeliverySnapshot {
     pub redelivered: Vec<bool>,
     /// Authority evidence aligned with messages.
     pub states: Vec<AssignmentState>,
+    /// Whether each prepared message carries a typed Relay recovery fence.
+    pub recovery_orders: Vec<bool>,
     /// Receipt identities aligned with the remaining prepared messages.
     pub claims: Vec<Option<DeliveryClaim>>,
     /// Entries removed with a supersession receipt, never a delivery receipt.

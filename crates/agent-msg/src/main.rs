@@ -112,6 +112,10 @@ enum Cmd {
         /// Ordinary-mail validity from Relay admission (positive ms, s, m or h).
         #[arg(long, default_value = "12h", conflicts_with = "expect_ticket")]
         valid_for: relay_core::validity::ValidFor,
+        /// Stable key for retrying the same send after an uncertain reply.
+        /// A reused key names the original atomic enqueue.
+        #[arg(long, value_name = "KEY", conflicts_with = "expect_ticket")]
+        idempotency_key: Option<String>,
         /// Bind this handoff to an exact ticket in the verified sender's scope.
         #[arg(long, value_name = "TICKET", requires = "handoff_socket")]
         expect_ticket: Option<String>,
@@ -141,6 +145,12 @@ enum Cmd {
         /// Per-invocation protected controller endpoint for a schema-4 grant.
         #[arg(long, conflicts_with = "managed_handoff_socket")]
         managed_handoff_grant_socket: Option<PathBuf>,
+    },
+    /// Request one ordinary replay of a retained message that you originally sent.
+    /// Managed and possibly delivered messages are never replayed by this command.
+    Replay {
+        /// Exact original Relay message ID printed when the message was queued.
+        original_id: String,
     },
     /// Read pending messages; without `--peek`, remove them from the inbox.
     Inbox {
@@ -726,6 +736,7 @@ fn dispatch<R: herdr_cli::ProcessRunner>(
             text: _,
             file: _,
             valid_for,
+            idempotency_key,
             expect_ticket,
             managed_handoff_socket,
             managed_handoff_grant_socket,
@@ -778,12 +789,12 @@ fn dispatch<R: herdr_cli::ProcessRunner>(
                 )?;
                 return Ok(());
             }
-            let mut resolved =
+            let resolved =
                 resolve_send_target(&mut relay, &settings.machine.value, &to, &caller)
                     .map_err(|error| send_result::failure(send_result::Stage::Resolve, error))?;
             let broadcast = matches!(resolved.target, relay_core::Target::All);
             let unreadable = resolved.unreadable;
-            let mut msg = Message {
+            let msg = Message {
                 from: (|| -> Result<AgentName, BoxError> {
                     let id = me(None, &mut relay, &settings.machine.value, &caller)?;
                     let address = relay
@@ -799,11 +810,42 @@ fn dispatch<R: herdr_cli::ProcessRunner>(
                 forwarded: false,
                 assignment: None,
             };
-            let recipients =
-                enqueue_resolved_with_validity(&mut relay, &mut resolved, &mut msg, valid_for)
+            let caller_supplied_key = idempotency_key.is_some();
+            let key = idempotency_key
+                .unwrap_or_else(|| format!("agent-msg-send:{}", uuid::Uuid::new_v4().simple()));
+            let mut send_receipt_ids = Vec::new();
+            let recipients = match &msg.to {
+                relay_core::Target::Agent(recipient) => {
+                    let (original_id, queued) = relay
+                        .send_once_with_validity(&msg, &key, valid_for)
+                        .map_err(|error| {
+                            send_result::failure(send_result::Stage::Enqueue, error.into())
+                        })?;
+                    send_receipt_ids.push((recipient.clone(), original_id, queued));
+                    vec![recipient.clone()]
+                }
+                relay_core::Target::All => relay
+                    .send_broadcast_once_with_validity(&msg, &key, valid_for)
                     .map_err(|error| {
                         send_result::failure(send_result::Stage::Enqueue, error.into())
-                    })?;
+                    })?
+                    .into_iter()
+                    .map(|(recipient, original_id, queued)| {
+                        send_receipt_ids.push((recipient.clone(), original_id, queued));
+                        recipient
+                    })
+                    .collect(),
+            };
+            let current_states = if caller_supplied_key {
+                send_receipt_ids
+                    .iter()
+                    .map(|(_, original_id, _)| {
+                        relay.latest_receipt_outcome(original_id).ok().flatten()
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             let recipient = recipient_registration(
                 resolved.recipient,
                 resolved.registry.as_deref(),
@@ -827,6 +869,18 @@ fn dispatch<R: herdr_cli::ProcessRunner>(
                 )?,
                 [one] => {
                     write!(out, "queued for {}", book.describe(one))?;
+                    if caller_supplied_key {
+                        if let (Some((_, original_id, queued)), Some(current_state)) =
+                            (send_receipt_ids.first(), current_states.first())
+                        {
+                            let state = if *queued { "new" } else { "existing" };
+                            write!(
+                                out,
+                                " (key {key}, message {original_id}, {state}, current {})",
+                                receipt_outcome_label(*current_state)
+                            )?;
+                        }
+                    }
                     // One more pipelined request, bounded: whatever it cannot
                     // read in time leaves the plain line (FR-041).
                     if let Some(seen) =
@@ -838,7 +892,26 @@ fn dispatch<R: herdr_cli::ProcessRunner>(
                 }
                 many => {
                     let names = many.iter().map(|n| book.label(n)).collect::<Vec<_>>();
-                    writeln!(out, "queued for {}: {}", many.len(), names.join(", "))?;
+                    write!(out, "queued for {}: {}", many.len(), names.join(", "))?;
+                    if caller_supplied_key {
+                        write!(
+                            out,
+                            " (key {key}, messages {})",
+                            send_receipt_ids
+                                .iter()
+                                .zip(current_states.iter())
+                                .map(|((_, original_id, queued), current_state)| {
+                                    let state = if *queued { "new" } else { "existing" };
+                                    format!(
+                                        "{original_id}:{state}:current-{}",
+                                        receipt_outcome_label(*current_state)
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )?;
+                    }
+                    writeln!(out)?;
                 }
             }
         }
@@ -867,6 +940,19 @@ fn dispatch<R: herdr_cli::ProcessRunner>(
             let reply = managed_native::broker(&path, intent.clone(), CLI_TIMEOUT)?;
             let receipt = relay.handoff_readback(&intent, &reply)?;
             json::write_line(&mut out, &receipt)?;
+        }
+        Cmd::Replay { original_id } => {
+            let requester = me(None, &mut relay, &settings.machine.value, &caller)?;
+            match relay.request_ordinary_replay(&requester, &original_id)? {
+                true => writeln!(
+                    out,
+                    "replay request recorded for {original_id}; awaiting authorized operator"
+                )?,
+                false => writeln!(
+                    out,
+                    "replay request already recorded for {original_id}; awaiting authorized operator"
+                )?,
+            }
         }
         Cmd::Inbox {
             peek: true,
@@ -1643,9 +1729,25 @@ fn registration(
     }
 }
 
+fn receipt_outcome_label(outcome: Option<relay_core::receipts::ReceiptOutcome>) -> &'static str {
+    use relay_core::receipts::ReceiptOutcome as O;
+    match outcome {
+        Some(O::Queued) => "queued",
+        Some(O::AttemptStarted) => "attempt_started",
+        Some(O::Delivered) => "delivered",
+        Some(O::Acknowledged) => "acknowledged",
+        Some(O::Acted) => "acted",
+        Some(O::TimedOut) => "timed_out",
+        Some(O::Requeued) => "requeued",
+        Some(O::Redelivered) => "redelivered",
+        Some(O::DeadLettered) => "dead_lettered",
+        Some(O::Removed) => "removed",
+        None => "unavailable",
+    }
+}
+
 /// Who `send` is addressed to, and the registry when resolving it had to read it.
 struct SendTarget {
-    directory: Option<relay_core::DirectoryRecipient>,
     target: relay_core::Target,
     /// Verified recipient metadata gathered during address resolution.
     registry: Option<Vec<Registration>>,
@@ -1653,44 +1755,6 @@ struct SendTarget {
     unreadable: bool,
     /// The unique live recipient enrolled by address resolution.
     recipient: Option<Registration>,
-}
-
-/// Retry only an atomic directory rejection, which proves nothing was queued.
-/// Transport timeouts remain uncertain and are never automatically retried.
-#[implements("FR-081-AC-6")]
-fn enqueue_resolved_with_validity(
-    relay: &mut Relay,
-    resolved: &mut SendTarget,
-    msg: &mut Message,
-    valid_for: relay_core::validity::ValidFor,
-) -> relay_core::Result<Vec<AgentName>> {
-    if matches!(msg.to, relay_core::Target::All) {
-        return relay.send_directory_broadcast_with_validity(msg, valid_for);
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        let Some(proof) = &resolved.directory else {
-            return relay.send_with_validity(msg, valid_for);
-        };
-        match relay.send_directory_with_validity(msg, proof, valid_for) {
-            Err(relay_core::Error::DirectoryChanged) if std::time::Instant::now() < deadline => {
-                let address = proof
-                    .registration
-                    .full_address()
-                    .ok_or(relay_core::Error::DirectoryChanged)?;
-                let relay_core::DirectoryRead::Unique(next) =
-                    relay.directory_recipient(&address)?
-                else {
-                    return Err(relay_core::Error::DirectoryChanged);
-                };
-                msg.to = relay_core::Target::Agent(next.registration.name.clone());
-                resolved.recipient = Some(next.registration.clone());
-                resolved.registry = Some(vec![next.registration.clone()]);
-                resolved.directory = Some(*next);
-            }
-            result => return result,
-        }
-    }
 }
 
 /// The registration of the single lead `queued_for`, from what resolving the
@@ -1722,7 +1786,6 @@ fn resolve_send_target<R: herdr_cli::ProcessRunner>(
             relay_ops::enrollment::refresh_local_directory(relay, machine)?;
         }
         return Ok(SendTarget {
-            directory: None,
             target: relay_core::Target::All,
             registry: None,
             unreadable: false,
@@ -1752,7 +1815,6 @@ fn resolve_send_target<R: herdr_cli::ProcessRunner>(
     let directory = relay_ops::enrollment::recipient(relay, machine, &address)?;
     let recipient = directory.registration.clone();
     Ok(SendTarget {
-        directory: Some(directory),
         target: relay_core::Target::Agent(recipient.name.clone()),
         registry: Some(vec![recipient.clone()]),
         unreadable: false,
@@ -2649,5 +2711,21 @@ mod unregister_cli_tests {
             }
         });
         assert!(exact_sandbox_state(&wrong_workspace, &recipient).is_err());
+    }
+}
+
+#[cfg(test)]
+mod replay_cli_tests {
+    use clap::Parser;
+
+    use super::{Cli, Cmd};
+
+    #[test]
+    fn replay_command_requires_one_original_id_and_requests_review() {
+        let parsed = Cli::try_parse_from(["agent-msg", "replay", "1740000000000-0"]).unwrap();
+        assert!(
+            matches!(parsed.cmd, Cmd::Replay { original_id } if original_id == "1740000000000-0")
+        );
+        assert!(Cli::try_parse_from(["agent-msg", "replay"]).is_err());
     }
 }

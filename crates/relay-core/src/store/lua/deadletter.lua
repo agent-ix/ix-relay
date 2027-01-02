@@ -14,6 +14,7 @@ for _, row in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
     local id, who, deadline, entry = parse(row)
     if id == target and who == ARGV[3] then
         receipt_append(entry, 'dead_lettered', now, nil, ARGV[4])
+        receipt_store_m22_retained(entry, ARGV[4], now)
         receipt_finish(entry, now, false)
         local core = split_count(entry)
         buried[#buried + 1] = core
@@ -24,6 +25,4 @@ if #buried == 0 then return 0 end
 for _, entry in ipairs(buried) do redis.call('RPUSH', KEYS[2], entry) end
 retain_dead_letters(KEYS[2])
 for _, row in ipairs(rows) do redis.call('LREM', KEYS[1], 1, row) end
-local over = redis.call('LLEN', KEYS[2]) - tonumber(ARGV[2])
-if over > 0 then redis.call('LTRIM', KEYS[2], -tonumber(ARGV[2]), -1) end
 return #buried

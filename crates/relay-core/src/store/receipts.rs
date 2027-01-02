@@ -49,6 +49,12 @@ struct StoredMessage {
         skip_serializing_if = "Option::is_none"
     )]
     sender_queue: Option<AgentName>,
+    #[serde(
+        default,
+        rename = "_replay_of",
+        skip_serializing_if = "Option::is_none"
+    )]
+    replay_of: Option<String>,
     #[serde(default, rename = "_relay")]
     metadata: Option<StoredMetadata>,
 }
@@ -104,9 +110,16 @@ pub(super) fn admitted_entry(
         assignment: message.assignment.clone(),
         validity: message.assignment.is_none().then_some(validity),
         sender_queue,
+        replay_of: None,
         metadata: None,
     };
     Ok(encode(&stored))
+}
+
+pub(super) fn entry_replay_of(bytes: &[u8]) -> Result<Option<String>> {
+    let stored: StoredMessage = serde_json::from_slice(bytes)
+        .map_err(|_| crate::Error::DeliveryPreparation("stored replay entry is malformed"))?;
+    Ok(stored.replay_of)
 }
 
 #[implements("FR-081-AC-7")]
@@ -136,6 +149,9 @@ impl StoredMetadata {
     }
     pub(super) fn was_delivered(&self) -> bool {
         self.delivered.is_some()
+    }
+    pub(super) fn has_recovery_fence(&self) -> bool {
+        self._recovery.is_some()
     }
     #[implements("FR-081-AC-5")]
     pub(super) fn authority_fenced(&self) -> bool {
@@ -203,6 +219,36 @@ pub(super) fn decode_delivery_entry(
 }
 
 impl Relay {
+    /// Returns the latest retained lifecycle outcome for one original enqueue.
+    /// This is a read only view of the receipt stream and returns `None` when
+    /// the original has no retained receipt evidence.
+    #[implements("FR-1580-AC-4", "FR-067-AC-6")]
+    pub fn latest_receipt_outcome(
+        &mut self,
+        original_id: &str,
+    ) -> Result<Option<crate::receipts::ReceiptOutcome>> {
+        let (_, records) = self.read_receipts()?;
+        Ok(records
+            .into_iter()
+            .filter(|record| {
+                receipt_event_matches(original_id, &record.event.original_id)
+                    || receipt_event_matches(original_id, &record.event.event_id)
+            })
+            .last()
+            .map(|record| record.event.outcome))
+    }
+
+    pub(super) fn queued_receipt_target(&mut self, original_id: &str) -> Result<Option<String>> {
+        let (_, records) = self.read_receipts()?;
+        Ok(records.into_iter().find_map(|record| {
+            let event = record.event;
+            ((receipt_event_matches(original_id, &event.original_id)
+                || receipt_event_matches(original_id, &event.event_id))
+                && event.outcome == crate::receipts::ReceiptOutcome::Queued)
+                .then_some(event.target)
+        }))
+    }
+
     #[implements("FR-081-AC-6", "FR-081-AC-8")]
     pub(super) fn validate_restored_validity(&mut self, bytes: &[u8]) -> Result<()> {
         let validity = entry_validity(bytes)?;
@@ -399,7 +445,9 @@ impl Relay {
         Ok(export)
     }
 
-    fn read_receipts(&mut self) -> Result<(BTreeMap<String, String>, Vec<OrderedReceipt>)> {
+    pub(super) fn read_receipts(
+        &mut self,
+    ) -> Result<(BTreeMap<String, String>, Vec<OrderedReceipt>)> {
         let mut pipeline = redis::pipe();
         pipeline
             .atomic()
@@ -439,6 +487,13 @@ impl Relay {
         }
         Ok((metadata, events))
     }
+}
+
+fn receipt_event_matches(message_id: &str, receipt_original_id: &str) -> bool {
+    receipt_original_id == message_id
+        || receipt_original_id
+            .strip_prefix(message_id)
+            .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
 pub(crate) fn validate_request(request: &ReceiptRequest) -> Result<()> {

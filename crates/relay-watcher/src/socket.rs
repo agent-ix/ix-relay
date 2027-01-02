@@ -196,6 +196,9 @@ impl<H> Routed<H> {
 }
 
 impl<H: Herdr> Herdr for Routed<H> {
+    fn forced_herdr_delivery(&self) -> bool {
+        matches!(&self.sockets, Sockets::Disabled)
+    }
     fn directory_owner(
         &self,
         policy: &relay_core::directory::Policy,

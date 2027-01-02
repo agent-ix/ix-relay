@@ -211,6 +211,10 @@ pub enum Error {
     /// again is refused. Resolution is terminal.
     #[error("escalation {0} is already resolved")]
     EscalationAlreadyResolved(String),
+    /// Resolution was refused because no accepted exact operator proof was
+    /// supplied. Notification identity is not operator authorization.
+    #[error("cannot resolve escalation {0}: authenticated operator proof is unavailable")]
+    EscalationOperatorProofRequired(String),
     /// `resolve` was given an empty or whitespace-only decision. Refused because a resolved
     /// escalation always records a non-empty decision (FR-024-AC-2): an empty
     /// one is stored as no decision at all, which would leave an escalation
@@ -392,6 +396,7 @@ impl Error {
             | Self::InvalidEscalationId { .. }
             | Self::EscalationNotFound(_)
             | Self::EscalationAlreadyResolved(_)
+            | Self::EscalationOperatorProofRequired(_)
             | Self::EmptyDecision { .. }
             | Self::CorruptEscalation { .. }
             | Self::InvalidSessionId { .. }

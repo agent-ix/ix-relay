@@ -103,6 +103,8 @@ pub(crate) struct ExpiryNotice {
     pub(crate) sender_queue: Option<crate::AgentName>,
     pub(crate) target: crate::AgentName,
     pub(crate) expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +112,7 @@ pub(crate) struct ExpiryNotice {
 pub(crate) enum ExpiryNoticeReason {
     OrdinaryValidity,
     ManagedNotConsumed,
+    DeadLetter,
 }
 
 #[cfg(test)]

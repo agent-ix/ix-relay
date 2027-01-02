@@ -1886,7 +1886,7 @@ impl SocketDeliverer {
                             Some(relay_core::receipts::DeadLetterReason::ReceiverDenied)
                         }
                         Some("hold_expired") => {
-                            Some(relay_core::receipts::DeadLetterReason::HoldExpired)
+                            Some(relay_core::receipts::DeadLetterReason::ApprovalUnanswered)
                         }
                         _ => None,
                     },

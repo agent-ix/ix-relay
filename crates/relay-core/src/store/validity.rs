@@ -38,6 +38,7 @@ impl Relay {
             sender_queue: super::receipts::entry_sender_queue(body)?,
             target: recipient.clone(),
             expires_at_ms: deadline_ms,
+            detail: None,
         };
         let outbox = self.keys.validity_notices_key();
         redis::cmd("WATCH").arg(&outbox).exec(&mut self.conn)?;
@@ -88,12 +89,41 @@ impl Relay {
         let mut published = 0;
         for (id, raw) in pending {
             let notice: ExpiryNotice = decode(&outbox, &raw)?;
-            let Some(sender) = &notice.sender_queue else {
-                continue;
+            let sender = if notice.reason == ExpiryNoticeReason::DeadLetter {
+                let address = match notice.sender.as_str().parse::<crate::Address>() {
+                    Ok(address) => address,
+                    Err(_) => {
+                        self.mark_m22_notice_unreachable(&notice)?;
+                        let _: usize = self.conn.hdel(&outbox, &id)?;
+                        published += 1;
+                        continue;
+                    }
+                };
+                let Some((current, _)) = self.current_registration_at_address(&address)? else {
+                    self.mark_m22_notice_unreachable(&notice)?;
+                    let _: usize = self.conn.hdel(&outbox, &id)?;
+                    published += 1;
+                    continue;
+                };
+                let crate::DirectoryRead::Unique(directory) = self.directory_recipient(&address)?
+                else {
+                    continue;
+                };
+                if directory.registration.name != current.binding.queue
+                    || directory.proof.binding.as_ref() != Some(&current.binding)
+                {
+                    continue;
+                }
+                current.binding.queue
+            } else {
+                let Some(sender) = notice.sender_queue.clone() else {
+                    continue;
+                };
+                if self.agent(&sender)?.is_none() {
+                    continue;
+                }
+                sender
             };
-            if self.agent(sender)?.is_none() {
-                continue;
-            }
             let idempotency = format!("delivery-failure:{}", notice.original_id);
             let text = match notice.reason {
                 ExpiryNoticeReason::OrdinaryValidity => format!(
@@ -104,10 +134,17 @@ impl Relay {
                     "Relay managed failure receipt: original {} to {} failed without current native consumption proof; original proof deadline {}. Original evidence is retained and no automatic managed replay is authorized.",
                     notice.original_id, notice.target, notice.expires_at_ms
                 ),
+                ExpiryNoticeReason::DeadLetter => format!(
+                    "Relay dead-letter notice: original {} to {} was retained at Relay time {}. Reason: {}. The original record remains available in dead letters; no replay was authorized.",
+                    notice.original_id,
+                    notice.target,
+                    notice.expires_at_ms,
+                    notice.detail.as_deref().unwrap_or("undecodable")
+                ),
             };
             let message = Message {
                 from: notice.sender.clone(),
-                to: Target::Agent(notice.sender.clone()),
+                to: Target::Agent(sender.clone()),
                 text,
                 sent_at_ms: self.relay_now_ms()?,
                 forwarded: false,
@@ -116,7 +153,7 @@ impl Relay {
             // This internal receipt has no validity policy, so it cannot recursively expire.
             let accepted = self.enqueue_notice(
                 &message,
-                sender,
+                &sender,
                 &idempotency,
                 PublicationFence::HashFieldEquals {
                     field: id.clone(),
@@ -128,6 +165,9 @@ impl Relay {
                     .conn
                     .hexists::<_, _, bool>(self.keys.openshell_replies_key(), &idempotency)?
             {
+                if notice.reason == ExpiryNoticeReason::DeadLetter {
+                    self.mark_m22_reported(&notice, &idempotency)?;
+                }
                 let _: usize = self.conn.hdel(&outbox, id)?;
                 published += 1;
             }

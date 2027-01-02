@@ -352,6 +352,98 @@ fn prepare_native_task(
             "native final preparation withheld every entry".into(),
         ));
     }
+    if snapshot.recovery_orders.len() != snapshot.messages.len() {
+        return Err(DeliverError::Deferred(
+            "native recovery fence rows do not align with surviving messages".into(),
+        ));
+    }
+    let recovery_order = snapshot
+        .recovery_orders
+        .iter()
+        .all(|is_recovery| *is_recovery);
+    if snapshot
+        .recovery_orders
+        .iter()
+        .any(|is_recovery| *is_recovery)
+        && !recovery_order
+    {
+        return Err(DeliverError::Deferred(
+            "native recovery batch lacks one typed fence per prepared message".into(),
+        ));
+    }
+    if recovery_order {
+        let claims = snapshot
+            .claims
+            .iter()
+            .cloned()
+            .collect::<Option<Vec<_>>>()
+            .filter(|claims| claims.len() == snapshot.messages.len())
+            .ok_or_else(|| {
+                DeliverError::NotSent(
+                    "native recovery route lacks an exact original and claim identity".into(),
+                )
+            })?;
+        for claim in &claims {
+            if !relay
+                .recovery_order_current(&task.lead, claim)
+                .map_err(|error| {
+                    DeliverError::Deferred(format!(
+                        "native recovery fence recheck could not complete: {error}"
+                    ))
+                })?
+            {
+                return Err(DeliverError::Deferred(
+                    "native recovery fence or current M14 binding changed before submit".into(),
+                ));
+            }
+        }
+    }
+    let message = if recovery_order {
+        relay_core::route::MessageRouteKind::RecoveryOrder
+    } else if snapshot
+        .messages
+        .iter()
+        .any(|message| message.event_kind() == relay_core::EventKind::AssignmentOrder)
+    {
+        relay_core::route::MessageRouteKind::ManagedAssignment
+    } else {
+        relay_core::route::MessageRouteKind::Ordinary
+    };
+    let decision = relay_core::route::select_route(relay_core::route::RouteFacts {
+        message,
+        recipient: relay_core::route::RecipientRouteKind::OpenShell,
+        harness: relay_core::route::HarnessRouteKind::Other,
+        socket_connected: false,
+        codex_app_server_reachable: false,
+        codex_home_resolved: false,
+        r04_qualified: false,
+        opencode_plugin_receipt: false,
+        forced_herdr: false,
+        pane_ready: false,
+        managed_authority: relay_core::route::managed_authority(&snapshot.states),
+    });
+    match decision {
+        relay_core::route::RouteDecision::Select(relay_core::route::RouteId::R11)
+        | relay_core::route::RouteDecision::SelectDelegate {
+            route: relay_core::route::RouteId::R15,
+            delegate: relay_core::route::RouteId::R11,
+        } => {}
+        relay_core::route::RouteDecision::Hold(why) => {
+            return Err(DeliverError::Deferred(format!(
+                "OpenShell route held after final preparation: {why:?}"
+            )));
+        }
+        relay_core::route::RouteDecision::Refuse(why) => {
+            return Err(DeliverError::NotSent(format!(
+                "OpenShell route refused after final preparation: {why:?}"
+            )));
+        }
+        other => {
+            return Err(DeliverError::Deferred(format!(
+                "OpenShell adapter cannot carry route decision {other:?}"
+            )));
+        }
+    }
     if !relay
         .reserve_native_operation(&task.lead, task.batch, task.attempt_id, &task.recipient)
         .map_err(|error| DeliverError::Deferred(error.to_string()))?
@@ -3026,6 +3118,29 @@ impl RelayInbox<'_> {
 }
 
 impl Inbox for RelayInbox<'_> {
+    fn validate_recovery(
+        &mut self,
+        claims: &[relay_core::delivery::DeliveryClaim],
+    ) -> Result<bool, DeliverError> {
+        if claims.is_empty() {
+            return Ok(false);
+        }
+        for claim in claims {
+            if !self
+                .relay
+                .recovery_order_current(self.lead, claim)
+                .map_err(|error| {
+                    DeliverError::Deferred(format!(
+                        "recovery fence recheck could not complete: {error}"
+                    ))
+                })?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn reserve_fleet(
         &mut self,
         batch: relay_core::BatchId,

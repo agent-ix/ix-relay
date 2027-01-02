@@ -779,9 +779,6 @@ impl Relay {
             }
             if changed > 0 {
                 txn.del(&unresolved).ignore();
-                let cap =
-                    i64::try_from(super::inflight::DEAD_LETTER_CAP).map_err(|_| INVALID_CLAIM)?;
-                txn.cmd("LTRIM").arg(&dead).arg(-cap).arg(-1).ignore();
             }
             if !ordinary.is_empty() {
                 ordinary.reverse();

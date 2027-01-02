@@ -31,6 +31,7 @@ use std::{cell::Cell, collections::HashMap, num::NonZeroUsize, time::Duration};
 
 use ix_trace_rs::implements;
 use redis::{Commands, IntoConnectionInfo, streams::StreamRangeReply};
+use sha2::{Digest, Sha256};
 
 use crate::{
     error::{Error, Result},
@@ -123,8 +124,11 @@ mod pop_budget_tests;
 mod program;
 mod recovery;
 mod registration;
+mod replay;
+mod retention;
 mod validity;
 pub use recovery::{RecoveryMode, RecoveryOutcome, RecoveryRequest};
+pub use replay::ReplayRequest;
 pub(crate) mod receipts;
 mod scan;
 mod status;
@@ -1014,6 +1018,21 @@ return added
     /// receipt, and idempotency marker share the same Redis script.
     #[implements("FR-19430-AC-4", "FR-081-AC-2")]
     pub fn send_once(&mut self, msg: &Message, idempotency_key: &str) -> Result<bool> {
+        Ok(self
+            .send_once_with_validity(msg, idempotency_key, Default::default())?
+            .1)
+    }
+
+    /// Queues one direct message once for a stable operation key, with the
+    /// ordinary Relay validity policy. The inbox append, expiry metadata,
+    /// receipt and idempotency marker share the same Redis script.
+    #[implements("FR-081-AC-2", "FR-081-AC-6", "FR-1575-AC-2")]
+    pub fn send_once_with_validity(
+        &mut self,
+        msg: &Message,
+        idempotency_key: &str,
+        valid_for: crate::validity::ValidFor,
+    ) -> Result<(String, bool)> {
         Self::validate_external_message(msg)?;
         Self::validate_message(msg)?;
         if idempotency_key.is_empty()
@@ -1029,6 +1048,22 @@ return added
                 reason: "idempotent relay send requires one direct target".into(),
             });
         };
+        let (sender, sender_fences) = self.current_send_sender(&msg.from)?;
+        let operation_key = Self::scoped_send_key(
+            idempotency_key,
+            sender
+                .metadata
+                .full_address()
+                .as_ref()
+                .ok_or(Error::DeliveryPreparation(
+                    "send sender has no full address binding",
+                ))?,
+            name,
+        );
+        if let Some(original_id) = self.send_request_original(&operation_key)? {
+            self.validate_send_request_original(&original_id, msg, name)?;
+            return Ok((original_id, false));
+        }
         let current = self
             .current_registration(name)?
             .ok_or_else(|| Error::UnknownAgent(name.clone()))?;
@@ -1042,12 +1077,181 @@ return added
         }
         let mut stored = msg.clone();
         stored.to = Target::Agent(recipient.proof.address.to_string().parse()?);
-        self.enqueue_receipted(
+        let mut fences = sender_fences;
+        fences.extend(recipient.fences.clone());
+        let queued = self.enqueue_receipted_with_validity(
             &stored,
             std::slice::from_ref(name),
-            &recipient.fences,
-            Some(idempotency_key),
-        )
+            &fences,
+            Some(&operation_key),
+            valid_for,
+        )?;
+        let original_id: Option<String> = redis::cmd("HGET")
+            .arg(self.keys.openshell_replies_key())
+            .arg(&operation_key)
+            .query(&mut self.conn)?;
+        let Some(original_id) = original_id else {
+            return Err(Error::DirectoryChanged);
+        };
+        if !queued {
+            self.validate_send_request_original(&original_id, msg, name)?;
+        }
+        Ok((original_id, queued))
+    }
+
+    fn scoped_send_key(
+        request_key: &str,
+        sender: &crate::Address,
+        recipient: &AgentName,
+    ) -> String {
+        let mut digest = Sha256::new();
+        digest.update(sender.to_string().as_bytes());
+        digest.update([0]);
+        digest.update(recipient.as_str().as_bytes());
+        digest.update([0]);
+        digest.update(request_key.as_bytes());
+        let suffix = digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        format!("m17:{suffix}")
+    }
+
+    fn send_request_original(&mut self, key: &str) -> Result<Option<String>> {
+        redis::cmd("HGET")
+            .arg(self.keys.openshell_replies_key())
+            .arg(key)
+            .query(&mut self.conn)
+            .map_err(Into::into)
+    }
+
+    fn validate_send_request_original(
+        &mut self,
+        original_id: &str,
+        requested: &Message,
+        recipient: &AgentName,
+    ) -> Result<()> {
+        let rows: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
+            .arg(self.keys.log_key())
+            .arg(original_id)
+            .arg(original_id)
+            .arg("COUNT")
+            .arg(1)
+            .query(&mut self.conn)?;
+        let original = rows
+            .ids
+            .first()
+            .and_then(|row| row.get::<String>("msg"))
+            .ok_or(Error::DeliveryPreparation(
+                "send request original is unavailable",
+            ))?;
+        let original = receipts::decode_message(original.as_bytes())
+            .map_err(|_| Error::DeliveryPreparation("send request original is unreadable"))?;
+        let target = self
+            .queued_receipt_target(original_id)?
+            .ok_or(Error::DeliveryPreparation(
+                "send request original receipt is unavailable",
+            ))?;
+        if original.from != requested.from
+            || original.text != requested.text
+            || original.forwarded != requested.forwarded
+            || original.assignment != requested.assignment
+            || target != recipient.as_str()
+        {
+            return Err(Error::DeliveryPreparation(
+                "send idempotency key conflicts with its original request",
+            ));
+        }
+        Ok(())
+    }
+
+    fn current_send_sender(
+        &mut self,
+        sender: &AgentName,
+    ) -> Result<(
+        crate::machine::CurrentRegistration,
+        Vec<(String, PublicationFence)>,
+    )> {
+        if let Some(current) = self.current_registration_with_fences(sender)? {
+            return Ok(current);
+        }
+        let address = sender.as_str().parse().map_err(|_| {
+            Error::DeliveryPreparation("send sender is not a verified full address")
+        })?;
+        self.current_registration_at_address(&address)?
+            .ok_or(Error::DeliveryPreparation(
+                "send sender has no unique current M16 binding",
+            ))
+    }
+
+    /// Queues a broadcast as independently idempotent direct sends. A retry
+    /// can therefore return already committed recipients and continue recipients
+    /// whose earlier operation did not commit.
+    #[implements("FR-1580-AC-4", "FR-081-AC-2")]
+    pub fn send_broadcast_once_with_validity(
+        &mut self,
+        msg: &Message,
+        idempotency_key: &str,
+        valid_for: crate::validity::ValidFor,
+    ) -> Result<Vec<(AgentName, String, bool)>> {
+        Self::validate_external_message(msg)?;
+        Self::validate_message(msg)?;
+        if msg.to != Target::All {
+            return Err(Error::UnverifiedEnrollment {
+                reason: "idempotent broadcast requires the all target".into(),
+            });
+        }
+        if idempotency_key.is_empty()
+            || idempotency_key.len() > 512
+            || idempotency_key.chars().any(char::is_control)
+        {
+            return Err(Error::UnverifiedEnrollment {
+                reason: "invalid relay send idempotency key".into(),
+            });
+        }
+        let (sender, _) = self.current_send_sender(&msg.from)?;
+        let sender_address = sender
+            .metadata
+            .full_address()
+            .ok_or(Error::DeliveryPreparation(
+                "send sender has no full address binding",
+            ))?;
+        let mut recipients = std::collections::BTreeMap::new();
+        for host in self.machine_hosts()? {
+            for registration in self
+                .published_directory_registrations(&host)?
+                .unwrap_or_default()
+            {
+                let Some(address) = registration.full_address() else {
+                    continue;
+                };
+                if sender_address == address {
+                    continue;
+                }
+                recipients.insert(registration.name.clone(), registration);
+            }
+        }
+        recipients
+            .into_iter()
+            .map(|(name, _recipient)| {
+                let mut direct = msg.clone();
+                direct.to = Target::Agent(name.clone());
+                let mut digest = Sha256::new();
+                digest.update(idempotency_key.as_bytes());
+                digest.update([0]);
+                digest.update(name.as_str().as_bytes());
+                let suffix = digest
+                    .finalize()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                let key = format!("agent-msg-broadcast:{suffix}");
+                let (original_id, queued) =
+                    self.send_once_with_validity(&direct, &key, valid_for)?;
+                Ok((name, original_id, queued))
+            })
+            .collect()
     }
 
     /// Enqueues one native reply only while its exact source registration is current.
@@ -1630,31 +1834,16 @@ return added
         )
     }
 
-    /// Marks `id` as [`EscalationStatus::Resolved`] with `decision`, atomically.
-    /// Allowed from `Waiting` or `Investigating`; resolution is terminal.
-    ///
-    /// The transition runs as one Lua script server-side, so two concurrent
-    /// `resolve` calls on the same id can never both succeed: Redis executes
-    /// scripts one at a time, so whichever runs first wins and the second
-    /// observes the already-`resolved` status and gets
-    /// [`Error::EscalationAlreadyResolved`].
+    /// Refuses an unauthenticated resolution request without changing the
+    /// escalation. The public store API has no accepted operator-proof input;
+    /// callers must not treat a configured notification recipient as proof.
     ///
     /// # Errors
     ///
-    /// [`Error::EmptyDecision`] when `decision` is empty or only whitespace (a
-    /// resolved escalation always records a real one). Checked before Redis is touched.
-    /// [`Error::EscalationNotFound`] when no such id exists.
-    /// [`Error::EscalationAlreadyResolved`] when it was already resolved.
-    pub fn resolve(&mut self, id: &EscalationId, decision: &str) -> Result<Escalation> {
-        if decision.trim().is_empty() {
-            return Err(Error::EmptyDecision { id: id.to_string() });
-        }
-        self.transition(
-            id,
-            &[EscalationStatus::Waiting, EscalationStatus::Investigating],
-            EscalationStatus::Resolved,
-            Some(("decision", decision)),
-        )
+    /// Always returns [`Error::EscalationOperatorProofRequired`] until an
+    /// authenticated operator-proof API is available.
+    pub fn resolve(&mut self, id: &EscalationId, _decision: &str) -> Result<Escalation> {
+        Err(Error::EscalationOperatorProofRequired(id.to_string()))
     }
 
     /// The one atomic status transition both `set_investigating` and

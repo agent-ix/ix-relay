@@ -82,8 +82,8 @@ pub const MAX_LEASE: Duration = Duration::from_secs(24 * 60 * 60);
 /// the next expiry sends it to the dead-letter list: at most four deliveries.
 pub const MAX_REDELIVERIES: u32 = 3;
 
-/// The most entries a lead's dead-letter list keeps (the newest).
-pub const DEAD_LETTER_CAP: usize = 1_000;
+/// P12 count threshold per destination. M22 removes only after reporting.
+pub const DEAD_LETTER_CAP: usize = 10_000;
 
 /// The most unacknowledged batches one lead may have in flight: a pop that would
 /// make one more takes nothing.
@@ -199,6 +199,12 @@ static DEAD_LETTER_SCRIPT: LazyLock<String> = LazyLock::new(|| {
     script(
         include_str!("lua/common.lua"),
         include_str!("lua/deadletter.lua"),
+    )
+});
+static QUARANTINE_UNDECODABLE_SCRIPT: LazyLock<String> = LazyLock::new(|| {
+    script(
+        include_str!("lua/common.lua"),
+        include_str!("lua/quarantine_undecodable.lua"),
     )
 });
 static RENEW_SCRIPT: LazyLock<String> = LazyLock::new(|| {
@@ -349,7 +355,7 @@ pub struct Reaped {
     /// Entries whose redeliveries are spent and that could not be dead-lettered
     /// (the dead-letter key holds the wrong type): left in flight.
     pub stuck: usize,
-    /// Older dead letters dropped to keep the list at [`DEAD_LETTER_CAP`].
+    /// Entries evicted by legacy policy. M22 transition writers report zero here.
     pub evicted: usize,
 }
 
@@ -388,8 +394,8 @@ pub struct Backlog {
 }
 
 impl Relay {
-    /// Adds the documented seven-day expiry to legacy dead-letter lists that have
-    /// none. Existing deadlines are preserved. The bounded scan never pops mail.
+    /// Clears legacy list expiries so M22 can report each original before purge.
+    /// The bounded scan never removes a dead letter.
     ///
     /// # Errors
     /// Fails when Redis cannot read the keyspace or apply an expiry.
@@ -409,9 +415,10 @@ impl Relay {
         if keys.is_empty() {
             return Ok(next);
         }
+        let maintenance_keys = keys.clone();
         let body = script(
             include_str!("lua/common.lua"),
-            "for _, key in ipairs(KEYS) do if redis.call('TYPE', key)['ok'] == 'list' and redis.call('TTL', key) == -1 then retain_dead_letters(key) end end return 1",
+            "for _, key in ipairs(KEYS) do if redis.call('TYPE', key)['ok'] == 'list' then retain_dead_letters(key) end end return 1",
         );
         let mut cmd = redis::cmd("EVAL");
         cmd.arg(body).arg(keys.len());
@@ -419,6 +426,13 @@ impl Relay {
             cmd.arg(key);
         }
         let _: i64 = cmd.query(&mut self.conn)?;
+        let stem = self.keys.dead_letter_stem();
+        for key in maintenance_keys {
+            let Some(queue) = key.strip_prefix(&stem).and_then(|name| name.parse().ok()) else {
+                continue;
+            };
+            self.maintain_m22_dead_letters(&queue)?;
+        }
         Ok(next)
     }
     /// Removes and returns pending messages for `agent`, oldest first, keeping
@@ -461,8 +475,8 @@ impl Relay {
     /// [`BudgetPopResult::pending`] is how many messages remain in the inbox
     /// right after the pop, so a caller can tell the agent more is waiting.
     ///
-    /// An undecodable entry is taken and reported in `rejected`, in the same
-    /// batch: acknowledging the batch drops it, as before.
+    /// An undecodable entry is quarantined in the dead-letter list and reported
+    /// in `rejected`; acknowledging the batch cannot erase its original bytes.
     ///
     /// # Errors
     ///
@@ -543,7 +557,13 @@ impl Relay {
                 })
             })
             .collect();
-        let (messages, redelivered, original_ids, rejected) = decode_claimed(&key, raw, &counts);
+        let (messages, redelivered, original_ids, rejected, undecodable) =
+            decode_claimed(&key, raw, &counts);
+        if let Some(batch) = batch
+            && !undecodable.is_empty()
+        {
+            self.quarantine_undecodable(agent, batch, claim.popper, &undecodable)?;
+        }
         if let Some(batch) = batch {
             self.observe_delivery_phase(
                 batch,
@@ -727,6 +747,46 @@ impl Relay {
         usize::try_from(moved).map_err(|_| Error::InflightUnreadable {
             lead: agent.clone(),
         })
+    }
+
+    /// Retain exact raw entries rejected by the message decoder. They are removed
+    /// from this claim only after the dead-letter destination and receipt state commit.
+    #[implements("FR-1581-M18-T04", "FR-1585-M22-T18")]
+    fn quarantine_undecodable(
+        &mut self,
+        agent: &AgentName,
+        batch: BatchId,
+        popper: Popper,
+        raw_entries: &[Vec<u8>],
+    ) -> Result<usize> {
+        let mut command = redis::cmd("EVAL");
+        command
+            .arg(QUARANTINE_UNDECODABLE_SCRIPT.as_str())
+            .arg(4)
+            .arg(self.keys.inflight_key(agent))
+            .arg(self.keys.dead_letter_key(agent))
+            .arg(self.keys.receipt_stream_key())
+            .arg(self.keys.receipt_meta_key())
+            .arg(batch.0)
+            .arg(popper.letter().to_string())
+            .arg(DEAD_LETTER_CAP)
+            .arg(raw_entries.len());
+        for entry in raw_entries {
+            command.arg(entry);
+        }
+        let moved: i64 = command
+            .arg(self.keys.receipt_stream_key())
+            .arg(self.keys.receipt_meta_key())
+            .query(&mut self.conn)?;
+        let moved = usize::try_from(moved).map_err(|_| Error::InflightUnreadable {
+            lead: agent.clone(),
+        })?;
+        if moved != raw_entries.len() {
+            return Err(Error::DeliveryPreparation(
+                "undecodable claim changed before raw quarantine completed",
+            ));
+        }
+        Ok(moved)
     }
 
     /// Extends the lease of the in-flight batch `batch` (popped by `popper`; another
@@ -957,11 +1017,13 @@ fn decode_claimed(
     Vec<bool>,
     Vec<Option<String>>,
     Vec<Error>,
+    Vec<Vec<u8>>,
 ) {
     let mut messages = Vec::new();
     let mut redelivered = Vec::new();
     let mut original_ids = Vec::new();
     let mut rejected = Vec::new();
+    let mut undecodable = Vec::new();
     for (entry, count) in raw.into_iter().zip(counts) {
         match super::receipts::decode_message_with_original(&entry) {
             Ok((message, original_id)) => {
@@ -969,13 +1031,16 @@ fn decode_claimed(
                 redelivered.push(*count > 0);
                 original_ids.push(original_id);
             }
-            Err(source) => rejected.push(Error::Decode {
-                key: key.to_owned(),
-                source,
-            }),
+            Err(source) => {
+                rejected.push(Error::Decode {
+                    key: key.to_owned(),
+                    source,
+                });
+                undecodable.push(entry);
+            }
         }
     }
-    (messages, redelivered, original_ids, rejected)
+    (messages, redelivered, original_ids, rejected, undecodable)
 }
 
 /// One lead's reply of the reap script, as this crate's answer.

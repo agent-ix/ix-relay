@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Agent-IX
 //! Final delivery authority checks and removal-only supersession (FR-081).
 
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use ix_trace_rs::implements;
@@ -16,7 +17,42 @@ use crate::{
     receipts::{ReceiptEvent, ReceiptOutcome},
 };
 
+static RECOVERY_CURRENT: LazyLock<String> = LazyLock::new(|| {
+    super::inflight::script(
+        include_str!("lua/common.lua"),
+        concat!(
+            include_str!("lua/recovery_pop.lua"),
+            "\n",
+            include_str!("lua/recovery_check.lua")
+        ),
+    )
+});
+
 impl Relay {
+    /// Recheck the exact persisted recovery fence and M14 binding immediately before submit.
+    #[implements("FR-1582-R15")]
+    pub fn recovery_order_current(
+        &mut self,
+        agent: &AgentName,
+        claim: &DeliveryClaim,
+    ) -> Result<bool> {
+        let Some((current, _)) = self.current_registration_cut(agent)? else {
+            return Ok(false);
+        };
+        let inbox = self.keys.inbox_key(agent);
+        let inflight = self.keys.inflight_key(agent);
+        let binding = super::encode(&Some(current.binding));
+        redis::Script::new(&RECOVERY_CURRENT)
+            .key(inbox)
+            .key(inflight)
+            .arg(&claim.original_id)
+            .arg(&claim.attempt_id)
+            .arg(binding)
+            .invoke(&mut self.conn)
+            .map(|current: i64| current == 1)
+            .map_err(Into::into)
+    }
+
     /// Refresh a claimed batch immediately before irreversible transport input.
     /// Suppressed rows receive removal-only receipts; uncertain recipients stay queued.
     /// Failure, including unknown EXEC outcome, never authorizes a send or acknowledgement.
@@ -248,6 +284,7 @@ impl Relay {
                         sender_queue: super::receipts::entry_sender_queue(body)?,
                         target: agent.clone(),
                         expires_at_ms: validity.expires_at_ms,
+                        detail: None,
                     };
                     txn.lrem(&inflight, 1, row)
                         .ignore()
@@ -387,6 +424,9 @@ impl Relay {
                     AssignmentState::Unmanaged
                     | AssignmentState::Current
                     | AssignmentState::AuthorityUncertain => {
+                        let recovery_order = metadata
+                            .as_ref()
+                            .is_some_and(|meta| meta.has_recovery_fence());
                         snapshot.redelivered.push(body.last() == Some(&b' '));
                         snapshot.claims.push(metadata.and_then(|meta| {
                             (meta.recipient == agent.as_str()).then_some(())?;
@@ -395,6 +435,7 @@ impl Relay {
                                 attempt_id: meta.attempt?,
                             })
                         }));
+                        snapshot.recovery_orders.push(recovery_order);
                         snapshot.messages.push(message);
                         snapshot.states.push(state);
                     }

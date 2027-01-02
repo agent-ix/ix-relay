@@ -1,6 +1,6 @@
 -- What the scripts that write only receipt events need of common.lua: the
 -- forward declarations of receipt_core.lua, the clock and the type check.
-local receipt_ready, receipt_gap, receipt_emit
+local receipt_ready, receipt_gap, receipt_emit, receipt_store_m22_retained
 
 local function now_ms(override)
     if override ~= '' then return tonumber(override) end

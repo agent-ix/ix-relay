@@ -468,8 +468,8 @@ pub struct ResolveOutcome {
 /// [`relay_core::Error::UnsafeMessageText`] (as [`OpsError::Relay`]) when the
 /// decision holds a character [`relay_core::text::is_unsafe_char`] rejects
 /// (a CR from a CRLF `$(cat file)` included) — both checked before any
-/// write. Otherwise propagates [`relay_core::Error`]
-/// (not found / already resolved) unchanged.
+/// write. Resolution then propagates [`relay_core::Error`] unchanged; today
+/// the store refuses because this API carries no accepted operator proof.
 pub fn run_resolve(
     relay: &mut Relay,
     linear: &impl Linear,
@@ -798,26 +798,20 @@ mod tests {
     }
 
     #[test]
-    fn post_linear_retries_a_resolved_escalations_comment() {
+    fn post_linear_refuses_when_resolution_has_no_operator_proof() {
         let Some(mut r) = relay("post-linear-retry") else {
             return;
         };
         let esc = escalate_for_resolve(&mut r);
-        r.resolve(&esc.id, "go with a").unwrap();
         let linear = FakeLinear {
             fail: false,
             calls: RefCell::default(),
         };
-        let posted = run_escalation_post_linear(&mut r, &linear, &esc.id).unwrap();
-        assert_eq!(posted.id, esc.id);
-        let calls = linear.calls.borrow();
-        assert_eq!(calls[0].0, "AGE-2014");
-        assert!(calls[0].1.contains("go with a"));
-        assert!(
-            calls[0]
-                .1
-                .ends_with(&format!("{}\n", resolution_comment_marker(&esc.id)))
-        );
+        let err = run_escalation_post_linear(&mut r, &linear, &esc.id).unwrap_err();
+        assert!(matches!(&err,
+            OpsError::NoDecisionYet { id, status }
+                if *id == esc.id && *status == EscalationStatus::Waiting));
+        assert!(linear.calls.borrow().is_empty());
     }
 
     #[test]
@@ -1188,19 +1182,47 @@ mod tests {
     }
 
     #[test]
-    fn investigate_refuses_an_already_resolved_escalation() {
+    fn resolve_without_operator_proof_refuses_before_notice_or_linear_post() {
+        let Some(mut r) = relay("resolve-unknown-operator") else {
+            return;
+        };
+        let esc = escalate_for_resolve(&mut r);
+        let before = r.get(&esc.id).unwrap();
+        let linear = FakeLinear {
+            fail: false,
+            calls: RefCell::default(),
+        };
+
+        let err = run_resolve(&mut r, &linear, &esc.id, "go with a", "operator", 2)
+            .expect_err("notification identity must not authorize resolution");
+
+        assert!(matches!(
+            err,
+            OpsError::Relay(relay_core::Error::EscalationOperatorProofRequired(ref id))
+                if id == esc.id.as_str()
+        ));
+        assert_eq!(r.get(&esc.id).unwrap(), before, "refusal changed escalation");
+        assert!(linear.calls.borrow().is_empty(), "refusal posted to Linear");
+        assert!(r
+            .pop_inbox(&name("qsl-lead"), std::num::NonZeroUsize::new(10).unwrap())
+            .unwrap()
+            .messages
+            .is_empty(), "refusal sent a lead notification");
+    }
+
+    #[test]
+    fn investigate_remains_available_after_unauthenticated_resolve_refusal() {
         let Some(mut r) = relay("investigate-resolved") else {
             return;
         };
         let esc = escalate_for_investigate(&mut r, "qsl-lead", "node-a", "claude");
-        r.resolve(&esc.id, "decision").unwrap();
+        assert!(matches!(
+            r.resolve(&esc.id, "decision"),
+            Err(relay_core::Error::EscalationOperatorProofRequired(_))
+        ));
         let herdr = FakeHerdr::default();
-        let err = run_investigate(&mut r, &herdr, &"node-a".parse().unwrap(), &esc.id, false)
-            .unwrap_err();
-        assert!(
-            matches!(&err, OpsError::NothingToInvestigate { id } if *id == esc.id),
-            "{err:?}"
-        );
+        let result = run_investigate(&mut r, &herdr, &"node-a".parse().unwrap(), &esc.id, false);
+        assert!(result.is_ok(), "still-investigating record should remain available: {result:?}");
         assert!(herdr.tab_create_calls.borrow().is_empty());
     }
 
@@ -1245,7 +1267,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_marks_resolved_notifies_the_lead_and_posts_to_linear() {
+    fn resolve_refusal_leaves_the_record_and_external_sinks_untouched() {
         let Some(mut r) = relay("resolve-ok") else {
             return;
         };
@@ -1254,27 +1276,19 @@ mod tests {
             fail: false,
             calls: RefCell::default(),
         };
-        let outcome = run_resolve(&mut r, &linear, &esc.id, "go with a", "operator", 2).unwrap();
-        assert!(outcome.lead_notified);
-        assert!(matches!(outcome.linear, LinearOutcome::Posted));
-
-        assert_eq!(r.get(&esc.id).unwrap().status, EscalationStatus::Resolved);
+        let before = r.get(&esc.id).unwrap();
+        let err = run_resolve(&mut r, &linear, &esc.id, "go with a", "operator", 2).unwrap_err();
+        assert!(matches!(err, OpsError::Relay(relay_core::Error::EscalationOperatorProofRequired(_))));
+        assert_eq!(r.get(&esc.id).unwrap(), before);
         let popped = r
             .pop_inbox(&name("qsl-lead"), std::num::NonZeroUsize::new(10).unwrap())
             .unwrap();
-        assert_eq!(popped.messages.len(), 1);
-        assert_eq!(popped.messages[0].from, name("operator"));
-        assert!(popped.messages[0].text.contains("go with a"));
-
-        let calls = linear.calls.borrow();
-        assert_eq!(calls[0].0, "AGE-2014");
-        assert!(calls[0].1.contains(esc.id.as_str()));
-        assert!(calls[0].1.contains("go with a"));
-        assert!(calls[0].1.contains("<details>"), "context is collapsible");
+        assert!(popped.messages.is_empty());
+        assert!(linear.calls.borrow().is_empty());
     }
 
     #[test]
-    fn resolve_stays_resolved_and_still_notifies_but_reports_a_failed_linear_post() {
+    fn resolve_refusal_does_not_attempt_linear_even_when_it_would_fail() {
         let Some(mut r) = relay("resolve-linear-fails") else {
             return;
         };
@@ -1283,27 +1297,19 @@ mod tests {
             fail: true,
             calls: RefCell::default(),
         };
-        // Per this module's own doc comment on `run_resolve`: a Linear
-        // failure is reported in the outcome, not a command failure, once
-        // the resolution and the lead notification have already succeeded.
-        let outcome = run_resolve(&mut r, &linear, &esc.id, "go with a", "operator", 2).unwrap();
-        assert!(outcome.lead_notified);
-        assert!(matches!(outcome.linear, LinearOutcome::Failed(_)));
-
-        assert_eq!(r.get(&esc.id).unwrap().status, EscalationStatus::Resolved);
+        let before = r.get(&esc.id).unwrap();
+        assert!(matches!(run_resolve(&mut r, &linear, &esc.id, "go with a", "operator", 2),
+            Err(OpsError::Relay(relay_core::Error::EscalationOperatorProofRequired(_)))));
+        assert_eq!(r.get(&esc.id).unwrap(), before);
+        assert!(linear.calls.borrow().is_empty());
         let popped = r
             .pop_inbox(&name("qsl-lead"), std::num::NonZeroUsize::new(10).unwrap())
             .unwrap();
-        assert_eq!(
-            popped.messages.len(),
-            1,
-            "the lead is told regardless of the Linear failure"
-        );
+        assert!(popped.messages.is_empty());
     }
 
-    /// AGE-2015 PR review: notifying the lead is best-effort too, once the
-    /// escalation itself is resolved — an unregistered/deregistered lead
-    /// must not turn an already-mutated resolve into a reported failure.
+    /// Resolution refuses before either the lead or Linear can be reached,
+    /// regardless of the lead's registration state.
     #[test]
     fn resolve_stays_resolved_and_reports_a_failed_notify_when_the_lead_is_unregistered() {
         let Some(mut r) = relay("resolve-notify-fails") else {
@@ -1332,18 +1338,15 @@ mod tests {
             fail: false,
             calls: RefCell::default(),
         };
-        let outcome = run_resolve(&mut r, &linear, &esc.id, "go with a", "operator", 2).unwrap();
-        assert!(!outcome.lead_notified);
-        assert!(matches!(outcome.linear, LinearOutcome::Posted));
-        assert_eq!(
-            r.get(&esc.id).unwrap().status,
-            EscalationStatus::Resolved,
-            "already resolved even though the lead couldn't be told"
-        );
+        let before = r.get(&esc.id).unwrap();
+        assert!(matches!(run_resolve(&mut r, &linear, &esc.id, "go with a", "operator", 2),
+            Err(OpsError::Relay(relay_core::Error::EscalationOperatorProofRequired(_)))));
+        assert_eq!(r.get(&esc.id).unwrap(), before);
+        assert!(linear.calls.borrow().is_empty());
     }
 
     #[test]
-    fn resolving_twice_the_second_call_is_refused_and_does_not_renotify() {
+    fn repeated_resolve_calls_refuse_without_notify_or_linear_post() {
         let Some(mut r) = relay("resolve-twice") else {
             return;
         };
@@ -1352,22 +1355,19 @@ mod tests {
             fail: false,
             calls: RefCell::default(),
         };
-        run_resolve(&mut r, &linear, &esc.id, "first", "operator", 2).unwrap();
-        r.pop_inbox(&name("qsl-lead"), std::num::NonZeroUsize::new(10).unwrap())
-            .unwrap();
-
-        let err = run_resolve(&mut r, &linear, &esc.id, "second", "operator", 3).unwrap_err();
-        assert!(
-            matches!(&err, OpsError::Relay(relay_core::Error::EscalationAlreadyResolved(id)) if id == esc.id.as_str()),
-            "{err:?}"
-        );
-        assert_eq!(linear.calls.borrow().len(), 1, "no second Linear post");
+        let before = r.get(&esc.id).unwrap();
+        for decision in ["first", "second"] {
+            assert!(matches!(run_resolve(&mut r, &linear, &esc.id, decision, "operator", 2),
+                Err(OpsError::Relay(relay_core::Error::EscalationOperatorProofRequired(_)))));
+            assert_eq!(r.get(&esc.id).unwrap(), before);
+        }
+        assert!(linear.calls.borrow().is_empty());
         assert!(
             r.pop_inbox(&name("qsl-lead"), std::num::NonZeroUsize::new(10).unwrap())
                 .unwrap()
                 .messages
                 .is_empty(),
-            "no second bus message either"
+            "no bus message"
         );
     }
 

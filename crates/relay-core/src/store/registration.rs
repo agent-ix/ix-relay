@@ -3008,6 +3008,46 @@ impl Relay {
         Snapshot::new(self).eligible(queue)
     }
 
+    pub(super) fn current_registration_with_fences(
+        &mut self,
+        queue: &AgentName,
+    ) -> Result<
+        Option<(
+            machine::CurrentRegistration,
+            Vec<(String, super::PublicationFence)>,
+        )>,
+    > {
+        let mut snapshot = Snapshot::new(self);
+        let current = snapshot.eligible(queue)?;
+        Ok(current.map(|current| (current, snapshot.enqueue_fences())))
+    }
+
+    pub(super) fn current_registration_at_address(
+        &mut self,
+        address: &crate::Address,
+    ) -> Result<
+        Option<(
+            machine::CurrentRegistration,
+            Vec<(String, super::PublicationFence)>,
+        )>,
+    > {
+        let mut snapshot = Snapshot::new(self);
+        let Some(index): Option<AddressIndex> = snapshot.read(&index_field(address)?)? else {
+            return Ok(None);
+        };
+        if index.address != *address || index.live.len() != 1 {
+            return Ok(None);
+        }
+        let binding = index.live[0].clone();
+        let Some(current) = snapshot.eligible(&binding.queue)? else {
+            return Ok(None);
+        };
+        if current.binding != binding || current.binding.address != *address {
+            return Ok(None);
+        }
+        Ok(Some((current, snapshot.enqueue_fences())))
+    }
+
     pub(super) fn current_registration_cut(
         &mut self,
         queue: &AgentName,

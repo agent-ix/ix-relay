@@ -17,6 +17,7 @@ use std::{
 };
 
 use ix_trace_rs::trace;
+use redis::Commands;
 use relay_core::{
     AgentName, CLAUDE_OPERATOR_CLAIM_KIND, Claim, Error, Escalation, EscalationFiling,
     EscalationStatus, HerdrPlaceIds, HookHealthEntry, IdentityCommit, MachineName, Message, PaneId,
@@ -215,6 +216,163 @@ fn a_sent_message_is_popped_exactly_once_in_order() {
 }
 
 #[test]
+#[trace("FR-1585-M22-T10", "FR-1585-M22-T12", "FR-1585-M22-T13")]
+fn ordinary_replay_request_is_durable_but_does_not_mint_authority_or_enqueue() {
+    let Some(mut store) = relay("m22-replay-request") else {
+        return;
+    };
+    let sender = reg_at("sender", "sid-m22-sender", "w1:p-m22-sender");
+    let recipient = reg_at("recipient", "sid-m22-recipient", "w1:p-m22-recipient");
+    store.enroll(
+        sender.clone(),
+        source(
+            "node-a",
+            "sid-m22-sender",
+            "w1:p-m22-sender",
+            "store",
+            "sender",
+        ),
+    );
+    store.enroll(
+        recipient.clone(),
+        source(
+            "node-a",
+            "sid-m22-recipient",
+            "w1:p-m22-recipient",
+            "store",
+            "recipient",
+        ),
+    );
+    let sender_address = sender.full_address().unwrap();
+    store
+        .send(&Message {
+            from: sender_address.to_string().parse().unwrap(),
+            to: Target::Agent(recipient.name.clone()),
+            text: "retained original".into(),
+            sent_at_ms: 1,
+            forwarded: false,
+            assignment: None,
+        })
+        .unwrap();
+    let original_id = store.log_tail_id().unwrap();
+    let popped = store
+        .pop_inbox_budget(
+            &recipient.name,
+            NonZeroUsize::new(1).unwrap(),
+            10_000,
+            hook(),
+        )
+        .unwrap();
+    let batch = popped.batch.unwrap();
+    assert_eq!(
+        store
+            .dead_letter_batch(
+                &recipient.name,
+                batch,
+                Popper::Hook,
+                relay_core::receipts::DeadLetterReason::DeliveryUnconfirmed,
+            )
+            .unwrap(),
+        1
+    );
+
+    assert!(
+        store
+            .request_ordinary_replay(&sender.name, &original_id)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .request_ordinary_replay(&sender.name, &original_id)
+            .unwrap()
+    );
+    assert_eq!(store.inbox_len(&recipient.name).unwrap(), 0);
+    let mut raw = redis::Client::open(store.url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let stored: String = raw
+        .hget(
+            format!("{}receipt-meta", store.prefix),
+            format!("m22:replay-request:{original_id}"),
+        )
+        .unwrap();
+    let request: relay_core::ReplayRequest = serde_json::from_str(&stored).unwrap();
+    assert_eq!(request.original_id, original_id);
+    assert_eq!(request.requester, sender_address);
+    assert_eq!(request.recipient, recipient.full_address().unwrap());
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&stored)
+            .unwrap()
+            .get("retained_message")
+            .is_none()
+    );
+
+    let mut cursor = 0;
+    for _ in 0..32 {
+        cursor = store.retain_dead_letters(cursor).unwrap();
+        if cursor == 0 {
+            break;
+        }
+    }
+    assert_eq!(store.publish_validity_notices().unwrap(), 1);
+    let notices = store
+        .peek_inbox(&sender.name, NonZeroUsize::new(10).unwrap())
+        .unwrap();
+    assert_eq!(notices.messages.len(), 1);
+    assert!(notices.messages[0].text.contains(&original_id));
+
+    let report_key = format!("m22:report:{original_id}/1");
+    let report_raw: String = raw
+        .hget(format!("{}receipt-meta", store.prefix), &report_key)
+        .unwrap();
+    let mut report: serde_json::Value = serde_json::from_str(&report_raw).unwrap();
+    report["retained_at_ms"] = serde_json::json!(0);
+    let _: usize = raw
+        .hset(
+            format!("{}receipt-meta", store.prefix),
+            &report_key,
+            serde_json::to_string(&report).unwrap(),
+        )
+        .unwrap();
+    let mut over_count = redis::pipe();
+    for _ in 0..relay_core::DEAD_LETTER_CAP {
+        over_count
+            .cmd("RPUSH")
+            .arg(format!("{}deadletter:{}", store.prefix, recipient.name))
+            .arg("undecodable retained record")
+            .ignore();
+    }
+    over_count.query::<()>(&mut raw).unwrap();
+    let mut cursor = 0;
+    for _ in 0..32 {
+        cursor = store.retain_dead_letters(cursor).unwrap();
+        if cursor == 0 {
+            break;
+        }
+    }
+    let dead_count: usize = raw
+        .llen(format!("{}deadletter:{}", store.prefix, recipient.name))
+        .unwrap();
+    assert_eq!(dead_count, relay_core::DEAD_LETTER_CAP);
+    let tombstone: String = raw
+        .hget(
+            format!("{}receipt-meta", store.prefix),
+            format!("m22:tombstone:{original_id}/1"),
+        )
+        .unwrap();
+    let tombstone: serde_json::Value = serde_json::from_str(&tombstone).unwrap();
+    assert_eq!(tombstone["event_type"], "E140 retention.expired");
+    let original_history: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
+        .arg(format!("{}log", store.prefix))
+        .arg(&original_id)
+        .arg(&original_id)
+        .query(&mut raw)
+        .unwrap();
+    assert_eq!(original_history.ids.len(), 1, "history is preserved");
+}
+
+#[test]
 fn pop_takes_at_most_max_and_leaves_the_rest() {
     let Some(mut r) = relay("max") else { return };
     register(&mut r, "tl-lead");
@@ -387,6 +545,27 @@ fn pop_inbox_returns_good_messages_and_reports_bad_ones() {
     );
     assert_eq!(popped.rejected.len(), 1);
     assert!(matches!(&popped.rejected[0], Error::Decode { .. }));
+    assert_eq!(r.inflight_len(&name("tl-lead")).unwrap(), 2);
+    let dead = r
+        .dead_letters(&name("tl-lead"), NonZeroUsize::new(10).unwrap())
+        .unwrap();
+    assert!(dead.messages.is_empty());
+    assert_eq!(
+        dead.rejected.len(),
+        1,
+        "raw corrupt entry stays inspectable"
+    );
+    let mut redis_conn = redis::Client::open(r.url.as_str())
+        .unwrap()
+        .get_connection()
+        .unwrap();
+    let raw: Vec<Vec<u8>> = redis::cmd("LRANGE")
+        .arg(format!("{prefix}deadletter:{}", name("tl-lead")))
+        .arg(0)
+        .arg(-1)
+        .query(&mut redis_conn)
+        .unwrap();
+    assert_eq!(raw, [b"not json".to_vec()]);
 }
 
 #[test]
@@ -925,47 +1104,43 @@ fn set_investigating_unknown_id_is_not_found() {
 }
 
 #[test]
-fn resolve_sets_decision_and_status_from_waiting() {
+fn resolve_without_operator_proof_refuses_and_preserves_waiting() {
     let Some(mut r) = relay("resolve-waiting") else {
         return;
     };
     let esc = r.escalate(new_escalation("AGE-1", "qsl-lead")).unwrap();
-    let resolved = r.resolve(&esc.id, "go with noeviction").unwrap();
-    assert_eq!(resolved.status, EscalationStatus::Resolved);
-    assert_eq!(resolved.decision.as_deref(), Some("go with noeviction"));
-
-    let fetched = r.get(&esc.id).unwrap();
-    assert_eq!(fetched, resolved);
+    let err = r.resolve(&esc.id, "go with noeviction").unwrap_err();
+    assert!(matches!(err, Error::EscalationOperatorProofRequired(_)));
+    assert_eq!(r.get(&esc.id).unwrap(), esc);
 }
 
 #[test]
-fn resolve_from_investigating_also_works() {
+fn resolve_without_operator_proof_preserves_investigating() {
     let Some(mut r) = relay("resolve-investigating") else {
         return;
     };
     let esc = r.escalate(new_escalation("AGE-1", "qsl-lead")).unwrap();
     r.set_investigating(&esc.id).unwrap();
-    let resolved = r.resolve(&esc.id, "decision").unwrap();
-    assert_eq!(resolved.status, EscalationStatus::Resolved);
+    let before = r.get(&esc.id).unwrap();
+    let err = r.resolve(&esc.id, "decision").unwrap_err();
+    assert!(matches!(err, Error::EscalationOperatorProofRequired(_)));
+    assert_eq!(r.get(&esc.id).unwrap(), before);
 }
 
 #[test]
-fn resolving_an_already_resolved_escalation_is_refused() {
+fn repeated_unauthenticated_resolves_are_both_refused_without_mutation() {
     let Some(mut r) = relay("double-resolve") else {
         return;
     };
     let esc = r.escalate(new_escalation("AGE-1", "qsl-lead")).unwrap();
-    r.resolve(&esc.id, "first decision").unwrap();
-    let err = r.resolve(&esc.id, "second decision").unwrap_err();
-    assert!(
-        matches!(&err, Error::EscalationAlreadyResolved(id) if id == esc.id.as_str()),
-        "{err}"
-    );
-    // The first decision is untouched.
-    assert_eq!(
-        r.get(&esc.id).unwrap().decision.as_deref(),
-        Some("first decision")
-    );
+    let before = r.get(&esc.id).unwrap();
+    for decision in ["first decision", "second decision"] {
+        assert!(matches!(
+            r.resolve(&esc.id, decision),
+            Err(Error::EscalationOperatorProofRequired(_))
+        ));
+        assert_eq!(r.get(&esc.id).unwrap(), before);
+    }
 }
 
 #[test]
@@ -974,32 +1149,24 @@ fn investigating_an_already_resolved_escalation_is_refused() {
         return;
     };
     let esc = r.escalate(new_escalation("AGE-1", "qsl-lead")).unwrap();
-    r.resolve(&esc.id, "decision").unwrap();
-    let err = r.set_investigating(&esc.id).unwrap_err();
-    assert!(
-        matches!(&err, Error::EscalationAlreadyResolved(id) if id == esc.id.as_str()),
-        "{err}"
-    );
+    assert!(matches!(
+        r.resolve(&esc.id, "decision"),
+        Err(Error::EscalationOperatorProofRequired(_))
+    ));
+    assert_eq!(r.set_investigating(&esc.id).unwrap().status, EscalationStatus::Investigating);
 }
 
 #[test]
-fn resolve_unknown_id_is_not_found() {
+fn resolve_unknown_id_without_proof_does_not_probe_or_create_state() {
     let Some(mut r) = relay("resolve-missing") else {
         return;
     };
     let err = r.resolve(&eid("e999"), "decision").unwrap_err();
-    assert!(
-        matches!(&err, Error::EscalationNotFound(id) if id == "e999"),
-        "{err}"
-    );
+    assert!(matches!(err, Error::EscalationOperatorProofRequired(id) if id == "e999"));
 }
 
-/// Two concurrent `resolve` calls on the same escalation: the transition runs
-/// as one Redis Lua script, so exactly one of them observes `Waiting` and
-/// wins; the other observes the already-`resolved` status the winner just
-/// wrote and gets [`Error::EscalationAlreadyResolved`]. Guards against a
-/// non-atomic get-then-set implementation, where both could read `Waiting`
-/// before either writes and both would appear to succeed.
+/// Concurrent unauthenticated resolve calls all refuse without changing the
+/// escalation; a future operator-proof path must be added separately.
 #[test]
 fn two_concurrent_resolves_exactly_one_wins() {
     let Ok(url) = std::env::var("IX_RELAY_TEST_URL") else {
@@ -1031,22 +1198,10 @@ fn two_concurrent_resolves_exactly_one_wins() {
         .collect();
 
     let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-    let oks: Vec<&Escalation> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
-    let errs: Vec<_> = results.iter().filter_map(|r| r.as_ref().err()).collect();
-    assert_eq!(oks.len(), 1, "exactly one resolve should win: {results:?}");
-    assert_eq!(errs.len(), 1, "the other should be refused: {results:?}");
-    assert!(
-        matches!(errs[0], Error::EscalationAlreadyResolved(id) if id == esc.id.as_str()),
-        "{:?}",
-        errs[0]
-    );
-
+    assert!(results.iter().all(|r| matches!(r, Err(Error::EscalationOperatorProofRequired(_)))), "{results:?}");
     let stored = setup.get(&esc.id).unwrap();
-    assert_eq!(stored.status, EscalationStatus::Resolved);
-    assert!(
-        stored.decision.as_deref() == Some("decision A")
-            || stored.decision.as_deref() == Some("decision B")
-    );
+    assert_eq!(stored.status, EscalationStatus::Waiting);
+    assert_eq!(stored.decision, None);
 }
 
 #[test]

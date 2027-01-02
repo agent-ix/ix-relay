@@ -611,6 +611,34 @@ impl Relay {
         }
         Ok(Some(entries))
     }
+
+    /// Reads the currently published M15 audience and confirms each binding at
+    /// M16 without creating per-address lookup transitions. This is for replay
+    /// paths that must discover their prior recipient set without writing.
+    pub(super) fn published_directory_registrations(
+        &mut self,
+        machine: &MachineName,
+    ) -> Result<Option<Vec<Registration>>> {
+        if !self.directory_available(machine)? {
+            return Ok(None);
+        }
+        let policy = self.directory_policy()?;
+        let (_, record) = self.directory_subject_record(machine, &policy)?;
+        let Some(publication) = record.and_then(|record| record.publication) else {
+            return Ok(None);
+        };
+        let mut entries = Vec::new();
+        for binding in publication.bindings {
+            let Some(current) = self.current_registration(&binding.queue)? else {
+                continue;
+            };
+            if current.binding == binding {
+                entries.push(current.metadata);
+            }
+        }
+        Ok(Some(entries))
+    }
+
     /// Whether M15 retains its original unexpired publication authority.
     pub fn directory_available(&mut self, machine: &MachineName) -> Result<bool> {
         let policy = self.directory_policy()?;

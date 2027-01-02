@@ -36,6 +36,7 @@ pub mod program;
 pub mod receipts;
 pub mod registration;
 mod resolve;
+pub mod route;
 pub mod scope;
 pub mod socket_status;
 pub mod status;
@@ -92,7 +93,7 @@ pub use store::{
     LeadOverview, LeaseState, MAX_HEARTBEAT_KEYS, MAX_INFLIGHT_BATCHES, MAX_INFLIGHT_BYTES,
     MAX_LEASE, MAX_MESSAGE_BYTES, MAX_REDELIVERIES, Moves, Now, PanesReplaced, PeekResult,
     PlaceRefresh, PopResult, Popper, Reaped, RecipientProbe, RecoveryMode, RecoveryOutcome,
-    RecoveryRequest, Relay, ReplyOutcome, Salvage, Salvaged, ScanCut, SessionProbe,
+    RecoveryRequest, Relay, ReplayRequest, ReplyOutcome, Salvage, Salvaged, ScanCut, SessionProbe,
     SkippedRegistration, Sweep, WATCHER_LEASE, WaitingOrder,
 };
 

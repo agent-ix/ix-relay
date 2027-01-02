@@ -267,8 +267,26 @@ pub enum DeadLetterReason {
     ReceiverDenied,
     /// The exact native target no longer exists or was replaced.
     Undeliverable,
-    /// The receiver's approval hold expired unanswered.
-    HoldExpired,
+    /// The stored entry could not be decoded and its raw bytes were retained.
+    Undecodable,
+    /// The recipient did not answer the approval hold within its cycle bound.
+    ApprovalUnanswered,
+    /// Delivery could not be confirmed after the route's bounded attempt.
+    DeliveryUnconfirmed,
+    /// A managed order did not receive current consumption proof.
+    ManagedNotConsumed,
+    /// The original exhausted its permitted redelivery count.
+    RedeliveryExhausted,
+    /// M22 proved the original recipient was pruned and had no remaining holder.
+    RecipientPruned,
+    /// M22 proved the original recipient was retired and had no remaining holder.
+    RecipientRetired,
+    /// M22 exhausted the bounded wait for an eligible route.
+    RouteWaitExhausted,
+    /// M22 could not resolve managed authority before its custody wait expired.
+    ManagedAuthorityUnresolved,
+    /// M22 could not resolve the original sender to make its one notice attempt.
+    SenderUnreachable,
     /// Persisted settlement evidence did not retain a more specific cause.
     Unknown,
 }
@@ -278,7 +296,16 @@ impl DeadLetterReason {
         match self {
             Self::ReceiverDenied => "receiver_denied",
             Self::Undeliverable => "undeliverable",
-            Self::HoldExpired => "hold_expired",
+            Self::Undecodable => "undecodable",
+            Self::ApprovalUnanswered => "approval_unanswered",
+            Self::DeliveryUnconfirmed => "delivery_unconfirmed",
+            Self::ManagedNotConsumed => "managed_not_consumed",
+            Self::RedeliveryExhausted => "redelivery_exhausted",
+            Self::RecipientPruned => "recipient_pruned",
+            Self::RecipientRetired => "recipient_retired",
+            Self::RouteWaitExhausted => "route_wait_exhausted",
+            Self::ManagedAuthorityUnresolved => "managed_authority_unresolved",
+            Self::SenderUnreachable => "sender_unreachable",
             Self::Unknown => "unknown",
         }
     }
@@ -511,5 +538,38 @@ impl ReceiptExport {
             .reasons
             .push(ReceiptCoverageReason::SourceUnavailable);
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod dead_letter_reason_tests {
+    use ix_trace_rs::trace;
+
+    use super::DeadLetterReason as Reason;
+
+    #[test]
+    #[trace("FR-1581-AC-1", "FR-1585-AC-1")]
+    fn accepted_dead_letter_reasons_have_stable_closed_codes() {
+        let rows = [
+            (Reason::ReceiverDenied, "receiver_denied"),
+            (Reason::Undeliverable, "undeliverable"),
+            (Reason::Undecodable, "undecodable"),
+            (Reason::ApprovalUnanswered, "approval_unanswered"),
+            (Reason::DeliveryUnconfirmed, "delivery_unconfirmed"),
+            (Reason::ManagedNotConsumed, "managed_not_consumed"),
+            (Reason::RedeliveryExhausted, "redelivery_exhausted"),
+            (Reason::RecipientPruned, "recipient_pruned"),
+            (Reason::RecipientRetired, "recipient_retired"),
+            (Reason::RouteWaitExhausted, "route_wait_exhausted"),
+            (
+                Reason::ManagedAuthorityUnresolved,
+                "managed_authority_unresolved",
+            ),
+            (Reason::SenderUnreachable, "sender_unreachable"),
+            (Reason::Unknown, "unknown"),
+        ];
+        for (reason, expected) in rows {
+            assert_eq!(reason.code(), expected);
+        }
     }
 }

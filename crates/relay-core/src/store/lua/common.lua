@@ -13,7 +13,7 @@
 
 local receipt_ready, receipt_metadata, receipt_entry, receipt_gap, receipt_append
 local receipt_pending, receipt_finish, receipt_enqueue, receipt_observe
-local receipt_without_metadata, receipt_emit
+local receipt_without_metadata, receipt_emit, receipt_store_m22_retained
 
 local function now_ms(override)
     if override ~= '' then return tonumber(override) end
@@ -81,10 +81,9 @@ local function machine_cut_valid(key, raw)
     return true
 end
 
--- Dead letters expire after seven days without a new dead letter for this queue.
--- This applies equally to orphaned and registered destinations.
+-- M22 owns age/count purge after reporting. Keep every original until that owner acts.
 local function retain_dead_letters(key)
-    redis.call('EXPIRE', key, 604800)
+    redis.call('PERSIST', key)
 end
 
 -- Returns every due row of `inflight` to the inbox, each on its own lease: a
@@ -121,6 +120,7 @@ local function reap(inbox, inflight, dead, now, max_redeliveries, dead_cap)
             if n >= max_redeliveries then
                 if dead_ok then
                     receipt_append(entry, 'dead_lettered', now, nil, 'redelivery_limit')
+                    receipt_store_m22_retained(entry, 'redelivery_limit', now)
                     buried[#buried + 1] = core
                     gone[#gone + 1] = row
                 else
@@ -138,14 +138,8 @@ local function reap(inbox, inflight, dead, now, max_redeliveries, dead_cap)
     for _, entry in ipairs(buried) do redis.call('RPUSH', dead, entry) end
     for i = #back, 1, -1 do redis.call('LPUSH', inbox, back[i]) end
     for _, row in ipairs(gone) do redis.call('LREM', inflight, 1, row) end
-    local evicted = 0
     if #buried > 0 then
         retain_dead_letters(dead)
-        local over = redis.call('LLEN', dead) - dead_cap
-        if over > 0 then
-            evicted = over
-            redis.call('LTRIM', dead, -dead_cap, -1)
-        end
     end
-    return { #back, #buried, stuck, evicted }
+    return { #back, #buried, stuck, 0 }
 end

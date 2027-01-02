@@ -453,6 +453,27 @@ fn qualified_send_stalled_recipient_probe_preserves_enqueue_within_the_original_
 }
 
 #[test]
+#[trace("FR-1580-AC-4", "FR-081-AC-2")]
+fn qualified_send_reports_original_id_and_current_state_for_an_explicit_retry_key() {
+    let mut fixture = Fixture::new("m17-explicit-key", "component-host");
+    let args = [
+        "send",
+        "component-host:work:receiver",
+        "retry-safe body",
+        "--idempotency-key",
+        "m17-cli-operation-001",
+    ];
+    let (first_result, first_output, _) = fixture.invoke(&args, Some("sender-native"), b"");
+    first_result.unwrap();
+    let (retry_result, retry_output, _) = fixture.invoke(&args, Some("sender-native"), b"");
+    retry_result.unwrap();
+    assert_eq!(fixture.rows(1).len(), 1, "retry adds no second inbox entry");
+    assert!(first_output.contains("message ") && first_output.contains("current queued"));
+    assert!(retry_output.contains("message ") && retry_output.contains("existing"));
+    assert!(retry_output.contains("current queued"));
+}
+
+#[test]
 #[trace(
     "FR-010-AC-1",
     "FR-010-AC-8",

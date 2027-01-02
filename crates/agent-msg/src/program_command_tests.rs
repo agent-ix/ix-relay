@@ -23,7 +23,7 @@ use ix_trace_rs::trace;
 use redis::Commands;
 use relay_core::{
     AgentName, HerdrPlaceIds, LaneScope, MachineName, Place, Registration, Relay, ScopeRef,
-    ScopeRefKind,
+    ScopeRefKind, SessionId,
     config::{CoreSettings, Resolved, Source},
     directory_observation::{SourceAssociation, SourceDomain},
     registration::PaneLocator,
@@ -127,7 +127,7 @@ impl Fixture {
         publish: bool,
     ) -> AgentName {
         let machine: MachineName = host.parse().unwrap();
-        let session = session.parse().unwrap();
+        let session: SessionId = session.parse().unwrap();
         let pane = PaneLocator {
             machine: machine.clone(),
             workspace: "w1".parse().unwrap(),

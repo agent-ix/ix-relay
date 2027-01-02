@@ -2032,6 +2032,75 @@ mod recovery {
         assert_eq!(queued(&mut bus, &recipient), 1);
     }
 
+    #[trace("FR-1582-AC-1", "FR-1582-AC-4")]
+    #[test]
+    fn recovery_order_snapshot_rechecks_its_persisted_fence_and_m14_binding() {
+        if std::env::var("IX_RELAY_CODEX_WAKE_ROUTE").as_deref() == Ok("scoped") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "recovery::recovery_order_snapshot_rechecks_its_persisted_fence_and_m14_binding",
+                    "--nocapture",
+                ])
+                .env_remove("IX_RELAY_CODEX_WAKE_ROUTE")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let Some(mut bus) = Bus::connect("recovery-order-final-fence") else {
+            return;
+        };
+        let (recipient, binding, watcher, mut recovery, request) = codex_build_fixture(&mut bus);
+        recovery.claim = ordinary_wake_claim(&recovery);
+        let lease = bus
+            .relay
+            .register_codex_wake(&request, &watcher, &binding)
+            .unwrap()
+            .unwrap();
+        let completion = CodexWakeCompletion {
+            lease_id: lease.id,
+            attempt_sha256: request.attempt_sha256.clone(),
+            finished_at_ms: request.running_at_ms,
+            terminal_state: "succeeded".into(),
+        };
+        assert_eq!(
+            bus.relay
+                .recover_codex_wake(&recovery, &watcher, &binding, true, &completion)
+                .unwrap(),
+            RecoveryOutcome::Queued
+        );
+
+        let popped = bus
+            .relay
+            .pop_inbox_budget(
+                &recipient.name,
+                NonZeroUsize::new(1).unwrap(),
+                8192,
+                Claim::new(Popper::Watcher),
+            )
+            .unwrap();
+        let batch = popped.batch.unwrap();
+        let snapshot = bus
+            .relay
+            .prepare_delivery(&recipient.name, batch, Popper::Watcher)
+            .unwrap();
+        assert_eq!(snapshot.recovery_orders, [true]);
+        let claim = snapshot.claims[0].as_ref().unwrap();
+        assert!(
+            bus.relay
+                .recovery_order_current(&recipient.name, claim)
+                .unwrap()
+        );
+
+        bus.relay.clear_lane_scope(LANE, 1).unwrap();
+        assert!(
+            !bus.relay
+                .recovery_order_current(&recipient.name, claim)
+                .unwrap()
+        );
+    }
+
     #[trace("FR-078-AC-5", "FR-078-AC-6", "FR-079-AC-5")]
     #[test]
     fn scoped_build_wake_uses_only_its_program_mailbox_and_preserves_the_fence() {
