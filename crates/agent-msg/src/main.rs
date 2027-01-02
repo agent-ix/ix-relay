@@ -704,7 +704,7 @@ fn run(cli: Cli, settings: &relay_core::config::CoreSettings) -> Result<(), BoxE
     )
 }
 
-#[implements("FR-039-AC-5", "FR-081-AC-1")]
+#[implements("FR-039-AC-5", "FR-081-AC-1", "FR-1586-AC-1")]
 fn dispatch<R: herdr_cli::ProcessRunner>(
     cli: Cli,
     settings: &relay_core::config::CoreSettings,

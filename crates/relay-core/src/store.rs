@@ -2173,6 +2173,7 @@ return added
     /// exact status and revision observation. The status and revision checks
     /// and decision write remain one Redis operation. This is a concurrency
     /// fence; existing operator authorization is still enforced by the caller.
+    #[implements("FR-1586-AC-1", "FR-1586-AC-4")]
     pub fn resolve_if_status(
         &mut self,
         id: &EscalationId,

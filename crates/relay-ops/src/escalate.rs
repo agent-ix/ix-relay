@@ -31,6 +31,7 @@
 //! not depend on that check: even if it were bypassed, no escalation text
 //! is ever built into a herdr argv or shell command.
 
+use ix_trace_rs::implements;
 use relay_core::{
     AgentName, Escalation, EscalationFiling, EscalationId, EscalationStatus, MachineName, Message,
     PaneId, Relay, SessionId, Target,
@@ -484,6 +485,7 @@ pub fn run_resolve(
 /// Resolves an escalation from the exact status/revision snapshot captured by
 /// the trusted operator caller. Authorization remains at that caller;
 /// expected fields are a concurrency fence, not identity proof.
+#[implements("FR-1586-AC-1", "FR-1586-AC-4")]
 pub fn run_resolve_if_status(
     relay: &mut Relay,
     linear: &impl Linear,
@@ -505,6 +507,7 @@ pub fn run_resolve_if_status(
     )
 }
 
+#[implements("FR-1586-AC-1", "FR-1586-AC-4")]
 fn run_resolve_with_expected_status(
     relay: &mut Relay,
     linear: &impl Linear,

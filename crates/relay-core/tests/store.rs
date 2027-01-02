@@ -1707,6 +1707,7 @@ fn resolve_if_status_refuses_a_stale_nonterminal_observation() {
 }
 
 #[test]
+#[trace("FR-1586-AC-4")]
 fn resolve_if_status_refuses_a_stale_revision_when_status_is_unchanged() {
     let Some(mut r) = relay("resolve-if-status-stale-revision") else {
         return;
