@@ -5,13 +5,12 @@ use sha2::{Digest, Sha256};
 
 use super::{Relay, decode, encode};
 use crate::{
-    AgentName, Error, Result,
+    AgentName, Error, Popper, Result,
     delivery::DeliveryClaim,
     route::{RouteAttempt, RouteAttemptSettlement, RouteAttemptState, RouteId},
 };
 
 const INVALID: Error = Error::DeliveryPreparation("M19 route attempt is unverifiable");
-const MAX_ROUTE_ATTEMPTS: usize = 10_000;
 
 fn claim_key(claim: &DeliveryClaim) -> String {
     let mut digest = Sha256::new();
@@ -38,10 +37,10 @@ fn allowed(from: RouteAttemptState, to: RouteAttemptState) -> bool {
             )
             | (
                 Accepted,
-                AwaitingProof | AcceptedTerminal | Consumed | Ambiguous | Expired
+                AwaitingProof | AcceptedTerminal | Consumed | Ambiguous | Expired | NotSent
             )
-            | (Ambiguous, Accepted | Consumed | Expired)
-            | (AwaitingProof, Consumed | Expired | Ambiguous)
+            | (Ambiguous, Accepted | Consumed | Expired | NotSent)
+            | (AwaitingProof, Consumed | Expired | Ambiguous | NotSent)
             | (Consumed, Consumed)
             | (NotSent, NotSent)
             | (Denied, Denied)
@@ -153,11 +152,8 @@ impl Relay {
                 }
                 return Err(INVALID);
             }
-            if relay.conn.hlen::<_, usize>(&key)? >= MAX_ROUTE_ATTEMPTS {
-                return Err(Error::DeliveryPreparation(
-                    "M19 retained-attempt capacity reached",
-                ));
-            }
+            // No accepted M19 retention window exists yet, and late proof needs its
+            // original attempt. Keep history without imposing a permanent HLEN stop.
             let mut txn = redis::pipe();
             txn.atomic();
             txn.hset(&key, &field, encode(&proposed)).ignore();
@@ -174,7 +170,14 @@ impl Relay {
     ) -> Result<RouteAttempt> {
         let key = self.keys.route_attempts_key();
         let field = claim_key(claim);
-        self.watched_handoff(std::slice::from_ref(&key), |relay| {
+        let hint = self.route_attempt(claim)?.ok_or(INVALID)?;
+        let inflight = (next == RouteAttemptState::Submitting)
+            .then(|| self.keys.inflight_key(&hint.destination.queue));
+        let mut watched = vec![key.clone()];
+        if let Some(inflight) = &inflight {
+            watched.push(inflight.clone());
+        }
+        self.watched_handoff(&watched, |relay| {
             let Some(raw) = relay.conn.hget::<_, _, Option<String>>(&key, &field)? else {
                 return Err(INVALID);
             };
@@ -183,10 +186,18 @@ impl Relay {
                 return Err(INVALID);
             }
             if attempt.state == next {
+                if next == RouteAttemptState::Submitting
+                    && !live_claim_row(relay, inflight.as_deref().ok_or(INVALID)?, &attempt)?
+                {
+                    return Err(INVALID);
+                }
                 return Ok(attempt);
             }
             let mut machine_fences = Vec::new();
             if next == RouteAttemptState::Submitting {
+                if !live_claim_row(relay, inflight.as_deref().ok_or(INVALID)?, &attempt)? {
+                    return Err(INVALID);
+                }
                 let current = relay
                     .current_registration_with_fences(&attempt.destination.queue)?
                     .ok_or(INVALID)?;
@@ -260,4 +271,42 @@ impl Relay {
             Ok(attempt)
         })
     }
+}
+
+/// The provider-entry decision must still own the exact live M18 row. WATCH on
+/// the in-flight list makes a requeue/reap conflict with the M19 Submitting write.
+fn live_claim_row(relay: &mut Relay, key: &str, attempt: &RouteAttempt) -> Result<bool> {
+    let rows: Vec<Vec<u8>> = relay.conn.lrange(key, 0, -1)?;
+    let batch = attempt.batch.to_string();
+    let popper = Popper::Watcher.letter().to_string();
+    let now = relay.relay_now_ms()?;
+    let mut exact = 0;
+    for row in rows {
+        let mut parts = row.splitn(4, |byte| *byte == b' ');
+        if parts.next() != Some(batch.as_bytes()) || parts.next() != Some(popper.as_bytes()) {
+            continue;
+        }
+        let (Some(deadline), Some(body)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Some(deadline) = std::str::from_utf8(deadline)
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        let Ok(entry) = serde_json::from_slice::<serde_json::Value>(body) else {
+            continue;
+        };
+        if entry["_relay"]["original"].as_str() != Some(attempt.claim.original_id.as_str())
+            || entry["_relay"]["attempt"].as_str() != Some(attempt.claim.attempt_id.as_str())
+        {
+            continue;
+        }
+        if deadline <= now {
+            return Ok(false);
+        }
+        exact += 1;
+    }
+    Ok(exact == 1)
 }

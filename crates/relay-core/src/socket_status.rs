@@ -161,6 +161,9 @@ pub struct HeldBatch {
     /// restarted watcher looks for the message from.
     #[serde(default)]
     pub transcript_from: Option<u64>,
+    /// Exact M19 claims retained by the socket adapter for delayed settlement.
+    #[serde(default)]
+    pub route_claims: Vec<crate::delivery::DeliveryClaim>,
 }
 
 /// A decision about a batch whose write to the bus has not succeeded yet, kept so a
@@ -668,6 +671,7 @@ mod tests {
                 pid: Some(3),
                 proc_start: Some("100".into()),
                 transcript_from: Some(8),
+                route_claims: Vec::new(),
             }],
             owed: vec![OwedSettlement {
                 lead: "b".into(),

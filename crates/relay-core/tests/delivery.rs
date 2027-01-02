@@ -326,6 +326,152 @@ fn m19_attempt_binds_route_and_current_recipient_before_submission() {
 }
 
 #[test]
+#[trace("FR-1582-AC-2", "FR-1582-AC-4")]
+fn m19_refuses_provider_entry_after_its_exact_m18_claim_is_requeued() {
+    let Some((mut bus, receiver, _sender, _authority)) =
+        setup_session_with_authority("m19-stale-claim", "recipient")
+    else {
+        return;
+    };
+    bus.relay
+        .send(&message(&receiver.name, "stale route claim"))
+        .unwrap();
+    let started = 1_800_000_000_000_i64;
+    let due = started + i64::try_from(relay_core::WATCHER_LEASE.as_millis()).unwrap();
+    let popped = bus
+        .relay
+        .pop_inbox_budget(
+            &receiver.name,
+            NonZeroUsize::new(20).unwrap(),
+            16 * 1024,
+            Claim::new(Popper::Watcher)
+                .with_lease(relay_core::WATCHER_LEASE)
+                .at(relay_core::Now::AtMs(started)),
+        )
+        .unwrap();
+    let batch = popped.batch.unwrap();
+    let snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, batch, Popper::Watcher)
+        .unwrap();
+    let exact_claim = snapshot.claims[0].clone().unwrap();
+    bus.relay
+        .prepare_route_attempt(
+            &receiver.name,
+            batch,
+            &exact_claim,
+            relay_core::route::RouteId::R03,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        bus.relay
+            .reap_expired(&receiver.name, relay_core::Now::AtMs(due))
+            .unwrap()
+            .requeued,
+        1
+    );
+    assert!(
+        bus.relay
+            .transition_route_attempt(
+                &exact_claim,
+                relay_core::route::RouteAttemptState::Submitting,
+            )
+            .is_err()
+    );
+    assert_eq!(
+        bus.relay
+            .route_attempt(&exact_claim)
+            .unwrap()
+            .unwrap()
+            .state,
+        relay_core::route::RouteAttemptState::Prepared
+    );
+    assert_eq!(bus.relay.inflight_len(&receiver.name).unwrap(), 0);
+    assert_eq!(bus.relay.inbox_len(&receiver.name).unwrap(), 1);
+
+    let current = bus
+        .relay
+        .pop_inbox_budget(
+            &receiver.name,
+            NonZeroUsize::new(20).unwrap(),
+            16 * 1024,
+            Claim::new(Popper::Watcher)
+                .with_lease(relay_core::WATCHER_LEASE)
+                .at(relay_core::Now::AtMs(due)),
+        )
+        .unwrap();
+    let current_batch = current.batch.unwrap();
+    let current_snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, current_batch, Popper::Watcher)
+        .unwrap();
+    let current_claim = current_snapshot.claims[0].clone().unwrap();
+    assert_ne!(current_claim, exact_claim);
+    bus.relay
+        .prepare_route_attempt(
+            &receiver.name,
+            current_batch,
+            &current_claim,
+            relay_core::route::RouteId::R03,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        bus.relay
+            .transition_route_attempt(
+                &current_claim,
+                relay_core::route::RouteAttemptState::Submitting,
+            )
+            .unwrap()
+            .state,
+        relay_core::route::RouteAttemptState::Submitting
+    );
+}
+
+#[test]
+#[trace("FR-1582-AC-4")]
+fn m19_retained_history_does_not_permanently_block_new_route_attempts() {
+    let Some((mut bus, receiver, _sender, _authority)) =
+        setup_session_with_authority("m19-retained-history", "recipient")
+    else {
+        return;
+    };
+    let key = bus.key("route-attempts:v1");
+    let mut rows = redis::pipe();
+    for index in 0..10_000 {
+        rows.hset(&key, format!("retained-{index}"), "retained")
+            .ignore();
+    }
+    rows.query::<()>(&mut bus.raw).unwrap();
+    bus.relay
+        .send(&message(&receiver.name, "route after historical volume"))
+        .unwrap();
+    let popped = claim(&mut bus, &receiver);
+    let batch = popped.batch.unwrap();
+    let snapshot = bus
+        .relay
+        .prepare_delivery(&receiver.name, batch, Popper::Watcher)
+        .unwrap();
+    let route_claim = snapshot.claims[0].clone().unwrap();
+    let attempt = bus
+        .relay
+        .prepare_route_attempt(
+            &receiver.name,
+            batch,
+            &route_claim,
+            relay_core::route::RouteId::R03,
+            None,
+        )
+        .unwrap();
+    assert_eq!(attempt.claim, route_claim);
+    assert_eq!(
+        attempt.state,
+        relay_core::route::RouteAttemptState::Prepared
+    );
+}
+
+#[test]
 #[trace("FR-1582-AC-4", "FR-075-AC-14")]
 fn m19_route_expiry_requeue_and_late_observation_preserve_custody() {
     let Some((mut bus, receiver, _sender, _authority)) =

@@ -50,8 +50,12 @@ pub struct FleetSettlement {
 
 /// Prepare text without turning an empty batch into transport success.
 pub fn prepared_text(prepare: &mut Preparation<'_>) -> Result<String, DeliverError> {
+    prepared_delivery(prepare).map(|prepared| prepared.text)
+}
+
+/// Preserve the complete exact boundary snapshot for adapters that settle later.
+pub fn prepared_delivery(prepare: &mut Preparation<'_>) -> Result<PreparedDelivery, DeliverError> {
     prepare()?
-        .map(|prepared| prepared.text)
         .ok_or_else(|| DeliverError::NotSent("delivery preparation withheld every entry".into()))
 }
 

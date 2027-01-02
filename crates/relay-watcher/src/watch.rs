@@ -859,12 +859,14 @@ pub fn try_deliver<H: Herdr + Deliverer>(
         Via::Terminal => herdr.deliver_to_prepared(&target, pane, &mut prepare),
         Via::OpenShell => unreachable!("OpenShell delivery has its own entry point"),
     };
+    let provider_result = result.clone();
+    let mut route_recording_failed = false;
     let mut route_settlements = Vec::new();
     for (claim, route) in &route_attempts {
         let transition = if prepared.is_none() {
             vec![relay_core::route::RouteAttemptState::NotSent]
         } else {
-            match &result {
+            match &provider_result {
                 Err(DeliverError::NotSent(_)) => {
                     vec![relay_core::route::RouteAttemptState::NotSent]
                 }
@@ -919,13 +921,21 @@ pub fn try_deliver<H: Herdr + Deliverer>(
                 });
                 continue;
             }
-            if let Err(error) = inbox.borrow_mut().settle_route_attempt(claim, state) {
-                result = Err(DeliverError::Ambiguous(format!(
-                    "route result could not be durably recorded after provider call: {error}"
-                )));
+            if inbox
+                .borrow_mut()
+                .settle_route_attempt(claim, state)
+                .is_err()
+            {
+                route_recording_failed = true;
                 break;
             }
         }
+    }
+    if route_recording_failed {
+        result = Err(DeliverError::Ambiguous(
+            "one or more route outcomes could not be durably recorded after the provider call"
+                .into(),
+        ));
     }
     if prepared
         .as_ref()
@@ -1735,7 +1745,29 @@ mod tests {
                 },
             ],
             recovery_orders: vec![false, false],
-            claims: vec![None, None],
+            claims: if order_first {
+                vec![
+                    Some(relay_core::delivery::DeliveryClaim {
+                        original_id: "managed-original".into(),
+                        attempt_id: "managed-claim".into(),
+                    }),
+                    Some(relay_core::delivery::DeliveryClaim {
+                        original_id: "ordinary-original".into(),
+                        attempt_id: "ordinary-claim".into(),
+                    }),
+                ]
+            } else {
+                vec![
+                    Some(relay_core::delivery::DeliveryClaim {
+                        original_id: "ordinary-original".into(),
+                        attempt_id: "ordinary-claim".into(),
+                    }),
+                    Some(relay_core::delivery::DeliveryClaim {
+                        original_id: "managed-original".into(),
+                        attempt_id: "managed-claim".into(),
+                    }),
+                ]
+            },
             ..Default::default()
         }));
         let mut herdr = FakeHerdr::with_gets(Vec::new());
@@ -1757,6 +1789,17 @@ mod tests {
         assert_eq!(inbox.acked, [relay_core::BatchId::new(9)]);
         assert!(inbox.requeued.is_empty());
         assert_eq!(herdr.posts.borrow().len(), 1);
+        let settlements = inbox.route_settlements.last().expect("route settlements");
+        assert_eq!(settlements.len(), 2);
+        let mut claims = settlements
+            .iter()
+            .map(|settlement| settlement.claim.attempt_id.as_str())
+            .collect::<Vec<_>>();
+        claims.sort_unstable();
+        assert_eq!(claims, ["managed-claim", "ordinary-claim"]);
+        assert!(settlements.iter().all(|settlement| {
+            settlement.state == relay_core::route::RouteAttemptState::Consumed
+        }));
     }
 
     #[test]
@@ -1769,6 +1812,79 @@ mod tests {
     #[trace("FR-075-AC-17", "FR-1582-AC-1", "FR-1582-AC-4", "FR-081-AC-5")]
     fn watcher_settles_current_order_then_ordinary_in_one_shared_batch() {
         mixed_current_order_batch(true);
+    }
+
+    #[test]
+    #[trace("FR-1582-AC-4")]
+    fn one_route_record_write_failure_does_not_hide_another_claims_provider_result() {
+        let recipient: relay_core::AgentName = "ea-lead".parse().unwrap();
+        let mut first = batch("first ordinary").messages.remove(0);
+        first.to = relay_core::Target::Agent(recipient.clone());
+        let mut second = batch("second ordinary").messages.remove(0);
+        second.to = relay_core::Target::Agent(recipient);
+        let messages = vec![first, second];
+        let popped = PoppedBatch {
+            batch: relay_core::BatchId::new(11),
+            messages: messages.clone(),
+            rendered: String::new(),
+            senders: "qsl-lead".into(),
+        };
+        let mut inbox = FakeInbox::once(PopOutcome::Popped(popped));
+        inbox.prepared = Some(Ok(relay_core::delivery::DeliverySnapshot {
+            messages,
+            states: vec![
+                relay_core::delivery::AssignmentState::Unmanaged,
+                relay_core::delivery::AssignmentState::Unmanaged,
+            ],
+            recovery_orders: vec![false, false],
+            claims: vec![
+                Some(relay_core::delivery::DeliveryClaim {
+                    original_id: "first-original".into(),
+                    attempt_id: "first-claim".into(),
+                }),
+                Some(relay_core::delivery::DeliveryClaim {
+                    original_id: "second-original".into(),
+                    attempt_id: "second-claim".into(),
+                }),
+            ],
+            ..Default::default()
+        }));
+        inbox.fail_route_claim = Some("first-claim".into());
+        let mut herdr = FakeHerdr::with_gets(Vec::new());
+        herdr.route = Route::Socket;
+        assert!(matches!(
+            try_deliver(
+                &herdr,
+                DeliveryContext {
+                    lead: "tl-lead",
+                    kind: "claude",
+                    pane: &"w1:p1".parse().unwrap(),
+                    registered_session_id: None,
+                    registered_codex_home: None,
+                },
+                Notice::Needed,
+                false,
+                &mut inbox,
+            ),
+            Outcome::SocketAmbiguous { .. }
+        ));
+        assert_eq!(herdr.posts.borrow().len(), 1);
+        assert_eq!(
+            inbox
+                .route_events
+                .iter()
+                .filter(|(_, state)| *state == relay_core::route::RouteAttemptState::Accepted)
+                .count(),
+            1
+        );
+        assert_eq!(
+            inbox
+                .route_events
+                .iter()
+                .filter(|(_, state)| *state == relay_core::route::RouteAttemptState::AwaitingProof)
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -1898,6 +2014,7 @@ mod tests {
         reservations: Vec<(relay_core::BatchId, String, usize)>,
         route_events: Vec<(String, relay_core::route::RouteAttemptState)>,
         route_settlements: Vec<Vec<relay_core::route::RouteAttemptSettlement>>,
+        fail_route_claim: Option<String>,
     }
 
     impl FakeInbox {
@@ -1912,6 +2029,7 @@ mod tests {
                 reservations: Vec::new(),
                 route_events: Vec::new(),
                 route_settlements: Vec::new(),
+                fail_route_claim: None,
             }
         }
 
@@ -1948,9 +2066,14 @@ mod tests {
 
         fn settle_route_attempt(
             &mut self,
-            _claim: &relay_core::delivery::DeliveryClaim,
+            claim: &relay_core::delivery::DeliveryClaim,
             state: relay_core::route::RouteAttemptState,
         ) -> Result<(), DeliverError> {
+            if self.fail_route_claim.as_deref() == Some(claim.attempt_id.as_str()) {
+                return Err(DeliverError::Ambiguous(
+                    "injected exact-claim write failure".into(),
+                ));
+            }
             self.route_events
                 .push((format!("settled:{state:?}"), state));
             Ok(())
