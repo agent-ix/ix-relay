@@ -83,17 +83,19 @@ pub use status::{
     StatusError, StatusItem, StatusReply, StatusRequest, StatusRequestId,
 };
 pub use store::{
-    AgentList, AgentSlot, BACKLOG_SCAN_BOUND, Backlog, BatchId, BudgetPopResult, Buried, Claim,
-    ClaimedOrder, CodexWakeAdmission, CodexWakeAdmissionEvidence, CodexWakeChildGuard,
+    AgentList, AgentSlot, AuthenticatedM24ProviderAcceptance, AuthenticatedRuntimeM24Due,
+    AuthenticatedRuntimeM24T15, BACKLOG_SCAN_BOUND, Backlog, BatchId, BudgetPopResult, Buried,
+    Claim, ClaimedOrder, CodexWakeAdmission, CodexWakeAdmissionEvidence, CodexWakeChildGuard,
     CodexWakeCompletion, CodexWakeCompletionV2, CodexWakeLease, CodexWakeLeaseV2,
     CodexWakeProvider, CodexWakeRegistration, CodexWakeRequest, CodexWakeRequestV2,
     CodexWakeTerminalAdmission, CommitOutcome, DEAD_LETTER_CAP, DEFAULT_PREFIX, DIRECTORY_LEASE,
     DirectoryRead, DirectoryRecipient, HERDR_FAILED_TTL_SECS, HOOK_LEASE, Heartbeats, HookHealth,
     HookHealthEntry, INFLIGHT_ROW_OVERHEAD, IdentityCommit, InboxOverview, LaneLists, LeadBacklog,
-    LeadOverview, LeaseState, MAX_HEARTBEAT_KEYS, MAX_INFLIGHT_BATCHES, MAX_INFLIGHT_BYTES,
-    MAX_LEASE, MAX_MESSAGE_BYTES, MAX_REDELIVERIES, Moves, Now, PanesReplaced, PeekResult,
-    PlaceRefresh, PopResult, Popper, Reaped, RecipientProbe, RecoveryMode, RecoveryOutcome,
-    RecoveryRequest, Relay, ReplayRequest, ReplyOutcome, Salvage, Salvaged, ScanCut, SessionProbe,
+    LeadOverview, LeaseState, M24ResumeOutcome, M24WakeCustody, M24WakeRequest, MAX_HEARTBEAT_KEYS,
+    MAX_INFLIGHT_BATCHES, MAX_INFLIGHT_BYTES, MAX_LEASE, MAX_MESSAGE_BYTES, MAX_REDELIVERIES,
+    Moves, Now, PanesReplaced, PeekResult, PlaceRefresh, PopResult, Popper, Reaped, RecipientProbe,
+    RecoveryMode, RecoveryOutcome, RecoveryRequest, Relay, ReplayRequest, ReplyOutcome,
+    RuntimeM24DueSource, RuntimeM24Resume, Salvage, Salvaged, ScanCut, SessionProbe,
     SkippedRegistration, Sweep, WATCHER_LEASE, WaitingOrder,
 };
 

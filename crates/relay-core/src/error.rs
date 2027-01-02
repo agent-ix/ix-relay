@@ -211,6 +211,16 @@ pub enum Error {
     /// again is refused. Resolution is terminal.
     #[error("escalation {0} is already resolved")]
     EscalationAlreadyResolved(String),
+    /// The escalation changed since the caller's exact status observation.
+    #[error("escalation {id} status changed: expected {expected}, found {actual}")]
+    EscalationStatusChanged {
+        /// The escalation whose compare-and-set failed.
+        id: String,
+        /// The caller's observed status.
+        expected: String,
+        /// The current status returned by the atomic transition.
+        actual: String,
+    },
     /// `resolve` was given an empty or whitespace-only decision. Refused because a resolved
     /// escalation always records a non-empty decision (FR-024-AC-2): an empty
     /// one is stored as no decision at all, which would leave an escalation
@@ -392,6 +402,7 @@ impl Error {
             | Self::InvalidEscalationId { .. }
             | Self::EscalationNotFound(_)
             | Self::EscalationAlreadyResolved(_)
+            | Self::EscalationStatusChanged { .. }
             | Self::EmptyDecision { .. }
             | Self::CorruptEscalation { .. }
             | Self::InvalidSessionId { .. }

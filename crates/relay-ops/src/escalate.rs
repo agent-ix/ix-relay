@@ -478,6 +478,42 @@ pub fn run_resolve(
     human: &str,
     now_ms: i64,
 ) -> Result<ResolveOutcome> {
+    run_resolve_with_expected_status(relay, linear, id, None, decision, human, now_ms)
+}
+
+/// Resolves an escalation from an owner command carrying Panel's exact status
+/// observation. Existing callers must continue to perform operator
+/// authorization before entering this function; `expected_status` is a
+/// concurrency fence, not an identity proof.
+pub fn run_resolve_if_status(
+    relay: &mut Relay,
+    linear: &impl Linear,
+    id: &EscalationId,
+    expected_status: relay_core::EscalationStatus,
+    decision: &str,
+    human: &str,
+    now_ms: i64,
+) -> Result<ResolveOutcome> {
+    run_resolve_with_expected_status(
+        relay,
+        linear,
+        id,
+        Some(expected_status),
+        decision,
+        human,
+        now_ms,
+    )
+}
+
+fn run_resolve_with_expected_status(
+    relay: &mut Relay,
+    linear: &impl Linear,
+    id: &EscalationId,
+    expected_status: Option<relay_core::EscalationStatus>,
+    decision: &str,
+    human: &str,
+    now_ms: i64,
+) -> Result<ResolveOutcome> {
     let esc = relay.get(id)?;
     let human_name: AgentName = human.parse().map_err(|reason| OpsError::InvalidHuman {
         human: human.to_owned(),
@@ -501,7 +537,10 @@ pub fn run_resolve(
         .into());
     }
 
-    let esc = relay.resolve(id, decision)?;
+    let esc = match expected_status {
+        Some(expected) => relay.resolve_if_status(id, expected, decision)?,
+        None => relay.resolve(id, decision)?,
+    };
     let notify = Message {
         from: human_name,
         to: Target::Agent(esc.filing.lead.clone()),
@@ -632,9 +671,10 @@ mod tests {
     ) -> AgentName {
         let machine: MachineName = machine.parse().unwrap();
         let session_id = session_id.map(|s| s.parse().unwrap());
-        let queue = session_id
-            .as_ref()
-            .map_or_else(|| name(n), |session| AgentName::for_session(&machine, session));
+        let queue = session_id.as_ref().map_or_else(
+            || name(n),
+            |session| AgentName::for_session(&machine, session),
+        );
         let pane: PaneId = format!("w1:p-{n}").parse().unwrap();
         let tab: TabId = format!("w1:t-{n}").parse().unwrap();
         let registration = Registration {
@@ -652,7 +692,9 @@ mod tests {
                     workspace: "w1".parse().unwrap(),
                     tab: tab.clone(),
                     pane: pane.clone(),
-                    session_id: session_id.clone().unwrap_or_else(|| "sid-missing".parse().unwrap()),
+                    session_id: session_id
+                        .clone()
+                        .unwrap_or_else(|| "sid-missing".parse().unwrap()),
                     verified_at_ms: 1,
                 }),
             }),
@@ -1355,6 +1397,46 @@ mod tests {
         assert!(calls[0].1.contains(esc.id.as_str()));
         assert!(calls[0].1.contains("go with a"));
         assert!(calls[0].1.contains("<details>"), "context is collapsible");
+    }
+
+    #[test]
+    fn owner_status_answer_resolves_once_and_keeps_notification_and_linear_effects() {
+        let mut r = relay("resolve-owner-status")
+            .expect("IX_RELAY_TEST_URL must point to a disposable Redis fixture");
+        let esc = escalate_for_resolve(&mut r);
+        let linear = FakeLinear {
+            fail: false,
+            calls: RefCell::default(),
+        };
+        let outcome = run_resolve_if_status(
+            &mut r,
+            &linear,
+            &esc.id,
+            EscalationStatus::Waiting,
+            "go with a",
+            "operator",
+            2,
+        )
+        .unwrap();
+        assert!(outcome.lead_notified);
+        assert!(matches!(outcome.linear, LinearOutcome::Posted));
+        assert_eq!(r.get(&esc.id).unwrap().status, EscalationStatus::Resolved);
+        assert_eq!(linear.calls.borrow().len(), 1);
+        assert!(matches!(
+            run_resolve_if_status(
+                &mut r,
+                &linear,
+                &esc.id,
+                EscalationStatus::Waiting,
+                "late answer",
+                "operator",
+                3,
+            ),
+            Err(OpsError::Relay(
+                relay_core::Error::EscalationAlreadyResolved(_)
+            ))
+        ));
+        assert_eq!(linear.calls.borrow().len(), 1);
     }
 
     #[test]

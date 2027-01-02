@@ -817,7 +817,15 @@ fn dispatch<R: herdr_cli::ProcessRunner>(
             let recipients = match &msg.to {
                 relay_core::Target::Agent(recipient) => {
                     let (original_id, queued) = relay
-                        .send_once_with_validity(&msg, &key, valid_for)
+                        .send_once_with_binding(
+                            &msg,
+                            &key,
+                            resolved
+                                .binding
+                                .as_ref()
+                                .ok_or("recipient has no verified M16 binding; nothing queued")?,
+                            valid_for,
+                        )
                         .map_err(|error| {
                             send_result::failure(send_result::Stage::Enqueue, error.into())
                         })?;
@@ -1556,10 +1564,16 @@ fn dispatch<R: herdr_cli::ProcessRunner>(
             writeln!(out, "{}", render::investigate_line(&outcome))?;
         }
         Cmd::Resolve { id, decision } => {
-            let outcome = escalate::run_resolve(
+            // The command's own current status read is the exact CAS
+            // expectation. A stale resolution cannot win between display and
+            // the store transition, while the existing operator command and
+            // notification/Linear effects remain the same.
+            let expected_status = relay.get(&id)?.status;
+            let outcome = escalate::run_resolve_if_status(
                 &mut relay,
                 &RealLinear::new(),
                 &id,
+                expected_status,
                 &decision,
                 &settings.human.value,
                 now_ms(),
@@ -1755,6 +1769,8 @@ struct SendTarget {
     unreadable: bool,
     /// The unique live recipient enrolled by address resolution.
     recipient: Option<Registration>,
+    /// Exact M16 binding from the same qualified directory read as `recipient`.
+    binding: Option<relay_core::machine::RegistrationBindingRef>,
 }
 
 /// The registration of the single lead `queued_for`, from what resolving the
@@ -1790,6 +1806,7 @@ fn resolve_send_target<R: herdr_cli::ProcessRunner>(
             registry: None,
             unreadable: false,
             recipient: None,
+            binding: None,
         });
     }
     let address = if let Some(relative) = input.strip_prefix(':') {
@@ -1814,11 +1831,17 @@ fn resolve_send_target<R: herdr_cli::ProcessRunner>(
     };
     let directory = relay_ops::enrollment::recipient(relay, machine, &address)?;
     let recipient = directory.registration.clone();
+    let binding = directory
+        .proof
+        .binding
+        .clone()
+        .ok_or("recipient directory proof has no M16 binding")?;
     Ok(SendTarget {
         target: relay_core::Target::Agent(recipient.name.clone()),
         registry: Some(vec![recipient.clone()]),
         unreadable: false,
         recipient: Some(recipient),
+        binding: Some(binding),
     })
 }
 

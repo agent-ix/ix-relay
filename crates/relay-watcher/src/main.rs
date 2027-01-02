@@ -58,6 +58,10 @@ mod supervise;
 mod test_support;
 mod waits;
 mod watch;
+// This plan is defined behind M57 admission; no production caller can create
+// a cycle while the authenticated claim source is unavailable.
+#[allow(dead_code)]
+mod watch_cycle;
 
 use std::{
     cell::OnceCell,
@@ -1728,6 +1732,14 @@ fn refresh_places(
     Ok(relinked)
 }
 
+/// The M57 owner source is not present in this repository revision. Until the
+/// watcher can read an authenticated E246 and the exact live M57 claim, no
+/// watcher tick may start fresh work. This is deliberately a refusal, not a
+/// local claim implementation or a fallback admission policy.
+fn m57_run_claim() -> Result<watch_cycle::AdmittedRunClaim, &'static str> {
+    Err("M57 claim lookup unavailable: no authenticated owner source is configured")
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -1755,6 +1767,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let cycle =
+        watch_cycle::run_after_admission(m57_run_claim(), &mut watch_cycle::UnavailableOwners);
+    if let Err(reason) = cycle {
+        eprintln!("relay-watcher: refusing watcher-cycle activation: {reason}");
+        return ExitCode::FAILURE;
+    }
     let machine = settings.core.machine.value;
     let interval_secs = settings.watcher_interval_secs.value;
     let sweep_secs = cli.sweep_secs;
@@ -3581,6 +3599,12 @@ mod tests {
         herdr::{AgentGet, AgentStatus, ProcessError},
         test_support::{Fault, FaultProxy, raw_command, request_groups},
     };
+
+    #[test]
+    fn watcher_cycle_refuses_without_m57_owner_claim_source() {
+        let refusal = m57_run_claim().expect_err("missing owner source must fail closed");
+        assert!(refusal.contains("no authenticated owner source"));
+    }
 
     // ---- tick ---------------------------------------------------------
 

@@ -4818,6 +4818,7 @@ mod tests {
                 pid: None,
                 proc_start: None,
                 transcript_from: None,
+                route_claims: Vec::new(),
             }];
             status
         };
